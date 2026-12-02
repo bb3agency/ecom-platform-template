@@ -1,5 +1,6 @@
 import { Role } from '@prisma/client';
-import { FastifyInstance } from 'fastify';
+import { FastifyInstance, FastifyRequest } from 'fastify';
+import { getCurrentUser } from '@common/decorators/current-user';
 import { adminPermissionGuard } from '@common/guards/admin-permissions.guard';
 import { jwtAuthGuard } from '@common/guards/jwt-auth.guard';
 import { rolesGuard } from '@common/guards/roles.guard';
@@ -14,6 +15,16 @@ import {
   updateInventorySchema
 } from './inventory.schemas';
 import { InventoryService } from './inventory.service';
+
+/**
+ * The admin behind a stock mutation, for the movement ledger's actor columns.
+ *
+ * @param request - Authenticated admin request (jwtAuthGuard has already run).
+ * @returns `{ adminUserId }` taken from the access token's subject.
+ */
+function getStockActor(request: FastifyRequest): { adminUserId: string } {
+  return { adminUserId: getCurrentUser(request).sub };
+}
 
 export async function registerInventoryRoutes(fastify: FastifyInstance): Promise<void> {
   const inventoryService = new InventoryService(fastify);
@@ -45,7 +56,7 @@ export async function registerInventoryRoutes(fastify: FastifyInstance): Promise
         rateLimit: routeRateLimitProfiles.adminRead
       }
     },
-    async () => inventoryService.listLowStock()
+    async (request) => inventoryService.listLowStock(request.query as never)
   );
 
   fastify.post(
@@ -57,7 +68,7 @@ export async function registerInventoryRoutes(fastify: FastifyInstance): Promise
         rateLimit: routeRateLimitProfiles.adminWrite
       }
     },
-    async (request) => inventoryService.adminBulkUpdateInventory(request.body as never)
+    async (request) => inventoryService.adminBulkUpdateInventory(request.body as never, getStockActor(request))
   );
 
   fastify.patch(
@@ -71,7 +82,7 @@ export async function registerInventoryRoutes(fastify: FastifyInstance): Promise
     },
     async (request) => {
       const params = request.params as { variantId: string };
-      return inventoryService.updateInventory(params.variantId, request.body as never);
+      return inventoryService.updateInventory(params.variantId, request.body as never, getStockActor(request));
     }
   );
 

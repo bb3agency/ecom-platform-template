@@ -30,22 +30,40 @@ function createApp() {
       }
     });
   });
-  app.decorate('prisma', {
-    $transaction: vi.fn(async (queries: any[]) => Promise.all(queries)),
+  const prisma: Record<string, unknown> = {
+    // Callback form (the stock ledger runs inside a transaction) and array form.
+    $transaction: vi.fn(async (arg: unknown) =>
+      typeof arg === 'function'
+        ? (arg as (tx: unknown) => Promise<unknown>)(prisma)
+        : Promise.all(arg as Promise<unknown>[])
+    ),
+    user: {
+      findUnique: vi.fn(async () => ({
+        id: 'user-1',
+        role: 'ADMIN',
+        isBanned: false,
+        email: 'ops@example.test',
+        firstName: null,
+        lastName: null
+      }))
+    },
     inventory: {
       findMany: vi.fn(async () => []),
       count: vi.fn(async () => 0),
       findUnique: vi.fn(async () => null),
-      update: vi.fn(async () => ({}))
+      updateMany: vi.fn(async () => ({ count: 1 })),
+      create: vi.fn(async () => ({}))
     },
     inventoryAdjustment: {
+      create: vi.fn(async () => ({})),
       findMany: vi.fn(async () => []),
       count: vi.fn(async () => 0)
     },
     cartReservation: {
       groupBy: vi.fn(async () => [])
     }
-  } as unknown as NonNullable<Parameters<typeof app.decorate>[1]>);
+  };
+  app.decorate('prisma', prisma as unknown as NonNullable<Parameters<typeof app.decorate>[1]>);
   return app;
 }
 
@@ -98,8 +116,10 @@ describe('inventory routes', () => {
   it('serves bulk-update route and returns updated/failed counts', async () => {
     const app = createApp();
     const prisma = app.prisma as unknown as { inventory: { findMany: import('vitest').Mock, findUnique: import('vitest').Mock }, $transaction: import('vitest').Mock };
-    prisma.inventory.findMany.mockResolvedValue([{ variantId: 'v1' }]);
-    prisma.$transaction.mockResolvedValue([{}]);
+    prisma.inventory.findMany.mockResolvedValue([
+      { variantId: 'v1', quantity: 5, lowStockThreshold: 5, updatedAt: new Date('2026-12-01T00:00:00.000Z') }
+    ]);
+    prisma.inventory.findUnique.mockResolvedValue({ quantity: 20, lowStockThreshold: 5, lowStockAlerted: false });
 
     await registerInventoryRoutes(app);
 
@@ -132,7 +152,7 @@ describe('inventory routes', () => {
     await app.close();
   });
 
-  it('serves low-stock route and returns array', async () => {
+  it('serves low-stock route paginated (items + meta)', async () => {
     const app = createApp();
     const prisma = app.prisma as unknown as { inventory: { findMany: import('vitest').Mock }, cartReservation: { groupBy: import('vitest').Mock } };
     prisma.inventory.findMany.mockResolvedValue([]);
@@ -142,21 +162,70 @@ describe('inventory routes', () => {
 
     const res = await app.inject({
       method: 'GET',
-      url: '/api/v1/admin/inventory/low-stock',
+      url: '/api/v1/admin/inventory/low-stock?page=1&limit=20',
       headers: { authorization: 'Bearer token' }
     });
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.body);
-    expect(Array.isArray(body)).toBe(true);
+    expect(Array.isArray(body.items)).toBe(true);
+    expect(body.meta).toEqual({ page: 1, limit: 20, total: 0, totalPages: 0 });
+
+    await app.close();
+  });
+
+  it('accepts the stock filter on the inventory list and rejects an unknown value', async () => {
+    const app = createApp();
+    await registerInventoryRoutes(app);
+
+    const ok = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/inventory?stock=out',
+      headers: { authorization: 'Bearer token' }
+    });
+    expect(ok.statusCode).toBe(200);
+
+    const rejected = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/inventory?stock=bogus',
+      headers: { authorization: 'Bearer token' }
+    });
+    expect(rejected.statusCode).toBe(400);
+
+    await app.close();
+  });
+
+  it('returns the batchId on bulk-update so the operator can find the batch later', async () => {
+    const app = createApp();
+    const prisma = app.prisma as unknown as { inventory: { findMany: import('vitest').Mock, findUnique: import('vitest').Mock } };
+    prisma.inventory.findMany.mockResolvedValue([
+      { variantId: 'v1', quantity: 5, lowStockThreshold: 5, updatedAt: new Date('2026-12-01T00:00:00.000Z') }
+    ]);
+    prisma.inventory.findUnique.mockResolvedValue({ quantity: 20, lowStockThreshold: 5, lowStockAlerted: false });
+
+    await registerInventoryRoutes(app);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/inventory/bulk-update',
+      headers: { authorization: 'Bearer token', 'content-type': 'application/json' },
+      payload: JSON.stringify({ updates: [{ variantId: 'v1', quantity: 20 }] })
+    });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body).batchId).toMatch(/^[0-9a-f-]{36}$/);
 
     await app.close();
   });
 
   it('serves history/:variantId route and returns paginated result', async () => {
     const app = createApp();
-    const prisma = app.prisma as unknown as { inventory: { findUnique: import('vitest').Mock }, $transaction: import('vitest').Mock };
+    const prisma = app.prisma as unknown as {
+      inventory: { findUnique: import('vitest').Mock };
+      inventoryAdjustment: { findMany: import('vitest').Mock };
+      $transaction: import('vitest').Mock;
+    };
     prisma.inventory.findUnique.mockResolvedValue({ variantId: 'v1' });
     prisma.$transaction.mockResolvedValue([[], 0]);
+    prisma.inventoryAdjustment.findMany.mockResolvedValue([]);
 
     await registerInventoryRoutes(app);
 

@@ -301,12 +301,19 @@ async function runShipmentCancellationSideEffects(
     priorStatus === OrderStatus.SHIPPED ||
     priorStatus === OrderStatus.OUT_FOR_DELIVERY
   ) {
-    await restoreOrderInventoryOnCancel(tx, {
-      id: order.id,
-      paymentMode: order.paymentMode,
-      items: order.items,
-      statusHistory: order.statusHistory
-    });
+    await restoreOrderInventoryOnCancel(
+      tx,
+      {
+        id: order.id,
+        paymentMode: order.paymentMode,
+        items: order.items,
+        statusHistory: order.statusHistory
+      },
+      {
+        actor: { type: 'SYSTEM', label: 'shipping-worker' },
+        reason: `Restocked after the courier reported shipment CANCELLED on order ${order.id}`
+      }
+    );
     await releaseCouponUsageForOrder(tx, order.id);
   }
 

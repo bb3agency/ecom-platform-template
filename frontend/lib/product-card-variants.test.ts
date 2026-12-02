@@ -13,6 +13,9 @@ function variant(overrides: Partial<ProductVariant> & { id: string }): ProductVa
     price: 22500,
     compareAtPrice: null,
     isActive: true,
+    inStock: true,
+    lowStock: false,
+    availableQuantity: null,
     ...overrides,
   };
 }

@@ -1,4 +1,6 @@
 import { Queue, Worker, type ConnectionOptions } from 'bullmq';
+import type Redis from 'ioredis';
+import pino from 'pino';
 import { type Prisma, PrismaClient as RealPrismaClient } from '@prisma/client';
 import { sendTechnicalFailureAlert } from '../../src/modules/notifications/notification-failure-alert';
 import { canTransitionOrder } from '@common/orders/order-state-machine';
@@ -17,6 +19,14 @@ import {
 } from '@modules/invoices/generate-invoice';
 import { finalizeCouponUsageForOrder, releaseCouponUsageForOrder } from '@common/coupons/coupon-usage';
 import { releaseReservationsForOrder } from '@common/orders/release-reservations';
+import {
+  applyStockMovements,
+  buildStockIdempotencyKey,
+  InsufficientStockError,
+  MissingInventoryRowError,
+  type StockMovementInput
+} from '@common/inventory/apply-stock-movement';
+import { invalidateProductsListCache } from '@common/cache/products-list-cache';
 
 type OrderStatus =
   | 'PENDING_PAYMENT'
@@ -66,6 +76,12 @@ type OrderProcessingWorkerDeps = {
   prisma?: RealPrismaClient;
   Worker?: typeof Worker;
   sendTechnicalFailureAlert?: typeof sendTechnicalFailureAlert;
+  /**
+   * Shared worker Redis client. Supplied so a committed stock movement can drop the
+   * storefront products-list cache; without it the storefront keeps advertising a
+   * sold-out variant for the remainder of the cache TTL.
+   */
+  redis?: Redis;
 };
 
 type PaymentWebhookJobData = {
@@ -108,6 +124,8 @@ type CaptureRecoveryData = {
   payloadMetadata?: Record<string, unknown>;
   payload?: string;
 };
+
+const workerLog = pino({ name: 'order-processing-worker' });
 
 const CREDIT_NOTE_AUDIT_PREFIX = 'CREDIT_NOTE|';
 
@@ -334,6 +352,7 @@ export function createOrderProcessingWorker(
   const PrismaClientCtor = deps?.PrismaClient ?? RealPrismaClient;
   const WorkerCtor = deps?.Worker ?? Worker;
   const alertFn = deps?.sendTechnicalFailureAlert ?? sendTechnicalFailureAlert;
+  const cacheRedis = deps?.redis ?? null;
   const prisma = deps?.prisma ?? new PrismaClientCtor();
   const notificationsQueue = notificationsQueueArg ?? new Queue('notifications', { connection });
   const orderProcessingQueue = orderProcessingQueueArg ?? new Queue('order-processing', { connection });
@@ -373,7 +392,8 @@ export function createOrderProcessingWorker(
           notificationsQueue,
           orderProcessingQueue,
           analyticsQueue,
-          refundsQueue
+          refundsQueue,
+          cacheRedis
         );
         return;
       }
@@ -746,7 +766,8 @@ async function handleProcessOrderUpdate(
   notificationsQueue: NotificationsQueue,
   orderProcessingQueue: OrderProcessingQueue,
   analyticsQueue: AnalyticsQueue,
-  refundsQueue: RefundsQueue
+  refundsQueue: RefundsQueue,
+  cacheRedis: Redis | null = null
 ): Promise<void> {
   if (data.toStatus !== ORDER_STATUS.CONFIRMED) {
     // Future: handle additional target statuses (PROCESSING, CANCELLED, etc.)
@@ -861,29 +882,39 @@ async function handleProcessOrderUpdate(
         }
       }
 
-      // Deduct inventory for each line item.
-      for (const item of order.items) {
-        const updated = await tx.inventory.updateMany({
-          where: {
-            variantId: item.variantId,
-            quantity: {
-              gte: item.quantity
-            }
-          },
-          data: {
-            quantity: {
-              decrement: item.quantity
-            }
-          }
-        });
+      // Deduct inventory for each line item, through the movement ledger so the sale is
+      // auditable. The guard semantics are unchanged: a short shelf raises
+      // INSUFFICIENT_STOCK, which the catch below turns into the auto-cancel/refund
+      // recovery. The helper throws BEFORE inserting its ledger row, so the aborted
+      // transaction leaves no partial movement behind.
+      const saleMovements: StockMovementInput[] = order.items.map((item) => ({
+        variantId: item.variantId,
+        delta: -item.quantity,
+        type: 'SALE',
+        idempotencyKey: buildStockIdempotencyKey('sale', order.id, item.variantId),
+        reason: `Sold on order ${order.orderNumber}`,
+        actor: { type: 'SYSTEM' },
+        orderId: order.id
+      }));
 
-        if (updated.count === 0) {
+      try {
+        await applyStockMovements(tx, saleMovements);
+      } catch (stockError) {
+        if (stockError instanceof InsufficientStockError) {
           throw new AppError(
             ERROR_CODES.INSUFFICIENT_STOCK,
-            `Insufficient stock while confirming payment for variant ${item.variantId}`,
+            `Insufficient stock while confirming payment for variant ${stockError.variantId}`,
             422
           );
         }
+        if (stockError instanceof MissingInventoryRowError) {
+          throw new AppError(
+            ERROR_CODES.INSUFFICIENT_STOCK,
+            `Insufficient stock while confirming payment for variant ${stockError.variantId}`,
+            422
+          );
+        }
+        throw stockError;
       }
 
       await releaseReservationsForOrder(tx, order.id);
@@ -978,6 +1009,21 @@ async function handleProcessOrderUpdate(
     return;
   }
   const sideEffectsTarget = orderForSideEffects;
+
+  // The sale committed, so the cached storefront product list is now stale (it carries
+  // stock state). Invalidated AFTER the commit — never inside the transaction, where a
+  // rollback would leave the cache dropped for a sale that never happened. Best effort:
+  // a cache miss is cheaper than failing a confirmed order.
+  if (cacheRedis) {
+    try {
+      await invalidateProductsListCache(cacheRedis);
+    } catch (cacheError) {
+      workerLog.warn(
+        { err: cacheError, orderId: sideEffectsTarget.id },
+        'Failed to invalidate products-list cache after inventory deduction'
+      );
+    }
+  }
 
   if (sideEffectsTarget.user.email || sideEffectsTarget.user.phone) {
     await enqueueOutboxOrQueue(prisma, 'notifications', 'send-primary', {

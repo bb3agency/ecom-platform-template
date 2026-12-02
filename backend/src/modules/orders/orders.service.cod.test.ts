@@ -804,7 +804,13 @@ describe('OrdersService cancelMyOrder — cancellation window', () => {
         findUnique: vi.fn().mockResolvedValue({ cancellationWindowHours: windowHours })
       },
       orderStatusHistory: { create: vi.fn().mockResolvedValue(undefined), findFirst: vi.fn().mockResolvedValue(null) },
-      inventory: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
+      inventory: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        findUnique: vi
+          .fn()
+          .mockResolvedValue({ quantity: 5, lowStockThreshold: 0, lowStockAlerted: false })
+      },
+      inventoryAdjustment: { create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
       couponUsage: {
         findMany: vi.fn().mockResolvedValue([]),
         delete: vi.fn().mockResolvedValue(undefined)

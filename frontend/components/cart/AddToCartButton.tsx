@@ -3,10 +3,10 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { ShoppingCart } from "lucide-react";
-import { addCartItem } from "@/lib/cart-api";
+import { addCartItem, getCart } from "@/lib/cart-api";
 import { useAuthStore } from "@/stores/auth";
 import { useCartStore } from "@/stores/cart";
-import { getApiErrorMessage } from "@/lib/error-messages";
+import { getApiErrorMessage, isApiErrorWithCode } from "@/lib/error-messages";
 import { toast } from "@/lib/toast";
 import { trackEvent } from "@/lib/analytics";
 
@@ -53,6 +53,24 @@ export function AddToCartButton({
         toast.success("Added to cart");
       }
     } catch (err) {
+      if (isApiErrorWithCode(err, "INSUFFICIENT_STOCK")) {
+        // The server is the only authority on stock, and the add we just tried was rejected
+        // against a quantity it may already hold for this variant. Resync so the cart badge
+        // and lines show what really exists instead of a stale optimistic picture.
+        try {
+          setCart(await getCart(accessToken));
+        } catch {
+          // Keep the last known cart if the resync itself fails.
+        }
+        // Specific about the stock situation, silent about internals. The cart API does not
+        // return the available figure on this error, so we never claim a number.
+        toast.error(
+          quantity > 1
+            ? `We do not have ${quantity} of this in stock right now — try a smaller quantity.`
+            : "This item is out of stock right now.",
+        );
+        return;
+      }
       toast.error(getApiErrorMessage(err));
     } finally {
       setIsSubmitting(false);
