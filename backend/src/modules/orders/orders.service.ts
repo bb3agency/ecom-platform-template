@@ -56,6 +56,14 @@ import { recordCheckoutPath, recordWebhookEvent } from '@common/observability/me
 import { isStorefrontCouponsEnabled } from '@common/coupons/coupons-feature';
 import { assertCouponWithinUsageLimits, finalizeCouponUsageForOrder, releaseCouponUsageForOrder, type CouponLimitClient } from '@common/coupons/coupon-usage';
 import { restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
+import {
+  applyStockMovements,
+  buildStockIdempotencyKey,
+  InsufficientStockError,
+  MissingInventoryRowError,
+  type StockMovementInput
+} from '@common/inventory/apply-stock-movement';
+import { invalidateProductsListCache } from '@common/cache/products-list-cache';
 import { releaseReservationsForOrder } from '@common/orders/release-reservations';
 import {
   AdminRetriggerNotificationInput,
@@ -186,6 +194,28 @@ export class OrdersService {
         }))
       }
     );
+  }
+
+  /**
+   * Drop the cached storefront product list after a committed stock movement.
+   *
+   * Always called AFTER the transaction commits: inside it, a later rollback would have
+   * dropped the cache for a change that never happened. Best effort — a failure here only
+   * costs a stale list until the TTL expires, and must never fail the order operation.
+   */
+  private async invalidateProductsListCacheAfterCommit(context: Record<string, unknown>): Promise<void> {
+    const redis = this.fastify.redis;
+    if (!redis) {
+      return;
+    }
+    try {
+      await invalidateProductsListCache(redis);
+    } catch (error) {
+      this.fastify.log?.warn(
+        { err: error, ...context },
+        'Failed to invalidate products-list cache after an inventory movement'
+      );
+    }
   }
 
   private async updateOrderStatusWithCas(input: {
@@ -1371,12 +1401,19 @@ export class OrdersService {
         refundReason = input?.reason?.trim() || 'Order cancelled and refunded by customer';
       }
 
-      await restoreOrderInventoryOnCancel(tx, {
-        id: existing.id,
-        paymentMode: existing.paymentMode,
-        items: existing.items,
-        statusHistory: existing.statusHistory
-      });
+      await restoreOrderInventoryOnCancel(
+        tx,
+        {
+          id: existing.id,
+          paymentMode: existing.paymentMode,
+          items: existing.items,
+          statusHistory: existing.statusHistory
+        },
+        {
+          actor: { type: 'CUSTOMER', label: userId },
+          reason: `Restocked by customer cancellation of order ${existing.orderNumber}`
+        }
+      );
 
       await releaseCouponUsageForOrder(tx, existing.id);
 
@@ -1452,6 +1489,7 @@ export class OrdersService {
       updatedOrder.user?.phone ?? null
     );
     await this.enqueueShipmentCancellation(updatedOrder.id, updatedOrder.shipment);
+    await this.invalidateProductsListCacheAfterCommit({ orderId: updatedOrder.id, cause: 'customer-cancel' });
     recordCheckoutPath('/api/v1/orders/:id/cancel', 'success');
     return this.serializeOrder(updatedOrder, {
       exposeProviderReferences: false,
@@ -3580,12 +3618,19 @@ export class OrdersService {
           refundSourceStatus = existing.status;
         }
 
-        await restoreOrderInventoryOnCancel(tx, {
-          id: existing.id,
-          paymentMode: existing.paymentMode,
-          items: existing.items,
-          statusHistory: existing.statusHistory
-        });
+        await restoreOrderInventoryOnCancel(
+          tx,
+          {
+            id: existing.id,
+            paymentMode: existing.paymentMode,
+            items: existing.items,
+            statusHistory: existing.statusHistory
+          },
+          {
+            actor: { type: 'ADMIN' },
+            reason: `Restocked by admin status change of order ${existing.orderNumber} to CANCELLED`
+          }
+        );
 
         await releaseCouponUsageForOrder(tx, existing.id);
       }
@@ -3664,6 +3709,10 @@ export class OrdersService {
 
     if (updatedOrder.status === OrderStatus.CANCELLED) {
       await this.enqueueShipmentCancellation(updatedOrder.id, updatedOrder.shipment);
+      await this.invalidateProductsListCacheAfterCommit({
+        orderId: updatedOrder.id,
+        cause: 'admin-status-cancel'
+      });
     }
 
     if (localStatusNotificationTemplate && updatedOrder.status === input.status) {
@@ -4373,12 +4422,19 @@ export class OrdersService {
         }
       });
 
-      await restoreOrderInventoryOnCancel(tx, {
-        id: existing.id,
-        paymentMode: existing.paymentMode,
-        items: existing.items,
-        statusHistory: existing.statusHistory
-      });
+      await restoreOrderInventoryOnCancel(
+        tx,
+        {
+          id: existing.id,
+          paymentMode: existing.paymentMode,
+          items: existing.items,
+          statusHistory: existing.statusHistory
+        },
+        {
+          actor: { type: 'ADMIN' },
+          reason: `Restocked by admin cancellation of order ${existing.orderNumber}`
+        }
+      );
 
       await releaseCouponUsageForOrder(tx, existing.id);
 
@@ -4460,6 +4516,7 @@ export class OrdersService {
         updatedOrder.user?.phone ?? null
       );
       await this.enqueueShipmentCancellation(updatedOrder.id, updatedOrder.shipment);
+      await this.invalidateProductsListCacheAfterCommit({ orderId: updatedOrder.id, cause: 'admin-cancel' });
     }
 
     return this.serializeOrder(updatedOrder);
@@ -5306,6 +5363,83 @@ export class OrdersService {
     REFUNDED: []
   };
 
+  /**
+   * The lifecycle stage at which returned goods go back on the shelf.
+   *
+   * `PICKED_UP` only means the courier collected the parcel from the customer — the units
+   * are in transit and not yet inspected, so advertising them as sellable would oversell.
+   * `REFUNDED` is reached by the merchant once the goods are back and accepted (the
+   * customer-facing copy for `PICKED_UP` says the refund follows "once they are checked"),
+   * and it is terminal, so exactly one transition enters it.
+   */
+  private static readonly RETURN_RESTOCK_STATUS: ReturnRequestStatus = 'REFUNDED';
+
+  /**
+   * Resolve a return request's `items` JSON into per-variant restock quantities.
+   *
+   * Returns are line-level with partial quantities (`{ orderItemId, quantity }`), so only the
+   * quantities actually returned go back on the shelf. Quantities are clamped to the ordered
+   * quantity and summed per variant, because two order lines can point at the same variant
+   * and one movement key per variant is what keeps the restock idempotent.
+   */
+  private async resolveReturnRestockQuantities(
+    tx: Prisma.TransactionClient,
+    rawItems: unknown
+  ): Promise<Map<string, number>> {
+    const lines = Array.isArray(rawItems) ? rawItems : [];
+    const requested = new Map<string, number>();
+    for (const line of lines) {
+      if (!line || typeof line !== 'object') {
+        continue;
+      }
+      const { orderItemId, quantity } = line as { orderItemId?: unknown; quantity?: unknown };
+      if (typeof orderItemId !== 'string' || typeof quantity !== 'number' || !Number.isFinite(quantity)) {
+        continue;
+      }
+      const qty = Math.trunc(quantity);
+      if (qty <= 0) {
+        continue;
+      }
+      requested.set(orderItemId, (requested.get(orderItemId) ?? 0) + qty);
+    }
+
+    const perVariant = new Map<string, number>();
+    if (requested.size === 0) {
+      return perVariant;
+    }
+
+    const orderItems = await tx.orderItem.findMany({
+      where: { id: { in: [...requested.keys()] } },
+      select: { id: true, variantId: true, quantity: true }
+    });
+
+    for (const orderItem of orderItems) {
+      const capped = Math.min(requested.get(orderItem.id) ?? 0, orderItem.quantity);
+      if (capped <= 0) {
+        continue;
+      }
+      perVariant.set(orderItem.variantId, (perVariant.get(orderItem.variantId) ?? 0) + capped);
+    }
+
+    return perVariant;
+  }
+
+  /** Best-effort human label for the acting admin, denormalised into the stock ledger. */
+  private async resolveAdminActorLabel(adminUserId: string): Promise<string> {
+    try {
+      const admin = await this.fastify.prisma.user?.findUnique({
+        where: { id: adminUserId },
+        select: { email: true }
+      });
+      if (admin?.email) {
+        return admin.email;
+      }
+    } catch (error) {
+      this.fastify.log?.warn({ err: error, adminUserId }, 'Failed to resolve admin label for stock ledger');
+    }
+    return `admin:${adminUserId}`;
+  }
+
   async adminUpdateReturnRequest(
     adminUserId: string,
     returnRequestId: string,
@@ -5327,21 +5461,84 @@ export class OrdersService {
       );
     }
 
-    const updated = (await this.fastify.prisma.returnRequest.update({
-      where: { id: returnRequestId },
-      data: {
-        status: input.status,
-        adminNote: input.adminNote
-          ? `${input.adminNote} [admin:${adminUserId}]`
-          : `Updated by admin [admin:${adminUserId}]`
-      }
-    })) as {
+    type UpdatedReturnRequest = {
       id: string;
       orderId: string;
       status: string;
       adminNote: string | null;
       updatedAt: Date;
     };
+
+    const adminNote = input.adminNote
+      ? `${input.adminNote} [admin:${adminUserId}]`
+      : `Updated by admin [admin:${adminUserId}]`;
+
+    // The goods are only back on the shelf at the restock stage, and only on a real
+    // transition into it — a no-op re-save of an already-REFUNDED return must not restock
+    // again (the ledger key would refuse it anyway, but there is no reason to try).
+    const shouldRestock =
+      input.status === OrdersService.RETURN_RESTOCK_STATUS && input.status !== returnRequest.status;
+
+    let updated: UpdatedReturnRequest;
+
+    if (shouldRestock) {
+      const actorLabel = await this.resolveAdminActorLabel(adminUserId);
+      const fromStatus = returnRequest.status;
+      updated = await this.fastify.prisma.$transaction(async (tx) => {
+        // Compare-and-set the return status so two concurrent PATCHes cannot both run the
+        // restock side of this transition.
+        const claimed = await tx.returnRequest.updateMany({
+          where: { id: returnRequestId, status: fromStatus },
+          data: { status: input.status, adminNote }
+        });
+        if (claimed.count === 0) {
+          throw new AppError(ERROR_CODES.CONFLICT, 'Return request state changed concurrently', 409);
+        }
+
+        const perVariant = await this.resolveReturnRestockQuantities(tx, returnRequest.items);
+        const movements: StockMovementInput[] = [...perVariant.entries()].map(([variantId, quantity]) => ({
+          variantId,
+          delta: quantity,
+          type: 'RETURN',
+          idempotencyKey: buildStockIdempotencyKey('return', returnRequestId, variantId),
+          reason: `Restocked by return request ${returnRequestId}`,
+          actor: { type: 'ADMIN', adminUserId, label: actorLabel },
+          returnRequestId
+        }));
+
+        if (movements.length > 0) {
+          try {
+            await applyStockMovements(tx, movements);
+          } catch (stockError) {
+            if (stockError instanceof MissingInventoryRowError) {
+              throw new AppError(
+                ERROR_CODES.CONFLICT,
+                `Cannot restock returned variant ${stockError.variantId}: no inventory record exists`,
+                409
+              );
+            }
+            throw stockError;
+          }
+        }
+
+        return (await tx.returnRequest.findUniqueOrThrow({
+          where: { id: returnRequestId }
+        })) as unknown as UpdatedReturnRequest;
+      });
+
+      await this.invalidateProductsListCacheAfterCommit({
+        returnRequestId,
+        cause: 'return-restock'
+      });
+    } else {
+      updated = (await this.fastify.prisma.returnRequest.update({
+        where: { id: returnRequestId },
+        data: {
+          status: input.status,
+          adminNote
+        }
+      })) as UpdatedReturnRequest;
+    }
 
     // Notify the customer about the decision (real transitions only — not no-op re-saves).
     // Routed via `send-primary` so it honours the merchant's per-template channel toggles
@@ -6008,11 +6205,15 @@ export class OrdersService {
    * @param adminUserId - The admin performing the update
    * @param orderId - The order UUID
    * @param updates - Array of { orderItemId, quantity } changes
+   * @param requestIdempotencyKey - The caller's HTTP `idempotency-key`, when it sent one.
+   *   It scopes the stock-movement keys so a retry of THIS edit is a no-op while a later,
+   *   genuinely different edit of the same line still moves stock.
    */
   async adminUpdateOrderItems(
     adminUserId: string,
     orderId: string,
-    updates: Array<{ orderItemId: string; quantity: number }>
+    updates: Array<{ orderItemId: string; quantity: number }>,
+    requestIdempotencyKey?: string | null
   ) {
     const order = await this.fastify.prisma.order.findUnique({
       where: { id: orderId },
@@ -6058,7 +6259,30 @@ export class OrdersService {
       }
     }
 
-    return this.fastify.prisma.$transaction(async (tx) => {
+    // Stock-movement scope for this edit. A line edit may legitimately repeat for the same
+    // order and variant, so `order-item:<orderId>` alone would silently swallow the second
+    // edit. The reference therefore carries an edit token: the caller's HTTP
+    // `idempotency-key` when one was sent (the admin UI reuses it on a retry and mints a
+    // fresh one per user action — exactly the semantics we need), otherwise a hash of the
+    // edit itself INCLUDING the pre-edit quantities. That fallback is self-correcting: a
+    // retry after a committed edit reads the new quantities, computes `delta === 0` and
+    // never reaches the ledger at all.
+    const editToken =
+      requestIdempotencyKey?.trim() ||
+      `auto:${createHash('sha256')
+        .update(
+          JSON.stringify(
+            itemsToUpdate
+              .map((item) => [item.id, item.quantity, updateMap.get(item.id)])
+              .sort((left, right) => String(left[0]).localeCompare(String(right[0])))
+          )
+        )
+        .digest('hex')
+        .slice(0, 32)}`;
+    const editReference = `${orderId}:${editToken}`;
+    const actorLabel = await this.resolveAdminActorLabel(adminUserId);
+
+    const result = await this.fastify.prisma.$transaction(async (tx) => {
       const updatedItems: Array<{
         id: string;
         quantity: number;
@@ -6071,30 +6295,36 @@ export class OrdersService {
         const delta = newQty - item.quantity;
 
         if (order.status === OrderStatus.CONFIRMED && delta !== 0) {
-          if (delta > 0) {
-            const decremented = await tx.inventory.updateMany({
-              where: {
+          // A larger line takes more stock off the shelf (negative movement) and a smaller
+          // line puts it back. Guard semantics are unchanged; the ledger row is the new part.
+          try {
+            await applyStockMovements(tx, [
+              {
                 variantId: item.variantId,
-                quantity: { gte: delta }
-              },
-              data: {
-                quantity: { decrement: delta }
+                delta: -delta,
+                type: 'ORDER_ITEM_EDIT',
+                idempotencyKey: buildStockIdempotencyKey('order-item', editReference, item.variantId),
+                reason: `Order ${orderId} line ${item.id} changed from ${item.quantity} to ${newQty} by admin`,
+                actor: { type: 'ADMIN', adminUserId, label: actorLabel },
+                orderId
               }
-            });
-            if (decremented.count === 0) {
+            ]);
+          } catch (stockError) {
+            if (stockError instanceof InsufficientStockError) {
               throw new AppError(
                 ERROR_CODES.INSUFFICIENT_STOCK,
                 `Insufficient stock for variant ${item.variantId}`,
                 422
               );
             }
-          } else {
-            await tx.inventory.updateMany({
-              where: { variantId: item.variantId },
-              data: {
-                quantity: { increment: Math.abs(delta) }
-              }
-            });
+            if (stockError instanceof MissingInventoryRowError) {
+              throw new AppError(
+                ERROR_CODES.INSUFFICIENT_STOCK,
+                `Insufficient stock for variant ${item.variantId}`,
+                422
+              );
+            }
+            throw stockError;
           }
         }
 
@@ -6140,6 +6370,12 @@ export class OrdersService {
         }))
       };
     });
+
+    if (order.status === OrderStatus.CONFIRMED) {
+      await this.invalidateProductsListCacheAfterCommit({ orderId, cause: 'admin-order-item-edit' });
+    }
+
+    return result;
   }
 
   /**
@@ -6323,37 +6559,73 @@ export class OrdersService {
         shipment.order.status !== nextOrderStatus &&
         canTransitionOrder(shipment.order.status, nextOrderStatus)
       ) {
-        await tx.order.update({
-          where: { id: shipment.order.id },
-          data: { status: nextOrderStatus }
-        });
-        await tx.orderStatusHistory.create({
-          data: {
+        // Claim the transition with the same compare-and-set the customer/admin cancel
+        // paths use. Two concurrent manual syncs both read `CONFIRMED` off the snapshot
+        // above; without this gate both would flip the order and both would run the
+        // cancel side-effects (double restore, double refund). Exactly one claim wins —
+        // the loser leaves the status alone and skips the side-effects, but still keeps
+        // the tracking events it just wrote rather than rolling the whole sync back.
+        let statusClaimed = true;
+        try {
+          await this.updateOrderStatusWithCas({
+            tx,
             orderId: shipment.order.id,
-            fromStatus: shipment.order.status,
-            toStatus: nextOrderStatus,
-            triggeredBy: 'SHIPPING_WEBHOOK',
-            note: `Manual sync from ${shipment.provider}: provider reports ${latestStatus}`
+            fromStatus: shipment.order.status as OrderStatus,
+            toStatus: nextOrderStatus
+          });
+        } catch (casError) {
+          if (casError instanceof AppError && casError.code === ERROR_CODES.CONFLICT) {
+            statusClaimed = false;
+            this.fastify.log?.warn(
+              {
+                shipmentId: shipment.id,
+                orderId: shipment.order.id,
+                fromStatus: shipment.order.status,
+                toStatus: nextOrderStatus
+              },
+              'courier sync lost the order-status race; skipping duplicate cancel side-effects'
+            );
+          } else {
+            throw casError;
           }
-        });
+        }
+
+        if (statusClaimed) {
+          await tx.orderStatusHistory.create({
+            data: {
+              orderId: shipment.order.id,
+              fromStatus: shipment.order.status,
+              toStatus: nextOrderStatus,
+              triggeredBy: 'SHIPPING_WEBHOOK',
+              note: `Manual sync from ${shipment.provider}: provider reports ${latestStatus}`
+            }
+          });
+        }
 
         // Courier-driven cancellation surfaced via manual sync: run the SAME
         // side-effects as the webhook/poll paths — restore inventory, release
         // coupon usage, refund captured prepaid. Without this, a sync-detected
         // cancel flipped the order silently and stranded the customer's money.
-        if (nextOrderStatus === OrderStatus.CANCELLED) {
+        if (statusClaimed && nextOrderStatus === OrderStatus.CANCELLED) {
           if (
             shipment.order.status === OrderStatus.CONFIRMED ||
             shipment.order.status === OrderStatus.PROCESSING ||
             shipment.order.status === OrderStatus.SHIPPED ||
             shipment.order.status === OrderStatus.OUT_FOR_DELIVERY
           ) {
-            await restoreOrderInventoryOnCancel(tx, {
-              id: shipment.order.id,
-              paymentMode: shipment.order.paymentMode,
-              items: shipment.order.items,
-              statusHistory: shipment.order.statusHistory
-            });
+            await restoreOrderInventoryOnCancel(
+              tx,
+              {
+                id: shipment.order.id,
+                paymentMode: shipment.order.paymentMode,
+                items: shipment.order.items,
+                statusHistory: shipment.order.statusHistory
+              },
+              {
+                actor: { type: 'SYSTEM', label: `courier-sync:${shipment.provider}` },
+                reason: `Restocked by courier-reported cancellation of order ${shipment.order.id}`
+              }
+            );
             await releaseCouponUsageForOrder(tx, shipment.order.id);
           }
         }

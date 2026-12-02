@@ -1,11 +1,18 @@
+/** Reservation-aware stock-status filter for the admin inventory list. */
+export type InventoryStockFilter = 'out' | 'low';
+
 export type InventoryListQuery = {
   page?: number;
   limit?: number;
+  /** `out`: available <= 0. `low`: 0 < available <= lowStockThreshold. Omitted: no filter. */
+  stock?: InventoryStockFilter;
 };
 
 export type UpdateInventoryInput = {
   quantity?: number;
   lowStockThreshold?: number;
+  /** Operator-supplied note stored on the movement ledger row. Optional. */
+  reason?: string;
 };
 
 export type BulkUpdateInventoryItem = {
@@ -16,6 +23,8 @@ export type BulkUpdateInventoryItem = {
 
 export type BulkUpdateInventoryInput = {
   updates: BulkUpdateInventoryItem[];
+  /** Operator-supplied note stored on every movement of the batch. Optional. */
+  reason?: string;
 };
 
 export type InventoryHistoryQuery = {
@@ -23,3 +32,11 @@ export type InventoryHistoryQuery = {
   limit?: number;
 };
 
+/**
+ * The admin whose request is changing stock. Threaded from the route so every ledger row
+ * can answer "who changed this". `label` is denormalised into the row on purpose.
+ */
+export type InventoryAdminActor = {
+  adminUserId?: string | null;
+  label?: string | null;
+};

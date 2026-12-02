@@ -182,7 +182,24 @@ const adminVariantItemSchema = {
       anyOf: [{ type: 'integer', minimum: 1, maximum: 10000 }, { type: 'null' }]
     },
     keepUpright: { type: 'boolean' },
-    sortOrder: { type: 'integer', minimum: 0, maximum: 100000 }
+    sortOrder: { type: 'integer', minimum: 0, maximum: 100000 },
+    // Admin surface only — real figures, so the product editor can show current stock.
+    // Present on admin product DETAIL; absent on the admin list and on variant writes.
+    // Null when the variant has no inventory row yet.
+    inventory: {
+      anyOf: [
+        {
+          type: 'object',
+          additionalProperties: false,
+          required: ['quantity', 'lowStockThreshold'],
+          properties: {
+            quantity: { type: 'integer', minimum: 0, maximum: 1000000000 },
+            lowStockThreshold: { type: 'integer', minimum: 0, maximum: 1000000 }
+          }
+        },
+        { type: 'null' }
+      ]
+    }
   }
 } as const;
 
@@ -197,11 +214,37 @@ const adminProductListItemSchema = {
   }
 } as const;
 
+// Product-detail variant: the public variant plus its own reservation-aware stock state.
+// `availableQuantity` is the exact figure ONLY while `lowStock` is true (so the PDP can say
+// "Only X left"), and null otherwise — full inventory levels are never exposed per SKU.
+// Raw `quantity` / `lowStockThreshold` / `lowStockAlerted` stay out of storefront responses.
+const productDetailVariantSchema = {
+  ...productListItemSchema.properties.variants.items,
+  required: [
+    ...productListItemSchema.properties.variants.items.required,
+    'inStock',
+    'lowStock',
+    'availableQuantity'
+  ],
+  properties: {
+    ...productListItemSchema.properties.variants.items.properties,
+    inStock: { type: 'boolean' },
+    lowStock: { type: 'boolean' },
+    availableQuantity: {
+      anyOf: [{ type: 'integer', minimum: 0, maximum: 1000000000 }, { type: 'null' }]
+    }
+  }
+} as const;
+
 const productDetailSchema = {
   ...productListItemSchema,
   required: [...productListItemSchema.required, 'reviews'],
   properties: {
     ...productListItemSchema.properties,
+    variants: {
+      ...productListItemSchema.properties.variants,
+      items: productDetailVariantSchema
+    },
     reviews: {
       type: 'array',
       items: publicReviewSchema
@@ -507,11 +550,13 @@ export const adminImportProductsCsvSchema = {
     200: {
       type: 'object',
       additionalProperties: false,
-      required: ['createdCount', 'updatedCount', 'failedCount', 'errors'],
+      required: ['createdCount', 'updatedCount', 'failedCount', 'errors', 'batchId'],
       properties: {
         createdCount: { type: 'integer', minimum: 0, maximum: 1000000 },
         updatedCount: { type: 'integer', minimum: 0, maximum: 1000000 },
         failedCount: { type: 'integer', minimum: 0, maximum: 1000000 },
+        // Groups every stock movement this import run wrote; find them via variant history.
+        batchId: { type: 'string', maxLength: 64 },
         errors: {
           type: 'array',
           items: {

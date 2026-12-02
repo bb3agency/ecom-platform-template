@@ -3,8 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { ProductsService } from './products.service';
 
 function makeBaseFastify(overrides: Record<string, unknown> = {}): FastifyInstance {
-  return {
-    prisma: {
+  const prisma: Record<string, unknown> = {
       product: {
         findUnique: vi.fn().mockResolvedValue(null),
         findUniqueOrThrow: vi.fn().mockResolvedValue(null),
@@ -27,9 +26,22 @@ function makeBaseFastify(overrides: Record<string, unknown> = {}): FastifyInstan
       storeSettings: {
         findUnique: vi.fn().mockResolvedValue({ defaultLowStockThreshold: 5 })
       },
-      inventory: { upsert: vi.fn() },
-      $transaction: vi.fn().mockResolvedValue([[], 0])
-    },
+      inventory: {
+        upsert: vi.fn(),
+        create: vi.fn(),
+        findUnique: vi.fn().mockResolvedValue(null),
+        updateMany: vi.fn().mockResolvedValue({ count: 1 })
+      },
+      inventoryAdjustment: { create: vi.fn() },
+      user: { findUnique: vi.fn().mockResolvedValue(null) },
+      // Callback form (stock writes run inside a transaction) and array form.
+      $transaction: vi.fn(async (arg: unknown) =>
+        typeof arg === 'function' ? (arg as (tx: unknown) => Promise<unknown>)(prisma) : [[], 0]
+      )
+  };
+
+  return {
+    prisma,
     redis: {
       del: vi.fn(),
       keys: vi.fn().mockResolvedValue([])

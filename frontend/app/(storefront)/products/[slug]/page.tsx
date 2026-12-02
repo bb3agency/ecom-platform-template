@@ -10,13 +10,21 @@ import { ProductVariantSelector } from "@/components/product/ProductVariantSelec
 import { ProductReviewsSection } from "@/components/product/ProductReviewsSection";
 import { ProductViewTracker } from "@/components/shared/ProductViewTracker";
 import { ProductShareMenu } from "@/components/product/ProductShareMenu";
-import { StickyAddToCartBar } from "@/components/product/StickyAddToCartBar";
+import { JsonLd } from "@/components/shared/JsonLd";
 import { ProductDetailTabs } from "@/components/product/ProductDetailTabs";
 import { RelatedProductsSection } from "@/components/product/RelatedProductsSection";
 import { ViewersAlsoLikedSection } from "@/components/product/ViewersAlsoLikedSection";
 import { ProductCardSkeleton } from "@/components/product/ProductCardSkeleton";
 import { getPublicStoreConfig } from "@/lib/storefront-settings";
 import { STOREFRONT_URL } from "@/lib/constants";
+import {
+  isProductBuyable,
+  resolveBuyableVariant,
+} from "@/lib/product-variant-stock";
+import {
+  buildBreadcrumbJsonLd,
+  buildProductJsonLd,
+} from "@/lib/product-structured-data";
 import type { Product } from "@/types/product";
 
 interface ProductDetailPageProps {
@@ -69,34 +77,36 @@ export default async function ProductDetailPage({ params }: ProductDetailPagePro
 
   if (!product) notFound();
 
-  const activeVariant =
-    product.variants.find((v) => v.isActive) ?? product.variants[0];
+  // Price and structured data lead with a variant the customer can actually buy, so the
+  // headline price is never the price of a sold-out size.
+  const activeVariant = resolveBuyableVariant(
+    product.variants,
+    product.variants.find((v) => v.isActive) ?? product.variants[0],
+  );
   const storeConfig = await getPublicStoreConfig();
   const productUrl = `${STOREFRONT_URL}/products/${product.slug}`;
 
   const firstImage = product.images[0];
   const imageSrc = firstImage?.url ?? "/images/product-placeholder.svg";
+  const productBuyable = isProductBuyable(product);
 
-  const hasDiscount =
-    typeof activeVariant?.compareAtPrice === "number" &&
-    activeVariant.compareAtPrice > activeVariant.price;
+  const productJsonLd = buildProductJsonLd({
+    product,
+    productUrl,
+    imageUrls: product.images.map((image) => image.url),
+    buyable: productBuyable,
+  });
+  const breadcrumbJsonLd = buildBreadcrumbJsonLd(product, productUrl);
 
   return (
     <div className="min-h-screen bg-[#eff5ee] pb-24">
       <ProductViewTracker productId={product.id} productName={product.name} />
+      <JsonLd id="product-jsonld" data={productJsonLd} />
+      <JsonLd id="product-breadcrumb-jsonld" data={breadcrumbJsonLd} />
 
-      {/* Sticky bar — appears when CTA scrolls out of view */}
-      {product.inStock && activeVariant ? (
-        <StickyAddToCartBar
-          productName={product.name}
-          productImage={imageSrc}
-          imageAlt={firstImage?.altText ?? product.name}
-          price={activeVariant.price}
-          compareAtPrice={hasDiscount ? (activeVariant.compareAtPrice ?? undefined) : undefined}
-          variantId={activeVariant.id}
-          inStock={product.inStock}
-        />
-      ) : null}
+      {/* The sticky Add-to-cart bar is rendered by ProductVariantSelector: only that
+          component knows which variant (and quantity) the customer has selected, and the
+          bar must never offer a sold-out variant. */}
 
       <div className="mx-auto max-w-[1440px] px-4 py-4 sm:py-8 lg:px-8">
         {/* Breadcrumb */}
@@ -169,7 +179,7 @@ export default async function ProductDetailPage({ params }: ProductDetailPagePro
             {/* Stock indicator + share */}
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-sm font-bold">
-                {product.inStock ? (
+                {productBuyable ? (
                   <>
                     <span className="inline-block size-2 rounded-full bg-[#00aa63]" aria-hidden />
                     <span className="text-[#00aa63]">In stock, ready to ship</span>
@@ -185,7 +195,14 @@ export default async function ProductDetailPage({ params }: ProductDetailPagePro
             </div>
 
             {/* Price + variant selector + CTAs */}
-            <ProductVariantSelector product={product} defaultVariant={activeVariant} />
+            {activeVariant ? (
+              <ProductVariantSelector
+                product={product}
+                defaultVariant={activeVariant}
+                productImageSrc={imageSrc}
+                productImageAlt={firstImage?.altText ?? product.name}
+              />
+            ) : null}
 
             {/* Trust signals */}
             <div className="mt-2 grid grid-cols-2 gap-3 rounded-[20px] bg-[#faf3ef] p-4 sm:gap-4 sm:p-5">

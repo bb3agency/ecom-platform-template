@@ -1,8 +1,14 @@
-import { AnalyticsEventType, Prisma, PrismaClient } from '@prisma/client';
+import { AnalyticsEventType, Prisma, PrismaClient, StockActorType, StockMovementType } from '@prisma/client';
 import { FastifyInstance } from 'fastify';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { buildProductsListCacheKey, invalidateProductsListCache } from '@common/cache/products-list-cache';
+import {
+  applyStockMovement,
+  buildStockIdempotencyKey,
+  InsufficientStockError,
+  MissingInventoryRowError
+} from '@common/inventory/apply-stock-movement';
 import { isStorefrontReviewsEnabled } from '@common/reviews/reviews-feature';
 import { SettingsService } from '@modules/settings/settings.service';
 import { sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
@@ -39,12 +45,107 @@ import {
   UpdateProductInput
 } from './products.types';
 
+/**
+ * The admin behind a product/variant stock write, for the movement ledger's actor columns.
+ * Optional so internal callers and tests need not supply one.
+ */
+export type ProductStockActor = {
+  adminUserId?: string | null;
+  label?: string | null;
+};
+
 export class ProductsService {
   private static readonly maxProductImages = PRODUCT_MAX_IMAGES_PER_PRODUCT;
   private readonly settingsService: SettingsService;
 
   constructor(private readonly fastify: FastifyInstance) {
     this.settingsService = new SettingsService(fastify);
+  }
+
+  /**
+   * Human-readable actor label for the stock ledger, resolved from the admin's user row.
+   * Degrades to `null` on any lookup failure — a label must never fail a stock write.
+   *
+   * @param adminUserId - Acting admin's user id, when the route supplied one.
+   * @returns Email (preferred) or full name, else null.
+   */
+  private async resolveStockActorLabel(adminUserId?: string | null): Promise<string | null> {
+    if (!adminUserId) {
+      return null;
+    }
+    try {
+      const user = await this.fastify.prisma.user.findUnique({
+        where: { id: adminUserId },
+        select: { email: true, firstName: true, lastName: true }
+      });
+      if (!user) {
+        return null;
+      }
+      if (user.email) {
+        return user.email;
+      }
+      const name = [user.firstName, user.lastName].filter((part) => !!part).join(' ').trim();
+      return name.length > 0 ? name : null;
+    } catch (error) {
+      this.fastify.log.warn(
+        { error: error instanceof Error ? error.message : String(error) },
+        'Failed to resolve product stock actor label'
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Write the opening-balance ledger row for a brand-new inventory row.
+   *
+   * Creating the row is not a movement (there is nothing to move yet), so this writes the
+   * `INITIAL` row directly rather than through `applyStockMovement`. It must run in the same
+   * transaction as the `Inventory` create, so a variant's history always starts at its
+   * opening balance — which is what makes the drift check's baseline meaningful.
+   *
+   * @param tx - The transaction that created the inventory row.
+   * @param variantId - Variant the opening balance belongs to.
+   * @param quantity - Opening quantity (0 is recorded too, so the baseline is explicit).
+   * @param actor - Acting admin, when known.
+   * @param reason - Why this row exists (e.g. "Product created", "CSV import").
+   * @param batchId - Groups an import/bulk run, when applicable.
+   */
+  private async recordInitialStock(
+    tx: Prisma.TransactionClient,
+    variantId: string,
+    quantity: number,
+    actor: ProductStockActor,
+    reason: string,
+    batchId?: string | null
+  ): Promise<void> {
+    const opening = Math.max(0, Math.floor(quantity));
+    await tx.inventoryAdjustment.create({
+      data: {
+        variantId,
+        type: StockMovementType.INITIAL,
+        delta: opening,
+        quantityBefore: 0,
+        quantityAfter: opening,
+        reason,
+        actorType: actor.adminUserId ? StockActorType.ADMIN : StockActorType.SYSTEM,
+        adminUserId: actor.adminUserId ?? null,
+        actorLabel: actor.label ?? null,
+        ...(batchId ? { batchId } : {}),
+        // One opening balance per variant, ever — so the variant id alone is the key.
+        idempotencyKey: `initial:${variantId}`
+      }
+    });
+  }
+
+  /** Translate the stock-helper failures into the HTTP contract. */
+  private toHttpStockError(error: unknown): unknown {
+    if (error instanceof InsufficientStockError) {
+      return new AppError(ERROR_CODES.CONFLICT, 'Inventory changed concurrently. Please retry.', 409);
+    }
+    if (error instanceof MissingInventoryRowError) {
+      return new AppError(ERROR_CODES.NOT_FOUND, 'Inventory record not found', 404);
+    }
+    return error;
   }
 
   async listProducts(query: ProductListQuery, forcedCategorySlug?: string) {
@@ -145,14 +246,17 @@ export class ProductsService {
             variantOrder: query.sort === 'price_desc' ? 'desc' : 'asc'
           });
 
-    const reservationAwareItems = await this.applyReservationAwareAvailability(items, inStockOnly);
+    const { products: reservationAwareItems, reservedByVariant } = await this.applyReservationAwareAvailability(
+      items,
+      inStockOnly
+    );
     const ratingAggregates = await this.getReviewAggregates(
       reservationAwareItems.map((product) => (product as { id: string }).id)
     );
     const serializedItems = reservationAwareItems.map((product) => {
       const aggregate = ratingAggregates.get((product as { id: string }).id);
       return {
-        ...this.serializePublicProductListItem(product),
+        ...this.serializePublicProductListItem(product, reservedByVariant),
         rating: aggregate?.rating ?? 0,
         reviewCount: aggregate?.reviewCount ?? 0
       };
@@ -214,15 +318,31 @@ export class ProductsService {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Product not found', 404);
     }
 
-    const reservationAware = await this.applyReservationAwareAvailability([product], false);
+    const { products: reservationAware, reservedByVariant } = await this.applyReservationAwareAvailability(
+      [product],
+      false
+    );
     const resolvedProduct = reservationAware[0];
     if (!resolvedProduct) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Product not found', 404);
     }
 
-    const inStock = resolvedProduct.variants.some(
-      (variant) => (variant.inventory?.quantity ?? 0) > 0
-    );
+    // Per-variant availability, reservation-aware. The storefront needs a number for
+    // "Only X left" but must not learn full stock levels for every SKU, so the exact figure
+    // is exposed ONLY while the variant is at or below its low-stock threshold.
+    const variants = resolvedProduct.variants.map(({ inventory, ...variant }) => {
+      const available = Math.max((inventory?.quantity ?? 0) - (reservedByVariant.get(variant.id) ?? 0), 0);
+      const variantInStock = available > 0;
+      const lowStock = variantInStock && available <= (inventory?.lowStockThreshold ?? 0);
+      return {
+        ...variant,
+        inStock: variantInStock,
+        lowStock,
+        availableQuantity: lowStock ? available : null
+      };
+    });
+
+    const inStock = variants.some((variant) => variant.inStock);
 
     await this.enqueueAnalyticsEvent(AnalyticsEventType.PRODUCT_VIEW, `product:${slug}`, {
       productId: resolvedProduct.id,
@@ -241,7 +361,7 @@ export class ProductsService {
       inStock,
       rating,
       reviewCount,
-      variants: resolvedProduct.variants.map(({ inventory: _inventory, ...variant }) => variant),
+      variants,
       reviews: approvedReviews.map((review) => ({
         id: review.id,
         rating: review.rating,
@@ -324,7 +444,13 @@ export class ProductsService {
     });
   }
 
-  async adminCreateProduct(input: CreateProductInput) {
+  /**
+   * Create a product (optionally with variants and images).
+   *
+   * @param input - Product payload; each variant's `quantity` is its opening stock.
+   * @param actor - Acting admin, recorded on each variant's INITIAL stock movement.
+   */
+  async adminCreateProduct(input: CreateProductInput, actor: ProductStockActor = {}) {
     const defaultLowStockThreshold = await this.settingsService.resolveDefaultLowStockThreshold();
     const variantsInput = input.variants ?? [];
     const imagesInput = input.images ?? [];
@@ -410,9 +536,20 @@ export class ProductsService {
       return existing;
     }
 
+    const stockActor = {
+      adminUserId: actor.adminUserId ?? null,
+      label: actor.label ?? (await this.resolveStockActorLabel(actor.adminUserId))
+    };
+    const openingQuantityBySku = new Map(
+      variantsInput.map((variant) => [variant.sku.trim(), Math.floor(variant.quantity ?? 0)])
+    );
+
     let product: Awaited<ReturnType<typeof this.fastify.prisma.product.create>>;
     try {
-      product = await this.fastify.prisma.product.create({
+      // One transaction: the product, its variants' opening inventory rows, and the INITIAL
+      // ledger rows that explain those opening balances, commit together.
+      product = await this.fastify.prisma.$transaction(async (tx) => {
+      const createdProduct = await tx.product.create({
       data: {
         name: input.name,
         slug: input.slug,
@@ -462,6 +599,25 @@ export class ProductsService {
         variants: { where: { isActive: true }, orderBy: [{ sortOrder: 'asc' }, { price: 'asc' }] }
       }
     });
+
+      if (openingQuantityBySku.size > 0) {
+        // Re-read every variant (including inactive ones, which the include above filters out)
+        // so no opening balance is left without a ledger row.
+        const createdVariants = await tx.productVariant.findMany({
+          where: { productId: createdProduct.id },
+          select: { id: true, sku: true }
+        });
+        for (const createdVariant of createdVariants) {
+          const opening = openingQuantityBySku.get(createdVariant.sku);
+          if (opening === undefined) {
+            continue;
+          }
+          await this.recordInitialStock(tx, createdVariant.id, opening, stockActor, 'Opening stock on product create');
+        }
+      }
+
+      return createdProduct;
+      });
     } catch (err) {
       const prismaErr = err as { code?: string; message?: string };
       if (
@@ -499,7 +655,19 @@ export class ProductsService {
     return product;
   }
 
-  async adminImportProductsCsv(input: ProductCsvImportInput) {
+  /**
+   * CSV catalogue import.
+   *
+   * Per-row error collection is preserved on purpose (the UI expects a partial import with a
+   * per-line error list, not all-or-nothing). What changed is that each row's stock write is
+   * now atomic with its ledger row, and every movement of the run shares one `batchId`, so a
+   * partially failed import can be read back exactly: which quantities landed, and which did not.
+   *
+   * @param input - Raw CSV text.
+   * @param actor - Acting admin, recorded on every stock movement of the run.
+   * @returns Counts, per-line errors, and the run's `batchId`.
+   */
+  async adminImportProductsCsv(input: ProductCsvImportInput, actor: ProductStockActor = {}) {
     const lines = input.csv
       .split(/\r?\n/)
       .map((line) => line.trim())
@@ -518,6 +686,12 @@ export class ProductsService {
 
     const columnIndex = new Map(header.map((col, index) => [col, index]));
     const defaultLowStockThreshold = await this.settingsService.resolveDefaultLowStockThreshold();
+    // One batch per run: every stock movement this import writes carries it.
+    const batchId = randomUUID();
+    const stockActor = {
+      adminUserId: actor.adminUserId ?? null,
+      label: actor.label ?? (await this.resolveStockActorLabel(actor.adminUserId))
+    };
     let createdCount = 0;
     let updatedCount = 0;
     const errors: Array<{ line: number; message: string }> = [];
@@ -646,19 +820,13 @@ export class ProductsService {
                 isActive: true
               }
             });
-            await this.fastify.prisma.inventory.upsert({
-              where: { variantId: existingVariant.id },
-              update: {
-                quantity: Math.floor(parsedQuantity),
-                lowStockThreshold: Math.floor(parsedThreshold),
-                ...(parsedQuantity > parsedThreshold ? { lowStockAlerted: false } : {})
-              },
-              create: {
-                variantId: existingVariant.id,
-                quantity: Math.floor(parsedQuantity),
-                lowStockThreshold: Math.floor(parsedThreshold)
-              }
-            });
+            await this.applyImportStock(
+              existingVariant.id,
+              Math.floor(parsedQuantity),
+              Math.floor(parsedThreshold),
+              stockActor,
+              batchId
+            );
           } else {
             const createdVariant = await this.fastify.prisma.productVariant.create({
               data: {
@@ -674,13 +842,13 @@ export class ProductsService {
               },
               select: { id: true }
             });
-            await this.fastify.prisma.inventory.create({
-              data: {
-                variantId: createdVariant.id,
-                quantity: Math.floor(parsedQuantity),
-                lowStockThreshold: Math.floor(parsedThreshold)
-              }
-            });
+            await this.applyImportStock(
+              createdVariant.id,
+              Math.floor(parsedQuantity),
+              Math.floor(parsedThreshold),
+              stockActor,
+              batchId
+            );
           }
         }
       } catch (error) {
@@ -699,11 +867,87 @@ export class ProductsService {
       createdCount,
       updatedCount,
       failedCount: errors.length,
-      errors
+      errors,
+      batchId
     };
   }
 
-  async adminCreateProductVariant(productId: string, input: CreateProductVariantInput) {
+  /**
+   * One CSV row's stock write: the inventory row and its ledger row in a single transaction.
+   *
+   * The CSV carries an ABSOLUTE quantity. The current value is read inside the transaction and
+   * the delta derived there, then applied RELATIVELY by the helper — so a sale that commits
+   * mid-import is not clobbered. Unlike the admin editor this path deliberately does not fail
+   * on a concurrent change: one transient overlap must not abort an otherwise good import run.
+   *
+   * @param variantId - Variant being stocked.
+   * @param quantity - Absolute target quantity from the CSV.
+   * @param lowStockThreshold - Absolute target threshold from the CSV.
+   * @param actor - Acting admin for the ledger row.
+   * @param batchId - The import run's batch id.
+   */
+  private async applyImportStock(
+    variantId: string,
+    quantity: number,
+    lowStockThreshold: number,
+    actor: ProductStockActor,
+    batchId: string
+  ): Promise<void> {
+    try {
+      await this.fastify.prisma.$transaction(async (tx) => {
+        const current = await tx.inventory.findUnique({
+          where: { variantId },
+          select: { quantity: true }
+        });
+
+        if (!current) {
+          await tx.inventory.create({ data: { variantId, quantity, lowStockThreshold } });
+          await this.recordInitialStock(tx, variantId, quantity, actor, 'Opening stock from CSV import', batchId);
+          return;
+        }
+
+        await tx.inventory.updateMany({
+          where: { variantId },
+          data: {
+            lowStockThreshold,
+            ...(quantity > lowStockThreshold ? { lowStockAlerted: false } : {})
+          }
+        });
+
+        const delta = quantity - current.quantity;
+        if (delta !== 0) {
+          await applyStockMovement(tx, {
+            variantId,
+            delta,
+            type: StockMovementType.IMPORT,
+            idempotencyKey: buildStockIdempotencyKey('import', batchId, variantId),
+            reason: 'CSV import',
+            actor: {
+              type: actor.adminUserId ? StockActorType.ADMIN : StockActorType.SYSTEM,
+              adminUserId: actor.adminUserId ?? null,
+              label: actor.label ?? null
+            },
+            batchId
+          });
+        }
+      });
+    } catch (error) {
+      throw this.toHttpStockError(error);
+    }
+  }
+
+  /**
+   * Add a variant to an existing product.
+   *
+   * @param productId - Owning product.
+   * @param input - Variant payload; `quantity` is its opening stock.
+   * @param actor - Acting admin, recorded on the INITIAL stock movement.
+   */
+  async adminCreateProductVariant(
+    productId: string,
+    input: CreateProductVariantInput,
+    actor: ProductStockActor = {}
+  ) {
     const product = await this.fastify.prisma.product.findUnique({
       where: { id: productId },
       select: { id: true, attributes: true }
@@ -723,9 +967,17 @@ export class ProductsService {
     });
     const nextSortOrder = (lastVariant?.sortOrder ?? -1) + 1;
 
+    const openingQuantity = Math.floor(input.quantity ?? 0);
+    const stockActor = {
+      adminUserId: actor.adminUserId ?? null,
+      label: actor.label ?? (await this.resolveStockActorLabel(actor.adminUserId))
+    };
+
     let created: Awaited<ReturnType<typeof this.fastify.prisma.productVariant.create>>;
     try {
-      created = await this.fastify.prisma.productVariant.create({
+      // The variant, its opening inventory row and the INITIAL ledger row commit together.
+      created = await this.fastify.prisma.$transaction(async (tx) => {
+      const createdVariant = await tx.productVariant.create({
         data: {
           productId: product.id,
           sku: input.sku.trim(),
@@ -744,11 +996,22 @@ export class ProductsService {
           isActive: input.isActive ?? true,
           inventory: {
             create: {
-              quantity: Math.floor(input.quantity ?? 0),
+              quantity: openingQuantity,
               lowStockThreshold: Math.floor(input.lowStockThreshold ?? defaultLowStockThreshold)
             }
           }
         }
+      });
+
+      await this.recordInitialStock(
+        tx,
+        createdVariant.id,
+        openingQuantity,
+        stockActor,
+        'Opening stock on variant create'
+      );
+
+      return createdVariant;
       });
     } catch (err) {
       const prismaErr = err as { code?: string; message?: string };
@@ -802,7 +1065,23 @@ export class ProductsService {
     return this.adminGetProductById(productId);
   }
 
-  async adminUpdateProductVariant(productId: string, variantId: string, input: UpdateProductVariantInput) {
+  /**
+   * Admin variant edit — the product editor's save path, and the most common way stock
+   * changes. The quantity change now goes through the movement ledger inside a transaction
+   * with an optimistic-concurrency check, so `GET /admin/inventory/history/:variantId` is
+   * complete rather than misleading.
+   *
+   * @param productId - Owning product (ownership is validated).
+   * @param variantId - Variant to edit.
+   * @param input - Partial variant fields; `quantity` is ABSOLUTE.
+   * @param actor - Acting admin, threaded from the route.
+   */
+  async adminUpdateProductVariant(
+    productId: string,
+    variantId: string,
+    input: UpdateProductVariantInput,
+    actor: ProductStockActor = {}
+  ) {
     const variant = await this.fastify.prisma.productVariant.findFirst({
       where: { id: variantId, productId },
       include: { inventory: true }
@@ -875,21 +1154,78 @@ export class ProductsService {
 
     if (input.quantity !== undefined || input.lowStockThreshold !== undefined) {
       const defaultLowStockThreshold = await this.settingsService.resolveDefaultLowStockThreshold();
-      const nextThreshold = input.lowStockThreshold ?? variant.inventory?.lowStockThreshold ?? defaultLowStockThreshold;
-      const nextQuantity = input.quantity ?? variant.inventory?.quantity ?? 0;
-      await this.fastify.prisma.inventory.upsert({
-        where: { variantId: variant.id },
-        update: {
-          ...(input.quantity !== undefined ? { quantity: Math.floor(input.quantity) } : {}),
-          ...(input.lowStockThreshold !== undefined ? { lowStockThreshold: Math.floor(input.lowStockThreshold) } : {}),
-          ...(nextQuantity > nextThreshold ? { lowStockAlerted: false } : {})
-        },
-        create: {
-          variantId: variant.id,
-          quantity: Math.floor(nextQuantity),
-          lowStockThreshold: Math.floor(nextThreshold)
-        }
-      });
+      const nextThreshold = Math.floor(
+        input.lowStockThreshold ?? variant.inventory?.lowStockThreshold ?? defaultLowStockThreshold
+      );
+      const nextQuantity = Math.floor(input.quantity ?? variant.inventory?.quantity ?? 0);
+      const existingInventory = variant.inventory;
+      const stockActor = {
+        adminUserId: actor.adminUserId ?? null,
+        label: actor.label ?? (await this.resolveStockActorLabel(actor.adminUserId))
+      };
+
+      try {
+        await this.fastify.prisma.$transaction(async (tx) => {
+          if (!existingInventory) {
+            // No inventory row yet (the old upsert's `create` branch). Creating one is not a
+            // movement, so the opening balance is written as an INITIAL ledger row instead.
+            await tx.inventory.create({
+              data: {
+                variantId: variant.id,
+                quantity: nextQuantity,
+                lowStockThreshold: nextThreshold
+              }
+            });
+            await this.recordInitialStock(
+              tx,
+              variant.id,
+              nextQuantity,
+              stockActor,
+              'Opening stock set from product editor'
+            );
+            return;
+          }
+
+          // Optimistic concurrency on the inventory row: an order that deducted stock between
+          // our read and this write makes the edit fail loudly (409) instead of silently
+          // restoring the sold units. The threshold is always written so the CAS predicate
+          // is never a no-op update.
+          const casResult = await tx.inventory.updateMany({
+            where: { variantId: variant.id, updatedAt: existingInventory.updatedAt },
+            data: {
+              lowStockThreshold: nextThreshold,
+              ...(nextQuantity > nextThreshold ? { lowStockAlerted: false } : {})
+            }
+          });
+          if (casResult.count === 0) {
+            throw new AppError(ERROR_CODES.CONFLICT, 'Inventory changed concurrently. Please retry.', 409);
+          }
+
+          // The editor sends an ABSOLUTE quantity; the ledger takes a signed delta. The CAS
+          // above is what makes this conversion safe.
+          const delta = nextQuantity - existingInventory.quantity;
+          if (delta !== 0) {
+            await applyStockMovement(tx, {
+              variantId: variant.id,
+              delta,
+              type: StockMovementType.MANUAL_ADJUST,
+              idempotencyKey: buildStockIdempotencyKey(
+                'adjust',
+                `${existingInventory.updatedAt.getTime()}-${nextQuantity}`,
+                variant.id
+              ),
+              reason: 'Stock edited in product editor',
+              actor: {
+                type: StockActorType.ADMIN,
+                adminUserId: stockActor.adminUserId,
+                label: stockActor.label
+              }
+            });
+          }
+        });
+      } catch (error) {
+        throw this.toHttpStockError(error);
+      }
     }
 
     await this.invalidateProductListCacheSafe();
@@ -1209,6 +1545,17 @@ export class ProductsService {
     };
   }
 
+  /**
+   * Admin product detail.
+   *
+   * Each variant carries its full `inventory` figures (`quantity`, `lowStockThreshold`) so the
+   * product editor can show the merchant real stock without walking the paginated inventory
+   * list. This is the ADMIN surface: the storefront's privacy rule (exact availability only
+   * while low) deliberately does not apply here and must not leak into this response.
+   *
+   * @param id - Product id.
+   * @returns The product with category, images and variants (each with its inventory).
+   */
   async adminGetProductById(id: string) {
     const product = await this.fastify.prisma.product.findUnique({
       where: { id },
@@ -1216,7 +1563,12 @@ export class ProductsService {
         category: true,
         images: { orderBy: { sortOrder: 'asc' } },
         variants: {
-          orderBy: [{ sortOrder: 'asc' }, { price: 'asc' }]
+          orderBy: [{ sortOrder: 'asc' }, { price: 'asc' }],
+          include: {
+            inventory: {
+              select: { quantity: true, lowStockThreshold: true }
+            }
+          }
         }
       }
     });
@@ -1225,7 +1577,16 @@ export class ProductsService {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Product not found', 404);
     }
 
-    return product;
+    return {
+      ...product,
+      variants: product.variants.map(({ inventory, ...variant }) => ({
+        ...variant,
+        // Null when the variant has no inventory row yet (never stocked).
+        inventory: inventory
+          ? { quantity: inventory.quantity, lowStockThreshold: inventory.lowStockThreshold }
+          : null
+      }))
+    };
   }
 
   private assertProductImageUrl(url: string): void {
@@ -2148,6 +2509,12 @@ export class ProductsService {
     await this.fastify.queues[queueName].add(jobName, payload, sanitizedJobId ? { jobId: sanitizedJobId } : undefined);
   }
 
+  /**
+   * Product-card payload: reservation-aware `inStock`, and no inventory internals.
+   *
+   * @param product - Product with its variants' inventory loaded.
+   * @param reservedByVariant - Live reserved units per variant id.
+   */
   private serializePublicProductListItem(
     product: {
       variants: Array<{
@@ -2160,10 +2527,11 @@ export class ProductsService {
         inventory?: { quantity: number } | null;
       }>;
       [key: string]: unknown;
-    }
+    },
+    reservedByVariant: Map<string, number>
   ) {
     const inStock = product.variants.some(
-      (variant) => (variant.inventory?.quantity ?? 0) > 0
+      (variant) => (variant.inventory?.quantity ?? 0) - (reservedByVariant.get(variant.id) ?? 0) > 0
     );
     return {
       ...product,
@@ -2183,13 +2551,25 @@ export class ProductsService {
     });
   }
 
+  /**
+   * Subtract live cart reservations from catalogue availability.
+   *
+   * Returns the reservation totals alongside the products so that every surface (list AND
+   * detail) derives `inStock` from the SAME reservation-aware figure. Deriving it from the
+   * raw quantity in one place and the available quantity in another is what made sold-out
+   * sizes look buyable on the PDP.
+   *
+   * @param products - Products with their variants' inventory loaded.
+   * @param inStockOnly - Drop variants (and then products) with nothing available.
+   * @returns The (possibly filtered) products and the reserved units per variant id.
+   */
   private async applyReservationAwareAvailability<T extends { variants: Array<{ id: string; inventory?: { quantity: number } | null }> }>(
     products: T[],
     inStockOnly: boolean
-  ): Promise<T[]> {
+  ): Promise<{ products: T[]; reservedByVariant: Map<string, number> }> {
     const variantIds = products.flatMap((product) => product.variants.map((variant) => variant.id));
     if (variantIds.length === 0) {
-      return products;
+      return { products, reservedByVariant: new Map() };
     }
 
     const reservations = await this.fastify.prisma.cartReservation.groupBy({
@@ -2204,19 +2584,22 @@ export class ProductsService {
       reservations.map((row) => [row.variantId, row._sum.quantity ?? 0])
     );
 
-    return products
-      .map((product) => ({
-        ...product,
-        variants: product.variants.filter((variant) => {
-          if (!inStockOnly) {
-            return true;
-          }
-          const quantity = variant.inventory?.quantity ?? 0;
-          const reserved = reservedByVariant.get(variant.id) ?? 0;
-          return quantity - reserved > 0;
-        })
-      }))
-      .filter((product) => (inStockOnly ? product.variants.length > 0 : true)) as T[];
+    return {
+      products: products
+        .map((product) => ({
+          ...product,
+          variants: product.variants.filter((variant) => {
+            if (!inStockOnly) {
+              return true;
+            }
+            const quantity = variant.inventory?.quantity ?? 0;
+            const reserved = reservedByVariant.get(variant.id) ?? 0;
+            return quantity - reserved > 0;
+          })
+        }))
+        .filter((product) => (inStockOnly ? product.variants.length > 0 : true)) as T[],
+      reservedByVariant
+    };
   }
 }
 
