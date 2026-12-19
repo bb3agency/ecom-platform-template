@@ -211,7 +211,14 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
     async (request) => {
       const user = getCurrentUser(request);
       const params = request.params as { id: string };
-      return ordersService.cancelMyOrder(user.sub, params.id, request.body as CancelOrderInput | undefined);
+      // Customer cancel takes a reason only — never an amount. `cancelMyOrderSchema`'s
+      // `additionalProperties: false` already rejects anything else, and the narrow cast
+      // keeps the service from ever seeing a `refundAmountPaise` again.
+      return ordersService.cancelMyOrder(
+        user.sub,
+        params.id,
+        request.body as { reason?: string } | undefined
+      );
     }
   );
 

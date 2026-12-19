@@ -518,10 +518,18 @@ export function createOrderProcessingWorker(
           if (releasedAmount <= 0) {
             return;
           }
-          await tx.payment.update({
+          // Same rule as refund.processed: release by decrement, never by an
+          // absolute value computed from the pre-read, then floor at zero.
+          const releasedPayment = await tx.payment.update({
             where: { id: payment.id },
-            data: { refundPendingAmountPaise: Math.max(pendingRefundAmount - releasedAmount, 0) }
+            data: { refundPendingAmountPaise: { decrement: releasedAmount } }
           });
+          if (releasedPayment.refundPendingAmountPaise < 0) {
+            await tx.payment.update({
+              where: { id: payment.id },
+              data: { refundPendingAmountPaise: 0 }
+            });
+          }
           await tx.orderStatusHistory.create({
             data: {
               orderId: order.id,
@@ -578,19 +586,50 @@ export function createOrderProcessingWorker(
             return;
           }
 
-          const nextRefundedAmount = Math.min(payment.refundedAmountPaise + processedRefundAmount, payment.amount);
-          const isFullyRefunded = nextRefundedAmount >= payment.amount;
-
-          await tx.payment.update({
+          // The accounting is done BY THE DATABASE (increment/decrement), never
+          // written as an absolute value computed from the pre-read: two
+          // refund.processed events for distinct provider refund ids can run
+          // concurrently, and absolute writes made each of them overwrite the
+          // other (two 500-paise refunds left refundedAmountPaise at 500).
+          const releasedPending = Math.min(processedRefundAmount, Math.max(pendingRefundAmount, 0));
+          const updatedPayment = await tx.payment.update({
             where: { id: payment.id },
             data: {
               providerPaymentId: data.providerPaymentId,
-              status: isFullyRefunded ? PAYMENT_STATUS.REFUNDED : PAYMENT_STATUS.PARTIALLY_REFUNDED,
               webhookPayload: resolveWebhookPayload(data),
-              refundedAmountPaise: nextRefundedAmount,
-              refundPendingAmountPaise: Math.max(pendingRefundAmount - processedRefundAmount, 0)
+              refundedAmountPaise: { increment: processedRefundAmount },
+              ...(releasedPending > 0
+                ? { refundPendingAmountPaise: { decrement: releasedPending } }
+                : {})
             }
           });
+
+          // Derive the status transition from what the database now holds, not
+          // from the pre-read totals.
+          const nextRefundedAmount = updatedPayment.refundedAmountPaise;
+          const isFullyRefunded = nextRefundedAmount >= updatedPayment.amount;
+          const nextRefundStatus = isFullyRefunded
+            ? PAYMENT_STATUS.REFUNDED
+            : PAYMENT_STATUS.PARTIALLY_REFUNDED;
+          // Clamp (rather than refuse) a negative reservation: refundedAmountPaise
+          // is the authoritative record of money returned, while
+          // refundPendingAmountPaise is only an in-flight reservation ledger. A
+          // concurrent release can legitimately drive it below zero, and a
+          // negative value makes refundOwedWhere over-report money as owed —
+          // which is exactly what triggers a second payout. Floor it at zero.
+          const clampedPending = Math.max(updatedPayment.refundPendingAmountPaise, 0);
+          if (
+            updatedPayment.status !== nextRefundStatus ||
+            clampedPending !== updatedPayment.refundPendingAmountPaise
+          ) {
+            await tx.payment.update({
+              where: { id: payment.id },
+              data: {
+                status: nextRefundStatus,
+                refundPendingAmountPaise: clampedPending
+              }
+            });
+          }
 
           if (isFullyRefunded && order.status !== ORDER_STATUS.REFUNDED && canTransitionOrder(order.status, ORDER_STATUS.REFUNDED)) {
             const refunded = await updateOrderStatusWithCasCompat(tx, {

@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual, randomUUID } from 'crypto';
 import { buildRefundOwed, refundOwedWhere } from './refund-owed';
-import { isMerchantOnlyRefundNote } from '@common/payments/refund-retry-policy';
+import { REFUND_NOTE, isMerchantOnlyRefundNote } from '@common/payments/refund-retry-policy';
 import {
   AnalyticsEventType,
   Coupon,
@@ -55,6 +55,7 @@ import { SettingsService } from '@modules/settings/settings.service';
 import { recordCheckoutPath, recordWebhookEvent } from '@common/observability/metrics';
 import { isStorefrontCouponsEnabled } from '@common/coupons/coupons-feature';
 import { assertCouponWithinUsageLimits, finalizeCouponUsageForOrder, releaseCouponUsageForOrder, type CouponLimitClient } from '@common/coupons/coupon-usage';
+import { clampStoredCouponPercentage, MAX_COUPON_PERCENTAGE } from '@common/coupons/percentage-cap';
 import { restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
 import {
   applyStockMovements,
@@ -1285,7 +1286,13 @@ export class OrdersService {
     return { invoiceNumber: invoice.invoiceNumber, pdfUrl: invoice.pdfUrl };
   }
 
-  async cancelMyOrder(userId: string, orderId: string, input?: CancelOrderInput) {
+  /**
+   * Customer-initiated cancel. The input is intentionally NARROWER than the admin
+   * `CancelOrderInput`: a customer may give a reason but never an amount. Choosing a
+   * partial refund is an admin decision (`adminCancelOrder` / `adminUpdateOrderStatus`);
+   * a customer cancel always refunds the full remaining refundable balance.
+   */
+  async cancelMyOrder(userId: string, orderId: string, input?: { reason?: string }) {
     let queuedRefund = false;
     let refundReason = '';
     const updatedOrder = await this.fastify.prisma.$transaction(async (tx) => {
@@ -1379,24 +1386,9 @@ export class OrdersService {
         if (!existing.payment.providerPaymentId) {
           throw new AppError(ERROR_CODES.CONFLICT, 'Missing provider payment id for refund', 409);
         }
-        if (
-          input?.refundAmountPaise !== undefined &&
-          (input.refundAmountPaise <= 0 ||
-            // Cap against the REMAINING refundable balance, not the full captured
-            // amount — otherwise a PARTIALLY_REFUNDED payment could be re-refunded up
-            // to 100% on each call. (The refunds worker also atomically clamps to the
-            // remaining balance; this is the earlier, clearer rejection.)
-            input.refundAmountPaise >
-              existing.payment.amount -
-                existing.payment.refundedAmountPaise -
-                existing.payment.refundPendingAmountPaise)
-        ) {
-          throw new AppError(
-            ERROR_CODES.VALIDATION_ERROR,
-            'Invalid refund amount for captured payment',
-            400
-          );
-        }
+        // No amount is accepted or validated here any more: the customer cancel body no
+        // longer carries `refundAmountPaise` (core 0.6.1). The refund job is enqueued with
+        // no amount at all, which the refunds worker reads as "the full refundable balance".
         queuedRefund = true;
         refundReason = input?.reason?.trim() || 'Order cancelled and refunded by customer';
       }
@@ -1451,15 +1443,20 @@ export class OrdersService {
 
     if (queuedRefund) {
       try {
-        await this.enqueueOutboxMessage('refunds', 'initiate-razorpay-refund', {
-          orderId: updatedOrder.id,
-          reason: refundReason,
-          ...(input?.refundAmountPaise !== undefined
-            ? { refundAmountPaise: input.refundAmountPaise }
-            : {}),
-          initiatedBy: 'CUSTOMER',
-          sourceStatus: OrderStatus.CANCELLED
-        });
+        // No `refundAmountPaise`: the worker refunds the full refundable balance. The jobId
+        // is deterministic (and matches `adminCancelOrder`'s full-refund id for the same
+        // order) so a double-click or a retried request cannot queue a second refund job.
+        await this.enqueueOutboxMessage(
+          'refunds',
+          'initiate-razorpay-refund',
+          {
+            orderId: updatedOrder.id,
+            reason: refundReason,
+            initiatedBy: 'CUSTOMER',
+            sourceStatus: OrderStatus.CANCELLED
+          },
+          `initiate-razorpay-refund:${updatedOrder.id}:full:cancelled`
+        );
       } catch (error) {
         await sendTechnicalFailureAlert({
           prisma: this.fastify.prisma,
@@ -4787,7 +4784,29 @@ export class OrdersService {
     }
 
     if (coupon.type === 'PERCENTAGE_OFF') {
-      return Math.min(Math.floor((baseSubtotal * coupon.value) / 100), baseSubtotal);
+      // Defensive: write-side validation (coupons.service assertCouponValueWithinTypeBounds)
+      // cannot repair rows a client database already holds. A stored percentage above the cap
+      // — typically a paise amount typed into the percent field — would otherwise clamp to the
+      // whole subtotal and give the order away. Clamp, and shout about it: a silently corrected
+      // discount is how this stays unnoticed for months.
+      //
+      // This is the SECOND apply site: cart.service.calculateDiscount previews the discount,
+      // this one writes the order total. Both clamp through the same shared helper so the two
+      // can never drift apart on the number.
+      const { percentage, clamped } = clampStoredCouponPercentage(coupon.value);
+      if (clamped) {
+        this.fastify.log?.error(
+          {
+            couponId: coupon.id,
+            couponCode: coupon.code,
+            storedValue: coupon.value,
+            appliedPercentage: percentage,
+            maxPercentage: MAX_COUPON_PERCENTAGE
+          },
+          'calculateOrderDiscount: PERCENTAGE_OFF coupon has a stored value above the percentage cap — clamped. Fix the coupon: a percentage value is 0-99, a fixed amount needs type FLAT_AMOUNT_OFF.'
+        );
+      }
+      return Math.min(Math.floor((baseSubtotal * percentage) / 100), baseSubtotal);
     }
 
     if (coupon.type === 'FLAT_AMOUNT_OFF') {
@@ -5440,6 +5459,77 @@ export class OrdersService {
     return `admin:${adminUserId}`;
   }
 
+  /**
+   * Price a return request's `items` JSON into the amount of money that must go back.
+   *
+   * Rule (stated once, here, because every caller must mean the same thing by it):
+   *   refund = Σ(orderItem.unitPrice × returnedQty)  −  that value's pro-rata share of the
+   *            order-level `discountAmount`,  and never any part of `shippingCharge`.
+   *
+   * - **Returned lines only.** A return is line-level and partial, so the whole order's total
+   *   is the wrong number. Quantities are clamped to the quantity actually ordered.
+   * - **Tax rides along.** This codebase stores GST *inclusive* in `unitPrice` (there is no
+   *   separate tax column on Order or OrderItem — `total = subtotal + shippingCharge −
+   *   discountAmount`), so the tax on a returned line is refunded automatically and in
+   *   exactly the proportion it was charged. Nothing extra to apportion.
+   * - **Discount is apportioned, not ignored.** The customer paid the discounted price, so
+   *   refunding the undiscounted line value would hand back more than was ever collected.
+   *   The share is `round(grossReturned × discountAmount / subtotal)` against the ORDER's
+   *   own pre-edit subtotal, which is the base the discount was computed on.
+   * - **Shipping is never refunded on a return.** Delivery was performed and paid for; a
+   *   return is not a cancellation. (A cancellation, which does refund shipping, is the
+   *   separate `cancelMyOrder` / `adminCancelOrder` path.)
+   * - **Never over-refund.** The result is clamped to the payment's remaining refundable
+   *   balance; the refunds worker clamps again atomically, so under-refunding leaves a
+   *   visible owed balance while over-refunding is impossible.
+   */
+  private resolveReturnRefundAmountPaise(
+    rawItems: unknown,
+    order: {
+      subtotal: number;
+      discountAmount: number;
+      items: Array<{ id: string; quantity: number; unitPrice: number }>;
+    }
+  ): number {
+    const lines = Array.isArray(rawItems) ? rawItems : [];
+    const requested = new Map<string, number>();
+    for (const line of lines) {
+      if (!line || typeof line !== 'object') {
+        continue;
+      }
+      const { orderItemId, quantity } = line as { orderItemId?: unknown; quantity?: unknown };
+      if (typeof orderItemId !== 'string' || typeof quantity !== 'number' || !Number.isFinite(quantity)) {
+        continue;
+      }
+      const qty = Math.trunc(quantity);
+      if (qty <= 0) {
+        continue;
+      }
+      requested.set(orderItemId, (requested.get(orderItemId) ?? 0) + qty);
+    }
+
+    let grossReturnedPaise = 0;
+    const orderItems = Array.isArray(order.items) ? order.items : [];
+    for (const orderItem of orderItems) {
+      const capped = Math.min(requested.get(orderItem.id) ?? 0, orderItem.quantity);
+      if (capped <= 0) {
+        continue;
+      }
+      grossReturnedPaise += capped * orderItem.unitPrice;
+    }
+
+    if (grossReturnedPaise <= 0) {
+      return 0;
+    }
+
+    const discountShare =
+      order.discountAmount > 0 && order.subtotal > 0
+        ? Math.round((grossReturnedPaise * order.discountAmount) / order.subtotal)
+        : 0;
+
+    return Math.max(grossReturnedPaise - discountShare, 0);
+  }
+
   async adminUpdateReturnRequest(
     adminUserId: string,
     returnRequestId: string,
@@ -5478,6 +5568,87 @@ export class OrdersService {
     // again (the ledger key would refuse it anyway, but there is no reason to try).
     const shouldRestock =
       input.status === OrdersService.RETURN_RESTOCK_STATUS && input.status !== returnRequest.status;
+
+    // --- Refund plan for the terminal REFUNDED step -------------------------------------
+    // PICKED_UP → REFUNDED is where the money goes back. Until core 0.6.1 this step only
+    // restocked the goods and emailed "refund processed", so the merchant kept the cash AND
+    // gave the stock back. The plan is computed on the SAME condition as the restock (a real
+    // transition only), so a no-op re-save of an already-REFUNDED return plans nothing.
+    type ReturnRefundPlan =
+      | { kind: 'PROVIDER'; amountPaise: number }
+      | { kind: 'MANUAL'; amountPaise: number; reason: string };
+    let refundPlan: ReturnRefundPlan | null = null;
+
+    if (shouldRestock) {
+      const orderForRefund = await this.fastify.prisma.order.findUnique({
+        where: { id: returnRequest.orderId },
+        select: {
+          id: true,
+          status: true,
+          paymentMode: true,
+          subtotal: true,
+          discountAmount: true,
+          items: { select: { id: true, quantity: true, unitPrice: true } },
+          payment: {
+            select: {
+              status: true,
+              providerPaymentId: true,
+              amount: true,
+              refundedAmountPaise: true,
+              refundPendingAmountPaise: true
+            }
+          }
+        }
+      });
+
+      if (orderForRefund) {
+        const amountPaise = this.resolveReturnRefundAmountPaise(returnRequest.items, orderForRefund);
+        const payment = orderForRefund.payment;
+        const refundable = payment
+          ? Math.max(payment.amount - payment.refundedAmountPaise - payment.refundPendingAmountPaise, 0)
+          : 0;
+        const providerRefundable = Boolean(
+          payment &&
+            payment.providerPaymentId &&
+            (payment.status === PaymentStatus.CAPTURED ||
+              payment.status === PaymentStatus.PARTIALLY_REFUNDED)
+        );
+
+        if (amountPaise <= 0) {
+          // The items JSON priced to nothing (empty, unmatched line ids, or a 100% discount).
+          // Never guess an amount — make it an admin task instead of a silent no-op.
+          refundPlan = {
+            kind: 'MANUAL',
+            amountPaise: 0,
+            reason:
+              'the returned lines could not be priced automatically — review the return and refund manually'
+          };
+        } else if (!providerRefundable) {
+          // COD (and any order whose payment was never captured through a provider) has no
+          // captured provider payment to reverse: `providerPaymentId` is null and every refund
+          // entry point rejects on it. A silent no-op is what caused this defect, so the
+          // outcome is instead an explicit, admin-visible "refund owed" recorded on the order
+          // timeline — and the customer is told a human will arrange it, not that money is
+          // already on its way.
+          refundPlan = {
+            kind: 'MANUAL',
+            amountPaise,
+            reason:
+              orderForRefund.paymentMode === 'COD'
+                ? 'collect-on-delivery order — there is no captured online payment to reverse'
+                : 'no captured provider payment is available to refund'
+          };
+        } else if (refundable <= 0) {
+          refundPlan = {
+            kind: 'MANUAL',
+            amountPaise,
+            reason: 'the payment has no refundable balance left'
+          };
+        } else {
+          refundPlan = { kind: 'PROVIDER', amountPaise: Math.min(amountPaise, refundable) };
+        }
+      }
+    }
 
     let updated: UpdatedReturnRequest;
 
@@ -5521,10 +5692,84 @@ export class OrdersService {
           }
         }
 
+        // Audit the money decision on the ORDER's timeline, as every other refund path
+        // does, and in the same transaction as the status claim — so the record and the
+        // claim stand or fall together. A refund event is not a status change: from == to.
+        if (refundPlan && tx.orderStatusHistory) {
+          const orderNow = await tx.order?.findUnique({
+            where: { id: returnRequest.orderId },
+            select: { status: true }
+          });
+          const orderStatus = orderNow?.status ?? OrderStatus.DELIVERED;
+          await tx.orderStatusHistory.create({
+            data: {
+              orderId: returnRequest.orderId,
+              fromStatus: orderStatus,
+              toStatus: orderStatus,
+              triggeredBy: 'ADMIN',
+              note:
+                refundPlan.kind === 'PROVIDER'
+                  ? `Return refund requested for return request ${returnRequestId} (${refundPlan.amountPaise} paise) [admin:${adminUserId}]`
+                  : `${REFUND_NOTE.stillOwed} (${refundPlan.amountPaise} paise) for return request ${returnRequestId} — ${refundPlan.reason}. Refund the customer manually. [admin:${adminUserId}]`
+            }
+          });
+        }
+
         return (await tx.returnRequest.findUniqueOrThrow({
           where: { id: returnRequestId }
         })) as unknown as UpdatedReturnRequest;
       });
+
+      // Enqueued only after the claim has committed, so a rolled-back transition can never
+      // leave a refund job behind. The jobId is DETERMINISTIC in the return request id: a
+      // re-save, a double-click or a replayed request all map to the same job, and the
+      // refunds worker's atomic CAS gate is the final guarantee that the money leaves once.
+      if (refundPlan?.kind === 'PROVIDER') {
+        try {
+          await this.enqueueOutboxMessage(
+            'refunds',
+            'initiate-razorpay-refund',
+            {
+              orderId: returnRequest.orderId,
+              reason: `Refund for approved return request ${returnRequestId}`,
+              refundAmountPaise: refundPlan.amountPaise,
+              initiatedBy: 'ADMIN'
+            },
+            `initiate-razorpay-refund:return:${returnRequestId}`
+          );
+        } catch (error) {
+          await sendTechnicalFailureAlert({
+            prisma: this.fastify.prisma,
+            template: 'RefundInitiation',
+            channel: 'UNKNOWN',
+            recipient: returnRequest.orderId,
+            errorMessage: error instanceof Error ? error.message : 'Unknown refund enqueue error',
+            failureStage: 'QUEUE_ENQUEUE',
+            domain: 'orders',
+            component: 'return-request-refund-enqueue',
+            queueName: 'refunds',
+            jobName: 'initiate-razorpay-refund'
+          });
+          this.fastify.log.error(
+            {
+              returnRequestId,
+              orderId: returnRequest.orderId,
+              error: error instanceof Error ? error.message : 'Unknown refund enqueue error'
+            },
+            'Failed to enqueue return-request refund initiation job'
+          );
+        }
+      } else if (refundPlan) {
+        this.fastify.log.warn(
+          {
+            returnRequestId,
+            orderId: returnRequest.orderId,
+            amountPaise: refundPlan.amountPaise,
+            reason: refundPlan.reason
+          },
+          'Return marked REFUNDED but no automatic refund is possible — manual refund owed'
+        );
+      }
 
       await this.invalidateProductsListCacheAfterCommit({
         returnRequestId,
@@ -5559,8 +5804,19 @@ export class OrdersService {
             APPROVED: 'approved — our team will arrange the pickup of your items',
             REJECTED: 'declined — please contact support if you have questions',
             PICKED_UP: 'items picked up — your refund follows once they are checked',
-            REFUNDED: 'refund processed — it may take 5-7 business days to reflect'
+            // Overwritten below for REFUNDED: the old fixed copy promised a refund on every
+            // path, including the ones where no money actually moves.
+            REFUNDED: 'return completed'
           };
+          // Tell the truth about what actually happened to the money. A provider refund is
+          // genuinely on its way; a COD / unpriceable return needs a human, and the customer
+          // must be told that rather than be left waiting 5-7 days for nothing.
+          if (input.status === OrdersService.RETURN_RESTOCK_STATUS) {
+            statusLines[input.status] =
+              refundPlan?.kind === 'PROVIDER'
+                ? 'refund approved and sent to your bank — it may take 5-7 business days to reflect'
+                : 'return accepted — our team will contact you shortly to arrange your refund';
+          }
           await this.fastify.queues.notifications.add(
             'send-primary',
             {
@@ -6226,7 +6482,8 @@ export class OrdersService {
             unitPrice: true,
             totalPrice: true
           }
-        }
+        },
+        payment: { select: { id: true, status: true, amount: true } }
       }
     });
 
@@ -6238,6 +6495,38 @@ export class OrdersService {
       throw new AppError(
         ERROR_CODES.CONFLICT,
         `Cannot update items on an order with status ${order.status}. Only PENDING_PAYMENT or CONFIRMED orders can be modified.`,
+        409
+      );
+    }
+
+    // --- Captured-money gate (core 0.6.1) ------------------------------------------------
+    // `CONFIRMED` is reachable with the prepaid payment already CAPTURED for the OLD total.
+    // Rewriting `subtotal`/`total` there moved no money in either direction: a reduction
+    // silently kept the difference, an increase left the order under-collected, and because
+    // every downstream amount check compares against `payment.amount`, neither showed up
+    // anywhere. Editing lines is therefore refused once money has been captured.
+    //
+    // Why refuse rather than auto-refund the difference: an invoice has already been issued
+    // for the captured figure and this codebase has no credit notes, so an automatic partial
+    // refund would leave a legal record that disagrees with the money — trading a silent
+    // money bug for a silent invoice bug. Refusing produces no wrong refund at all, and the
+    // correct operation already exists and is well tested: cancel + refund (full or partial)
+    // and re-place. An increase has no top-up mechanism in the codebase at all.
+    //
+    // The gate is on CAPTURED MONEY, not on the status: a COD order sits at CONFIRMED with a
+    // payment row that is still CREATED, nothing has been collected, and the courier collects
+    // whatever `order.total` says at delivery. That edit stays allowed — it is the case an
+    // admin actually needs ("the customer wants one jar fewer, it hasn't shipped") — and the
+    // transaction below re-stamps `payment.amount` so the two can never drift apart.
+    const capturedStatuses: PaymentStatus[] = [
+      PaymentStatus.CAPTURED,
+      PaymentStatus.PARTIALLY_REFUNDED,
+      PaymentStatus.REFUNDED
+    ];
+    if (order.payment && capturedStatuses.includes(order.payment.status)) {
+      throw new AppError(
+        ERROR_CODES.ORDER_PAYMENT_CAPTURED,
+        'This order has already been paid, so its items can no longer be changed. Cancel the order and issue a refund (full or partial) instead, then place a corrected order.',
         409
       );
     }
@@ -6348,13 +6637,25 @@ export class OrdersService {
         data: { subtotal: newSubtotal, total: newTotal }
       });
 
+      // Keep the amount still to be collected in step with the order. Reaching here means
+      // nothing has been captured (the gate above refused every captured state), so this is
+      // the figure the courier collects on a COD order or that a later prepaid checkout will
+      // charge — it must never be left at the pre-edit total. This is the invariant the
+      // defect broke: `order.total` and `payment.amount` can no longer silently disagree.
+      if (order.payment && newTotal !== order.payment.amount && tx.payment?.updateMany) {
+        await tx.payment.updateMany({
+          where: { id: order.payment.id, status: { notIn: capturedStatuses } },
+          data: { amount: newTotal }
+        });
+      }
+
       await tx.orderStatusHistory.create({
         data: {
           orderId,
           fromStatus: order.status,
           toStatus: order.status,
           triggeredBy: `admin:${adminUserId}`,
-          note: 'Items updated by admin'
+          note: `Items updated by admin — order total ${order.total} → ${newTotal} paise`
         }
       });
 

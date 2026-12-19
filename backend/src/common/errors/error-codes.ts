@@ -19,6 +19,11 @@ export const ERROR_CODES = {
   // Cart holds local-delivery-only products that cannot reach the destination pincode.
   // error.details.products lists exactly what the customer has to remove to proceed.
   LOCAL_DELIVERY_ONLY_UNAVAILABLE: 'LOCAL_DELIVERY_ONLY_UNAVAILABLE',
+  // An admin tried to change what an order contains after its payment was already captured.
+  // Editing lines would rewrite `order.total` while `payment.amount` stayed at the collected
+  // figure, with no money movement and an invoice already issued. The admin UI should branch
+  // on this to point at the cancel/refund flow instead of retrying the edit.
+  ORDER_PAYMENT_CAPTURED: 'ORDER_PAYMENT_CAPTURED',
   RATE_LIMIT_EXCEEDED: 'RATE_LIMIT_EXCEEDED',
   CONFIG_NOT_READY: 'CONFIG_NOT_READY',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
