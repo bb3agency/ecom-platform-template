@@ -362,7 +362,8 @@ async function bootstrapWorkers(): Promise<void> {
     undefined,
     undefined,
     undefined,
-    sharedWorkerDeps
+    // The shared client doubles as the products-list cache invalidator after a sale.
+    { ...sharedWorkerDeps, redis: workerRedis }
   );
   const shippingWorker = createShippingWorker(workerRedis, undefined, sharedWorkerDeps);
   const notificationsWorker = createNotificationsWorker(workerRedis, sharedWorkerDeps);

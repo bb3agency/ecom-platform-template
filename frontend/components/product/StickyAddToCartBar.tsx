@@ -14,7 +14,14 @@ interface StickyAddToCartBarProps {
   price: number;
   compareAtPrice?: number;
   variantId: string;
+  /**
+   * Availability of the SELECTED variant, not of the product. The bar is rendered by
+   * ProductVariantSelector so the two always agree: it must never offer Add to cart
+   * for a sold-out selection just because some other variant is still in stock.
+   */
   inStock: boolean;
+  /** Quantity currently chosen in the selector, so both CTAs add the same thing. */
+  quantity?: number;
   /** id of the element to observe — when it leaves the viewport the bar shows */
   anchorId?: string;
 }
@@ -27,6 +34,7 @@ export function StickyAddToCartBar({
   compareAtPrice,
   variantId,
   inStock,
+  quantity = 1,
   anchorId = "pdp-atc-anchor",
 }: StickyAddToCartBarProps) {
   const [visible, setVisible] = useState(false);
@@ -87,9 +95,10 @@ export function StickyAddToCartBar({
         {/* CTA */}
         <AddToCartButton
           variantId={variantId}
-          className="flex h-10 shrink-0 items-center gap-2 rounded-full bg-[#23403d] px-5 text-sm font-bold text-white transition-colors hover:bg-[#ec6e55] sm:h-11 sm:px-7"
+          quantity={quantity}
+          className="flex h-11 shrink-0 items-center gap-2 rounded-full bg-[#23403d] px-5 text-sm font-bold text-white transition-colors hover:bg-[#ec6e55] sm:px-7"
           label="Add to cart"
-          icon={<ShoppingCart className="size-4" />}
+          icon={<ShoppingCart className="size-4" aria-hidden />}
         />
       </div>
     </div>

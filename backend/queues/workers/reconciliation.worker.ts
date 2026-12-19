@@ -415,12 +415,19 @@ export function createReconciliationWorker(
                     snapshot &&
                     (priorStatus === OrderStatus.CONFIRMED || priorStatus === OrderStatus.PROCESSING)
                   ) {
-                    await restoreOrderInventoryOnCancel(tx, {
-                      id: order.id,
-                      paymentMode: snapshot.paymentMode,
-                      items: snapshot.items,
-                      statusHistory: snapshot.statusHistory
-                    });
+                    await restoreOrderInventoryOnCancel(
+                      tx,
+                      {
+                        id: order.id,
+                        paymentMode: snapshot.paymentMode,
+                        items: snapshot.items,
+                        statusHistory: snapshot.statusHistory
+                      },
+                      {
+                        actor: { type: 'SYSTEM', label: 'reconciliation-worker' },
+                        reason: `Restocked while auto-healing a refunded status mismatch on order ${order.id}`
+                      }
+                    );
                   }
                   await releaseCouponUsageForOrder(tx, order.id);
                   await clearUnfinalizedCouponLinks(tx, order.id);

@@ -1,25 +1,38 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { AdminSection } from "@/components/admin/AdminSection";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import type { AdminBulkInventoryResult } from "@/lib/admin-api";
-import { getApiErrorMessage } from "@/lib/error-messages";
+import { getApiErrorMessage, isApiErrorWithCode } from "@/lib/error-messages";
+import { extractAdminValidationFields } from "@/lib/admin-form-validation";
 import { createIdempotencyKey } from "@/lib/idempotency";
+import { createMutationGate } from "@/lib/mutation-gate";
 import { notifyAdminDataChanged } from "@/lib/admin-data-refresh";
+import {
+  composeStockReason,
+  parseStockInteger,
+  STOCK_REASON_CODES,
+  STOCK_REASON_NOTE_MAX,
+} from "@/lib/inventory-status";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { Button } from "@/components/ui/button";
-import { CheckCircle2, Plus, X } from "lucide-react";
+import { EmptyState } from "@/components/ui/empty-state";
+import { Notice } from "@/components/ui/console";
+import { Boxes, CheckCircle2, Loader2, Plus, X } from "lucide-react";
 
 const inputClass =
   "h-9 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary";
+const inputErrorClass = "!border-destructive ring-2 ring-destructive/25";
 
 interface BulkRow {
   variantId: string;
   quantity: string;
   lowStockThreshold: string;
 }
+
+type BulkRowErrors = Partial<Record<keyof BulkRow, string>>;
 
 function emptyRow(): BulkRow {
   return { variantId: "", quantity: "", lowStockThreshold: "" };
@@ -31,52 +44,149 @@ export function AdminBulkInventoryForm() {
   const canWrite = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.inventoryWrite);
 
   const [rows, setRows] = useState<BulkRow[]>([emptyRow()]);
+  const [rowErrors, setRowErrors] = useState<Record<number, BulkRowErrors>>({});
+  // One reason for the whole batch — it is recorded on every movement of the run.
+  const [reasonCode, setReasonCode] = useState("");
+  const [reasonNote, setReasonNote] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AdminBulkInventoryResult | null>(null);
+  const [gate] = useState(() => createMutationGate());
+  /** Same idempotency key while the payload is unchanged (retry safety). */
+  const pendingKeyRef = useRef<{ payload: string; key: string } | null>(null);
 
   if (!canWrite) return null;
 
-  async function onSubmit() {
-    const updates = rows
-      .map((row) => {
-        if (!row.variantId.trim()) return null;
-        const quantity = row.quantity.trim() ? Number(row.quantity) : undefined;
-        const lowStockThreshold = row.lowStockThreshold.trim()
-          ? Number(row.lowStockThreshold)
-          : undefined;
-        if (quantity === undefined && lowStockThreshold === undefined) return null;
-        return {
-          variantId: row.variantId.trim(),
-          ...(quantity !== undefined && Number.isFinite(quantity) ? { quantity } : {}),
-          ...(lowStockThreshold !== undefined && Number.isFinite(lowStockThreshold)
-            ? { lowStockThreshold }
-            : {}),
-        };
-      })
-      .filter((row): row is NonNullable<typeof row> => row !== null);
+  function patchRow(index: number, patch: Partial<BulkRow>) {
+    setRows((prev) => prev.map((row, i) => (i === index ? { ...row, ...patch } : row)));
+    setRowErrors((prev) => {
+      if (!prev[index]) return prev;
+      const next = { ...prev };
+      delete next[index];
+      return next;
+    });
+  }
 
-    if (updates.length === 0) {
-      setError("Add at least one row with variant ID and quantity or threshold.");
+  async function onSubmit() {
+    // Every non-blank row is validated and reported. A mistyped number is never
+    // silently dropped (that used to report "Updated 0 variant(s)" and look fine).
+    const nextRowErrors: Record<number, BulkRowErrors> = {};
+    const updates: Array<{ variantId: string; quantity?: number; lowStockThreshold?: number }> = [];
+
+    rows.forEach((row, index) => {
+      const isBlank =
+        !row.variantId.trim() && !row.quantity.trim() && !row.lowStockThreshold.trim();
+      if (isBlank) return;
+
+      const errors: BulkRowErrors = {};
+      const update: { variantId: string; quantity?: number; lowStockThreshold?: number } = {
+        variantId: row.variantId.trim(),
+      };
+
+      if (!update.variantId) {
+        errors.variantId = "Variant ID is required.";
+      }
+      if (row.quantity.trim()) {
+        const parsed = parseStockInteger(row.quantity, { label: "Quantity", min: 0 });
+        if (parsed.ok) update.quantity = parsed.value;
+        else errors.quantity = parsed.message;
+      }
+      if (row.lowStockThreshold.trim()) {
+        const parsed = parseStockInteger(row.lowStockThreshold, {
+          label: "Low stock threshold",
+          min: 0,
+        });
+        if (parsed.ok) update.lowStockThreshold = parsed.value;
+        else errors.lowStockThreshold = parsed.message;
+      }
+      if (
+        Object.keys(errors).length === 0 &&
+        update.quantity === undefined &&
+        update.lowStockThreshold === undefined
+      ) {
+        errors.quantity = "Enter a quantity or a threshold for this row.";
+      }
+
+      if (Object.keys(errors).length > 0) {
+        nextRowErrors[index] = errors;
+        return;
+      }
+      updates.push(update);
+    });
+
+    const badRows = Object.keys(nextRowErrors).map((index) => Number(index) + 1);
+    if (badRows.length > 0) {
+      setRowErrors(nextRowErrors);
+      setResult(null);
+      setError(
+        `Fix ${badRows.length === 1 ? "row" : "rows"} ${badRows.join(", ")} before applying — nothing was sent.`,
+      );
       return;
     }
+
+    setRowErrors({});
+    if (updates.length === 0) {
+      setError("Add at least one row with a variant ID and a quantity or threshold.");
+      return;
+    }
+
+    const reason = composeStockReason(reasonCode, reasonNote);
+    const payload = JSON.stringify({ updates, ...(reason ? { reason } : {}) });
+    if (pendingKeyRef.current?.payload !== payload) {
+      pendingKeyRef.current = { payload, key: createIdempotencyKey() };
+    }
+    const idempotencyKey = pendingKeyRef.current.key;
 
     setSaving(true);
     setError(null);
     setResult(null);
-    try {
-      const response = await api<AdminBulkInventoryResult>("/admin/inventory/bulk-update", {
+    const outcome = await gate.run("bulk-inventory", () =>
+      api<AdminBulkInventoryResult>("/admin/inventory/bulk-update", {
         method: "POST",
-        idempotencyKey: createIdempotencyKey(),
-        body: JSON.stringify({ updates }),
-      });
-      setResult(response);
+        idempotencyKey,
+        body: payload,
+      }),
+    );
+    setSaving(false);
+
+    if (outcome.ok) {
+      pendingKeyRef.current = null;
+      setResult(outcome.value);
       notifyAdminDataChanged(["inventory", "products", "dashboard"]);
-    } catch (err) {
-      setError(getApiErrorMessage(err));
-    } finally {
-      setSaving(false);
+      return;
     }
+    if (outcome.reason === "busy") return;
+
+    if (isApiErrorWithCode(outcome.error, "CONFLICT")) {
+      setError(
+        "A concurrent inventory change blocked this batch. Reload the inventory list and apply it again.",
+      );
+      notifyAdminDataChanged(["inventory"]);
+      return;
+    }
+    if (isApiErrorWithCode(outcome.error, "VALIDATION_ERROR")) {
+      const fields = extractAdminValidationFields(outcome.error);
+      // Field paths look like `updates/3/quantity` — map them back onto the row.
+      const mapped: Record<number, BulkRowErrors> = {};
+      for (const entry of fields) {
+        const match = entry.field.match(/^updates\/(\d+)\/(variantId|quantity|lowStockThreshold)$/);
+        if (!match) continue;
+        const index = Number(match[1]);
+        mapped[index] = { ...mapped[index], [match[2]]: entry.message };
+      }
+      if (Object.keys(mapped).length > 0) {
+        setRowErrors(mapped);
+        setError(
+          `The server rejected ${Object.keys(mapped).length === 1 ? "row" : "rows"} ${Object.keys(mapped)
+            .map((index) => Number(index) + 1)
+            .join(", ")}. Fix the highlighted field and apply again.`,
+        );
+        return;
+      }
+      setError(getApiErrorMessage(outcome.error));
+      return;
+    }
+    setError(getApiErrorMessage(outcome.error));
   }
 
   return (
@@ -86,65 +196,121 @@ export function AdminBulkInventoryForm() {
     >
       <div className="grid min-w-0 grid-cols-1 gap-4 rounded-2xl border border-border bg-card p-5">
         <p className="text-sm font-semibold text-foreground">Variant updates</p>
-        <div className="grid min-w-0 grid-cols-1 gap-2">
-          {rows.map((row, index) => (
-            <div
-              key={index}
-              className="grid min-w-0 grid-cols-2 items-end gap-2 rounded-xl border border-border bg-muted/30 p-3 md:grid-cols-[1fr_1fr_1fr_auto]"
-            >
-              <label className="col-span-2 grid min-w-0 gap-1 text-xs font-medium text-muted-foreground md:col-span-1">
-                Variant ID
-                <input
-                  className={inputClass}
-                  placeholder="Variant ID"
-                  value={row.variantId}
-                  onChange={(event) => {
-                    const next = [...rows];
-                    next[index] = { ...row, variantId: event.target.value };
-                    setRows(next);
-                  }}
-                />
-              </label>
-              <label className="grid min-w-0 gap-1 text-xs font-medium text-muted-foreground">
-                Quantity
-                <input
-                  className={inputClass}
-                  placeholder="Quantity"
-                  value={row.quantity}
-                  onChange={(event) => {
-                    const next = [...rows];
-                    next[index] = { ...row, quantity: event.target.value };
-                    setRows(next);
-                  }}
-                />
-              </label>
-              <label className="grid min-w-0 gap-1 text-xs font-medium text-muted-foreground">
-                Low stock threshold
-                <input
-                  className={inputClass}
-                  placeholder="Threshold"
-                  value={row.lowStockThreshold}
-                  onChange={(event) => {
-                    const next = [...rows];
-                    next[index] = { ...row, lowStockThreshold: event.target.value };
-                    setRows(next);
-                  }}
-                />
-              </label>
-              {rows.length > 1 ? (
-                <Button
-                  type="button"
-                  size="icon-sm"
-                  variant="ghost"
-                  aria-label="Remove row"
-                  className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                  onClick={() => setRows(rows.filter((_, i) => i !== index))}
+        {rows.length === 0 ? (
+          <EmptyState
+            icon={Boxes}
+            headline="No rows yet"
+            description="Add a row for each variant whose stock or threshold you want to change."
+            action={
+              <Button type="button" variant="outline" onClick={() => setRows([emptyRow()])}>
+                <Plus aria-hidden />
+                Add row
+              </Button>
+            }
+          />
+        ) : (
+          <div className="grid min-w-0 grid-cols-1 gap-2">
+            {rows.map((row, index) => {
+              const errors = rowErrors[index] ?? {};
+              return (
+                <div
+                  key={index}
+                  className="grid min-w-0 grid-cols-2 items-start gap-2 rounded-xl border border-border bg-muted/30 p-3 md:grid-cols-[1fr_1fr_1fr_auto]"
                 >
-                  <X aria-hidden />
-                </Button>
-              ) : null}
-            </div>
-          ))}
+                  <label className="col-span-2 grid min-w-0 gap-1 text-xs font-medium text-muted-foreground md:col-span-1">
+                    Variant ID
+                    <input
+                      className={errors.variantId ? `${inputClass} ${inputErrorClass}` : inputClass}
+                      placeholder="Variant ID"
+                      aria-label={`Variant ID, row ${index + 1}`}
+                      aria-invalid={errors.variantId ? true : undefined}
+                      value={row.variantId}
+                      onChange={(event) => patchRow(index, { variantId: event.target.value })}
+                    />
+                    {errors.variantId ? (
+                      <span className="text-destructive">{errors.variantId}</span>
+                    ) : null}
+                  </label>
+                  <label className="grid min-w-0 gap-1 text-xs font-medium text-muted-foreground">
+                    Quantity
+                    <input
+                      className={errors.quantity ? `${inputClass} ${inputErrorClass}` : inputClass}
+                      placeholder="Whole number"
+                      inputMode="numeric"
+                      aria-label={`Quantity, row ${index + 1}`}
+                      aria-invalid={errors.quantity ? true : undefined}
+                      value={row.quantity}
+                      onChange={(event) => patchRow(index, { quantity: event.target.value })}
+                    />
+                    {errors.quantity ? (
+                      <span className="text-destructive">{errors.quantity}</span>
+                    ) : null}
+                  </label>
+                  <label className="grid min-w-0 gap-1 text-xs font-medium text-muted-foreground">
+                    Low stock threshold
+                    <input
+                      className={
+                        errors.lowStockThreshold ? `${inputClass} ${inputErrorClass}` : inputClass
+                      }
+                      placeholder="Whole number"
+                      inputMode="numeric"
+                      aria-label={`Low stock threshold, row ${index + 1}`}
+                      aria-invalid={errors.lowStockThreshold ? true : undefined}
+                      value={row.lowStockThreshold}
+                      onChange={(event) =>
+                        patchRow(index, { lowStockThreshold: event.target.value })
+                      }
+                    />
+                    {errors.lowStockThreshold ? (
+                      <span className="text-destructive">{errors.lowStockThreshold}</span>
+                    ) : null}
+                  </label>
+                  <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="ghost"
+                    aria-label={`Remove row ${index + 1}`}
+                    className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    onClick={() => {
+                      setRows(rows.filter((_, i) => i !== index));
+                      setRowErrors({});
+                    }}
+                  >
+                    <X aria-hidden />
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        <div className="grid min-w-0 grid-cols-1 gap-2 rounded-xl border border-border bg-muted/20 p-3 sm:grid-cols-[auto_1fr]">
+          <label className="grid min-w-0 gap-1 text-xs font-medium text-muted-foreground">
+            Reason for this batch
+            <select
+              className={inputClass}
+              value={reasonCode}
+              aria-label="Reason for this batch"
+              onChange={(event) => setReasonCode(event.target.value)}
+            >
+              <option value="">No reason given</option>
+              {STOCK_REASON_CODES.map((code) => (
+                <option key={code} value={code}>
+                  {code}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="grid min-w-0 gap-1 text-xs font-medium text-muted-foreground">
+            Note (optional)
+            <input
+              className={inputClass}
+              value={reasonNote}
+              maxLength={STOCK_REASON_NOTE_MAX}
+              placeholder="e.g. quarterly stock count, aisle 3"
+              aria-label="Batch note"
+              onChange={(event) => setReasonNote(event.target.value)}
+            />
+          </label>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button
@@ -156,17 +322,38 @@ export function AdminBulkInventoryForm() {
             <Plus aria-hidden />
             Add row
           </Button>
-          <Button type="button" loading={saving} onClick={() => void onSubmit()}>
+          <Button
+            type="button"
+            loading={saving}
+            disabled={rows.length === 0}
+            onClick={() => void onSubmit()}
+          >
             Apply bulk update
           </Button>
+          {saving ? (
+            <span className="flex items-center gap-1.5 text-xs text-muted-foreground" role="status">
+              <Loader2 className="size-3.5 animate-spin" aria-hidden />
+              Applying updates…
+            </span>
+          ) : null}
         </div>
-        {error ? <p className="text-xs text-destructive">{error}</p> : null}
+        {error ? <Notice tone="danger">{error}</Notice> : null}
         {result ? (
-          <p className="flex items-center gap-1.5 text-sm text-foreground">
-            <CheckCircle2 className="size-4 text-success" aria-hidden />
-            Updated {result.updated} variant(s).
-            {result.failed.length > 0 ? ` Failed: ${result.failed.join(", ")}` : ""}
-          </p>
+          <div className="grid min-w-0 gap-1 text-sm text-foreground">
+            <p className="flex items-center gap-1.5">
+              <CheckCircle2 className="size-4 text-success" aria-hidden />
+              Updated {result.updated} variant(s).
+              {result.failed.length > 0 ? ` Failed: ${result.failed.join(", ")}` : ""}
+            </p>
+            {result.batchId ? (
+              // Every movement of this run shares the batch ID, so an operator can
+              // identify it later in a variant's adjustment history.
+              <p className="text-xs text-muted-foreground">
+                Batch ID <span className="font-mono text-foreground">{result.batchId}</span> — shown
+                against each movement in the adjustment history.
+              </p>
+            ) : null}
+          </div>
         ) : null}
       </div>
     </AdminSection>

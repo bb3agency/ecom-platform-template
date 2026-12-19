@@ -4,21 +4,25 @@ import { ProductsService } from './products.service';
 
 describe('ProductsService variant management', () => {
   it('creates product variant with inventory default threshold', async () => {
-    const fastify = {
-      prisma: {
-        storeSettings: {
-          findUnique: vi.fn().mockResolvedValue({
-            defaultLowStockThreshold: 8
-          })
-        },
-        product: {
-          findUnique: vi.fn().mockResolvedValue({ id: 'prod_1' })
-        },
-        productVariant: {
-          findFirst: vi.fn().mockResolvedValue(null), // no existing variants → sortOrder 0
-          create: vi.fn().mockResolvedValue({ id: 'variant_1', sku: 'SKU-1' })
-        }
+    const prisma: Record<string, unknown> = {
+      storeSettings: {
+        findUnique: vi.fn().mockResolvedValue({
+          defaultLowStockThreshold: 8
+        })
       },
+      product: {
+        findUnique: vi.fn().mockResolvedValue({ id: 'prod_1' })
+      },
+      productVariant: {
+        findFirst: vi.fn().mockResolvedValue(null), // no existing variants → sortOrder 0
+        create: vi.fn().mockResolvedValue({ id: 'variant_1', sku: 'SKU-1' })
+      },
+      inventoryAdjustment: { create: vi.fn() },
+      user: { findUnique: vi.fn().mockResolvedValue(null) },
+      $transaction: vi.fn(async (arg: unknown) => (arg as (tx: unknown) => Promise<unknown>)(prisma))
+    };
+    const fastify = {
+      prisma,
       redis: {
         scan: vi.fn().mockResolvedValue(['0', []]),
         del: vi.fn().mockResolvedValue(0)
@@ -41,6 +45,17 @@ describe('ProductsService variant management', () => {
     });
 
     expect(created.id).toBe('variant_1');
+    // The opening balance is explained by an INITIAL ledger row written in the same transaction.
+    expect((prisma.inventoryAdjustment as { create: ReturnType<typeof vi.fn> }).create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          variantId: 'variant_1',
+          type: 'INITIAL',
+          quantityBefore: 0,
+          idempotencyKey: 'initial:variant_1'
+        })
+      })
+    );
     expect(fastify.prisma.productVariant.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
@@ -360,6 +375,15 @@ describe('ProductsService variant management', () => {
     const updateFn = vi.fn().mockImplementation((args) => Promise.resolve(args));
     const txFn = vi.fn().mockResolvedValue([]);
     const productOut = { id: 'prod_1', variants: [{ id: 'v3' }, { id: 'v1' }, { id: 'v2' }] };
+    // adminGetProductById now normalises each variant's inventory (admin surface).
+    const expectedProduct = {
+      id: 'prod_1',
+      variants: [
+        { id: 'v3', inventory: null },
+        { id: 'v1', inventory: null },
+        { id: 'v2', inventory: null }
+      ]
+    };
 
     const fastify = {
       prisma: {
@@ -382,7 +406,7 @@ describe('ProductsService variant management', () => {
     expect(updateFn).toHaveBeenCalledWith({ where: { id: 'v3' }, data: { sortOrder: 0 } });
     expect(updateFn).toHaveBeenCalledWith({ where: { id: 'v1' }, data: { sortOrder: 1 } });
     expect(updateFn).toHaveBeenCalledWith({ where: { id: 'v2' }, data: { sortOrder: 2 } });
-    expect(result).toEqual(productOut);
+    expect(result).toEqual(expectedProduct);
   });
 
   it('rejects a reorder that does not list every variant exactly once', async () => {

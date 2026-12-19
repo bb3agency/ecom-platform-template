@@ -34,7 +34,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AdminRowActionsMenu } from "@/components/admin/AdminRowActionsMenu";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import {
@@ -52,6 +52,7 @@ import {
   type PaginatedResponse,
 } from "@/lib/admin-api";
 import { formatPaise } from "@/lib/admin-format";
+import { parseStockInteger, summarizeVariantThresholds } from "@/lib/inventory-status";
 import { getApiErrorMessage, isApiErrorWithCode } from "@/lib/error-messages";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
@@ -222,6 +223,12 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
   const [description, setDescription] = useState("");
   const [shortDesc, setShortDesc] = useState("");
   const [lowStockThreshold, setLowStockThreshold] = useState("10");
+  // The threshold lives per-variant in the data model, but this form has one
+  // product-level box. It is only written when the merchant actually edits it,
+  // so an unrelated save never stamps one value over differing per-variant
+  // thresholds. Real values come straight off `GET /admin/products/:id`, whose
+  // variants now carry `inventory { quantity, lowStockThreshold } | null`.
+  const [thresholdTouched, setThresholdTouched] = useState(false);
   const [editPrimaryPrice, setEditPrimaryPrice] = useState("");
   const [editPrimaryCompareAtPrice, setEditPrimaryCompareAtPrice] =
     useState("");
@@ -414,6 +421,29 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
     }
   }, [isCreate, name, slugTouched]);
 
+  const thresholdDisplay = useMemo(
+    () => (isCreate ? null : summarizeVariantThresholds(product?.variants ?? [])),
+    [isCreate, product?.variants],
+  );
+
+  // Seed the single box from the real per-variant values — unless the merchant
+  // has already typed in it.
+  useEffect(() => {
+    if (isCreate || thresholdTouched || !thresholdDisplay) return;
+    if (thresholdDisplay.kind === "single") {
+      setLowStockThreshold(String(thresholdDisplay.value));
+    } else {
+      setLowStockThreshold("");
+    }
+  }, [isCreate, thresholdDisplay, thresholdTouched]);
+
+  /** `undefined` while the product is still loading, `null` when never stocked. */
+  const primaryVariantStock = isCreate
+    ? undefined
+    : product?.variants[0]
+      ? (product.variants[0].inventory ?? null)
+      : undefined;
+
   // GST-rate autofill: whenever the HSN field holds a plausible code, fetch the
   // suggested rate (debounced) from the vendored CBIC GST 2.0 rules. Rendered as
   // an Apply chip under the GST Rate field — suggestion only, never auto-applied.
@@ -523,6 +553,20 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
       return;
     }
 
+    // The threshold box is only validated when it holds something: on edit a
+    // blank box means "leave the per-variant thresholds alone".
+    const thresholdInput = lowStockThreshold.trim()
+      ? parseStockInteger(lowStockThreshold, { label: "Low stock threshold", min: 0 })
+      : null;
+    const thresholdMustBeSent = isCreate || thresholdTouched;
+    if (thresholdMustBeSent && thresholdInput && !thresholdInput.ok) {
+      const thresholdError = { lowStockThreshold: thresholdInput.message };
+      applyFieldErrors(thresholdError);
+      setError(formatAdminValidationSummary(thresholdError));
+      setSaving(false);
+      return;
+    }
+
     const tags = tagsText
       .split(",")
       .map((tag) => tag.trim())
@@ -543,14 +587,18 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
             const compareAtPrice = parseRupeesToPaise(
               variant.compareAtPricePaise,
             );
-            const qtyStr = variant.initialQuantity.trim();
-            const quantity =
-              qtyStr !== "" &&
-              Number.isFinite(Number(qtyStr)) &&
-              Number(qtyStr) >= 0
-                ? Math.floor(Number(qtyStr))
-                : 0;
-            const threshold = Number(lowStockThreshold);
+            // Blank opening stock means the same thing on both paths: the key is
+            // omitted and the backend's own default (0) applies — identical to
+            // "add a variant to an existing product". The field says so.
+            const parsedQuantity = parseStockInteger(variant.initialQuantity, {
+              label: "Opening stock",
+              min: 0,
+            });
+            const quantity = parsedQuantity.ok ? parsedQuantity.value : undefined;
+            const parsedThreshold = parseStockInteger(lowStockThreshold, {
+              label: "Low stock threshold",
+              min: 0,
+            });
             const wgStr = variant.weightGrams.trim();
             const weightGrams =
               wgStr !== "" && Number.isFinite(Number(wgStr)) && Number(wgStr) > 0
@@ -581,10 +629,10 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
               ...(packageWidthCm !== undefined ? { packageWidthCm } : {}),
               ...(packageHeightCm !== undefined ? { packageHeightCm } : {}),
               ...(variant.keepUpright ? { keepUpright: true } : {}),
-              quantity,
+              ...(quantity !== undefined ? { quantity } : {}),
               isActive: variant.isActive,
-              ...(Number.isFinite(threshold) && threshold >= 0
-                ? { lowStockThreshold: Math.floor(threshold) }
+              ...(parsedThreshold.ok
+                ? { lowStockThreshold: parsedThreshold.value }
                 : {}),
             };
           })
@@ -751,6 +799,48 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
           pricePatch.price,
           pricePatch.compareAtPrice,
         );
+      }
+
+      // `PATCH /admin/products/:id` does not echo the per-variant `inventory`
+      // (only the DETAIL route does), so carry the figures we already hold
+      // forward — otherwise a save would make the editor claim "never stocked".
+      const inventoryByVariantId = new Map(
+        (product?.variants ?? []).map((variant) => [variant.id, variant.inventory]),
+      );
+      normalizedUpdated = {
+        ...normalizedUpdated,
+        variants: normalizedUpdated.variants.map((variant) =>
+          variant.inventory === undefined && inventoryByVariantId.has(variant.id)
+            ? { ...variant, inventory: inventoryByVariantId.get(variant.id) }
+            : variant,
+        ),
+      };
+
+      // Low-stock threshold: written only when the merchant edited the box, and
+      // then to every variant (the single box represents all of them).
+      if (thresholdTouched && thresholdInput?.ok) {
+        const thresholdBody = JSON.stringify({
+          lowStockThreshold: thresholdInput.value,
+        });
+        for (const variant of normalizedUpdated.variants) {
+          await api(`/admin/products/${productId}/variants/${variant.id}`, {
+            method: "PATCH",
+            idempotencyKey: createIdempotencyKey(),
+            body: thresholdBody,
+          });
+        }
+        setThresholdTouched(false);
+        // Mirror the write into the detail we are about to render, so the box
+        // keeps showing the saved value without a refetch.
+        normalizedUpdated = {
+          ...normalizedUpdated,
+          variants: normalizedUpdated.variants.map((variant) => ({
+            ...variant,
+            inventory: variant.inventory
+              ? { ...variant.inventory, lowStockThreshold: thresholdInput.value }
+              : variant.inventory,
+          })),
+        };
       }
 
       setProduct(normalizedUpdated);
@@ -933,11 +1023,20 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
         heightStr !== "" && Number.isFinite(Number(heightStr)) && Number(heightStr) > 0
           ? Math.floor(Number(heightStr))
           : undefined;
-      const qtyStr = newVariant.initialQuantity.trim();
-      const initialQuantity =
-        qtyStr !== "" && Number.isFinite(Number(qtyStr)) && Number(qtyStr) >= 0
-          ? Math.floor(Number(qtyStr))
-          : undefined;
+      // Same rule as product create: blank → key omitted → backend default (0).
+      let initialQuantity: number | undefined;
+      if (newVariant.initialQuantity.trim()) {
+        const parsed = parseStockInteger(newVariant.initialQuantity, {
+          label: "Opening stock",
+          min: 0,
+        });
+        if (!parsed.ok) {
+          setError(parsed.message);
+          setSaving(false);
+          return;
+        }
+        initialQuantity = parsed.value;
+      }
       await api(`/admin/products/${productId}/variants`, {
         method: "POST",
         idempotencyKey: createIdempotencyKey(),
@@ -2079,40 +2178,97 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                   />
                   Keep upright (fragile / this-side-up)
                 </label>
-                <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground">
-                  <span className="inline-flex flex-wrap items-baseline gap-x-1">Stock Quantity <span className="text-destructive" aria-hidden>*</span></span>
-                  <input
-                    className={`${inputClass} `}
-                    type="text"
-                    placeholder={!isCreate ? "Managed in Inventory" : "0"}
-                    value={
-                      isCreate ? createVariants[0]?.initialQuantity || "" : ""
-                    }
-                    onChange={(event) => {
-                      if (isCreate) {
-                        updateFirstVariant(
-                          "initialQuantity",
-                          event.target.value,
-                        );
+                {isCreate ? (
+                  <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground">
+                    Opening Stock
+                    <input
+                      className={`${inputClass} `}
+                      type="text"
+                      inputMode="numeric"
+                      placeholder="Leave blank for 0"
+                      aria-label="Opening stock quantity"
+                      value={createVariants[0]?.initialQuantity || ""}
+                      onChange={(event) =>
+                        updateFirstVariant("initialQuantity", event.target.value)
                       }
-                    }}
-                    disabled={!isCreate || !canWrite}
-                  />
-                </label>
+                      disabled={!canWrite}
+                    />
+                    <span className="text-xs text-muted-foreground">
+                      Whole number. Blank means 0 — the variant is created unsellable until you
+                      stock it in Inventory.
+                    </span>
+                  </label>
+                ) : (
+                  // Not an input: stock is adjusted on the Inventory screen (so every
+                  // change lands in the adjustment ledger). It is shown read-only here
+                  // because a merchant editing a product needs to see current stock —
+                  // the old disabled, blank, required-marked box showed nothing.
+                  <div className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground">
+                    <span>Stock Quantity</span>
+                    <p className="text-sm text-muted-foreground" aria-live="polite">
+                      {primaryVariantStock ? (
+                        <span className="font-semibold tabular-nums text-foreground">
+                          {primaryVariantStock.quantity} on hand
+                        </span>
+                      ) : primaryVariantStock === null ? (
+                        // Distinct from "0 on hand": no inventory row exists yet.
+                        "Not stocked yet — no inventory record"
+                      ) : (
+                        "Loading current stock…"
+                      )}
+                    </p>
+                    <Link
+                      href="/admin/inventory"
+                      className="inline-flex min-h-11 items-center text-xs font-medium text-primary underline-offset-4 hover:underline"
+                    >
+                      Adjust stock in Inventory
+                    </Link>
+                  </div>
+                )}
 
                 <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground">
                   Low Stock Threshold
                   <input
-                    className={`${inputClass} `}
+                    className={fieldClassName("lowStockThreshold", `${inputClass} `)}
                     type="number"
                     min="0"
-                    placeholder="10"
-                    value={lowStockThreshold}
-                    onChange={(event) =>
-                      setLowStockThreshold(event.target.value)
+                    step="1"
+                    inputMode="numeric"
+                    data-admin-field="lowStockThreshold"
+                    aria-label="Low stock threshold"
+                    placeholder={
+                      thresholdDisplay?.kind === "mixed"
+                        ? `Varies by variant (${thresholdDisplay.values.join(", ")})`
+                        : thresholdDisplay?.kind === "unstocked"
+                          ? "Store default (not stocked yet)"
+                          : "10"
                     }
+                    value={lowStockThreshold}
+                    onChange={(event) => {
+                      setThresholdTouched(true);
+                      clearFieldError("lowStockThreshold");
+                      setLowStockThreshold(event.target.value);
+                    }}
                     disabled={!canWrite}
                   />
+                  {getFieldError("lowStockThreshold") ? (
+                    <span className="text-xs text-destructive">
+                      {getFieldError("lowStockThreshold")}
+                    </span>
+                  ) : null}
+                  {!isCreate && thresholdDisplay?.kind === "mixed" ? (
+                    <span className="text-xs text-muted-foreground">
+                      This product&apos;s variants use different thresholds (
+                      {thresholdDisplay.values.join(", ")}). Typing a value here replaces all of
+                      them; leaving it blank keeps them as they are.
+                    </span>
+                  ) : null}
+                  {!isCreate && thresholdDisplay?.kind === "unstocked" ? (
+                    <span className="text-xs text-muted-foreground">
+                      No variant has an inventory record yet, so the store default applies. Type a
+                      value to set one for every variant.
+                    </span>
+                  ) : null}
                 </label>
               </div>
             </div>
@@ -2498,7 +2654,11 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                       className={`${inputClass} `}
                       type="number"
                       min="0"
-                      placeholder="Opening stock (qty)"
+                      step="1"
+                      inputMode="numeric"
+                      aria-label="Opening stock quantity"
+                      title="Whole number. Blank means 0 — stock it later in Inventory."
+                      placeholder="Opening stock (blank = 0)"
                       value={newVariant.initialQuantity}
                       onChange={(event) =>
                         setNewVariant({

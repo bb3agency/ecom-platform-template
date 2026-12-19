@@ -17,7 +17,11 @@ const state = {
       update: vi.fn()
     },
     inventory: {
-      updateMany: vi.fn()
+      updateMany: vi.fn(),
+      findUnique: vi.fn()
+    },
+    inventoryAdjustment: {
+      create: vi.fn()
     },
     order: {
       findUnique: vi.fn(),
@@ -113,6 +117,14 @@ describe('order-processing worker error and retry behavior', () => {
     state.tx.$queryRaw.mockReset();
     state.tx.payment.update.mockReset();
     state.tx.inventory.updateMany.mockReset();
+    state.tx.inventory.findUnique.mockReset();
+    state.tx.inventory.findUnique.mockResolvedValue({
+      quantity: 8,
+      lowStockThreshold: 0,
+      lowStockAlerted: false
+    });
+    state.tx.inventoryAdjustment.create.mockReset();
+    state.tx.inventoryAdjustment.create.mockResolvedValue({ id: 'adj_1' });
     state.tx.order.findUnique.mockReset();
     state.tx.order.update.mockReset();
     state.tx.order.updateMany.mockReset();
@@ -332,6 +344,91 @@ describe('order-processing worker error and retry behavior', () => {
       }),
       expect.objectContaining({ jobId: 'analytics-PURCHASE-order-order_1' })
     );
+  });
+
+  // Regression: the sale used to change Inventory.quantity with no movement row, so a
+  // committed deduction had nothing explaining it. It now writes a SALE ledger row keyed
+  // `sale:<orderId>:<variantId>`, which is also what makes a redelivered job a no-op.
+  it('process-order-update writes a SALE ledger row for every deducted line', async () => {
+    boot();
+    state.tx.order.findUnique.mockResolvedValue({
+      id: 'order_led',
+      orderNumber: 'ORD-LED-1',
+      userId: 'user_1',
+      status: 'PENDING_PAYMENT',
+      discountAmount: 0,
+      coupons: [],
+      user: { email: 'customer@example.com', phone: null },
+      items: [
+        { variantId: 'variant_b', quantity: 1 },
+        { variantId: 'variant_a', quantity: 2 }
+      ],
+      payment: { id: 'payment_1', status: 'CREATED' }
+    });
+    state.tx.order.updateMany.mockResolvedValue({ count: 1 });
+    state.tx.inventory.updateMany.mockResolvedValue({ count: 1 });
+    state.tx.payment.update.mockResolvedValue(undefined);
+    state.tx.orderStatusHistory.create.mockResolvedValue(undefined);
+
+    await state.processor?.({
+      name: 'process-order-update',
+      data: { orderId: 'order_led', toStatus: 'CONFIRMED', triggeredBy: 'PAYMENT_WEBHOOK' }
+    });
+
+    const ledgerRows = state.tx.inventoryAdjustment.create.mock.calls.map(
+      ([args]) => (args as { data: { variantId: string; type: string; delta: number; idempotencyKey: string } }).data
+    );
+    expect(ledgerRows).toEqual([
+      expect.objectContaining({
+        variantId: 'variant_a',
+        type: 'SALE',
+        delta: -2,
+        actorType: 'SYSTEM',
+        orderId: 'order_led',
+        idempotencyKey: 'sale:order_led:variant_a'
+      }),
+      // Movements are applied in variantId order so concurrent multi-line orders cannot
+      // deadlock against each other.
+      expect.objectContaining({
+        variantId: 'variant_b',
+        type: 'SALE',
+        delta: -1,
+        idempotencyKey: 'sale:order_led:variant_b'
+      })
+    ]);
+  });
+
+  // Regression: the oversell guard must still refuse, and must refuse BEFORE any ledger
+  // row is written, so the rolled-back transaction leaves no phantom movement.
+  it('process-order-update refuses an oversell and writes no ledger row', async () => {
+    boot();
+    state.tx.orderStatusHistory.findFirst.mockResolvedValue(null);
+    state.tx.order.findUnique.mockResolvedValue({
+      id: 'order_short',
+      orderNumber: 'ORD-SHORT-1',
+      userId: 'user_1',
+      status: 'CONFIRMED',
+      discountAmount: 0,
+      coupons: [],
+      user: { email: 'customer@example.com', phone: null },
+      items: [{ variantId: 'variant_1', quantity: 4 }],
+      payment: { id: 'payment_cod_1', status: 'CREATED' }
+    });
+    state.tx.inventory.updateMany.mockResolvedValue({ count: 0 });
+    state.tx.order.updateMany.mockResolvedValue({ count: 1 });
+
+    await state.processor?.({
+      name: 'process-order-update',
+      data: { orderId: 'order_short', toStatus: 'CONFIRMED', triggeredBy: 'COD_ORDER_CREATED' }
+    });
+
+    expect(state.tx.inventoryAdjustment.create).not.toHaveBeenCalled();
+    // The shortfall still auto-cancels the COD order without capturing payment.
+    expect(state.tx.payment.update).not.toHaveBeenCalled();
+    expect(state.tx.order.updateMany).toHaveBeenCalledWith({
+      where: { id: 'order_short', status: 'CONFIRMED' },
+      data: { status: 'CANCELLED' }
+    });
   });
 
   it('process-order-update confirms order from PAYMENT_FAILED when payment succeeds', async () => {

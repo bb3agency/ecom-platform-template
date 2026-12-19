@@ -18,6 +18,7 @@ import {
   selectableCardVariants,
 } from "@/lib/product-card-variants";
 import { Rating } from "@/components/shared/Rating";
+import { isBuyableVariant, isProductBuyable } from "@/lib/product-variant-stock";
 
 const PLACEHOLDER_IMAGE = "/images/product-placeholder.svg";
 
@@ -89,6 +90,15 @@ export function ProductCard({
   const variantChips = selectableVariants.slice(0, PRODUCT_CARD_MAX_VARIANT_CHIPS);
   const showVariants = variantChips.length > 1;
 
+  // The card keeps the PRODUCT-level gate for its badge and accent bar — a card cannot know
+  // which size the shopper wants. But the chips let them pick one right here, so the Add
+  // button additionally respects that chosen variant: offering Add on a sold-out chip just
+  // trades a clear "View" affordance for a server error toast. Note that per-variant stock
+  // ships on the product-DETAIL response, so on list pages `inStock` falls back to true and
+  // this reduces to the previous product-level behaviour.
+  const productBuyable = isProductBuyable(product);
+  const canAddActiveVariant = productBuyable && isBuyableVariant(activeVariant);
+
   return (
     <article
       className={cn(
@@ -128,7 +138,7 @@ export function ProductCard({
               -{discountPct}%
             </span>
           ) : null}
-          {!product.inStock ? (
+          {!productBuyable ? (
             <span className="rounded-full bg-black/60 px-2.5 py-1 text-[9px] font-extrabold uppercase tracking-wide text-white backdrop-blur-sm">
               Sold out
             </span>
@@ -153,7 +163,7 @@ export function ProductCard({
         ) : null}
 
         {/* In-stock accent bar */}
-        <div className={cn("absolute bottom-0 left-0 right-0 h-0.5", product.inStock ? "bg-[#ec6e55]" : "bg-[#d1d5db]")} aria-hidden />
+        <div className={cn("absolute bottom-0 left-0 right-0 h-0.5", productBuyable ? "bg-[#ec6e55]" : "bg-[#d1d5db]")} aria-hidden />
       </div>
 
       {/* Content */}
@@ -193,6 +203,7 @@ export function ProductCard({
           <div className="mb-2.5 flex flex-wrap gap-1.5" role="group" aria-label={`${product.name} size options`}>
             {variantChips.map((variant) => {
               const selected = variant.id === activeVariant?.id;
+              const chipBuyable = isBuyableVariant(variant);
               return (
                 <button
                   key={variant.id}
@@ -203,12 +214,20 @@ export function ProductCard({
                     setSelectedVariantId(variant.id);
                   }}
                   aria-pressed={selected}
-                  aria-label={`Select ${variant.name} — ${formatPrice(variant.price)}`}
+                  disabled={!chipBuyable}
+                  aria-disabled={!chipBuyable}
+                  aria-label={
+                    chipBuyable
+                      ? `Select ${variant.name} — ${formatPrice(variant.price)}`
+                      : `${variant.name} — sold out`
+                  }
                   className={cn(
                     "min-h-7 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors focus-visible:ring-2 focus-visible:ring-[#23403d]/40",
-                    selected
-                      ? "border-[#23403d] bg-[#23403d] text-white shadow-sm"
-                      : "border-[#e8ede7] bg-[#faf8f5] text-[#666] hover:border-[#23403d]/40 hover:text-[#23403d]",
+                    !chipBuyable
+                      ? "cursor-not-allowed border-dashed border-[#d9d9d9] bg-[#f5f5f5] text-[#9a9a9a] line-through"
+                      : selected
+                        ? "border-[#23403d] bg-[#23403d] text-white shadow-sm"
+                        : "border-[#e8ede7] bg-[#faf8f5] text-[#666] hover:border-[#23403d]/40 hover:text-[#23403d]",
                   )}
                 >
                   {variant.name}
@@ -242,7 +261,7 @@ export function ProductCard({
             </span>
           </div>
 
-          {product.inStock && activeVariant ? (
+          {canAddActiveVariant && activeVariant ? (
             <AddToCartButton
               variantId={activeVariant.id}
               className="flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full bg-[#23403d] px-3 text-[11px] font-bold text-white shadow-sm transition-all hover:bg-[#ec6e55] hover:shadow-md"

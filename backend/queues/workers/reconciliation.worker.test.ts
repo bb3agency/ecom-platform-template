@@ -23,6 +23,14 @@ describe('reconciliation worker', () => {
   const orderUpdateMany = vi.fn(async () => ({ count: 1 }));
   const orderStatusHistoryCreate = vi.fn(async () => undefined);
   const inventoryUpdateMany = vi.fn(async () => ({ count: 1 }));
+  // A stock restore now writes a movement ledger row, so the fake transaction needs the
+  // read-back that snapshots before/after and the ledger insert alongside the updateMany.
+  const inventoryFindUnique = vi.fn(async () => ({
+    quantity: 10,
+    lowStockThreshold: 5,
+    lowStockAlerted: false
+  }));
+  const inventoryAdjustmentCreate = vi.fn(async () => undefined);
   const orderFindUnique = vi.fn(async () => ({
     id: 'order_refund',
     status: 'CONFIRMED',
@@ -38,8 +46,10 @@ describe('reconciliation worker', () => {
         findUnique: orderFindUnique
       },
       inventory: {
-        updateMany: inventoryUpdateMany
+        updateMany: inventoryUpdateMany,
+        findUnique: inventoryFindUnique
       },
+      inventoryAdjustment: { create: inventoryAdjustmentCreate },
       orderStatusHistory: { create: orderStatusHistoryCreate, findFirst: vi.fn(async () => null) },
       cart: { findFirst: vi.fn(async () => ({ id: 'cart_1' })) },
       cartReservation: { deleteMany: vi.fn(async () => ({ count: 0 })) },
@@ -105,7 +115,17 @@ describe('reconciliation worker', () => {
     orderUpdate.mockReset();
     orderUpdateMany.mockReset();
     orderStatusHistoryCreate.mockReset();
+    // mockReset() clears the implementation too, so the row count the ledger's guard reads
+    // has to be re-seeded or updateMany resolves undefined.
     inventoryUpdateMany.mockReset();
+    inventoryUpdateMany.mockResolvedValue({ count: 1 });
+    inventoryFindUnique.mockReset();
+    inventoryFindUnique.mockResolvedValue({
+      quantity: 10,
+      lowStockThreshold: 5,
+      lowStockAlerted: false
+    });
+    inventoryAdjustmentCreate.mockReset();
     orderFindUnique.mockReset();
     transactionFn.mockClear();
     queueAdd.mockReset();

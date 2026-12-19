@@ -37,6 +37,29 @@ export function mapProduct(raw: unknown): Product {
   const variantsRaw = Array.isArray(item.variants) ? item.variants : [];
   const variants = variantsRaw.map((variant) => {
     const obj = variant as Record<string, unknown>;
+
+    // ── Per-variant stock: optional at the wire boundary, on purpose ──────────
+    // `inStock` / `lowStock` / `availableQuantity` ship only on the product-DETAIL
+    // response, and only from a backend new enough to send them. This template is
+    // synced into client repos whose backend may briefly lag a frontend release,
+    // and the product-LIST response legitimately omits them. So the fallback is
+    // deliberately permissive: an absent `inStock` degrades to `true`, i.e. exactly
+    // today's behaviour (gate on the product-level `inStock` only) rather than
+    // painting every variant sold out and blocking all sales. A missing
+    // `availableQuantity` is `null` — "comfortably in stock", show no number —
+    // which is also what a new backend sends whenever `lowStock` is false.
+    const variantInStock =
+      typeof obj.inStock === "boolean" ? obj.inStock : true;
+    const variantLowStock =
+      typeof obj.lowStock === "boolean" ? obj.lowStock && variantInStock : false;
+    const variantAvailableQuantity =
+      variantLowStock &&
+      typeof obj.availableQuantity === "number" &&
+      Number.isFinite(obj.availableQuantity) &&
+      obj.availableQuantity > 0
+        ? obj.availableQuantity
+        : null;
+
     return {
       id: toStringValue(obj.id),
       name: toStringValue(obj.name),
@@ -45,6 +68,9 @@ export function mapProduct(raw: unknown): Product {
       compareAtPrice:
         typeof obj.compareAtPrice === "number" ? obj.compareAtPrice : null,
       isActive: Boolean(obj.isActive ?? true),
+      inStock: variantInStock,
+      lowStock: variantLowStock,
+      availableQuantity: variantAvailableQuantity,
     };
   });
 

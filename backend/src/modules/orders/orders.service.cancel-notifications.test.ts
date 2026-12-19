@@ -57,8 +57,12 @@ describe('OrdersService cancellation notification enqueue', () => {
         findFirst: vi.fn().mockResolvedValue(null)
       },
       inventory: {
-        updateMany: vi.fn().mockResolvedValue({ count: 1 })
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        findUnique: vi
+          .fn()
+          .mockResolvedValue({ quantity: 5, lowStockThreshold: 0, lowStockAlerted: false })
       },
+      inventoryAdjustment: { create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
       couponUsage: {
         findMany: vi.fn().mockResolvedValue([]),
         delete: vi.fn().mockResolvedValue(undefined)
@@ -123,8 +127,12 @@ describe('OrdersService cancellation notification enqueue', () => {
         findFirst: vi.fn().mockResolvedValue(null)
       },
       inventory: {
-        updateMany: vi.fn().mockResolvedValue({ count: 1 })
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        findUnique: vi
+          .fn()
+          .mockResolvedValue({ quantity: 5, lowStockThreshold: 0, lowStockAlerted: false })
       },
+      inventoryAdjustment: { create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
       couponUsage: {
         findMany: vi.fn().mockResolvedValue([]),
         delete: vi.fn().mockResolvedValue(undefined)
@@ -200,8 +208,12 @@ describe('OrdersService cancellation notification enqueue', () => {
         findFirst: vi.fn().mockResolvedValue(null)
       },
       inventory: {
-        updateMany: vi.fn().mockResolvedValue({ count: 1 })
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        findUnique: vi
+          .fn()
+          .mockResolvedValue({ quantity: 5, lowStockThreshold: 0, lowStockAlerted: false })
       },
+      inventoryAdjustment: { create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
       couponUsage: {
         findMany: vi.fn().mockResolvedValue([]),
         delete: vi.fn().mockResolvedValue(undefined)

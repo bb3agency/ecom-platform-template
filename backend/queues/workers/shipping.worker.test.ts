@@ -54,7 +54,11 @@ const state = {
       updateMany: vi.fn()
     },
     inventory: {
-      updateMany: vi.fn()
+      updateMany: vi.fn(),
+      findUnique: vi.fn()
+    },
+    inventoryAdjustment: {
+      create: vi.fn()
     },
     couponUsage: {
       findMany: vi.fn(),
@@ -193,7 +197,19 @@ describe('shipping worker error and retry behavior', () => {
     state.tx.payment.findUnique.mockReset();
     state.tx.payment.update.mockReset();
     state.tx.payment.updateMany.mockReset();
+    // A stock restore now goes through the movement ledger, which needs three delegates:
+    // the guarded updateMany (whose row count is the oversell guard), the read-back that
+    // snapshots before/after, and the ledger insert. mockReset() clears the implementation,
+    // so each has to be re-seeded or updateMany resolves undefined.
     state.tx.inventory.updateMany.mockReset();
+    state.tx.inventory.updateMany.mockResolvedValue({ count: 1 });
+    state.tx.inventory.findUnique.mockReset();
+    state.tx.inventory.findUnique.mockResolvedValue({
+      quantity: 10,
+      lowStockThreshold: 5,
+      lowStockAlerted: false
+    });
+    state.tx.inventoryAdjustment.create.mockReset();
     state.tx.couponUsage.findMany.mockReset();
     state.tx.couponUsage.findMany.mockResolvedValue([]);
     state.tx.couponUsage.delete.mockReset();

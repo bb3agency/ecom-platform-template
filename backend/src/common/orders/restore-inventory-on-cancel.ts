@@ -1,4 +1,10 @@
 import type { Prisma } from '@prisma/client';
+import {
+  applyStockMovements,
+  buildStockIdempotencyKey,
+  type StockActor,
+  type StockMovementInput
+} from '@common/inventory/apply-stock-movement';
 
 const COD_INVENTORY_DEDUCTED_TRIGGER = 'COD_ORDER_CREATED';
 /** Written by the order-processing worker once the new-flow PREPAID deduction committed. */
@@ -74,22 +80,65 @@ export async function shouldRestoreInventoryOnCancel(
   return !bornConfirmed;
 }
 
+/** What a cancel actually put back on the shelf. */
+export type CancelInventoryRestoreSummary = {
+  /** False when the order never took stock off the shelf, so nothing was restored. */
+  eligible: boolean;
+  /** Lines whose restore movement was written by this call. */
+  restored: Array<{ variantId: string; quantity: number }>;
+  /** Lines whose restore had already been recorded (replay / concurrent cancel). */
+  alreadyRestored: Array<{ variantId: string; quantity: number }>;
+};
+
+/**
+ * Put an order's stock back when it is cancelled.
+ *
+ * Every line is restored through the movement ledger under the deterministic key
+ * `cancel:<orderId>:<variantId>`, so a replayed cancel — a retried queue job, or a second
+ * actor racing the first on a path without a status CAS — restores exactly once. An
+ * `applied: false` result is success: this order's restore is already on the shelf.
+ *
+ * @param tx - The caller's transaction. Never opens its own.
+ * @param order - The cancelled order with its line items.
+ * @param options - Who cancelled, and a human-readable reason for the ledger row.
+ * @returns What this call restored, for the caller to log.
+ */
 export async function restoreOrderInventoryOnCancel(
   tx: Prisma.TransactionClient,
-  order: CancelInventoryOrder
-): Promise<void> {
+  order: CancelInventoryOrder,
+  options?: { actor?: StockActor; reason?: string }
+): Promise<CancelInventoryRestoreSummary> {
   if (!(await shouldRestoreInventoryOnCancel(tx, order))) {
-    return;
+    return { eligible: false, restored: [], alreadyRestored: [] };
   }
 
-  for (const item of order.items) {
-    await tx.inventory.updateMany({
-      where: { variantId: item.variantId },
-      data: {
-        quantity: {
-          increment: item.quantity
-        }
-      }
-    });
-  }
+  const actor: StockActor = options?.actor ?? { type: 'SYSTEM' };
+  const reason = options?.reason ?? `Restocked by cancellation of order ${order.id}`;
+
+  const movements: StockMovementInput[] = order.items.map((item) => ({
+    variantId: item.variantId,
+    delta: item.quantity,
+    type: 'CANCELLATION',
+    idempotencyKey: buildStockIdempotencyKey('cancel', order.id, item.variantId),
+    reason,
+    actor,
+    orderId: order.id
+  }));
+
+  const results = await applyStockMovements(tx, movements);
+
+  const restored: Array<{ variantId: string; quantity: number }> = [];
+  const alreadyRestored: Array<{ variantId: string; quantity: number }> = [];
+  // `results[i]` describes `movements[i]`: applyStockMovements locks rows in variantId order
+  // but reports in the caller's order. Never re-derive the pairing by sorting.
+  movements.forEach((movement, index) => {
+    const line = { variantId: movement.variantId, quantity: movement.delta };
+    if (results[index]?.applied) {
+      restored.push(line);
+    } else {
+      alreadyRestored.push(line);
+    }
+  });
+
+  return { eligible: true, restored, alreadyRestored };
 }

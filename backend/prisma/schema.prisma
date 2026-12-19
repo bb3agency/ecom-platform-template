@@ -71,6 +71,34 @@ enum ShipmentStatus {
   CANCELLED
 }
 
+enum StockMovementType {
+  /// Stock left the shelf for a confirmed order.
+  SALE
+  /// Order cancelled after the sale deduction committed.
+  CANCELLATION
+  /// Goods physically came back from an approved return.
+  RETURN
+  /// Admin changed the line quantity on an existing order.
+  ORDER_ITEM_EDIT
+  /// Admin set an absolute quantity for one variant.
+  MANUAL_ADJUST
+  /// One variant inside a bulk update (shares a batchId).
+  BULK_ADJUST
+  /// One variant inside a CSV import (shares a batchId).
+  IMPORT
+  /// Opening stock recorded when the variant was created.
+  INITIAL
+  /// Drift correction after a physical count.
+  RECONCILIATION
+}
+
+enum StockActorType {
+  ADMIN
+  CUSTOMER
+  OPS
+  SYSTEM
+}
+
 enum NotificationChannel {
   EMAIL
   SMS
@@ -544,17 +572,42 @@ model Inventory {
   updatedAt         DateTime       @updatedAt
 }
 
+/// Append-only ledger of every change to Inventory.quantity.
+///
+/// One row per (cause, variant). `idempotencyKey` is derived DETERMINISTICALLY from the
+/// cause and its reference (e.g. `sale:<orderId>:<variantId>`) — never a random UUID —
+/// so a BullMQ retry, a redelivered webhook, a double-clicked admin button and a sweeper
+/// racing each other all compute the SAME key and collide on the unique index instead of
+/// moving the stock twice. Rows are never updated or deleted; a mistake is corrected with
+/// a compensating movement. Written only by applyStockMovement().
 model InventoryAdjustment {
-  id            String   @id @default(uuid())
-  variantId     String
-  variant       ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
-  delta         Int
-  quantityAfter Int
-  reason        String?
-  adminUserId   String?
-  createdAt     DateTime @default(now())
+  id              String            @id @default(uuid())
+  variantId       String
+  variant         ProductVariant    @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  type            StockMovementType @default(MANUAL_ADJUST)
+  delta           Int
+  /// Snapshot of Inventory.quantity before this movement. Nullable only because rows
+  /// written before the ledger existed cannot know it.
+  quantityBefore  Int?
+  quantityAfter   Int
+  reason          String?
+  /// Actor identity. `actorLabel` is denormalised on purpose so history survives staff
+  /// offboarding and admin-user deletion.
+  actorType       StockActorType    @default(SYSTEM)
+  adminUserId     String?
+  actorLabel      String?
+  /// The document that caused the movement — exactly one is set for non-manual types.
+  orderId         String?
+  returnRequestId String?
+  /// Groups one bulk edit / CSV import / reconciliation run into a single operation.
+  batchId         String?
+  idempotencyKey  String?           @unique
+  createdAt       DateTime          @default(now())
 
   @@index([variantId, createdAt])
+  @@index([orderId])
+  @@index([batchId])
+  @@index([type, createdAt])
 }
 
 model Cart {

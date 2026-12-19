@@ -1,5 +1,6 @@
 import { Role } from '@prisma/client';
-import { FastifyInstance } from 'fastify';
+import { FastifyInstance, FastifyRequest } from 'fastify';
+import { getCurrentUser } from '@common/decorators/current-user';
 import { adminPermissionGuard } from '@common/guards/admin-permissions.guard';
 import { jwtAuthGuard } from '@common/guards/jwt-auth.guard';
 import { rolesGuard } from '@common/guards/roles.guard';
@@ -42,6 +43,16 @@ import { PRODUCT_IMAGE_MAX_BYTES } from '@modules/media/product-media.constants'
 import { idempotencyOnSend, idempotencyPreHandler } from '@common/idempotency/idempotency';
 import { routeRateLimitProfiles } from '@common/rate-limit/rate-limit-policies';
 import { loadShedGuard } from '@common/reliability/load-shed.guard';
+
+/**
+ * The admin behind a stock-touching product write, for the movement ledger's actor columns.
+ *
+ * @param request - Authenticated admin request (jwtAuthGuard has already run).
+ * @returns `{ adminUserId }` taken from the access token's subject.
+ */
+function getStockActor(request: FastifyRequest): { adminUserId: string } {
+  return { adminUserId: getCurrentUser(request).sub };
+}
 
 export async function registerProductsRoutes(fastify: FastifyInstance): Promise<void> {
   const productsService = new ProductsService(fastify);
@@ -154,7 +165,7 @@ export async function registerProductsRoutes(fastify: FastifyInstance): Promise<
         throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'CSV file is empty', 400);
       }
 
-      return productsService.adminImportProductsCsv({ csv });
+      return productsService.adminImportProductsCsv({ csv }, getStockActor(request));
     }
   );
 
@@ -167,7 +178,7 @@ export async function registerProductsRoutes(fastify: FastifyInstance): Promise<
         rateLimit: routeRateLimitProfiles.adminWrite
       }
     },
-    async (request) => productsService.adminCreateProduct(request.body as never)
+    async (request) => productsService.adminCreateProduct(request.body as never, getStockActor(request))
   );
 
   fastify.patch(
@@ -181,7 +192,12 @@ export async function registerProductsRoutes(fastify: FastifyInstance): Promise<
     },
     async (request) => {
       const params = request.params as { id: string; variantId: string };
-      return productsService.adminUpdateProductVariant(params.id, params.variantId, request.body as never);
+      return productsService.adminUpdateProductVariant(
+        params.id,
+        params.variantId,
+        request.body as never,
+        getStockActor(request)
+      );
     }
   );
 
@@ -196,7 +212,7 @@ export async function registerProductsRoutes(fastify: FastifyInstance): Promise<
     },
     async (request) => {
       const params = request.params as { id: string };
-      return productsService.adminCreateProductVariant(params.id, request.body as never);
+      return productsService.adminCreateProductVariant(params.id, request.body as never, getStockActor(request));
     }
   );
 

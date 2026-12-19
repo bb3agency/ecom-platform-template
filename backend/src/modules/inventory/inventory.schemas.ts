@@ -35,6 +35,18 @@ const inventoryItemSchema = {
   }
 } as const;
 
+const paginationMetaSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['page', 'limit', 'total', 'totalPages'],
+  properties: {
+    page: { type: 'integer', minimum: 1, maximum: 100000 },
+    limit: { type: 'integer', minimum: 1, maximum: 100 },
+    total: { type: 'integer', minimum: 0, maximum: 1000000000 },
+    totalPages: { type: 'integer', minimum: 0, maximum: 1000000000 }
+  }
+} as const;
+
 const emptyParamsSchema = {
   type: 'object',
   additionalProperties: false,
@@ -54,6 +66,35 @@ export const listInventorySchema = {
     additionalProperties: false,
     properties: {
       page: { type: 'integer', minimum: 1, maximum: 100000, default: 1 },
+      limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
+      // Optional, additive. Reservation-aware: `out` = available <= 0,
+      // `low` = 0 < available <= lowStockThreshold. Same rule as the low-stock list.
+      stock: { type: 'string', enum: ['out', 'low'], maxLength: 8 }
+    }
+  },
+  response: {
+    200: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['items', 'meta'],
+      properties: {
+        items: { type: 'array', items: inventoryItemSchema },
+        meta: paginationMetaSchema
+      }
+    },
+    ...standardAdminErrorResponses
+  }
+} as const;
+
+// Paginated since core 0.5.9: the previous bare-array response read the WHOLE inventory
+// table (with nested variant + product) on every call.
+export const lowStockSchema = {
+  params: emptyParamsSchema,
+  querystring: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      page: { type: 'integer', minimum: 1, maximum: 100000, default: 1 },
       limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 }
     }
   },
@@ -64,30 +105,8 @@ export const listInventorySchema = {
       required: ['items', 'meta'],
       properties: {
         items: { type: 'array', items: inventoryItemSchema },
-        meta: {
-          type: 'object',
-          additionalProperties: false,
-          required: ['page', 'limit', 'total', 'totalPages'],
-          properties: {
-            page: { type: 'integer', minimum: 1, maximum: 100000 },
-            limit: { type: 'integer', minimum: 1, maximum: 100 },
-            total: { type: 'integer', minimum: 0, maximum: 1000000000 },
-            totalPages: { type: 'integer', minimum: 0, maximum: 1000000000 }
-          }
-        }
+        meta: paginationMetaSchema
       }
-    },
-    ...standardAdminErrorResponses
-  }
-} as const;
-
-export const lowStockSchema = {
-  params: emptyParamsSchema,
-  querystring: emptyQuerystringSchema,
-  response: {
-    200: {
-      type: 'array',
-      items: inventoryItemSchema
     },
     ...standardAdminErrorResponses
   }
@@ -116,17 +135,20 @@ export const adminBulkUpdateInventorySchema = {
             lowStockThreshold: { type: 'integer', minimum: 0, maximum: 1000000 }
           }
         }
-      }
+      },
+      reason: { type: 'string', maxLength: 500 }
     }
   },
   response: {
     200: {
       type: 'object',
       additionalProperties: false,
-      required: ['updated', 'failed'],
+      required: ['updated', 'failed', 'batchId'],
       properties: {
         updated: { type: 'integer', minimum: 0 },
-        failed: { type: 'array', items: { type: 'string', maxLength: 64 } }
+        failed: { type: 'array', items: { type: 'string', maxLength: 64 } },
+        // Groups every movement of this run; find the batch via variant history.
+        batchId: { type: 'string', maxLength: 64 }
       }
     },
     ...standardAdminErrorResponses
@@ -149,7 +171,9 @@ export const updateInventorySchema = {
     minProperties: 1,
     properties: {
       quantity: { type: 'integer', minimum: 0, maximum: 1000000000 },
-      lowStockThreshold: { type: 'integer', minimum: 0, maximum: 1000000 }
+      lowStockThreshold: { type: 'integer', minimum: 0, maximum: 1000000 },
+      // Optional operator note recorded on the movement ledger row.
+      reason: { type: 'string', maxLength: 500 }
     }
   },
   response: {
@@ -192,13 +216,21 @@ export const adminInventoryHistorySchema = {
           items: {
             type: 'object',
             additionalProperties: false,
-            required: ['id', 'delta', 'quantityAfter', 'createdAt'],
+            required: ['id', 'type', 'delta', 'quantityBefore', 'quantityAfter', 'actorType', 'createdAt'],
             properties: {
               id: { type: 'string' },
+              type: { type: 'string', maxLength: 32 },
               delta: { type: 'integer' },
+              // Null only for rows written before the movement ledger existed.
+              quantityBefore: { anyOf: [{ type: 'integer' }, { type: 'null' }] },
               quantityAfter: { type: 'integer' },
               reason: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+              actorType: { type: 'string', maxLength: 32 },
               adminUserId: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+              actorLabel: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+              orderId: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+              returnRequestId: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+              batchId: { anyOf: [{ type: 'string' }, { type: 'null' }] },
               createdAt: { type: 'string' }
             }
           }

@@ -423,6 +423,12 @@ export interface AdminProductVariant {
   gstRatePercent?: number;
   isActive: boolean;
   sortOrder?: number;
+  /**
+   * Real stock figures, present on admin product DETAIL only (absent on the
+   * admin product list and on variant writes). `null` means the variant has no
+   * inventory row yet — never stocked, which is not the same as 0 on hand.
+   */
+  inventory?: { quantity: number; lowStockThreshold: number } | null;
 }
 
 export interface AdminProductImage {
@@ -768,6 +774,8 @@ export interface AdminShipmentDetail {
 export interface AdminBulkInventoryResult {
   updated: number;
   failed: string[];
+  /** Groups every movement of this run; findable in each variant's history. */
+  batchId: string;
 }
 
 export interface AdminInventoryAlertItem {
@@ -852,12 +860,41 @@ export interface AdminInventoryListItem {
   variant: AdminInventoryVariant;
 }
 
+/** `?stock=` on GET /admin/inventory — reservation-aware, same rule as the dashboard tiles. */
+export type AdminInventoryStockFilter = "out" | "low";
+
+/** Prisma `StockMovementType`. Unknown values are rendered verbatim, never dropped. */
+export type AdminStockMovementType =
+  | "SALE"
+  | "CANCELLATION"
+  | "RETURN"
+  | "ORDER_ITEM_EDIT"
+  | "MANUAL_ADJUST"
+  | "BULK_ADJUST"
+  | "IMPORT"
+  | "INITIAL"
+  | "RECONCILIATION";
+
+/** Prisma `StockActorType`. */
+export type AdminStockActorType = "ADMIN" | "CUSTOMER" | "OPS" | "SYSTEM";
+
 export interface AdminInventoryHistoryItem {
   id: string;
+  /** Movement kind; a string (not a closed union at runtime) so a new enum member renders. */
+  type: AdminStockMovementType | string;
   delta: number;
+  /** Null only for rows written before the movement ledger existed. */
+  quantityBefore: number | null;
   quantityAfter: number;
   reason: string | null;
+  actorType: AdminStockActorType | string;
   adminUserId: string | null;
+  /** Denormalised actor name — survives staff offboarding. */
+  actorLabel: string | null;
+  orderId: string | null;
+  returnRequestId: string | null;
+  /** Shared by every movement of one bulk update / import / reconciliation run. */
+  batchId: string | null;
   createdAt: string;
 }
 

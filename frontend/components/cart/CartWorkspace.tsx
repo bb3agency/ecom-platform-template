@@ -8,9 +8,9 @@ import { useCartStore } from "@/stores/cart";
 import { useAuthStore } from "@/stores/auth";
 import { useCartSync } from "@/hooks/use-cart-sync";
 import { formatPrice } from "@/lib/format-price";
-import { ShoppingCart, Plus, Minus, X, Trash2, ArrowRight, AlertTriangle, ShoppingBag, Sparkles } from "lucide-react";
-import { clearCart, removeCartItem, updateCartItem } from "@/lib/cart-api";
-import { getApiErrorMessage } from "@/lib/error-messages";
+import { ShoppingCart, Plus, Minus, X, Trash2, ArrowRight, AlertTriangle, RefreshCw, ShoppingBag, Sparkles } from "lucide-react";
+import { clearCart, getCart, removeCartItem, updateCartItem } from "@/lib/cart-api";
+import { getApiErrorMessage, isApiErrorWithCode } from "@/lib/error-messages";
 import { CartLineProductDetails } from "@/components/cart/CartLineProductDetails";
 import { getCartLineImageAlt, getCartLineImageUrl, getCartLineProductName } from "@/lib/cart-line-display";
 import { useStoreConfig } from "@/components/providers/StoreConfigProvider";
@@ -21,9 +21,23 @@ export function CartWorkspace() {
   const cart = useCartStore((s) => s.cart);
   const items = useCartStore((s) => s.items);
   const setCart = useCartStore((s) => s.setCart);
+  // Lines rehydrated from localStorage are a stale snapshot until useCartSync's first
+  // GET /cart lands — they may reference variants that have since gone to zero.
+  const isServerSynced = useCartStore((s) => s.isServerSynced);
   const accessToken = useAuthStore((s) => s.accessToken);
   const [error, setError] = useState<string | null>(null);
   const [loadingItemId, setLoadingItemId] = useState<string | null>(null);
+  /**
+   * Per-line ceiling LEARNED from the server, keyed by cart-item id.
+   *
+   * The cart response carries no available/max quantity (see `types/cart.ts`), so there is
+   * nothing to clamp against up front. What we can do is never let the displayed number run
+   * ahead of the server — quantity changes are only ever applied from the server's response,
+   * never optimistically — and remember a refusal: when `quantity: n` comes back
+   * INSUFFICIENT_STOCK we know at most n-1 is available and disable "+" at that point, so the
+   * shopper is not left clicking into the same error.
+   */
+  const [maxKnownQuantity, setMaxKnownQuantity] = useState<Record<string, number>>({});
 
   const summary = useMemo(() => {
     if (!cart) return { subtotal: 0, discountAmount: 0, total: 0 };
@@ -70,7 +84,33 @@ export function CartWorkspace() {
       setLoadingItemId(itemId);
       const next = await updateCartItem(itemId, { quantity }, accessToken);
       setCart(next);
+      // A successful change proves at least this much is available — forget any older ceiling.
+      setMaxKnownQuantity((current) => {
+        if (current[itemId] === undefined || quantity <= current[itemId]) return current;
+        const next = { ...current };
+        delete next[itemId];
+        return next;
+      });
     } catch (err) {
+      if (isApiErrorWithCode(err, "INSUFFICIENT_STOCK")) {
+        // Remember the ceiling we just discovered and pull the line back to the server's
+        // own figure, so the screen never keeps a quantity the server rejected.
+        setMaxKnownQuantity((current) => ({
+          ...current,
+          [itemId]: Math.max(1, quantity - 1),
+        }));
+        try {
+          setCart(await getCart(accessToken));
+        } catch {
+          // Keep the last known cart if the resync itself fails.
+        }
+        // The cart API does not return the available figure on this error, so we say what
+        // we actually know rather than inventing a number.
+        setError(
+          `We do not have ${quantity} of that item in stock. Your cart has been set back to the most we can supply.`,
+        );
+        return;
+      }
       setError(getApiErrorMessage(err));
     } finally {
       setLoadingItemId(null);
@@ -115,22 +155,40 @@ export function CartWorkspace() {
           </div>
           <button
             type="button"
-            className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold text-[#999] transition-colors hover:bg-red-50 hover:text-red-500"
+            className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold text-[#999] transition-colors hover:bg-red-50 hover:text-red-500 disabled:opacity-40"
             onClick={handleClear}
+            disabled={!isServerSynced}
           >
-            <Trash2 className="size-3.5" /> Clear all
+            <Trash2 className="size-3.5" aria-hidden /> Clear all
           </button>
         </div>
+
+        {/* Rehydrated-from-localStorage notice. The cart is intentionally persisted across
+            sessions, but until GET /cart answers these lines are last session's snapshot —
+            prices and stock may have moved — so they are shown as provisional and locked. */}
+        {!isServerSynced ? (
+          <p
+            role="status"
+            className="flex items-center gap-2 rounded-2xl border border-dashed border-[#d9cfc8] bg-[#faf8f5] px-4 py-3 text-xs font-semibold text-[#767676]"
+          >
+            <RefreshCw className="size-3.5 shrink-0 animate-spin" aria-hidden />
+            Showing your saved cart — checking current prices and availability…
+          </p>
+        ) : null}
 
         {/* Items list */}
         <div className="flex flex-col gap-3">
           {items.map((item) => {
             const productName = getCartLineProductName(item);
             const isLoading = loadingItemId === item.id;
+            const lineMax = maxKnownQuantity[item.id];
+            const atKnownMax = lineMax !== undefined && item.quantity >= lineMax;
+            // Mutations wait for the authoritative cart; a stale snapshot must not be edited.
+            const mutationsBlocked = isLoading || !isServerSynced;
             return (
               <article
                 key={item.id}
-                className={`flex items-center gap-4 rounded-2xl bg-white p-4 shadow-sm ring-1 ring-black/[0.04] transition-opacity sm:gap-5 sm:p-5 ${isLoading ? "opacity-50 pointer-events-none" : ""}`}
+                className={`flex items-center gap-4 rounded-2xl bg-white p-4 shadow-sm ring-1 ring-black/[0.04] transition-opacity sm:gap-5 sm:p-5 ${isLoading ? "opacity-50 pointer-events-none" : ""} ${!isServerSynced ? "opacity-70" : ""}`}
               >
                 {/* Image */}
                 <Link
@@ -152,6 +210,12 @@ export function CartWorkspace() {
                   <p className="mt-0.5 text-sm font-bold text-[#ec6e55]">
                     {formatPrice(item.variant.price)} <span className="text-xs font-medium text-[#999]">each</span>
                   </p>
+                  {atKnownMax ? (
+                    <p className="mt-1 flex items-center gap-1.5 text-[11px] font-bold text-[#c0462c]">
+                      <AlertTriangle className="size-3 shrink-0" aria-hidden />
+                      That is the most we can supply right now.
+                    </p>
+                  ) : null}
 
                   {/* Quantity stepper — visible on mobile */}
                   <div className="mt-3 flex items-center justify-between sm:hidden">
@@ -160,7 +224,7 @@ export function CartWorkspace() {
                         type="button"
                         className="flex size-9 items-center justify-center rounded-full text-[#555] transition-all hover:bg-white hover:text-[#23403d] disabled:opacity-30"
                         onClick={() => handleQuantity(item.id, Math.max(1, item.quantity - 1))}
-                        disabled={isLoading || item.quantity <= 1}
+                        disabled={mutationsBlocked || item.quantity <= 1}
                         aria-label="Decrease quantity"
                       >
                         <Minus className="size-3" />
@@ -170,8 +234,13 @@ export function CartWorkspace() {
                         type="button"
                         className="flex size-9 items-center justify-center rounded-full text-[#555] transition-all hover:bg-white hover:text-[#23403d] disabled:opacity-30"
                         onClick={() => handleQuantity(item.id, item.quantity + 1)}
-                        disabled={isLoading}
-                        aria-label="Increase quantity"
+                        disabled={mutationsBlocked || atKnownMax}
+                        aria-label={
+                          atKnownMax
+                            ? `Increase quantity — no more of ${productName} available`
+                            : "Increase quantity"
+                        }
+                        aria-disabled={atKnownMax}
                       >
                         <Plus className="size-3" />
                       </button>
@@ -187,7 +256,7 @@ export function CartWorkspace() {
                       type="button"
                       className="flex size-8 items-center justify-center rounded-full text-[#555] transition-all hover:bg-white hover:text-[#23403d] disabled:opacity-30"
                       onClick={() => handleQuantity(item.id, Math.max(1, item.quantity - 1))}
-                      disabled={isLoading || item.quantity <= 1}
+                      disabled={mutationsBlocked || item.quantity <= 1}
                       aria-label="Decrease quantity"
                     >
                       <Minus className="size-3" />
@@ -197,8 +266,13 @@ export function CartWorkspace() {
                       type="button"
                       className="flex size-8 items-center justify-center rounded-full text-[#555] transition-all hover:bg-white hover:text-[#23403d] disabled:opacity-30"
                       onClick={() => handleQuantity(item.id, item.quantity + 1)}
-                      disabled={isLoading}
-                      aria-label="Increase quantity"
+                      disabled={mutationsBlocked || atKnownMax}
+                      aria-label={
+                        atKnownMax
+                          ? `Increase quantity — no more of ${productName} available`
+                          : "Increase quantity"
+                      }
+                      aria-disabled={atKnownMax}
                     >
                       <Plus className="size-3" />
                     </button>
@@ -212,7 +286,7 @@ export function CartWorkspace() {
                     type="button"
                     className="flex size-7 items-center justify-center rounded-full text-[#ccc] transition-colors hover:bg-red-50 hover:text-red-500 disabled:opacity-40"
                     onClick={() => handleRemove(item.id)}
-                    disabled={isLoading}
+                    disabled={mutationsBlocked}
                     aria-label={`Remove ${productName}`}
                   >
                     <X className="size-4" />
@@ -224,7 +298,7 @@ export function CartWorkspace() {
                   type="button"
                   className="flex size-8 shrink-0 items-center justify-center rounded-full text-[#ccc] transition-colors hover:bg-red-50 hover:text-red-500 disabled:opacity-40 sm:hidden"
                   onClick={() => handleRemove(item.id)}
-                  disabled={isLoading}
+                  disabled={mutationsBlocked}
                   aria-label={`Remove ${productName}`}
                 >
                   <X className="size-4" />

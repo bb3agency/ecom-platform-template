@@ -42,7 +42,13 @@ import type {
   AdminTopProducts,
   PaginatedResponse,
 } from "@/lib/admin-api";
-import { buildAdminQuery, coercePaginatedResponse, ensureArray } from "@/lib/admin-api";
+import {
+  buildAdminQuery,
+  coercePaginatedResponse,
+  ensureArray,
+  readPaginatedItems,
+} from "@/lib/admin-api";
+import { deriveInventoryStock, INVENTORY_STATUS_LABEL } from "@/lib/inventory-status";
 import { formatAdminWhen, formatPaise, orderStatusDisplay } from "@/lib/admin-format";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { ADMIN_DASHBOARD_REFRESH_SCOPES } from "@/lib/admin-data-refresh";
@@ -539,8 +545,12 @@ export function AdminSalesByCategoryPanel({ from, to, className }: { from: strin
 }
 
 export function AdminLowStockPanel({ className }: { className?: string }) {
-  const { data, loading, error, reload } = useDashboardResource<AdminInventoryListItem[]>("/admin/inventory/low-stock");
-  const items = ensureArray<AdminInventoryListItem>(data).slice(0, 6);
+  // Paginated since core 0.5.9 — ask for exactly the six rows this tile shows
+  // instead of pulling the whole table and slicing it client-side.
+  const { data, loading, error, reload } = useDashboardResource<
+    PaginatedResponse<AdminInventoryListItem>
+  >("/admin/inventory/low-stock?page=1&limit=6");
+  const items = readPaginatedItems(data);
 
   return (
     <Panel className={className} title="Running low" actions={<ViewAll href="/admin/inventory?stock=low" label="Inventory" />} flush>
@@ -558,7 +568,9 @@ export function AdminLowStockPanel({ className }: { className?: string }) {
       ) : (
         <ul className="divide-y divide-border">
           {items.map((row) => {
-            const out = row.quantity <= 0;
+            // Shared derivation (lib/inventory-status.ts) so this tile, the inventory
+            // table and the low-stock panel never disagree about one variant.
+            const stock = deriveInventoryStock(row);
             return (
               <li key={row.id} className="flex min-w-0 items-center gap-3 px-4 py-3 sm:px-5">
                 <div className="min-w-0 flex-1">
@@ -566,9 +578,12 @@ export function AdminLowStockPanel({ className }: { className?: string }) {
                   <p className="truncate text-xs text-muted-foreground">{row.variant.name}</p>
                 </div>
                 <div className="flex shrink-0 flex-col items-end gap-1">
-                  <span className="text-sm font-semibold text-foreground tabular">{row.quantity} left</span>
-                  <StatusDot tone={out ? "danger" : "warning"} className="text-xs text-muted-foreground">
-                    {out ? "Out of stock" : "Low"}
+                  <span className="text-sm font-semibold text-foreground tabular">{stock.available} left</span>
+                  <StatusDot
+                    tone={stock.status === "out" ? "danger" : "warning"}
+                    className="text-xs text-muted-foreground"
+                  >
+                    {INVENTORY_STATUS_LABEL[stock.status]}
                   </StatusDot>
                 </div>
               </li>

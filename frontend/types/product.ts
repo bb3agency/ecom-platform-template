@@ -12,6 +12,23 @@ export interface ProductVariant {
   price: number;
   compareAtPrice: number | null;
   isActive: boolean;
+  /**
+   * Reservation-aware per-variant availability (> 0 units buyable right now).
+   * Exposed by the product-detail response. `mapProduct` fills this in with a
+   * safe `true` when the backend omits it (older backend / list responses), so
+   * a lagging backend degrades to the old product-level behaviour rather than
+   * rendering every variant as sold out.
+   */
+  inStock: boolean;
+  /** `inStock && availableQuantity <= lowStockThreshold`. Drives the "Only N left" urgency copy. */
+  lowStock: boolean;
+  /**
+   * The exact buyable figure, exposed ONLY while `lowStock` is true — the backend
+   * deliberately withholds full inventory levels otherwise. `null` means
+   * "comfortably in stock": never render it as 0 and never render it as unknown,
+   * just show no number.
+   */
+  availableQuantity: number | null;
 }
 
 export interface ProductCategory {
