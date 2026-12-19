@@ -44,6 +44,18 @@ const DEFAULT_FAST_ATTEMPTS = 3;
 /** Mirrors REFUND_ORPHAN_CAPTURE_JOB in order-processing.worker.ts. */
 const REFUND_ORPHAN_CAPTURE_JOB = 'refund-orphan-capture';
 
+/**
+ * Thrown when the conditional reservation lost the race to a concurrent writer.
+ * It is NOT a provider rejection: the job is retried by BullMQ, and the retry
+ * re-reads the balance before deciding whether anything is still owed.
+ */
+export class RefundReservationConflictError extends Error {
+  constructor(paymentId: string) {
+    super(`Refund reservation for payment ${paymentId} lost a concurrent update; retrying.`);
+    this.name = 'RefundReservationConflictError';
+  }
+}
+
 function isRetryAttempt(job: Pick<Job, 'attemptsMade'>, round: number): boolean {
   return (job.attemptsMade ?? 0) > 0 || round > 0;
 }
@@ -211,10 +223,17 @@ export function createRefundsWorker(
           return null;
         }
 
+        // True conditional update: the amounts the decision above was computed
+        // from are part of the predicate, so a concurrent reserver (which has
+        // already incremented refundPendingAmountPaise, or a webhook that moved
+        // refundedAmountPaise) makes this match zero rows. Status alone is not
+        // enough — two jobs both reading `pending: 0` would both have won.
         const paymentResult = await tx.payment.updateMany({
           where: {
             id: existing.payment.id,
-            status: { in: [PaymentStatus.CAPTURED, PaymentStatus.PARTIALLY_REFUNDED] }
+            status: { in: [PaymentStatus.CAPTURED, PaymentStatus.PARTIALLY_REFUNDED] },
+            refundPendingAmountPaise: existing.payment.refundPendingAmountPaise,
+            refundedAmountPaise: existing.payment.refundedAmountPaise
           },
           data: {
             refundPendingAmountPaise: {
@@ -224,7 +243,12 @@ export function createRefundsWorker(
         });
 
         if (paymentResult.count === 0) {
-          return null;
+          // Someone else reserved against the same balance. Do NOT refund here:
+          // refuse and let BullMQ retry the whole job, which re-reads the fresh
+          // balance (and ends quietly if nothing is owed any more). Looping
+          // inside the handler would hold the gate transaction open against a
+          // row another writer is still mutating.
+          throw new RefundReservationConflictError(existing.payment.id);
         }
 
         return {

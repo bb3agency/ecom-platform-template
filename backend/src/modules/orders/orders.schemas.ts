@@ -961,12 +961,19 @@ export const cancelMyOrderSchema = {
     }
   },
   querystring: emptyQuerystringSchema,
+  // `refundAmountPaise` is deliberately ABSENT (removed in core 0.6.1). It used to be
+  // accepted here, and the service only capped it upward, so `{"refundAmountPaise": 1}`
+  // fully cancelled the order — status CANCELLED, inventory restored, coupon released,
+  // shipment cancellation queued — while refunding one paisa and leaving the rest as an
+  // "owed" refund for someone to chase by hand. Deciding a PARTIAL refund amount is an
+  // admin decision and lives only on `adminCancelOrderSchema` /
+  // `adminUpdateOrderStatusSchema`. A customer cancel always refunds the full refundable
+  // balance. With `additionalProperties: false`, sending the field is now a 400.
   body: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      reason: { type: 'string', maxLength: 500 },
-      refundAmountPaise: { type: 'integer', minimum: 1, maximum: 1000000000 }
+      reason: { type: 'string', maxLength: 500 }
     }
   },
   response: {

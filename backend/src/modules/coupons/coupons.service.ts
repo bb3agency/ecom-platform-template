@@ -3,6 +3,11 @@ import { FastifyInstance } from 'fastify';
 import { sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
 import { Coupon, CouponType, Prisma } from '@prisma/client';
 import { AppError } from '@common/errors/app-error';
+import {
+  couponPercentageFieldError,
+  isCouponPercentageWithinCap,
+  isPercentageCouponType
+} from '@common/coupons/percentage-cap';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import {
   getAdminStorefrontCouponsStatus,
@@ -225,6 +230,7 @@ export class CouponsService {
 
   async adminCreateCoupon(input: CreateCouponInput, adminUserId: string, metadata?: AuditMetadata) {
     this.assertSupportedCouponType(input.type);
+    this.assertCouponValueWithinTypeBounds(input.type, input.value);
     const validFrom = this.parseDateOrThrow(input.validFrom, 'validFrom');
     const validUntil = input.validUntil ? this.parseDateOrThrow(input.validUntil, 'validUntil') : null;
 
@@ -305,6 +311,11 @@ export class CouponsService {
     if (input.type) {
       this.assertSupportedCouponType(input.type);
     }
+
+    // Validate the RESOLVED pair: a payload that changes only `type` to PERCENTAGE_OFF
+    // (leaving a stored paise `value` in place), or only `value` on an already-percentage
+    // coupon, is just as dangerous as changing both.
+    this.assertCouponValueWithinTypeBounds(input.type ?? existing.type, input.value ?? existing.value);
 
     // Check for duplicate code if changing code
     if (input.code !== undefined && input.code.trim().toUpperCase() !== existing.code) {
@@ -634,6 +645,30 @@ export class CouponsService {
     return parsed;
   }
 
+  /**
+   * Rejects a coupon whose `value` is out of range FOR ITS TYPE.
+   *
+   * `value` is one integer column shared by `FLAT_AMOUNT_OFF` (paise) and
+   * `PERCENTAGE_OFF` (percent), so the JSON Schema cannot bound it: the legal maximum
+   * depends on the sibling `type` field, and on update either side may be absent from
+   * the payload. The check therefore lives here, on the RESOLVED (type, value) pair, and
+   * reports through `error.details.fields` so the admin console can highlight the input.
+   */
+  private assertCouponValueWithinTypeBounds(type: CouponType, value: number) {
+    if (!isPercentageCouponType(type)) {
+      return;
+    }
+    if (isCouponPercentageWithinCap(value)) {
+      return;
+    }
+    throw new AppError(
+      ERROR_CODES.VALIDATION_ERROR,
+      'Coupon percentage is out of range',
+      400,
+      { kind: 'validation', hintKey: 'coupon_percentage_out_of_range', fields: [couponPercentageFieldError(value)] }
+    );
+  }
+
   private assertSupportedCouponType(type: CouponType) {
     if (type === CouponType.BUY_X_GET_Y) {
       throw new AppError(
@@ -947,6 +982,10 @@ export class CouponsService {
     if (!source) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Coupon not found', 404);
     }
+
+    // A clone copies `type` and `value` verbatim from the source row, so a pre-existing
+    // out-of-range percentage would otherwise be duplicated past validation.
+    this.assertCouponValueWithinTypeBounds(source.type, source.value);
 
     const code = newCode.trim().toUpperCase();
     const existing = await this.fastify.prisma.coupon.findFirst({

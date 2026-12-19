@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DelayedError } from 'bullmq';
 
-import { buildRefundReceipt, createRefundsWorker } from './refunds.worker';
+import { RefundReservationConflictError, buildRefundReceipt, createRefundsWorker } from './refunds.worker';
 import { PaymentProviderError } from '../../src/common/errors/payment-provider-error';
 import { REFUND_AUTO_RETRY_DELAYS_MS } from '../../src/common/payments/refund-retry-policy';
 
@@ -130,6 +130,7 @@ describe('refunds worker', () => {
     paymentFindFirst.mockReset();
     orderFindUnique.mockReset();
     tx.payment.updateMany.mockReset();
+    tx.payment.updateMany.mockReset();
     tx.orderStatusHistory.create.mockReset();
   });
 
@@ -187,6 +188,80 @@ describe('refunds worker', () => {
     expect(tx.orderStatusHistory.create).toHaveBeenCalledWith({
       data: expect.objectContaining({ fromStatus: 'DELIVERED', toStatus: 'DELIVERED', triggeredBy: 'ADMIN' })
     });
+  });
+
+  it('two concurrent jobs reading the same balance produce exactly one refund', async () => {
+    startWorker();
+    // One shared Payment row; the conditional updateMany is honoured the way
+    // Postgres would honour it (the predicate includes the amounts both jobs
+    // based their decision on).
+    const row = { refundedAmountPaise: 0, refundPendingAmountPaise: 0, status: 'CAPTURED', amount: 10000 };
+    const preState = { ...row };
+    // Both gates read the row BEFORE either reserves — the actual race.
+    orderFindUnique.mockImplementation(async () => capturedOrder({
+      payment: {
+        id: 'payment_1',
+        status: preState.status,
+        amount: preState.amount,
+        refundedAmountPaise: preState.refundedAmountPaise,
+        refundPendingAmountPaise: preState.refundPendingAmountPaise,
+        providerPaymentId: 'pay_1'
+      }
+    }));
+    tx.payment.updateMany.mockImplementation(async (args: {
+      where: { refundPendingAmountPaise?: number; refundedAmountPaise?: number };
+      data: { refundPendingAmountPaise?: { increment?: number; decrement?: number } };
+    }) => {
+      const matches =
+        args.where.refundPendingAmountPaise === row.refundPendingAmountPaise &&
+        args.where.refundedAmountPaise === row.refundedAmountPaise;
+      if (!matches) {
+        return { count: 0 };
+      }
+      const increment = args.data.refundPendingAmountPaise?.increment ?? 0;
+      row.refundPendingAmountPaise += increment;
+      return { count: 1 };
+    });
+    razorpayInitiateRefund.mockResolvedValue({ providerRefundId: 'rfnd_1', status: 'processed', amount: 10000 });
+
+    const first = processor?.(makeJob({ orderId: 'order_1', reason: 'r' }, { id: 'job_a' }));
+    await expect(first).resolves.toBeUndefined();
+    // The loser refuses rather than paying out a second time; BullMQ retries it,
+    // and the retry re-reads a balance of zero.
+    await expect(
+      processor?.(makeJob({ orderId: 'order_1', reason: 'r' }, { id: 'job_b' }))
+    ).rejects.toBeInstanceOf(RefundReservationConflictError);
+
+    expect(razorpayInitiateRefund).toHaveBeenCalledTimes(1);
+    expect(row.refundPendingAmountPaise).toBe(10000);
+  });
+
+  it('two concurrent partial refunds that each fit the balance still yield one payout', async () => {
+    startWorker();
+    const row = { refundedAmountPaise: 0, refundPendingAmountPaise: 0 };
+    orderFindUnique.mockResolvedValue(capturedOrder());
+    tx.payment.updateMany.mockImplementation(async (args: {
+      where: { refundPendingAmountPaise?: number; refundedAmountPaise?: number };
+      data: { refundPendingAmountPaise?: { increment?: number } };
+    }) => {
+      if (
+        args.where.refundPendingAmountPaise !== row.refundPendingAmountPaise ||
+        args.where.refundedAmountPaise !== row.refundedAmountPaise
+      ) {
+        return { count: 0 };
+      }
+      row.refundPendingAmountPaise += args.data.refundPendingAmountPaise?.increment ?? 0;
+      return { count: 1 };
+    });
+    razorpayInitiateRefund.mockResolvedValue({ providerRefundId: 'rfnd_1', status: 'processed', amount: 4000 });
+
+    await processor?.(makeJob({ orderId: 'order_1', reason: 'r', refundAmountPaise: 4000 }, { id: 'job_a' }));
+    await expect(
+      processor?.(makeJob({ orderId: 'order_1', reason: 'r', refundAmountPaise: 4000 }, { id: 'job_b' }))
+    ).rejects.toBeInstanceOf(RefundReservationConflictError);
+
+    expect(razorpayInitiateRefund).toHaveBeenCalledTimes(1);
+    expect(row.refundPendingAmountPaise).toBe(4000);
   });
 
   it('a provider refusal (low balance) skips fast retries, releases the reservation and schedules a slow retry', async () => {
