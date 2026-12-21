@@ -868,6 +868,68 @@ describe('OpsService failcase coverage', () => {
     );
   });
 
+  it('verifyLoginOtp does not widen a stored read-only permission set', async () => {
+    const { service, fastify, mocks } = createOpsServiceHarness();
+    const opsUserUpdate = (fastify as unknown as {
+      prisma: { opsUser: { update: ReturnType<typeof vi.fn> } };
+    }).prisma.opsUser.update;
+    const otp = '654321';
+    const otpHash = crypto.createHash('sha256').update(otp).digest('hex');
+    mocks.redisGet.mockResolvedValueOnce(`ops_1||${otpHash}`);
+    mocks.opsUserFindUnique.mockResolvedValueOnce({
+      id: 'ops_1',
+      email: 'ops@example.com',
+      name: 'Ops User',
+      permissions: ['OPS_READ'],
+      isActive: true,
+      ipAllowlist: []
+    });
+    mocks.redisSet.mockResolvedValue('OK');
+
+    const result = await service.verifyLoginOtp({
+      email: 'ops@example.com',
+      otp,
+      requestIp: '127.0.0.1',
+      requestPath: '/api/v1/ops/auth/login/verify-otp',
+      method: 'POST'
+    });
+
+    // The session must carry exactly the stored grant...
+    expect(result.permissions).toEqual(['OPS_READ']);
+    // ...and login must never write a widened set back to the row.
+    expect(opsUserUpdate).not.toHaveBeenCalled();
+  });
+
+  it('verifyLoginOtp degrades an empty stored permission set to read-only without writing back', async () => {
+    const { service, fastify, mocks } = createOpsServiceHarness();
+    const opsUserUpdate = (fastify as unknown as {
+      prisma: { opsUser: { update: ReturnType<typeof vi.fn> } };
+    }).prisma.opsUser.update;
+    const otp = '654321';
+    const otpHash = crypto.createHash('sha256').update(otp).digest('hex');
+    mocks.redisGet.mockResolvedValueOnce(`ops_1||${otpHash}`);
+    mocks.opsUserFindUnique.mockResolvedValueOnce({
+      id: 'ops_1',
+      email: 'ops@example.com',
+      name: 'Ops User',
+      permissions: [],
+      isActive: true,
+      ipAllowlist: []
+    });
+    mocks.redisSet.mockResolvedValue('OK');
+
+    const result = await service.verifyLoginOtp({
+      email: 'ops@example.com',
+      otp,
+      requestIp: '127.0.0.1',
+      requestPath: '/api/v1/ops/auth/login/verify-otp',
+      method: 'POST'
+    });
+
+    expect(result.permissions).toEqual(['OPS_READ']);
+    expect(opsUserUpdate).not.toHaveBeenCalled();
+  });
+
   it('scheduleRestart queues job in cartCleanup and writes audit log', async () => {
     const { service, fastify, mocks } = createOpsServiceHarness();
     const cartCleanupAdd = (fastify as unknown as { queues: { cartCleanup: { add: ReturnType<typeof vi.fn> } } }).queues.cartCleanup.add;

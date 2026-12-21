@@ -266,7 +266,6 @@ function MobileColumnPicker({
     <div
       ref={scrollRef}
       className="scrollbar-none flex gap-2 overflow-x-auto pb-1"
-      style={{ scrollbarWidth: "none" }}
     >
       {ORDER_BOARD_COLUMNS.map((key) => {
         const meta = COLUMN_META[key];

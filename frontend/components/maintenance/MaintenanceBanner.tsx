@@ -16,19 +16,21 @@ const POLL_INTERVAL_PENDING_MS = 5_000;
 const COUNTDOWN_TICK_MS = 1_000;
 
 /**
- * Global maintenance banner. Mounted in the root layout so every non-ops
+ * Global maintenance banner. Mounted in the root layout so every customer-facing
  * route sees it. The component:
  *
- *   1. Polls `/api/v1/maintenance/status` on a slow cadence (60s) when the
- *      site is healthy. The endpoint is intentionally rate-limit-exempt and
- *      cached in-process on the backend, so this poll is essentially free.
+ *   1. Polls `/api/v1/maintenance/status` every 10s
+ *      (`POLL_INTERVAL_NORMAL_MS`) when the site is healthy. The endpoint is
+ *      intentionally rate-limit-exempt and cached in-process on the backend, so
+ *      this poll is essentially free.
  *   2. Switches to a fast cadence (5s) the moment maintenance becomes
  *      `pending`, plus a 1s local countdown tick, so the displayed time
  *      remains accurate without hammering the backend.
- *   3. Hides itself on every `/ops/*` route — operators need the full
- *      console without a banner blocking the top of the viewport, and
- *      the ops console explicitly surfaces the same state in its
- *      load-shed panel.
+ *   3. Hides itself — and stops polling entirely — on every `/ops/*` AND
+ *      `/admin/*` route (`skipMaintenancePoll`). Operators and merchants need
+ *      the full console without a banner blocking the top of the viewport, and
+ *      the ops console explicitly surfaces the same state in its load-shed
+ *      panel.
  *   4. Renders nothing during `normal | reduced | emergency` — those modes
  *      degrade gracefully without a global UX takeover.
  *
@@ -48,8 +50,8 @@ const COUNTDOWN_TICK_MS = 1_000;
  *                fresh tab during the window or had one already loaded
  *                when the cutover fired. The reload is guarded by a ref so
  *                a slow follow-up poll cannot trigger a second reload.
- *                The `/ops/*` console is exempt (operators need to keep
- *                using the console to exit maintenance).
+ *                The `/ops/*` and `/admin/*` consoles are exempt (operators
+ *                need to keep using the console to exit maintenance).
  */
 export function MaintenanceBanner() {
   const pathname = usePathname() ?? "";
@@ -133,7 +135,8 @@ export function MaintenanceBanner() {
   // the next request via its maintenance gate (`auth_request` → 401 →
   // `error_page 401 =503 /maintenance.html`) and serve the static page,
   // replacing this stale React tree with the branded downtime UX.
-  // Skipped on `/ops/*` so operators retain access to the console.
+  // Skipped on `/ops/*` and `/admin/*` so operators and merchants retain
+  // access to their consoles.
   useEffect(() => {
     if (skipMaintenancePoll) return;
     if (typeof window === "undefined") return;

@@ -233,7 +233,7 @@ export function AdminReturnsList() {
       )}
 
       {/* Filter pills */}
-      <div className="flex gap-2 overflow-x-auto pb-1" style={{ scrollbarWidth: "none" }}>
+      <div className="scrollbar-none flex gap-2 overflow-x-auto pb-1">
         {ALL_STATUSES.map((status) => {
           const meta = status ? STATUS_META[status] : null;
           const active = statusFilter === status;

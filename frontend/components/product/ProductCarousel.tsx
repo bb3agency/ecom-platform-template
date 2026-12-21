@@ -44,14 +44,12 @@ export function ProductCarousel({ products }: ProductCarouselProps) {
       {/* Scrollable track */}
       <div
         ref={scrollRef}
-        className="flex gap-4 overflow-x-auto pb-2 scrollbar-hide"
-        style={{ scrollSnapType: "x mandatory" }}
+        className="flex snap-x snap-mandatory gap-4 overflow-x-auto pb-2 scrollbar-hide"
       >
         {products.map((product, i) => (
           <div
             key={product.id}
-            className="w-[200px] shrink-0 sm:w-[220px] lg:w-[240px]"
-            style={{ scrollSnapAlign: "start" }}
+            className="w-[200px] shrink-0 snap-start sm:w-[220px] lg:w-[240px]"
           >
             <ProductCard product={product} priority={i < 4} />
           </div>

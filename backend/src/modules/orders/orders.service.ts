@@ -19,6 +19,7 @@ import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { escapeCsvCell } from '@common/security/csv-cell';
 import { decryptOpsConfigValue } from '@common/security/ops-config-crypto';
+import { isProductionLikeEnv } from '@common/security/webhook-allowlist';
 import { resolvePickupPincode } from '@common/shipping/resolve-pickup-pincode';
 import { cartonize } from '@common/shipping/cartonize';
 import {
@@ -2588,125 +2589,121 @@ export class OrdersService {
     ]);
     // Frontend integration contract:
     // - Browser clients MUST NOT call this webhook route directly.
-    // - Delhivery Push API: client creates their own secret, tells Delhivery to echo it back
-    //   as `Authorization: Token <DELHIVERY_WEBHOOK_TOKEN>`. Token is optional — if unset, all
-    //   Delhivery webhooks are accepted (rely on SHIPPING_WEBHOOK_ALLOWLIST_CIDR instead).
+    // - Delhivery Push API: the merchant creates their own secret and tells Delhivery (via their
+    //   account manager) to echo it back as `Authorization: Token <DELHIVERY_WEBHOOK_TOKEN>`.
     // - Shiprocket expects `x-api-key: <SHIPROCKET_WEBHOOK_TOKEN>` (per official Shiprocket docs).
-    //   Also accepts `Authorization: Bearer <SHIPROCKET_WEBHOOK_TOKEN>` for backward compatibility.
-    //   Token is optional — if unset, all Shiprocket webhooks are accepted.
-    // - `noop` fallback acceptance is for local/dev simulation only.
+    //   `Authorization: Bearer <SHIPROCKET_WEBHOOK_TOKEN>` is also accepted for compatibility.
+    //
+    // SECURITY — fail closed. Neither provider token is optional. A shipping webhook that cannot be
+    // authenticated against a *configured* provider secret is rejected with 401 and changes no
+    // order, shipment or payment state. There is no accept-all path:
+    //   * the IP allowlist is NOT a compensating control — an empty allowlist means "allowlist
+    //     disabled", not "deny", so with no token and no allowlist the endpoint was fully open;
+    //   * an unauthenticated DELIVERED callback carrying a guessable AWB used to mark a COD order
+    //     delivered and its payment CAPTURED, i.e. record money nobody collected.
+    // The provider is bound to the secret that actually matched, never to the shape of an
+    // attacker-supplied header, so a caller cannot steer validation onto an unconfigured provider.
+    // `noop` simulation acceptance is confined to non-production-like runtimes.
     const startedAt = Date.now();
     const env = (runtimeConfig.NODE_ENV ?? process.env.NODE_ENV ?? 'development').toLowerCase();
+    const productionLike = isProductionLikeEnv(env);
 
-    // In dual-shipping mode both providers post to the same endpoint.
-    // Detect which provider sent this call from auth header format rather than
-    // trusting SHIPPING_PROVIDER (which names only one of the two active providers).
-    //   Delhivery: Authorization: Token <secret>
-    //   Shiprocket: x-api-key: <secret>  OR  Authorization: Bearer <secret>
-    // When runtimeConfig is empty (test harness), fall back to process.env
-    const hasDelhivery = Boolean(
-      (runtimeConfig.DELHIVERY_API_KEY ?? process.env.DELHIVERY_API_KEY ?? '').trim()
-    );
+    // Provider credentials decide which providers may legitimately call us.
+    // When runtimeConfig is empty (test harness), fall back to process.env.
+    const readShippingConfig = (key: string): string =>
+      (runtimeConfig[key] ?? process.env[key] ?? '').trim();
+
+    const hasDelhivery = Boolean(readShippingConfig('DELHIVERY_API_KEY'));
     const hasShiprocket =
-      Boolean((runtimeConfig.SHIPROCKET_EMAIL ?? process.env.SHIPROCKET_EMAIL ?? '').trim()) &&
-      Boolean((runtimeConfig.SHIPROCKET_PASSWORD ?? process.env.SHIPROCKET_PASSWORD ?? '').trim());
-    const isDualMode = hasDelhivery && hasShiprocket;
+      Boolean(readShippingConfig('SHIPROCKET_EMAIL')) && Boolean(readShippingConfig('SHIPROCKET_PASSWORD'));
 
-    let activeProvider: string;
-    if (isDualMode) {
-      // Discriminate by auth header prefix so each provider's token is validated correctly.
-      const looksLikeDelhivery =
-        typeof authHeader === 'string' && authHeader.trimStart().startsWith('Token ');
-      activeProvider = looksLikeDelhivery ? 'delhivery' : 'shiprocket';
-    } else {
-      // No credentials configured — noop mode (dev/test only, or unconfigured instance).
-      // SHIPPING_PROVIDER env var is intentionally NOT used; provider detection is credential-based.
-      activeProvider = hasDelhivery
-        ? 'delhivery'
-        : hasShiprocket
-          ? 'shiprocket'
-          : 'noop';
+    let delhiveryWebhookSecret = readShippingConfig('DELHIVERY_WEBHOOK_TOKEN');
+    if (!delhiveryWebhookSecret && env === 'test') {
+      // Test-only: the e2e harness configures DELHIVERY_API_KEY alone and signs with it.
+      delhiveryWebhookSecret = readShippingConfig('DELHIVERY_API_KEY');
+    }
+    const shiprocketWebhookSecret = readShippingConfig('SHIPROCKET_WEBHOOK_TOKEN');
+
+    // Every configured provider secret is a candidate; the request is authenticated if it matches
+    // one of them (constant-time). No early break: the same number of comparisons runs either way.
+    type ShippingWebhookCandidate = {
+      provider: 'delhivery' | 'shiprocket';
+      acceptedHeaders: readonly string[];
+    };
+    const candidates: ShippingWebhookCandidate[] = [];
+    if (hasDelhivery && delhiveryWebhookSecret) {
+      candidates.push({ provider: 'delhivery', acceptedHeaders: [`Token ${delhiveryWebhookSecret}`] });
+    }
+    if (hasShiprocket && shiprocketWebhookSecret) {
+      candidates.push({
+        provider: 'shiprocket',
+        acceptedHeaders: [shiprocketWebhookSecret, `Bearer ${shiprocketWebhookSecret}`]
+      });
     }
 
-    const isShiprocket = activeProvider === 'shiprocket';
-    // isNoopShipping: true when SHIPPING_PROVIDER=noop or delhivery is configured with placeholder/empty API key
-    const isNoopShipping = activeProvider === 'noop';
-
-    let effectiveWebhookSecret: string;
-    if (isShiprocket) {
-      effectiveWebhookSecret = (runtimeConfig.SHIPROCKET_WEBHOOK_TOKEN ?? process.env.SHIPROCKET_WEBHOOK_TOKEN ?? '').trim();
-    } else if (isNoopShipping) {
-      const headerToken =
-        typeof authHeader === 'string' ? authHeader.replace(/^Bearer\s+/i, '').trim() : '';
-      effectiveWebhookSecret = headerToken || 'noop';
-    } else {
-      let webhookSecret = (runtimeConfig.DELHIVERY_WEBHOOK_TOKEN ?? '').trim();
-      if (
-        !webhookSecret &&
-        env === 'test' &&
-        typeof process.env.DELHIVERY_WEBHOOK_TOKEN === 'string'
-      ) {
-        webhookSecret = process.env.DELHIVERY_WEBHOOK_TOKEN.trim();
-      }
-      // Test-only: accept DELHIVERY_API_KEY as the secret if webhook token is unset and header uses Token <apiKey>
-      if (!webhookSecret && env === 'test' && typeof process.env.DELHIVERY_API_KEY === 'string') {
-        webhookSecret = process.env.DELHIVERY_API_KEY.trim();
-      }
-      effectiveWebhookSecret = webhookSecret;
-    }
-
-    // Test-only fallback: allow env-based secret to avoid 500 in e2e tests
-    if (!effectiveWebhookSecret && env === 'test') {
-      if (isShiprocket && process.env.SHIPROCKET_WEBHOOK_TOKEN) {
-        effectiveWebhookSecret = process.env.SHIPROCKET_WEBHOOK_TOKEN.trim();
-      }
-      if (!isShiprocket && process.env.DELHIVERY_WEBHOOK_TOKEN) {
-        effectiveWebhookSecret = process.env.DELHIVERY_WEBHOOK_TOKEN.trim();
-      }
-      if (!effectiveWebhookSecret) {
-        effectiveWebhookSecret = 'test-secret';
+    let matchedProvider: 'delhivery' | 'shiprocket' | 'noop' | null = null;
+    for (const candidate of candidates) {
+      for (const acceptedHeader of candidate.acceptedHeaders) {
+        const matches = this.secureTokenMatch(authHeader, acceptedHeader);
+        if (matches && matchedProvider === null) {
+          matchedProvider = candidate.provider;
+        }
       }
     }
 
-    // Both DELHIVERY_WEBHOOK_TOKEN and SHIPROCKET_WEBHOOK_TOKEN are optional.
-    // Delhivery does NOT generate or provide a webhook secret — the merchant creates their own
-    // secret and tells Delhivery (via their account manager) to echo it back in the
-    // Authorization header on every push call. If DELHIVERY_WEBHOOK_TOKEN is not configured,
-    // we accept all Delhivery webhooks and rely on IP allowlisting (SHIPPING_WEBHOOK_ALLOWLIST_CIDR)
-    // for security. Same behaviour as Shiprocket. Idempotency/dedup protects against replay.
-
-    let tokenValid: boolean;
-    if (isNoopShipping) {
-      // In noop/placeholder mode, accept any non-empty token to keep local simulations unblocked.
-      tokenValid = typeof authHeader === 'string' && authHeader.trim().length > 0;
-    } else if (isShiprocket) {
-      if (!effectiveWebhookSecret) {
-        // No token configured — accept all Shiprocket webhooks (optional auth).
-        tokenValid = true;
-      } else {
-        const headerToken =
-          typeof authHeader === 'string' ? authHeader.replace(/^Bearer\s+/i, '') : '';
-        tokenValid = this.secureTokenMatch(headerToken, effectiveWebhookSecret);
-      }
-    } else {
-      if (!effectiveWebhookSecret) {
-        // No token configured — accept all Delhivery webhooks (optional auth).
-        tokenValid = true;
-      } else {
-        const expectedToken = `Token ${effectiveWebhookSecret}`;
-        tokenValid = this.secureTokenMatch(authHeader, expectedToken);
-      }
+    // Local simulation only: with no provider credentials at all and a non-production-like runtime,
+    // any non-empty token stands in for a courier. Unreachable in production-like profiles.
+    const noopSimulationAllowed = !hasDelhivery && !hasShiprocket && !productionLike;
+    if (
+      matchedProvider === null &&
+      noopSimulationAllowed &&
+      typeof authHeader === 'string' &&
+      authHeader.trim().length > 0
+    ) {
+      matchedProvider = 'noop';
     }
 
-    if (!tokenValid) {
+    if (matchedProvider === null) {
+      const missingConfigKeys = [
+        hasDelhivery && !delhiveryWebhookSecret ? 'DELHIVERY_WEBHOOK_TOKEN' : null,
+        hasShiprocket && !shiprocketWebhookSecret ? 'SHIPROCKET_WEBHOOK_TOKEN' : null,
+        !hasDelhivery && !hasShiprocket
+          ? 'DELHIVERY_API_KEY (or SHIPROCKET_EMAIL + SHIPROCKET_PASSWORD)'
+          : null
+      ].filter((key): key is string => key !== null);
+
       recordWebhookEvent({
         provider: 'shipping',
         event: 'unknown',
         result: 'rejected',
         durationMs: Date.now() - startedAt
       });
+
+      if (missingConfigKeys.length > 0) {
+        // Alert-raising: the backend emails active Ops/Admin users on log.error. This is the only
+        // signal an operator gets that courier callbacks are being dropped wholesale.
+        this.fastify.log?.error(
+          {
+            provider: 'shipping',
+            missingConfigKeys,
+            remediation:
+              'Set the provider webhook token via Ops config (POST /api/v1/ops/config/save) and restart API + workers. Until then every courier callback is rejected and shipment statuses will not advance.'
+          },
+          'Shipping webhook rejected: no provider webhook secret is configured, so no courier callback can be authenticated'
+        );
+      } else {
+        this.fastify.log?.warn(
+          { provider: 'shipping' },
+          'Shipping webhook rejected: auth header matched no configured provider secret'
+        );
+      }
+
       throw new AppError(ERROR_CODES.UNAUTHORISED, 'Invalid shipping webhook token', 401);
     }
+
+    const activeProvider = matchedProvider;
+    const isShiprocket = activeProvider === 'shiprocket';
+    const isNoopShipping = activeProvider === 'noop';
 
     const webhookRawBytes = typeof payload === 'string' ? Buffer.from(payload) : payload;
     let parsedRaw: unknown;

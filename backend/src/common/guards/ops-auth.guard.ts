@@ -1,16 +1,8 @@
 import { FastifyReply, FastifyRequest } from 'fastify';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
-import { OpsPermissionValue } from '@common/auth/ops-permissions';
+import { OpsPermissionValue, normalizeStoredOpsPermissions } from '@common/auth/ops-permissions';
 import { OpsService, OPS_BROWSER_SESSION_COOKIE_NAME } from '@modules/ops/ops.service';
-
-function normalizeMandatoryOpsPermissions(permissions: string[] | undefined): OpsPermissionValue[] {
-  const normalized = new Set((permissions ?? []).map((permission) => permission.trim().toUpperCase()));
-  normalized.add('OPS_READ');
-  normalized.add('OPS_WRITE');
-  return ['OPS_READ', 'OPS_WRITE'].filter((permission): permission is OpsPermissionValue => normalized.has(permission));
-}
-
 
 export async function opsAuthGuard(request: FastifyRequest, _reply: FastifyReply): Promise<void> {
   // Browser httpOnly cookie session — the only supported auth mechanism.
@@ -53,7 +45,10 @@ export async function opsAuthGuard(request: FastifyRequest, _reply: FastifyReply
       id: session.opsUserId,
       email: session.email,
       name: session.name,
-      permissions: normalizeMandatoryOpsPermissions(session.permissions)
+      // Reflects the session's real permission set. `normalizeStoredOpsPermissions`
+      // only canonicalises casing/ordering and drops unknown values — it never
+      // adds OPS_WRITE to a read-only operator.
+      permissions: normalizeStoredOpsPermissions(session.permissions)
     };
     return;
   }

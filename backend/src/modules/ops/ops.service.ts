@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { FastifyInstance, FastifyRequest } from 'fastify';
 import { getAuthDevOtp, isAuthDevBypassEnabled } from '@common/auth/auth-dev-bypass';
+import { normalizeStoredOpsPermissions } from '@common/auth/ops-permissions';
 import { assertTurnstileToken } from '@common/auth/turnstile-verify';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
@@ -64,7 +65,8 @@ type OpsActionTypeValue =
   | 'OTP_CHALLENGE_FAILED'
   | 'USER_DEACTIVATED'
   | 'OPS_USER_LOGGED_IN'
-  | 'OPS_USER_LOGGED_OUT';
+  | 'OPS_USER_LOGGED_OUT'
+  | 'QUEUE_MUTATION';
 
 type OpsActionStatusValue = 'EXECUTED' | 'FAILED';
 
@@ -137,15 +139,6 @@ export type OpsCriticalOtpAction = (typeof OPS_CRITICAL_OTP_ACTIONS)[number];
 const OPS_CRITICAL_OTP_ACTION_SET = new Set<string>(OPS_CRITICAL_OTP_ACTIONS);
 const OPS_INVITE_SETUP_OTP_TTL_SECONDS = 5 * 60;
 const OPS_INVITE_SETUP_OTP_MAX_ATTEMPTS = 3;
-const MANDATORY_OPS_PERMISSIONS: Array<'OPS_READ' | 'OPS_WRITE'> = ['OPS_READ', 'OPS_WRITE'];
-
-function enforceMandatoryOpsPermissions(current: string[] | undefined): Array<'OPS_READ' | 'OPS_WRITE'> {
-  const normalized = new Set((current ?? []).map((permission) => permission.trim().toUpperCase()));
-  for (const required of MANDATORY_OPS_PERMISSIONS) {
-    normalized.add(required);
-  }
-  return [...MANDATORY_OPS_PERMISSIONS].filter((permission) => normalized.has(permission));
-}
 
 function getLoginOtpTtlSeconds(): number {
   const raw = Number(process.env.OPS_LOGIN_OTP_TTL_SECONDS ?? 300);
@@ -478,7 +471,9 @@ export class OpsService {
           name: 'Ops System',
           mfaEnabled: false,
           mfaSecretEncrypted: null,
-          permissions: enforceMandatoryOpsPermissions(['OPS_WRITE'])
+          // Synthetic audit-actor row only (no password, no invite, cannot log in).
+          // Least privilege: it exists to satisfy the OpsAuditLog FK.
+          permissions: ['OPS_READ']
         }
       });
 
@@ -556,16 +551,9 @@ export class OpsService {
     if (!opsUser) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Ops user not found', 404);
     }
-    const permissions = enforceMandatoryOpsPermissions(opsUser.permissions);
-    if (
-      permissions.length !== opsUser.permissions.length ||
-      permissions.some((permission) => !opsUser.permissions.includes(permission))
-    ) {
-      await this.prisma().opsUser.update({
-        where: { id: opsUser.id },
-        data: { permissions }
-      });
-    }
+    // Read-only normalisation. The permission set stored on the row is the
+    // source of truth; it is never widened or written back from a read path.
+    const permissions = normalizeStoredOpsPermissions(opsUser.permissions);
 
     return {
       id: opsUser.id,
@@ -708,7 +696,7 @@ export class OpsService {
     const token = crypto.randomBytes(32).toString('base64url');
     const inviteTokenHash = hashOpaqueToken(token);
     const expiresAt = new Date(Date.now() + OPS_INVITE_TTL_MS);
-    const permissions = enforceMandatoryOpsPermissions(input.permissions);
+    const permissions = normalizeStoredOpsPermissions(input.permissions);
 
     const invite = await prisma.opsUserInvite.create({
       data: {
@@ -936,7 +924,7 @@ export class OpsService {
     };
 
     const opsUser = await transactablePrisma.$transaction(async (tx) => {
-      const permissions = enforceMandatoryOpsPermissions(invite.permissions);
+      const permissions = normalizeStoredOpsPermissions(invite.permissions);
       const createdUser = await (tx as typeof prisma).opsUser.create({
         data: {
           email: invite.inviteEmail,
@@ -1800,7 +1788,7 @@ export class OpsService {
         id: u.id,
         email: u.email,
         name: u.name,
-        permissions: enforceMandatoryOpsPermissions(u.permissions),
+        permissions: normalizeStoredOpsPermissions(u.permissions),
         mfaEnabled: u.mfaEnabled,
         isActive: u.isActive,
         ipAllowlist: u.ipAllowlist,
@@ -1855,7 +1843,7 @@ export class OpsService {
       email: opsUser.email,
       name: opsUser.name,
       phone: opsUser.phone ?? null,
-      permissions: enforceMandatoryOpsPermissions(opsUser.permissions),
+      permissions: normalizeStoredOpsPermissions(opsUser.permissions),
       mfaEnabled: opsUser.mfaEnabled,
       isActive: opsUser.isActive,
       ipAllowlist: opsUser.ipAllowlist,
@@ -2684,16 +2672,10 @@ export class OpsService {
     if (!opsUser || !opsUser.isActive) {
       throw new AppError(ERROR_CODES.UNAUTHORISED, 'Ops account is inactive or not found', 401);
     }
-    const permissions = enforceMandatoryOpsPermissions(opsUser.permissions);
-    if (
-      permissions.length !== opsUser.permissions.length ||
-      permissions.some((permission) => !opsUser.permissions.includes(permission))
-    ) {
-      await prisma.opsUser.update({
-        where: { id: opsUser.id },
-        data: { permissions }
-      });
-    }
+    // Login must not mutate the operator's permission grant. Previously this
+    // path wrote a widened set back to the row, silently upgrading a read-only
+    // ops user to write on first login.
+    const permissions = normalizeStoredOpsPermissions(opsUser.permissions);
 
     const sessionToken = `opssess_${crypto.randomBytes(32).toString('base64url')}`;
     const sessionTokenHash = hashOpaqueToken(sessionToken);
@@ -3002,6 +2984,38 @@ export class OpsService {
       requestPath,
       method,
       summary: { loginMethod: 'browser-otp', action: 'logout' }
+    });
+  }
+
+  /**
+   * Records an ops-attributable Bull Board queue mutation (pause/resume/retry/
+   * promote/clean/job-delete) in the tamper-evident ops audit chain.
+   *
+   * Bull Board registers its own routes inside its Fastify plugin, so the
+   * mutation itself cannot be wrapped per-route; the queues scope calls this
+   * from an `onRequest` hook once the request has been authorised.
+   *
+   * @param input - Actor, request metadata and the queue-mutation summary.
+   * @returns Nothing; failures are surfaced to the caller.
+   */
+  async recordQueueMutationAudit(input: {
+    opsUserId: string;
+    actionStatus: OpsActionStatusValue;
+    requestId: string;
+    requestIp: string;
+    requestPath: string;
+    method: string;
+    summary?: unknown;
+  }): Promise<void> {
+    await this.appendAuditLog({
+      opsUserId: input.opsUserId,
+      actionType: 'QUEUE_MUTATION',
+      actionStatus: input.actionStatus,
+      requestId: input.requestId,
+      requestIp: input.requestIp,
+      requestPath: input.requestPath,
+      method: input.method,
+      summary: input.summary
     });
   }
 
