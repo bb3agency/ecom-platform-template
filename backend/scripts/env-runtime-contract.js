@@ -56,6 +56,7 @@ const ENV_RUNTIME_CONTRACT = {
     requiredEnv('OPS_COOKIE_SECRET'),
     requiredEnv('OPS_BROWSER_SESSION_TTL_SECONDS'),
     requiredEnv('OPS_LOGIN_OTP_TTL_SECONDS'),
+    requiredEnv('OPS_IP_ALLOWLIST_ENFORCED'),
     requiredEnv('NOTIFY_EMAIL_ENABLED', { dbOverlay: true }),
     requiredEnv('NOTIFY_SMS_ENABLED', { dbOverlay: true }),
     requiredEnv('NOTIFY_WHATSAPP_ENABLED', { dbOverlay: true }),
