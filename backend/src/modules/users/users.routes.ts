@@ -74,12 +74,13 @@ export async function registerUsersRoutes(fastify: FastifyInstance): Promise<voi
   // Email/phone are login + recovery identifiers, so they are not writable via
   // PATCH /users/me. These two routes prove ownership of the EXISTING identifier
   // (a code an attacker holding a stolen access token cannot read) before any
-  // rebinding, and the commit revokes every session.
+  // rebinding, and the commit revokes every session. Customers only: an admin's sign-in
+  // email and phone belong to the ops-managed admin lifecycle.
   fastify.post(
     '/api/v1/users/me/identifier/change/request',
     {
       schema: requestIdentifierChangeSchema,
-      preHandler: [jwtAuthGuard],
+      preHandler: customerGuard,
       config: {
         rateLimit: routeRateLimitProfiles.authSensitive
       }
@@ -94,7 +95,7 @@ export async function registerUsersRoutes(fastify: FastifyInstance): Promise<voi
     '/api/v1/users/me/identifier/change/verify',
     {
       schema: verifyIdentifierChangeSchema,
-      preHandler: [jwtAuthGuard],
+      preHandler: customerGuard,
       config: {
         rateLimit: routeRateLimitProfiles.authSensitive
       }

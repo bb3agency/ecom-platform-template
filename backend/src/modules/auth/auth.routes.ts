@@ -240,7 +240,7 @@ export async function registerAuthRoutes(fastify: FastifyInstance): Promise<void
         rateLimit: routeRateLimitProfiles.authSensitive
       }
     },
-    async (request) => authService.checkIdentifier(request.body as never)
+    async (request) => authService.checkIdentifier(request.body as never, request.ip)
   );
 
   fastify.post(

@@ -104,6 +104,8 @@ const OTP_TTL_SECONDS = 5 * 60;
 const OTP_RESEND_SECONDS = 60;
 const OTP_MAX_ATTEMPTS = 3;
 const OTP_ATTEMPT_WINDOW_SECONDS = 15 * 60;
+const CHECK_IDENTIFIER_MAX_MISSES = 60;
+const CHECK_IDENTIFIER_WINDOW_SECONDS = 60 * 60;
 const ACCESS_TOKEN_TTL = '15m';
 const REFRESH_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const PASSWORD_RESET_TOKEN_BYTES = 24;
@@ -282,10 +284,10 @@ export class AuthService {
     return stableHash(`ua|${userAgent}`);
   }
 
+  /** Always server-made: a client-chosen id could merge or split the token families that logout and reuse detection revoke. */
   private deriveTokenIssueContext(context?: LoginContext): TokenIssueContext {
-    const sessionSource = context?.risk?.sessionId?.trim() || crypto.randomUUID();
     return {
-      sessionId: sessionSource.slice(0, 128),
+      sessionId: crypto.randomUUID(),
       deviceKeyHash: this.deriveDeviceKeyHash(context)
     };
   }
@@ -845,14 +847,18 @@ export class AuthService {
       });
     }
 
-    await this.fastify.redis.del(otpKey, attemptsKey, this.getOtpVerifyFailKey(input.phone));
-
     const user = await this.fastify.prisma.user.findFirst({
       where: { phone: input.phone }
     });
     if (!user) {
-      throw new AppError(ERROR_CODES.NOT_FOUND, 'No user found for the phone number', 404);
+      // Same answer as a wrong code. The code is left alone so it can still complete a sign-up.
+      throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired OTP', 401, {
+        kind: 'auth',
+        hintKey: 'otp_invalid'
+      });
     }
+
+    await this.fastify.redis.del(otpKey, attemptsKey, this.getOtpVerifyFailKey(input.phone));
     if (user.role !== Role.CUSTOMER) {
       // Same guard as password login on the customer audience: phone OTP must never mint
       // ADMIN tokens (that would skip the admin password + email OTP steps).
@@ -1119,38 +1125,36 @@ export class AuthService {
 
   /**
    * Lightweight identifier check used by login forms.
-   * Returns whether a phone number or email address belongs to a registered user.
-   * Deliberately does NOT reveal any account details beyond existence.
+   * Says whether a phone number or email is registered, and nothing else about the account.
+   * Only misses count towards the hourly cap: someone testing a list mostly misses, while
+   * customers who share an address (mobile carriers, offices) mostly hit.
    */
-  async checkIdentifier(input: CheckIdentifierInput): Promise<{
-    exists: boolean;
-    identifierType: 'phone' | 'email';
-    hasPhone: boolean;
-  }> {
+  async checkIdentifier(
+    input: CheckIdentifierInput,
+    clientIp: string
+  ): Promise<{ exists: boolean; identifierType: 'phone' | 'email' }> {
+    const missKey = `auth:check-identifier:misses:${stableHash(clientIp)}`;
+    const misses = Number((await this.fastify.redis.get(missKey)) ?? '0');
+    if (misses >= CHECK_IDENTIFIER_MAX_MISSES) {
+      const ttl = await this.fastify.redis.ttl(missKey);
+      throw new AppError(ERROR_CODES.RATE_LIMIT_EXCEEDED, 'Too many attempts. Try again later.', 429, {
+        retryAfterSeconds: ttl > 0 ? ttl : CHECK_IDENTIFIER_WINDOW_SECONDS
+      });
+    }
+
     const raw = input.identifier.trim();
     const identifierType: 'phone' | 'email' = raw.includes('@') ? 'email' : 'phone';
+    const user =
+      identifierType === 'email'
+        ? await this.fastify.prisma.user.findUnique({ where: { email: raw.toLowerCase() }, select: { id: true } })
+        : await this.fastify.prisma.user.findFirst({ where: { phone: raw }, select: { id: true } });
 
-    if (identifierType === 'email') {
-      const user = await this.fastify.prisma.user.findUnique({
-        where: { email: raw.toLowerCase() },
-        select: { id: true, phone: true }
-      });
-      return {
-        exists: !!user,
-        identifierType,
-        hasPhone: !!user?.phone
-      };
-    } else {
-      const user = await this.fastify.prisma.user.findFirst({
-        where: { phone: raw },
-        select: { id: true, phone: true }
-      });
-      return {
-        exists: !!user,
-        identifierType,
-        hasPhone: !!user?.phone
-      };
+    if (!user) {
+      // NX sets the window once, so repeated misses cannot extend it.
+      await this.fastify.redis.set(missKey, '0', 'EX', CHECK_IDENTIFIER_WINDOW_SECONDS, 'NX');
+      await this.fastify.redis.incr(missKey);
     }
+    return { exists: !!user, identifierType };
   }
 
   async login(input: LoginInput, context?: LoginContext): Promise<AuthResult> {
@@ -1330,7 +1334,9 @@ export class AuthService {
     await this.fastify.redis.set(otpKey, `${user.id}||${otpHash}`, 'EX', AuthService.ADMIN_LOGIN_OTP_TTL_SECONDS);
     await this.fastify.redis.del(attemptKey);
 
-    if (isDevelopmentLikeNodeEnv()) {
+    // Read by scripts/admin-contract-check.js. NODE_ENV must be set explicitly: unset counts as
+    // development elsewhere, and a server that forgot it must not leave live codes in Redis.
+    if (process.env.NODE_ENV?.trim() && isDevelopmentLikeNodeEnv()) {
       const ciKey = `auth:admin:login-otp:ci-plaintext:${emailHash}`;
       await this.fastify.redis.set(ciKey, otp, 'EX', AuthService.ADMIN_LOGIN_OTP_TTL_SECONDS);
     }

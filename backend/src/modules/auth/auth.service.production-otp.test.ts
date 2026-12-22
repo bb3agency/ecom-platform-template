@@ -45,7 +45,7 @@ function createHarness() {
     jwt: { sign: vi.fn().mockReturnValue('token') }
   } as unknown as FastifyInstance;
 
-  return { service: new AuthService(fastify), mocks: { notificationsAdd } };
+  return { service: new AuthService(fastify), mocks: { notificationsAdd, redisSet: fastify.redis.set as unknown as ReturnType<typeof vi.fn> } };
 }
 
 describe('AuthService production OTP paths (no dev bypass)', () => {
@@ -77,5 +77,31 @@ describe('AuthService production OTP paths (no dev bypass)', () => {
       expect.objectContaining({ template: 'OtpVerification', to: 'admin@example.com' }),
       expect.any(Object)
     );
+  });
+});
+
+describe('AuthService plaintext admin OTP for the contract check', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each([
+    ['test', true],
+    ['production', false],
+    // Unset is treated as development elsewhere; a server that forgot it must not store live codes.
+    ['', false],
+    [undefined, false]
+  ])('NODE_ENV=%s stores it: %s', async (nodeEnv, stored) => {
+    vi.stubEnv('NODE_ENV', nodeEnv);
+    vi.stubEnv('AUTH_DEV_BYPASS', 'false');
+    vi.stubEnv('NOTIFY_EMAIL_ENABLED', 'true');
+    vi.stubEnv('RESEND_API_KEY', 're_test');
+    vi.stubEnv('RESEND_FROM', 'store@example.com');
+    const { service, mocks } = createHarness();
+
+    await service.requestAdminLoginOtp({ email: 'admin@example.com', password: 'correctpass', clientIp: '127.0.0.1' });
+
+    const keys = mocks.redisSet.mock.calls.map((call) => String(call[0]));
+    expect(keys.some((key) => key.includes('ci-plaintext'))).toBe(stored);
   });
 });
