@@ -948,6 +948,9 @@ model Invoice {
   gstBreakdown      Json?
   irnNumber         String?
   einvoiceQrUrl     String?
+  /// Everything the invoice printed when it was issued (InvoiceDocumentSnapshot). Re-rendering
+  /// uses this, never the live catalogue or settings. Null: issued before snapshots existed.
+  documentSnapshot  Json?
   issuedAt          DateTime    @default(now())
   creditNotes       CreditNote[]
 }
@@ -962,6 +965,10 @@ model CreditNote {
   amountPaise           Int
   reason                String
   pdfUrl                String?
+  /// The refund this note documents. Unique, so one refund can never get two notes.
+  refundKey             String?  @unique
+  /// Everything the note printed when it was issued (CreditNoteDocument).
+  documentSnapshot      Json?
   issuedAt              DateTime @default(now())
 
   @@index([orderId])

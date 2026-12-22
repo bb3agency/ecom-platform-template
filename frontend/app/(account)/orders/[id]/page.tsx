@@ -19,6 +19,7 @@ import {
   getMyOrder,
   cancelMyOrder,
   createReturnRequest,
+  downloadCustomerCreditNotePdf,
   downloadCustomerInvoicePdf,
   type OrderSummary,
   type OrderLineItem,
@@ -203,6 +204,18 @@ export default function AccountOrderDetailPage() {
         const result = await getMyOrder(order.id, accessToken);
         setOrder(result);
       }
+    } catch (err) {
+      toast.error(getApiErrorMessage(err));
+    } finally {
+      setDownloadingInvoice(false);
+    }
+  };
+
+  const handleDownloadCreditNote = async (creditNoteNumber: string) => {
+    if (!accessToken || !order) return;
+    setDownloadingInvoice(true);
+    try {
+      await downloadCustomerCreditNotePdf(order.id, creditNoteNumber, accessToken);
     } catch (err) {
       toast.error(getApiErrorMessage(err));
     } finally {
@@ -485,6 +498,30 @@ export default function AccountOrderDetailPage() {
             </span>
           </div>
         </div>
+
+        {(order.creditNotes ?? []).map((note) => (
+          <div
+            key={note.creditNoteNumber}
+            className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#efe8e4] pt-3 text-xs text-[#767676]"
+          >
+            <span>
+              Credit note{" "}
+              <span className="font-mono font-bold text-[#23403d]">{note.creditNoteNumber}</span>
+              {" · "}
+              {formatPrice(note.amountPaise)} refunded{" · "}issued {formatOrderDate(note.issuedAt)}
+            </span>
+            <button
+              type="button"
+              className="inline-flex h-10 sm:h-8 items-center gap-1.5 rounded-lg border border-[#efe8e4] px-3 text-xs font-bold text-[#23403d] transition-colors hover:bg-[#faf3ef] disabled:opacity-50"
+              disabled={downloadingInvoice}
+              aria-label={`Download credit note ${note.creditNoteNumber}`}
+              onClick={() => void handleDownloadCreditNote(note.creditNoteNumber)}
+            >
+              <FileDown className="size-3.5" aria-hidden />
+              Download PDF
+            </button>
+          </div>
+        ))}
       </DetailCard>
 
       {/* ── Shipping address ───────────────────────────────────────────── */}

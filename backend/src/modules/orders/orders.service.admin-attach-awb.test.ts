@@ -156,4 +156,71 @@ describe('OrdersService adminAttachAwb', () => {
       statusCode: 404
     });
   });
+
+  it('replaces a booking the courier cancelled and keeps nothing of it', async () => {
+    const { tx, service } = buildHarness({
+      ...baseOrder,
+      shipment: { awbNumber: 'AWB-DEAD', status: 'CANCELLED', provider: 'SHIPROCKET', labelUrl: 'https://old' }
+    });
+
+    await service.adminAttachAwb('order_1', { awbNumber: 'AWB-NEW' });
+
+    expect(tx.shipment.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        update: expect.objectContaining({
+          awbNumber: 'AWB-NEW',
+          labelUrl: null,
+          pickupScheduledDate: null,
+          shiprocketShipmentId: null
+        })
+      })
+    );
+    // The dead booking's order id must not be used to cancel the new parcel.
+    expect(tx.order.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ shiprocketOrderId: null }) })
+    );
+  });
+
+  it('does not ship an order that was cancelled at the same moment', async () => {
+    const { tx, service } = buildHarness({ ...baseOrder, status: OrderStatus.CONFIRMED });
+    const current = 'CANCELLED';
+    Object.assign(tx.order, {
+      update: async () => undefined,
+      updateMany: async ({ where }: { where: { status: string } }) => ({ count: where.status === current ? 1 : 0 })
+    });
+
+    await expect(service.adminAttachAwb('order_1', { awbNumber: 'AWB-NEW' })).rejects.toMatchObject({
+      code: ERROR_CODES.CONFLICT
+    });
+    expect(tx.orderStatusHistory.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('OrdersService courier cancellation job', () => {
+  function enqueueFor(shipment: { awbNumber: string | null; status: string }) {
+    const add = vi.fn().mockResolvedValue(undefined);
+    const service = new OrdersService({
+      log: { error: vi.fn() },
+      prisma: {},
+      queues: { shipping: { add } }
+    } as unknown as FastifyInstance);
+    const enqueue = (
+      service as unknown as {
+        enqueueShipmentCancellation: (orderId: string, shipment: unknown) => Promise<void>;
+      }
+    ).enqueueShipmentCancellation('order_1', shipment);
+    return enqueue.then(() => add);
+  }
+
+  it('carries no fixed job id, so an earlier job with the same id cannot swallow it', async () => {
+    const add = await enqueueFor({ awbNumber: 'AWB-1', status: 'BOOKED' });
+    expect(add).toHaveBeenCalledExactlyOnceWith('cancel-shipment', { orderId: 'order_1', awbNumber: 'AWB-1' }, undefined);
+  });
+
+  it.each(['CANCELLED', 'DELIVERED', 'RTO_INITIATED', 'RTO_DELIVERED'])(
+    'is not sent for a parcel that is %s',
+    async (status) => {
+      expect(await enqueueFor({ awbNumber: 'AWB-1', status })).not.toHaveBeenCalled();
+    }
+  );
 });

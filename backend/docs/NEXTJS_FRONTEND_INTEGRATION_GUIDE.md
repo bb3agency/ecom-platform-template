@@ -277,7 +277,7 @@ Use this matrix for both storefront and admin/ops frontend clients:
 | 404 | `NOT_FOUND` | Render not-found state/page; avoid destructive retries. |
 | 409 | `CONFLICT`, `INVALID_STATUS_TRANSITION`, `INSUFFICIENT_STOCK` | Refresh relevant state and show actionable conflict message. |
 | 409 | `CONFLICT` (identity boundary) | For admin/ops/customer signup/invite flows, show hard-stop "email already used in another account domain" guidance. |
-| 409 | `PRICE_CHANGED` | `POST /orders` / `POST /payments/prepare-checkout` only (backend-core 0.5.0). The cart is already re-priced; `error.details.items[] = { variantId, previousPricePaise, currentPricePaise }`. Reload cart + delivery quote, show a clear "prices changed" message and the new total; next submit uses a new idempotency key. Do not retry automatically (§6.3). |
+| 409 | `PRICE_CHANGED` | `POST /orders` / `POST /payments/prepare-checkout` only (backend-core 0.5.0). The cart is already re-priced; `error.details.items[] = { variantId, previousPricePaise, currentPricePaise }`, **empty** when the total moved because the coupon was removed or the delivery charge changed. Reload cart + delivery quote, show a clear "prices changed" message and the new total; next submit uses a new idempotency key. Do not retry automatically (§6.3). |
 | 409 | `DELIVERY_DISABLED` | COD chosen while delivery is off: reload store config and offer online payment. On an order action: the order was placed without delivery, so hide that action. |
 | 422 | `PINCODE_NOT_SERVICEABLE` | Block checkout continuation for that address and prompt alternate pincode/address. |
 | 429 | `RATE_LIMIT_EXCEEDED` | Show retry/backoff messaging; disable repeat actions for cooldown window. |
@@ -565,6 +565,7 @@ When `FEATURE_REVIEWS_ENABLED=false`, `/reviews/recent` and `/reviews/product/:s
 - `POST /payments/retry` — PREPAID only; retry for `PAYMENT_FAILED` orders (order must exist from old flow); returns `400 VALIDATION_ERROR` for COD orders. `initiate`/`retry` reuse the existing Razorpay order while the amount is unchanged (backend-core 0.5.0), so an open modal or second tab still matches
 - `GET /orders/:id` — **own orders only**; response includes `paymentMode` field; **filters out `PENDING_PAYMENT` and `PAYMENT_FAILED` orders on customer pages** (only CONFIRMED+ visible)
 - `GET /orders/:id/invoice.pdf` — authenticated customer invoice PDF download (attachment response)
+- `GET /orders/:id/credit-notes/:creditNoteNumber/pdf` — authenticated credit-note PDF download. The order response lists `creditNotes[]` as `{ creditNoteNumber, originalInvoiceNumber, reason, amountPaise, issuedAt }`, one per refund (`downloadCustomerCreditNotePdf` in `lib/orders-api.ts`)
 - `POST /orders/:id/cancel` — **customer:** only from `CONFIRMED` or `PROCESSING`; enforces `cancellationWindowHours` from store settings; enqueues shipment cancel when AWB exists
 - `POST /orders/:id/return-requests` — create return request for `DELIVERED` orders; body: `{ items: [{ orderItemId, quantity, reason? }], reason }`
   Refused with `409 DELIVERY_DISABLED` when `order.deliveryEnabled` is `false`.

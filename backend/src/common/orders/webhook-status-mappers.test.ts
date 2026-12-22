@@ -45,10 +45,22 @@ describe('webhook status mappers', () => {
     expect(mapShipmentWebhookStatus('CANCELLED')).toBe('CANCELLED');
     expect(mapShipmentWebhookStatus('Cancelled')).toBe('CANCELLED');
     expect(mapShipmentWebhookStatus('CANCELED')).toBe('CANCELLED');
-    expect(mapShipmentWebhookStatus('Cancellation Requested')).toBe('CANCELLED');
-    expect(mapShipmentWebhookStatus('AWB Cancellation Requested')).toBe('CANCELLED');
-    expect(mapShipmentWebhookStatus('Pickup Cancelled')).toBe('CANCELLED');
-    expect(mapShipmentWebhookStatus('Pickup Error')).toBe('CANCELLED');
+  });
+
+  it('never reads a cancellation REQUEST, a pickup problem or an expiry as a cancellation', () => {
+    // CANCELLED refunds the customer in full and restocks, so only a completed one counts.
+    expect(mapShipmentWebhookStatus('Cancellation Requested')).toBeNull();
+    expect(mapShipmentWebhookStatus('AWB Cancellation Requested')).toBeNull();
+    expect(mapShipmentWebhookStatus('Pickup Cancelled')).toBeNull();
+    expect(mapShipmentWebhookStatus('EXP')).toBeNull();
+    expect(mapShipmentWebhookStatus('Pickup Error')).toBe('BOOKED');
+  });
+
+  it('never reads a partial delivery as a delivery', () => {
+    // DELIVERED marks the whole COD amount as collected.
+    expect(mapShipmentWebhookStatus('Partial Delivered')).toBeNull();
+    expect(mapShipmentWebhookStatus('PARTIAL_DELIVERED')).toBeNull();
+    expect(mapShipmentWebhookStatus('Partially Delivered')).toBeNull();
   });
 
   it('maps Shiprocket status-master text to internal shipment statuses', () => {
@@ -66,7 +78,6 @@ describe('webhook status mappers', () => {
     expect(mapShipmentWebhookStatus('In Transit')).toBe('IN_TRANSIT');
     expect(mapShipmentWebhookStatus('Misrouted')).toBe('IN_TRANSIT');
     expect(mapShipmentWebhookStatus('Delayed')).toBe('IN_TRANSIT');
-    expect(mapShipmentWebhookStatus('Partial Delivered')).toBe('DELIVERED');
     expect(mapShipmentWebhookStatus('Lost')).toBe('FAILED_DELIVERY');
     expect(mapShipmentWebhookStatus('Damaged')).toBe('FAILED_DELIVERY');
     expect(mapShipmentWebhookStatus('RTO NDR')).toBe('RTO_INITIATED');
@@ -83,7 +94,7 @@ describe('webhook status mappers', () => {
     expect(mapShipmentWebhookStatus('NDR')).toBe('FAILED_DELIVERY');
     expect(mapShipmentWebhookStatus('RTO')).toBe('RTO_INITIATED');
     expect(mapShipmentWebhookStatus('RTD')).toBe('RTO_DELIVERED');
-    expect(mapShipmentWebhookStatus('EXP')).toBe('CANCELLED');
+    expect(mapShipmentWebhookStatus('RT')).toBe('RTO_INITIATED');
     expect(mapShipmentWebhookStatus('REV')).toBe('IN_TRANSIT');
   });
 

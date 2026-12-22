@@ -324,8 +324,10 @@ All require **customer JWT**. Rate-limited by `checkoutMutation`. All write rout
 
 **`409 PRICE_CHANGED` (backend-core 0.5.0):** checkout re-prices every cart line against the live variant price. If a line's add-time `priceSnapshot` is stale, the cart is re-priced (outside the rejected transaction, so the update sticks) and the call fails with `error.details.items = [{ variantId, previousPricePaise, currentPricePaise }]`. The frontend reloads cart + delivery quote, shows the new total, and the next submit uses a new idempotency key.
 
+The same `409` answers every other way the reviewed total can move, with an **empty** `details.items`: the cart's coupon can no longer be used (expired, paused, used up, below its minimum), in which case it has been taken off the cart; or the delivery charge differs from the quote last shown for that pincode and payment mode, in which case the old quote is dropped so the same change is reported once only. Not detectable: a quote that already left the cache (30 minutes). Stock problems stay `422 INSUFFICIENT_STOCK`.
+
 ### `POST /api/v1/payments/prepare-checkout`
-**PREPAID only (new flow)** — prepare a checkout session without creating a DB order yet. Body: `{ addressId?, shippingAddress?, notes? }` (same address shape as `/orders`). Returns `{ checkoutSessionId, razorpayOrderId, amount, currency }`. Stores a Redis-backed checkout session with 30-minute TTL. **No order created** — this is stateless until payment is confirmed. Idempotent via `idempotency-key` header. Stock checks subtract other carts' live reservations (same as `POST /orders`). Fails with **`409 PRICE_CHANGED`** on stale cart prices (same shape as `POST /orders` above).
+**PREPAID only (new flow)** — prepare a checkout session without creating a DB order yet. Body: `{ addressId?, shippingAddress?, notes? }` (same address shape as `/orders`). Returns `{ checkoutSessionId, razorpayOrderId, amount, currency }`. Stores a Redis-backed checkout session with 30-minute TTL. **No order created** — this is stateless until payment is confirmed. Idempotent via `idempotency-key` header. Stock checks subtract other carts' live reservations (same as `POST /orders`). Fails with **`409 PRICE_CHANGED`** when the total moved (same rules and shape as `POST /orders` above). On success the cart's stock is held for the same 30 minutes the session stays payable.
 
 ### `POST /api/v1/payments/confirm-prepaid`
 **PREPAID only (new flow)** — confirm a payment and create the order atomically. Body: `{ checkoutSessionId, razorpayOrderId, razorpayPaymentId, razorpaySignature }`. Verifies Razorpay signature, validates session is not expired, and creates order in `CONFIRMED` state. Returns the created order. **Idempotent** — if an order already exists for this `razorpayOrderId`, it is returned whatever its status (never a second order for one payment). In the order transaction it finalizes the coupon, clears the cart and writes the `process-order-update` outbox row (inventory deduction, notifications, invoice).
@@ -334,6 +336,9 @@ All require **customer JWT**. Rate-limited by `checkoutMutation`. All write rout
 
 ### `GET /api/v1/orders/:id`
 Customer view of a specific order. Owner-only (cannot view another customer's order). **Filters out `PENDING_PAYMENT` and `PAYMENT_FAILED` orders** — these are not visible on customer orders page (they never progressed to a real order). Returns order with `paymentMode` field and `invoice.hasPdf` for download eligibility.
+
+### `GET /api/v1/orders/:id/credit-notes/:creditNoteNumber/pdf`
+Customer credit-note PDF, owner only (404 for anyone else's order). Numbers come from `creditNotes[]` on the order response. One credit note exists per refund against an invoice; see `REFUND_LIFECYCLE.md`.
 
 ### `GET /api/v1/orders/:id/invoice.pdf`
 Download invoice PDF for a specific order. Owner-only. Returns PDF binary with `Content-Type: application/pdf`. **Generates the invoice on demand** when the order is invoice-eligible (`CONFIRMED`/`PROCESSING`/`SHIPPED`/`OUT_FOR_DELIVERY`/`DELIVERED`) but the async `generate-invoice` job has not produced a PDF yet (or dead-lettered) — the primary path remains async pre-generation at order confirmation. `404` for pre-payment/failed/cancelled orders without an invoice. The GST invoicing/billing toggles never block generation (since backend-core 0.1.92) — they only switch the PDF between "TAX INVOICE" (GST rows) and plain "INVOICE".
@@ -345,7 +350,7 @@ Customer self-service cancel. **Allowed only from `CONFIRMED` or `PROCESSING`** 
 **PREPAID only (old flow)** — returns Razorpay order params `{ orderId, provider, providerOrderId, amount, currency }` for an existing `PENDING_PAYMENT` order. Customer auth + `idempotency-key`. Since backend-core 0.5.0 it **reuses the Razorpay order already issued** for this order while that payment is `CREATED` or `FAILED` and the amount still equals `order.total` (a `FAILED` row is reset to `CREATED`). A new Razorpay order is created only when there is none or the amount changed. Minting a new one each time orphaned the previous `order_id`, so a customer paying from a still-open modal or a second tab was charged but could not be matched.
 
 ### `POST /api/v1/payments/retry`
-**PREPAID only (old flow)** — retry payment for an order stuck in `PAYMENT_FAILED` state. This is for legacy orders created before the new `confirm-prepaid` flow. Restores checkout cart reservations server-side, then returns Razorpay order params via `initiate` (same reuse rule: the existing Razorpay order is returned while the amount is unchanged). Returns `400 VALIDATION_ERROR` for COD orders. **Do not use for new `confirm-prepaid` flow** — new flow creates no order on payment failure, so retry is not needed.
+**PREPAID only (old flow)** — retry payment for an order stuck in `PAYMENT_FAILED` state. This is for legacy orders created before the new `confirm-prepaid` flow. Restores checkout cart reservations server-side, and refuses before any payment when that is no longer possible: `422 INSUFFICIENT_STOCK` when an item has sold out, `409 COUPON_USAGE_EXCEEDED` when the order's coupon has reached its limit. Then returns Razorpay order params via `initiate` (same reuse rule: the existing Razorpay order is returned while the amount is unchanged). Returns `400 VALIDATION_ERROR` for COD orders. **Do not use for new `confirm-prepaid` flow** — new flow creates no order on payment failure, so retry is not needed.
 
 ### `GET /api/v1/shipping/track/:awb`
 Track a shipment by AWB number. Public, no auth required. Returns courier status, tracking URL, estimated delivery date, and timeline events. Shows data from the linked order's shipment record.
@@ -489,6 +494,7 @@ Manual stock adjustment for a variant. Body: `{ quantity, note? }`. Creates an a
 | `GET /api/v1/admin/orders/board` | Kanban-style board with counts by status column. |
 | `GET /api/v1/admin/orders/export` | CSV export of orders matching current filters. Returns file download. Passes through `loadShedGuard`. Requires `orders:export` permission. |
 | `GET /api/v1/admin/orders/:id` | Full order detail: items, pricing, payment status, shipping info, timeline. |
+| `GET /api/v1/admin/orders/:id/credit-notes/:creditNoteNumber/pdf` | **`orders:read`** — credit-note PDF for any order. Numbers come from `creditNotes[]` on the order response. |
 | `GET /api/v1/admin/orders/:id/invoice.pdf` | Admin download of invoice PDF for any order. Generates on demand for invoice-eligible orders when the PDF is missing (same semantics as the customer endpoint). |
 
 ### Write routes — `orders:write` permission

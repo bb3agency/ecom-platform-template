@@ -5,6 +5,7 @@ import {
   type DeliveryRateResult,
   type GenerateLabelResult,
   type SchedulePickupResult,
+  type ServiceabilityOptions,
   type ServiceabilityResult,
   type ShipmentLookupResult,
   type ShippingProviderAdapter,
@@ -152,6 +153,7 @@ type ShiprocketListedShipment = {
   awb?: string | null;
   awb_code?: string | null;
   courier?: string | null;
+  status?: string | number | null;
 };
 
 type ShiprocketListedOrder = {
@@ -163,10 +165,40 @@ type ShiprocketListedOrder = {
 
 type ShiprocketOrdersListResponse = {
   data?: unknown;
+  meta?: { pagination?: { total_pages?: number } };
 };
+
+const ORDERS_PER_PAGE = 50;
+/** Pages read before a search counts as inconclusive (which throws, never "not found"). */
+const ORDERS_MAX_PAGES = 10;
+
+/**
+ * "CANCELED" / "Cancelled Before Dispatched", but NOT "CANCELLATION REQUESTED" (status 16):
+ * a request can still be refused, and the parcel then ships.
+ */
+const SHIPROCKET_CANCELLED_STATUS_PATTERN = /\bcancel+ed\b/i;
+const SHIPROCKET_CANCEL_REQUESTED_PATTERN = /\bcancell?ation[\s_]+requested\b/i;
+
+/** "Order cannot be cancelled", "cancellation not allowed for shipped orders", ... */
+const SHIPROCKET_CANCEL_REFUSED_PATTERN =
+  /\b(?:not|cannot|can't|unable|fail(?:ed|ure)?|invalid|error|denied|rejected|refused)\b/i;
+/** "Bulk Shipment cancellation is in progress. Please wait for some time." */
+const SHIPROCKET_CANCEL_PENDING_PATTERN = /\b(?:in progress|requested|please wait|being processed|initiated)\b/i;
 
 // "Ohh! This AWB has been cancelled." / "Order is already canceled" / "has already been cancelled".
 const SHIPROCKET_ALREADY_CANCELLED_PATTERN = /\b(?:already\s+(?:been\s+)?cancel+ed|has\s+been\s+cancel+ed)\b/i;
+
+function listShipments(order: ShiprocketListedOrder): ShiprocketListedShipment[] {
+  if (Array.isArray(order.shipments)) {
+    return order.shipments;
+  }
+  return order.shipments ? [order.shipments] : [];
+}
+
+function readAwb(shipment: ShiprocketListedShipment): string | undefined {
+  const raw = shipment.awb || shipment.awb_code;
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : undefined;
+}
 
 export default class ShiprocketAdapter implements ShippingProviderAdapter {
   private readonly email: string;
@@ -281,6 +313,9 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
       );
     }
 
+    if (res.status === 204) {
+      return {} as T; // Documented success of /orders/cancel: no body.
+    }
     return this.parseJson(res) as Promise<T>;
   }
 
@@ -293,7 +328,11 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
     }
   }
 
-  async checkServiceability(pincode: string, originPincode?: string): Promise<ServiceabilityResult> {
+  async checkServiceability(
+    pincode: string,
+    originPincode?: string,
+    options?: ServiceabilityOptions
+  ): Promise<ServiceabilityResult> {
     const pickupPincode = originPincode?.trim() || process.env.SHIPROCKET_PICKUP_PINCODE?.trim() || '';
     if (!pickupPincode) {
       throw new AppError(
@@ -305,8 +344,8 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
     const query = new URLSearchParams({
       pickup_postcode: pickupPincode,
       delivery_postcode: pincode,
-      weight: '0.5',
-      cod: '0'
+      weight: options?.totalWeightGrams ? String(Math.max(0.01, options.totalWeightGrams / 1000)) : '0.5',
+      cod: options?.paymentMode === 'COD' ? '1' : '0'
     });
 
     const payload = await this.request<ShiprocketServiceabilityResponse>(
@@ -572,23 +611,46 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
   }
 
   /**
+   * All orders Shiprocket's fuzzy `search` returns, across pages. The order wanted can sit on
+   * any page (order numbers share a prefix), and callers read "nothing found" as "safe to
+   * book again", so an incomplete result throws instead of being returned.
+   */
+  private async searchOrders(search: string): Promise<unknown[]> {
+    const entries: unknown[] = [];
+    for (let page = 1; page <= ORDERS_MAX_PAGES; page++) {
+      const payload = await this.request<ShiprocketOrdersListResponse>(
+        `/orders?search=${encodeURIComponent(search)}&per_page=${ORDERS_PER_PAGE}${page > 1 ? `&page=${page}` : ''}`
+      );
+      if (!Array.isArray(payload.data)) {
+        throw new AppError(
+          ERROR_CODES.INTERNAL_ERROR,
+          'Shiprocket order lookup returned an unexpected response shape',
+          422
+        );
+      }
+      entries.push(...(payload.data as unknown[]));
+      const totalPages = payload.meta?.pagination?.total_pages;
+      const isLastPage =
+        typeof totalPages === 'number' ? page >= totalPages : payload.data.length < ORDERS_PER_PAGE;
+      if (isLastPage) {
+        return entries;
+      }
+    }
+    throw new AppError(
+      ERROR_CODES.INTERNAL_ERROR,
+      `Shiprocket returned too many orders for "${search}" to be sure of the answer`,
+      422
+    );
+  }
+
+  /**
    * Looks a booking up by OUR client reference — the order number we send as the
    * Shiprocket channel `order_id`. Shiprocket's search is fuzzy, so only exact
    * `channel_order_id` matches count. A live match wins over cancelled ones.
    * Any unexpected response shape throws: the caller must never book blind.
    */
   async findShipmentByReference(clientReference: string): Promise<ShipmentLookupResult> {
-    const payload = await this.request<ShiprocketOrdersListResponse>(
-      `/orders?search=${encodeURIComponent(clientReference)}&per_page=50`
-    );
-    if (!Array.isArray(payload.data)) {
-      throw new AppError(
-        ERROR_CODES.INTERNAL_ERROR,
-        'Shiprocket order lookup returned an unexpected response shape',
-        422
-      );
-    }
-    const entries: unknown[] = payload.data;
+    const entries = await this.searchOrders(clientReference);
     const matches = entries.filter(
       (entry): entry is ShiprocketListedOrder =>
         Boolean(entry) &&
@@ -600,7 +662,7 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
       return { state: 'not_found', providerPayload };
     }
     const isCancelled = (entry: ShiprocketListedOrder) =>
-      /cancel/i.test(String(entry.status ?? ''));
+      SHIPROCKET_CANCELLED_STATUS_PATTERN.test(String(entry.status ?? ''));
     const live = matches.find((entry) => !isCancelled(entry));
     if (!live) {
       const [cancelled] = matches;
@@ -610,15 +672,23 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
         providerPayload
       };
     }
-    const shipments = Array.isArray(live.shipments)
-      ? live.shipments
-      : live.shipments
-        ? [live.shipments]
-        : [];
-    const [firstShipment] = shipments;
-    const shipmentId = firstShipment?.id != null ? String(firstShipment.id) : undefined;
-    const awbRaw = firstShipment?.awb ?? firstShipment?.awb_code;
-    const awbNumber = typeof awbRaw === 'string' && awbRaw.trim().length > 0 ? awbRaw.trim() : undefined;
+    if (SHIPROCKET_CANCEL_REQUESTED_PATTERN.test(String(live.status ?? ''))) {
+      // Neither live nor cancelled yet: adopting it or booking again could both be wrong.
+      throw new AppError(
+        ERROR_CODES.INTERNAL_ERROR,
+        `Shiprocket has a cancellation pending for ${clientReference}. Try again once it is settled there.`,
+        422
+      );
+    }
+    const shipments = listShipments(live);
+    // One order can carry several shipments (an earlier one without an AWB, or cancelled).
+    // The one with an AWB is the parcel; which position it has in the list means nothing.
+    const usable = shipments.filter(
+      (entry) => !SHIPROCKET_CANCELLED_STATUS_PATTERN.test(String(entry.status ?? ''))
+    );
+    const shipment = usable.find((entry) => readAwb(entry)) ?? usable[0];
+    const shipmentId = shipment?.id != null ? String(shipment.id) : undefined;
+    const awbNumber = shipment ? readAwb(shipment) : undefined;
     return {
       state: 'found',
       ...(live.id != null ? { shiprocketOrderId: String(live.id) } : {}),
@@ -626,8 +696,8 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
       ...(awbNumber
         ? { awbNumber, trackingUrl: `https://shiprocket.co/tracking/${awbNumber}` }
         : {}),
-      ...(typeof firstShipment?.courier === 'string' && firstShipment.courier
-        ? { courierName: firstShipment.courier }
+      ...(typeof shipment?.courier === 'string' && shipment.courier
+        ? { courierName: shipment.courier }
         : {}),
       providerPayload: { ...providerPayload, status: String(live.status ?? '') }
     };
@@ -648,6 +718,7 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
    */
   async findShipmentByAwb(awbNumber: string): Promise<ShipmentLookupResult> {
     const wanted = awbNumber.trim();
+    let tracked: ShipmentLookupResult | null = null;
 
     // 1) AWB-native lookup. /courier/track/awb/{awb} is keyed by the AWB itself, and its
     //    shipment_track entries carry Shiprocket's own shipment/order ids. This is tried
@@ -655,17 +726,22 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
     //    reliably match an AWB — which is why an earlier version of this method found
     //    nothing for a parcel booked in the dashboard.
     try {
-      const tracked = await this.request<ShiprocketTrackByAwbResponse>(
+      const payload = await this.request<ShiprocketTrackByAwbResponse>(
         `/courier/track/awb/${encodeURIComponent(wanted)}`
       );
-      const track = tracked.tracking_data?.shipment_track;
+      const track = payload.tracking_data?.shipment_track;
       const entry = Array.isArray(track) ? track[0] : undefined;
       // Shiprocket is inconsistent about which key holds the shipment id here, so read
       // every spelling seen in the wild rather than betting on one.
       const shipmentId = firstIdLike(entry, ['shipment_id', 'id']);
-      const orderId = firstIdLike(entry, ['order_id', 'channel_order_id']);
+      // `order_id` only: `channel_order_id` is OUR reference, and cancelling by it would hit
+      // nothing, or somebody else's order.
+      const orderId = firstIdLike(entry, ['order_id']);
+      if (typeof entry?.current_status === 'string' && SHIPROCKET_CANCELLED_STATUS_PATTERN.test(entry.current_status)) {
+        return { state: 'cancelled', awbNumber: wanted, providerPayload: { matchedBy: 'track-awb' } };
+      }
       if (shipmentId) {
-        return {
+        tracked = {
           state: 'found',
           awbNumber: wanted,
           trackingUrl: `https://shiprocket.co/tracking/${wanted}`,
@@ -673,37 +749,24 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
           ...(orderId ? { shiprocketOrderId: orderId } : {}),
           providerPayload: { matchedBy: 'track-awb' }
         };
+        if (orderId) {
+          return tracked;
+        }
       }
-    } catch {
+    } catch (error) {
+      if (SHIPROCKET_ALREADY_CANCELLED_PATTERN.test(error instanceof Error ? error.message : '')) {
+        return { state: 'cancelled', awbNumber: wanted, providerPayload: { matchedBy: 'track-awb' } };
+      }
       // Fall through to the orders search — a tracking miss is not fatal.
     }
 
     // 2) Orders search. Kept as a fallback: it does match an AWB for some accounts, and
     //    it returns the richer shipment record when it does.
-    const payload = await this.request<ShiprocketOrdersListResponse>(
-      `/orders?search=${encodeURIComponent(wanted)}&per_page=50`
-    );
-    if (!Array.isArray(payload.data)) {
-      throw new AppError(
-        ERROR_CODES.INTERNAL_ERROR,
-        'Shiprocket order lookup returned an unexpected response shape',
-        422
-      );
-    }
-    const entries: unknown[] = payload.data;
-    const sameAwb = (shipment: ShiprocketListedShipment | undefined): boolean => {
-      const raw = shipment?.awb ?? shipment?.awb_code;
-      return typeof raw === 'string' && raw.trim() === wanted;
-    };
+    const entries = await this.searchOrders(wanted);
     for (const entry of entries) {
       if (!entry || typeof entry !== 'object') continue;
       const order = entry as ShiprocketListedOrder;
-      const shipments = Array.isArray(order.shipments)
-        ? order.shipments
-        : order.shipments
-          ? [order.shipments]
-          : [];
-      const match = shipments.find(sameAwb);
+      const match = listShipments(order).find((shipment) => readAwb(shipment) === wanted);
       if (!match) continue;
       const shipmentId = match.id != null ? String(match.id) : undefined;
       return {
@@ -716,7 +779,7 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
         providerPayload: { matchedBy: 'orders-search' }
       };
     }
-    return { state: 'not_found', providerPayload: { matchedBy: 'none', searched: wanted } };
+    return tracked ?? { state: 'not_found', providerPayload: { matchedBy: 'none', searched: wanted } };
   }
 
   async trackShipment(awbNumber: string): Promise<TrackShipmentResult> {
@@ -810,16 +873,45 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
       }
       throw error;
     }
-    const message = typeof payload.message === 'string' ? payload.message.toLowerCase() : '';
-    const cancelled = message.includes('cancel') || message.includes('success');
-    if (!cancelled) {
+    const message = typeof payload.message === 'string' ? payload.message : '';
+    // Refusals first: "Order cannot be cancelled" also contains "cancelled".
+    if (SHIPROCKET_CANCEL_REFUSED_PATTERN.test(message)) {
       throw new AppError(
         ERROR_CODES.INTERNAL_ERROR,
-        `Shiprocket did not confirm cancellation for order ${orderId}: ${message || JSON.stringify(payload).slice(0, 200)}`,
+        `Shiprocket refused to cancel order ${orderId}: ${message.slice(0, 200)}`,
+        422
+      );
+    }
+    const confirmed =
+      !SHIPROCKET_CANCEL_PENDING_PATTERN.test(message) && /\b(?:cancel+ed|success(?:ful(?:ly)?)?)\b/i.test(message);
+    // The documented answer is an empty 204, and cancelling runs in the background there, so
+    // anything that is not a plain confirmation is checked against the order itself.
+    if (!confirmed && !(await this.isOrderCancelled(orderId))) {
+      throw new AppError(
+        ERROR_CODES.INTERNAL_ERROR,
+        `Shiprocket accepted the cancellation of order ${orderId} but still shows it as active` +
+          `${message ? ` (${message.slice(0, 200)})` : ''}`,
         422
       );
     }
     return { cancelled: true, providerPayload: payload };
+  }
+
+  /** Reads the order back, twice with a short pause because the cancellation is asynchronous. */
+  private async isOrderCancelled(orderId: string): Promise<boolean> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+      const payload = await this.request<{ data?: { status?: unknown } }>(
+        `/orders/show/${encodeURIComponent(orderId)}`
+      );
+      const status = payload.data?.status;
+      if (typeof status === 'string' && SHIPROCKET_CANCELLED_STATUS_PATTERN.test(status)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   async schedulePickup(shiprocketShipmentId: string): Promise<SchedulePickupResult> {
@@ -939,7 +1031,7 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
   }
 
   private resolveShipmentIdPayload(shiprocketShipmentId: string): number | string {
-    const parsed = Number.parseInt(shiprocketShipmentId, 10);
-    return Number.isFinite(parsed) ? parsed : shiprocketShipmentId;
+    // Digits only: parseInt would turn an AWB such as "7D137089279" into 7.
+    return /^\d{1,15}$/.test(shiprocketShipmentId) ? Number(shiprocketShipmentId) : shiprocketShipmentId;
   }
 }

@@ -1,7 +1,6 @@
 const { PrismaClient, OrderStatus, PaymentProvider, PaymentStatus, Role } = require('@prisma/client');
 const bcrypt = require('bcryptjs');
 
-const CREDIT_NOTE_PREFIX = 'CREDIT_NOTE|';
 
 function makeUniqueToken() {
   return `${Date.now()}-${Math.floor(Math.random() * 100000)}`;
@@ -35,13 +34,7 @@ async function main() {
       where: {
         userId: fixtureUser.id,
         status: OrderStatus.REFUNDED,
-        statusHistory: {
-          some: {
-            note: {
-              startsWith: CREDIT_NOTE_PREFIX
-            }
-          }
-        }
+        creditNotes: { some: {} }
       },
       orderBy: { createdAt: 'desc' }
     });
@@ -101,11 +94,6 @@ async function main() {
     const providerPaymentId = `fixture_payment_${token}`;
     const invoiceNumber = `FIX-INV-${token}`;
     const creditNoteNumber = `CN-${token}`;
-    const notePayload = {
-      creditNoteNumber,
-      originalInvoiceNumber: invoiceNumber,
-      reason: 'Fixture refund for contract validation'
-    };
 
     const createdOrder = await prisma.$transaction(async (tx) => {
       const order = await tx.order.create({
@@ -154,11 +142,22 @@ async function main() {
         }
       });
 
-      await tx.invoice.create({
+      const invoice = await tx.invoice.create({
         data: {
           orderId: order.id,
           invoiceNumber,
           pdfUrl: `https://example.com/fixtures/${invoiceNumber}.pdf`
+        }
+      });
+
+      await tx.creditNote.create({
+        data: {
+          orderId: order.id,
+          invoiceId: invoice.id,
+          creditNoteNumber,
+          amountPaise: 10000,
+          reason: 'Fixture refund for contract validation',
+          refundKey: `fixture_refund_${token}`
         }
       });
 
@@ -171,7 +170,7 @@ async function main() {
             orderId: order.id,
             fromStatus: OrderStatus.CANCELLED,
             toStatus: OrderStatus.REFUNDED,
-            note: `${CREDIT_NOTE_PREFIX}${JSON.stringify(notePayload)}`
+            note: 'Fixture refund processed'
           }
         ]
       });

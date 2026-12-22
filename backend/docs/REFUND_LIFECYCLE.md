@@ -48,9 +48,21 @@ cancel (admin / customer / courier webhook / manual courier sync)
 | `refund.processed` / `refund.failed` handling | `backend/queues/workers/order-processing.worker.ts` (`payment-webhook` job) |
 | Orphan / missed-webhook captures (see §9) | `backend/queues/workers/razorpay-capture-reconcile.ts`, `refunds.worker.ts` (`refund-orphan-capture`) |
 | "Refund still owed" rule (detail + Prisma where) | `backend/src/modules/orders/refund-owed.ts` |
+| Credit notes | `backend/src/modules/invoices/generate-credit-note.ts` (`generate-credit-note` job) |
 | Admin retry action | `OrdersService.adminRetryRefund`, route `POST /api/v1/admin/orders/:id/refund/retry` |
 | Admin UI | `frontend/components/admin/AdminOrderRefundOwedNotice.tsx`, `AdminOrderTimelinePanel.tsx`, `AdminOrdersList.tsx` (Refund filter), `AdminDashboardPanels.tsx` (Needs attention) |
 | History labels | `frontend/lib/order-history-event.ts` |
+
+### Credit notes
+
+Every refund that has gone through gets one credit note against the order's invoice.
+
+- **One per refund.** The job payload's `providerRefundId` is the key (`rfnd_…` from the gateway, `manual-…` for a refund recorded by hand). `CreditNote.refundKey` is unique, so a redelivered or concurrent job returns the existing note.
+- **Number.** `CRN-<year>-<5 digits>`, one consecutive series per store. Notes issued before this series keep their `CN-…` number.
+- **Content.** Based on what the invoice recorded when it was issued: its GST rates, HSN codes, GSTIN, supply type and GST mode, plus the invoice number and date (CGST Act s.34, CGST Rule 53). A refund for an approved return credits the returned items. Any other refund is spread over the invoice in proportion. The credits never exceed the invoice. A refund beyond it is shown as "Other refund", without tax. An invoice issued without GST gets a plain note without tax columns.
+- **Storage.** The row and its number are written in a short transaction. The PDF is rendered and uploaded after it, and a failed upload is finished by the job's retry under the same number.
+- **Download.** `GET /orders/:id/credit-notes/:creditNoteNumber/pdf` for the owner, and the same path under `/admin` with `orders:read`.
+- **Before this change** notes existed only as text in the order history. The migration copied what that text recorded into `CreditNote`. Their stored PDFs are served as they are. A missing file is rebuilt from current records and marked as a reissued copy.
 
 ## 3. Automatic retry schedule
 

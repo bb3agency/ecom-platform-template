@@ -49,26 +49,31 @@ export function useAdminOrderDetail(orderId: string) {
   return { order, loading, error, reload };
 }
 
-function useInvoiceDownload(order: AdminOrderDetailFull | null, onGenerated: () => void) {
+function useDocumentDownload(order: AdminOrderDetailFull | null, onGenerated: () => void) {
   const accessToken = useAuthStore((s) => s.accessToken);
   const [busy, setBusy] = useState(false);
 
-  async function download() {
+  /** The invoice, or one of the order's credit notes when its number is given. */
+  async function download(creditNoteNumber?: string) {
     if (!order || !accessToken) return;
+    const path = creditNoteNumber ? `credit-notes/${encodeURIComponent(creditNoteNumber)}/pdf` : "invoice.pdf";
+    const invoiceFilename = order.invoice?.invoiceNumber
+      ? `${order.invoice.invoiceNumber}.pdf`
+      : `${order.orderNumber}-invoice.pdf`;
     setBusy(true);
     try {
-      const response = await fetch(`${getBrowserApiBaseUrl()}/admin/orders/${order.id}/invoice.pdf`, {
+      const response = await fetch(`${getBrowserApiBaseUrl()}/admin/orders/${order.id}/${path}`, {
         headers: { Authorization: `Bearer ${accessToken}` },
         credentials: "include",
       });
-      if (!response.ok) throw await parseApiErrorFromResponse(response, "Unable to download invoice.");
+      if (!response.ok) throw await parseApiErrorFromResponse(response, creditNoteNumber ? "Unable to download credit note." : "Unable to download invoice.");
       const blob = await response.blob();
       const objectUrl = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = objectUrl;
       anchor.download = resolveDownloadFilename(
         response,
-        order.invoice?.invoiceNumber ? `${order.invoice.invoiceNumber}.pdf` : `${order.orderNumber}-invoice.pdf`,
+        creditNoteNumber ? `${creditNoteNumber}.pdf` : invoiceFilename,
       );
       anchor.click();
       // Deferred: revoking synchronously can abort the save in Firefox/Safari.
@@ -93,7 +98,7 @@ export function AdminOrderDetailHeader({
   onChanged: () => void;
 }) {
   const status = orderStatusDisplay(order.status, order);
-  const invoice = useInvoiceDownload(order, onChanged);
+  const invoice = useDocumentDownload(order, onChanged);
   const canInvoice = Boolean(order.invoice?.hasPdf) || isInvoiceEligibleOrderStatus(order.status);
 
   return (
@@ -108,12 +113,27 @@ export function AdminOrderDetailHeader({
         </>
       }
       actions={
-        canInvoice ? (
-          <Button type="button" variant="outline" size="lg" onClick={() => void invoice.download()} disabled={invoice.busy}>
-            {invoice.busy ? <Loader2 className="animate-spin" aria-hidden /> : <FileDown aria-hidden />}
-            {order.invoice?.invoiceNumber ? `Invoice ${order.invoice.invoiceNumber}` : "Download invoice"}
-          </Button>
-        ) : null
+        <>
+          {canInvoice ? (
+            <Button type="button" variant="outline" size="lg" onClick={() => void invoice.download()} disabled={invoice.busy}>
+              {invoice.busy ? <Loader2 className="animate-spin" aria-hidden /> : <FileDown aria-hidden />}
+              {order.invoice?.invoiceNumber ? `Invoice ${order.invoice.invoiceNumber}` : "Download invoice"}
+            </Button>
+          ) : null}
+          {(order.creditNotes ?? []).map(({ creditNoteNumber }) => (
+            <Button
+              key={creditNoteNumber}
+              type="button"
+              variant="outline"
+              size="lg"
+              onClick={() => void invoice.download(creditNoteNumber)}
+              disabled={invoice.busy}
+            >
+              <FileDown aria-hidden />
+              {`Credit note ${creditNoteNumber}`}
+            </Button>
+          ))}
+        </>
       }
     />
   );

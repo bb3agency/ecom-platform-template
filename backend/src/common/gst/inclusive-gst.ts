@@ -39,7 +39,7 @@ export function computeInclusiveGstSplit(
  * to EXACTLY `amountPaise` (no rounding drift). Zero total weight → everything on the
  * first part.
  */
-function apportion(amountPaise: number, weights: number[]): number[] {
+export function apportion(amountPaise: number, weights: number[]): number[] {
   const totalWeight = weights.reduce((sum, w) => sum + w, 0);
   if (weights.length === 0) return [];
   if (totalWeight <= 0) {
@@ -74,9 +74,14 @@ export type GstTaxLineInput = {
   unitPricePaise: number;
   lineTotalPaise: number;
   taxRatePercent: number;
+  /**
+   * False for a line the order's coupon does not cover. The discount was granted on the
+   * covered lines only, so only their taxable value goes down. Absent means covered.
+   */
+  discountEligible?: boolean;
 };
 
-export type GstTaxLine = GstTaxLineInput & {
+export type GstTaxLine = Omit<GstTaxLineInput, 'discountEligible'> & {
   cgstPaise: number;
   sgstPaise: number;
   igstPaise: number;
@@ -96,7 +101,8 @@ export type GstTaxLine = GstTaxLineInput & {
  *     with the client's CA if that ever needs to change.)
  *  2. **Order-level discount reduces the taxable consideration**, apportioned across item
  *     rows in proportion to their value (largest-remainder, exact to the paise). Rows
- *     therefore carry their NET (post-discount) amount — what was actually charged.
+ *     therefore carry their NET (post-discount) amount — what was actually charged. A coupon
+ *     limited to some products or categories reduces only the rows it covers.
  *
  * Amounts remain GST-INCLUSIVE throughout: the tax is carved out of what was charged, never
  * added on top, so the grand total never changes. With GST billing off every rate is 0, so
@@ -111,9 +117,16 @@ export function buildOrderGstTaxLines(input: {
   const itemsGross = items.reduce((sum, item) => sum + item.lineTotalPaise, 0);
   // Never discount more than the goods are worth (a coupon can't create negative value).
   const discountPaise = Math.min(Math.max(0, Math.round(input.discountPaise || 0)), itemsGross);
+  const coveredGross = items.reduce(
+    (sum, item) => (item.discountEligible === false ? sum : sum + item.lineTotalPaise),
+    0
+  );
+  // The covered rows cannot absorb the discount when the coupon or the catalogue was edited
+  // after the sale. Spread it over everything then: a row must never go negative.
+  const honourScope = coveredGross >= discountPaise;
   const discountShares = apportion(
     discountPaise,
-    items.map((item) => item.lineTotalPaise)
+    items.map((item) => (honourScope && item.discountEligible === false ? 0 : item.lineTotalPaise))
   );
 
   return items.map((item, index) => {

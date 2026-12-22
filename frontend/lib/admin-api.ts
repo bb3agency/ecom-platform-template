@@ -358,6 +358,8 @@ export interface AdminOrderDetailFull {
     hasPdf: boolean;
     issuedAt: string;
   } | null;
+  /** One per refund against the invoice, oldest first. */
+  creditNotes?: Array<{ creditNoteNumber: string; amountPaise: number; issuedAt: string }>;
   packingBox?: {
     lengthCm: number;
     widthCm: number;

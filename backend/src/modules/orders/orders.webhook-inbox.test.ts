@@ -153,6 +153,35 @@ describe('OrdersService Razorpay webhook inbox reliability (be-rel-05)', () => {
     expect(row?.status).toBe('ENQUEUED');
   });
 
+  it('passes on which return a refund paid for, so the credit note can credit those goods', async () => {
+    const { service, outboxCreate } = createService();
+    const returnRequestId = '0b9f2f0e-5a0c-4c0e-9a55-3f1d1f6f8f11';
+    const refundPayload = Buffer.from(
+      JSON.stringify({
+        event: 'refund.processed',
+        payload: {
+          payment: { entity: { id: 'pay_1', order_id: 'order_1' } },
+          refund: {
+            entity: {
+              id: 'rfnd_1',
+              amount: 20000,
+              notes: { reason: `Refund for approved return request ${returnRequestId}` }
+            }
+          }
+        }
+      })
+    );
+    const refundSignature = createHmac('sha256', 'rzp-secret').update(refundPayload).digest('hex');
+
+    await service.processPaymentWebhook(refundSignature, refundPayload, 'evt_refund');
+
+    expect(outboxCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        payload: expect.objectContaining({ providerRefundId: 'rfnd_1', refundAmountPaise: 20000, returnRequestId })
+      })
+    });
+  });
+
   it('still acknowledges true duplicates without re-enqueueing', async () => {
     const { service, outboxCreate } = createService();
 

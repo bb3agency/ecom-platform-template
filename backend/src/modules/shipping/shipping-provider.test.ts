@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { resolveShippingProviderRuntime, resolveDualShippingRuntime, createShippingAdapterForProvider } from './shipping-provider';
+import { resolveShippingProviderRuntime, resolveDualShippingRuntime, createShippingAdapterForProvider, withCircuitBreaker } from './shipping-provider';
 
 describe('shipping provider runtime', () => {
   afterEach(() => {
@@ -173,4 +173,64 @@ describe('dual shipping runtime', () => {
     });
   });
 
+});
+
+describe('no-op provider on a live store', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+  const noop = () => {
+    vi.stubEnv('SHIPPING_PROVIDER', '');
+    return resolveShippingProviderRuntime().adapter!;
+  };
+  const rate = { destinationPincode: '500001', originPincode: '560001', totalWeightGrams: 500 };
+
+  it.each(['production', 'staging'])('refuses to quote free delivery in %s', async (env) => {
+    vi.stubEnv('NODE_ENV', env);
+    await expect(noop().checkServiceability('500001')).resolves.toMatchObject({ serviceable: false });
+    await expect(noop().calculateDeliveryRate(rate)).rejects.toMatchObject({
+      code: 'PINCODE_NOT_SERVICEABLE',
+      message: expect.stringContaining('no courier is configured')
+    });
+  });
+
+  it.each(['development', 'test'])('still answers in %s', async (env) => {
+    vi.stubEnv('NODE_ENV', env);
+    await expect(noop().checkServiceability('500001')).resolves.toMatchObject({ serviceable: true });
+    await expect(noop().calculateDeliveryRate(rate)).resolves.toMatchObject({ shippingChargePaise: 0 });
+  });
+});
+
+describe('circuit breaker', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+  const delhivery = (extra: Record<string, string>) =>
+    createShippingAdapterForProvider('delhivery', { DELHIVERY_API_KEY: 'k', ...extra } as NodeJS.ProcessEnv)!;
+  const failCalls = async (adapter: ReturnType<typeof delhivery>, times: number) => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 500, text: async () => '{}' });
+    vi.stubGlobal('fetch', fetchMock);
+    for (let i = 0; i < times; i++) {
+      await adapter.checkServiceability('500001').catch(() => undefined);
+    }
+    return fetchMock.mock.calls.length;
+  };
+
+  it.each(['', 'abc', '0', '-1'])('falls back to 5 failures / 30 s for the setting "%s"', async (raw) => {
+    const adapter = delhivery({ SHIPPING_CB_FAILURE_THRESHOLD: raw, SHIPPING_CB_COOLDOWN_MS: raw });
+    expect(await failCalls(adapter, 8)).toBe(5);
+  });
+
+  it('offers an optional action only when the courier adapter has it', async () => {
+    const { NoopShippingAdapter } = await import('./adapters/noop-shipping.adapter');
+    const raw = new NoopShippingAdapter() as unknown as Parameters<typeof withCircuitBreaker>[0];
+    const wrapped = withCircuitBreaker(raw, {} as NodeJS.ProcessEnv);
+    expect(wrapped.schedulePickup).toBeUndefined();
+    expect(wrapped.generateLabel).toBeUndefined();
+    expect(delhivery({}).schedulePickup).toBeTypeOf('function');
+  });
+
+  it('honours a valid setting', async () => {
+    expect(await failCalls(delhivery({ SHIPPING_CB_FAILURE_THRESHOLD: '2' }), 5)).toBe(2);
+  });
 });

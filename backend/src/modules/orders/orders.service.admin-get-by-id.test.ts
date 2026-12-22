@@ -23,6 +23,15 @@ describe('OrdersService admin get order by id', () => {
             updatedAt: new Date('2026-04-27T00:00:00.000Z'),
             items: [],
             statusHistory: [],
+            creditNotes: [
+              {
+                creditNoteNumber: 'CRN-2026-00001',
+                amountPaise: 10000,
+                reason: 'Refund processed',
+                issuedAt: new Date('2026-04-28T00:00:00.000Z'),
+                invoice: { invoiceNumber: 'INV-2026-00001' }
+              }
+            ],
             payment: {
               id: 'payment_1',
               provider: 'RAZORPAY',
@@ -60,6 +69,16 @@ describe('OrdersService admin get order by id', () => {
       refundPendingAmountPaise: 0,
       refundedAmountPaise: 10000
     });
+    // Credit notes come from their table, not from the order's history text.
+    expect(result.creditNotes).toEqual([
+      {
+        creditNoteNumber: 'CRN-2026-00001',
+        originalInvoiceNumber: 'INV-2026-00001',
+        reason: 'Refund processed',
+        amountPaise: 10000,
+        issuedAt: '2026-04-28T00:00:00.000Z'
+      }
+    ]);
     expect(result.payment).not.toHaveProperty('currency');
     expect(result.payment).not.toHaveProperty('webhookPayload');
     expect(result.payment).not.toHaveProperty('createdAt');

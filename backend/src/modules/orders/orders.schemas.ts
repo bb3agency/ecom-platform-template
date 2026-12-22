@@ -314,6 +314,16 @@ export const adminGetInvoicePdfSchema = {
   }
 } as const;
 
+const creditNotePdfParams = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['id', 'creditNoteNumber'],
+  properties: {
+    id: { type: 'string', maxLength: 64 },
+    creditNoteNumber: { type: 'string', pattern: '^[A-Za-z0-9-]{1,40}$' }
+  }
+} as const;
+
 const emptyQuerystringSchema = {
   type: 'object',
   additionalProperties: false,
@@ -400,11 +410,13 @@ const orderStatusHistoryItemSchema = {
 const creditNoteItemSchema = {
   type: 'object',
   additionalProperties: false,
-  required: ['creditNoteNumber', 'originalInvoiceNumber', 'reason'],
+  required: ['creditNoteNumber', 'originalInvoiceNumber', 'reason', 'amountPaise', 'issuedAt'],
   properties: {
     creditNoteNumber: { type: 'string', maxLength: 120 },
     originalInvoiceNumber: { type: 'string', maxLength: 120 },
-    reason: { type: 'string', maxLength: 500 }
+    reason: { type: 'string', maxLength: 500 },
+    amountPaise: { type: 'integer', minimum: 0 },
+    issuedAt: { type: 'string', maxLength: 64 }
   }
 } as const;
 
@@ -953,6 +965,28 @@ export const getMyInvoicePdfSchema = {
       type: 'string'
     },
     ...standardErrorResponses
+  }
+} as const;
+
+export const getMyCreditNotePdfSchema = {
+  params: creditNotePdfParams,
+  querystring: emptyQuerystringSchema,
+  response: {
+    200: {
+      type: 'string'
+    },
+    ...standardErrorResponses
+  }
+} as const;
+
+export const adminGetCreditNotePdfSchema = {
+  params: creditNotePdfParams,
+  querystring: emptyQuerystringSchema,
+  response: {
+    200: {
+      type: 'string'
+    },
+    ...standardAdminErrorResponses
   }
 } as const;
 

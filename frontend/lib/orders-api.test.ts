@@ -120,3 +120,31 @@ describe('orders-api - type definitions', () => {
     expect(order.paymentMode).toBe('PREPAID');
   });
 });
+
+describe('orders-api - credit note download', () => {
+  it('requests the note over the authenticated order route and saves it under its number', async () => {
+    const anchor = { href: '', download: '', click: vi.fn() };
+    const fetchMock = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(
+      async () => new Response(new Blob(['%PDF-']))
+    );
+    vi.stubEnv('NEXT_PUBLIC_API_BASE_URL', 'http://localhost:3000/api/v1');
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('document', { createElement: () => anchor });
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:note');
+    vi.spyOn(URL, 'revokeObjectURL').mockReturnValue(undefined);
+    vi.useFakeTimers();
+
+    await ordersApi.downloadCustomerCreditNotePdf('order_1', 'CRN-2026-00001', 'token_1');
+
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toMatch(/\/orders\/order_1\/credit-notes\/CRN-2026-00001\/pdf$/);
+    expect(init.headers).toEqual({ Authorization: 'Bearer token_1' });
+    expect(anchor.download).toBe('CRN-2026-00001.pdf');
+    expect(anchor.click).toHaveBeenCalledTimes(1);
+
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+});

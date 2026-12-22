@@ -34,6 +34,7 @@ const state = {
       findMany: vi.fn().mockResolvedValue([])
     },
     coupon: {
+      findUnique: vi.fn(),
       update: vi.fn(),
       updateMany: vi.fn().mockResolvedValue({ count: 1 })
     },
@@ -41,6 +42,7 @@ const state = {
       findUnique: vi.fn().mockResolvedValue(null),
       create: vi.fn().mockResolvedValue(undefined),
       findMany: vi.fn().mockResolvedValue([]),
+      count: vi.fn().mockResolvedValue(0),
       delete: vi.fn().mockResolvedValue(undefined)
     },
     cart: {
@@ -201,6 +203,9 @@ describe('order-processing worker error and retry behavior', () => {
     state.tx.orderStatusHistory.findMany.mockResolvedValue([]);
     state.tx.coupon.update.mockReset();
     state.tx.coupon.updateMany.mockReset();
+    state.tx.coupon.updateMany.mockResolvedValue({ count: 1 });
+    state.tx.coupon.findUnique.mockReset();
+    state.tx.coupon.findUnique.mockResolvedValue({ usesCount: 2, maxUsesTotal: null, maxUsesPerUser: null });
     state.tx.couponUsage.findUnique.mockReset();
     state.tx.couponUsage.create.mockReset();
     state.tx.couponUsage.findMany.mockReset();
@@ -548,14 +553,16 @@ describe('order-processing worker error and retry behavior', () => {
     state.tx.inventory.updateMany.mockResolvedValue({ count: 1 });
     state.tx.payment.update.mockResolvedValue(undefined);
     state.tx.orderStatusHistory.create.mockResolvedValue(undefined);
-    state.tx.coupon.update.mockResolvedValue(undefined);
 
     await state.processor?.({
       name: 'process-order-update',
       data: { orderId: 'order_1', toStatus: 'CONFIRMED', triggeredBy: 'PAYMENT_WEBHOOK', providerPaymentId: 'pay_1' }
     });
 
-    expect(state.tx.coupon.update).toHaveBeenCalledOnce();
+    expect(state.tx.coupon.updateMany).toHaveBeenCalledExactlyOnceWith({
+      where: { id: 'coupon_1', usesCount: 2 },
+      data: { usesCount: { increment: 1 } }
+    });
     expect(state.tx.couponUsage.create).toHaveBeenCalledWith({
       data: {
         couponId: 'coupon_1',
@@ -1213,49 +1220,6 @@ describe('order-processing worker error and retry behavior', () => {
     expect(state.tx.invoice.create).not.toHaveBeenCalled();
   });
 
-  it('uploads credit note PDF when original invoice exists', async () => {
-    const invoiceStorageAdapter = {
-      uploadInvoicePdf: vi.fn().mockResolvedValue({
-        storageReference: 'client/invoices/order_1/credit-note.pdf',
-        providerPayload: {}
-      }),
-      readInvoicePdf: vi.fn()
-    };
-
-    boot(invoiceStorageAdapter);
-    state.tx.invoice.findUnique.mockResolvedValue({ id: 'inv_1', invoiceNumber: 'INV-2026-00001' });
-    state.tx.order.findUnique.mockResolvedValue({
-      id: 'order_1',
-      orderNumber: 'ORD-2026-00001',
-      status: 'REFUNDED',
-      total: 1000,
-      payment: { amount: 1000 },
-      shippingAddress: { fullName: 'Test Customer' }
-    });
-
-    await state.processor?.({
-      name: 'generate-credit-note',
-      data: { orderId: 'order_1', reason: 'Order cancelled and refunded by admin' }
-    });
-
-    expect(invoiceStorageAdapter.uploadInvoicePdf).toHaveBeenCalledWith(
-      expect.objectContaining({
-        orderId: 'order_1',
-        // CN- serial reuses the invoice number minus its INV- prefix (16-char serial limit).
-        invoiceNumber: 'CN-2026-00001'
-      })
-    );
-    expect(state.tx.orderStatusHistory.create).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          orderId: 'order_1',
-          fromStatus: 'REFUNDED',
-          toStatus: 'REFUNDED'
-        })
-      })
-    );
-  });
-
   it('new-flow PREPAID: insufficient stock after capture cancels the CONFIRMED order and queues the refund', async () => {
     boot();
     state.tx.orderStatusHistory.findFirst.mockResolvedValue(null);
@@ -1468,41 +1432,6 @@ describe('order-processing worker error and retry behavior', () => {
       expect.objectContaining({ orderId: 'order_1', refundAmountPaise: 20000, providerRefundId: 'rfnd_A' }),
       { jobId: 'generate-credit-note-order_1-rfnd_A' }
     );
-  });
-
-  it('gives a second credit note on the same order its own serial and skips a redelivered refund', async () => {
-    const invoiceStorageAdapter = {
-      uploadInvoicePdf: vi.fn().mockResolvedValue({ storageReference: 'cn.pdf', providerPayload: {} }),
-      readInvoicePdf: vi.fn()
-    };
-    boot(invoiceStorageAdapter);
-    state.tx.invoice.findUnique.mockResolvedValue({ id: 'inv_1', invoiceNumber: 'INV-2026-00042' });
-    state.tx.order.findUnique.mockResolvedValue({
-      id: 'order_1',
-      orderNumber: 'ORD-1',
-      status: 'DELIVERED',
-      total: 100000,
-      payment: { amount: 100000 },
-      shippingAddress: { fullName: 'Test Customer' }
-    });
-    state.tx.orderStatusHistory.findMany.mockResolvedValue([
-      { note: 'CREDIT_NOTE|{"creditNoteNumber":"CN-2026-00042","originalInvoiceNumber":"INV-2026-00042","reason":"r","providerRefundId":"rfnd_A"}' }
-    ]);
-
-    await state.processor?.({
-      name: 'generate-credit-note',
-      data: { orderId: 'order_1', reason: 'Refund processed (20000 paise)', refundAmountPaise: 20000, providerRefundId: 'rfnd_B' }
-    });
-    expect(invoiceStorageAdapter.uploadInvoicePdf).toHaveBeenCalledWith(
-      expect.objectContaining({ invoiceNumber: 'CN-2026-00042-2' })
-    );
-
-    invoiceStorageAdapter.uploadInvoicePdf.mockClear();
-    await state.processor?.({
-      name: 'generate-credit-note',
-      data: { orderId: 'order_1', reason: 'Refund processed (20000 paise)', refundAmountPaise: 20000, providerRefundId: 'rfnd_A' }
-    });
-    expect(invoiceStorageAdapter.uploadInvoicePdf).not.toHaveBeenCalled();
   });
 
   it('sends terminal failure alert when order-processing job exhausts all attempts', () => {

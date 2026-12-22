@@ -40,6 +40,14 @@ import {
 } from '@common/orders/webhook-status-mappers';
 import { CartService } from '@modules/cart/cart.service';
 import { createPaymentProvider } from '@modules/payments/payment-provider';
+import { recordNewShipmentScans } from '@common/shipping/shipment-events';
+import {
+  isMerchantOnlyShipmentNote,
+  isParcelOffRoute,
+  resolveShipmentReview,
+  shipmentReviewJobId
+} from '@common/shipping/shipment-review';
+import { buildShipmentStatusNotification } from '@common/shipping/shipment-status-notification';
 import { createShippingAdapterForProvider } from '@modules/shipping/shipping-provider';
 import { createInvoiceStorageProvider } from '@modules/invoices/invoice-storage-provider';
 import {
@@ -47,6 +55,8 @@ import {
   isInvoiceEligibleOrderStatus,
   regenerateInvoicePdfForOrder
 } from '@modules/invoices/generate-invoice';
+import { readCreditNotePdf } from '@modules/invoices/generate-credit-note';
+import { buildReturnRefundReason, readReturnRequestIdFromRefundNotes } from '@common/orders/return-refund-reason';
 import {
   sendNotificationFailureAlert,
   sendTechnicalFailureAlert,
@@ -57,6 +67,7 @@ import { SettingsService } from '@modules/settings/settings.service';
 import { recordCheckoutPath, recordWebhookEvent } from '@common/observability/metrics';
 import { isStorefrontCouponsEnabled } from '@common/coupons/coupons-feature';
 import { assertCouponWithinUsageLimits, finalizeCouponUsageForOrder, releaseCouponUsageForOrder, type CouponLimitClient } from '@common/coupons/coupon-usage';
+import { couponScopeCoversLine, parseCouponScope } from '@common/coupons/coupon-scope';
 import { clampStoredCouponPercentage, MAX_COUPON_PERCENTAGE } from '@common/coupons/percentage-cap';
 import { restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
 import {
@@ -84,10 +95,17 @@ import {
   ConfirmPrepaidInput
 } from './orders.types';
 
-type CouponScope = {
-  productIds?: string[];
-  categoryIds?: string[];
-};
+/** Credit notes as the order responses list them, oldest first. */
+const ORDER_CREDIT_NOTES = {
+  select: {
+    creditNoteNumber: true,
+    amountPaise: true,
+    reason: true,
+    issuedAt: true,
+    invoice: { select: { invoiceNumber: true } }
+  },
+  orderBy: { issuedAt: 'asc' }
+} as const;
 
 /**
  * The cart-line shape both checkout paths load. `variant` is loaded with `include`, so all its
@@ -158,7 +176,8 @@ type FulfilmentGroup = {
 };
 
 export class OrdersService {
-  private static readonly creditNoteAuditPrefix = 'CREDIT_NOTE|';
+  /** History rows that recorded credit notes before the CreditNote table was used. */
+  private static readonly legacyCreditNotePrefix = 'CREDIT_NOTE|';
   private readonly settingsService: SettingsService;
   private readonly checkoutRisk: CheckoutRiskAssessmentPort;
   private readonly invoiceStorage = createInvoiceStorageProvider();
@@ -218,6 +237,40 @@ export class OrdersService {
         ERROR_CODES.PRICE_CHANGED,
         'A delivery charge now applies to this order. Please review the updated total before paying.',
         409
+      );
+    }
+  }
+
+  /**
+   * The cart's coupon stopped being usable between pricing and checkout (expired, paused, used
+   * up, below its minimum). The total the customer reviewed no longer exists, so this is the
+   * same event as a price edit: take the coupon off the cart and answer PRICE_CHANGED, which
+   * storefronts already handle by reloading the cart and showing the new total.
+   */
+  private async rejectUnusableCartCoupon(userId: string, couponId: string): Promise<never> {
+    await this.fastify.prisma.cart.updateMany({
+      where: { userId, couponId },
+      data: { couponId: null }
+    });
+    throw new AppError(
+      ERROR_CODES.PRICE_CHANGED,
+      'The coupon on your cart can no longer be used and was removed. Please review the updated total before paying.',
+      409,
+      { items: [] }
+    );
+  }
+
+  /** Refuse a checkout whose delivery charge differs from the one the customer was shown. */
+  private async assertShippingChargeAsShown(
+    cartService: CartService,
+    input: Parameters<CartService['discardMovedShippingQuote']>[0]
+  ): Promise<void> {
+    if (await cartService.discardMovedShippingQuote(input)) {
+      throw new AppError(
+        ERROR_CODES.PRICE_CHANGED,
+        'The delivery charge for your cart has changed. Please review the updated total before paying.',
+        409,
+        { items: [] }
       );
     }
   }
@@ -806,7 +859,9 @@ export class OrdersService {
 
     const cartService = new CartService(this.fastify);
     const serviceability = await cartService.checkPincodeServiceability(shippingAddress.pincode, {
-      deliveryEnabled
+      deliveryEnabled,
+      // The parcel's weight is checked with the delivery quote below, once the cart is loaded.
+      paymentMode: input.paymentMode === 'COD' ? 'COD' : 'PREPAID'
     });
     if (!serviceability.serviceable) {
       throw new AppError(
@@ -817,6 +872,7 @@ export class OrdersService {
     }
 
     let stalePrices: StaleCartPrice[] = [];
+    let unusableCouponId: string | null = null;
     const createdOrder = await this.fastify.prisma.$transaction(async (tx) => {
       const cart = await tx.cart.findFirst({
         where: { userId },
@@ -909,8 +965,14 @@ export class OrdersService {
       }
       const couponsEnabled = await isStorefrontCouponsEnabled(tx);
       const effectiveCoupon = this.resolveCheckoutCoupon(cart.coupon, couponsEnabled, deliveryEnabled);
+      const flagUnusableCoupon = (error: unknown): never => {
+        if (effectiveCoupon && error instanceof AppError) {
+          unusableCouponId = effectiveCoupon.id;
+        }
+        throw error;
+      };
       if (effectiveCoupon) {
-        await this.validateOrderCoupon(effectiveCoupon, subtotal, userId, cart.items, tx);
+        await this.validateOrderCoupon(effectiveCoupon, subtotal, userId, cart.items, tx).catch(flagUnusableCoupon);
       }
       const discountAmount = this.calculateOrderDiscount(subtotal, effectiveCoupon, cart.items);
       const requestedPaymentMode = input.paymentMode ?? 'PREPAID';
@@ -944,6 +1006,13 @@ export class OrdersService {
           : {})
       });
       this.assertDeliveryChargeWasShown(input.shippingChargePaise, group.shippingCharge);
+      await this.assertShippingChargeAsShown(cartService, {
+        userId,
+        cartId: cart.id,
+        pincode: shippingAddress.pincode,
+        paymentMode: paymentModeForQuote,
+        chargePaise: group.shippingCharge
+      });
 
       if (requestedPaymentMode === 'COD') {
         const codSettings = await tx.storeSettings.findUnique({
@@ -1061,6 +1130,12 @@ export class OrdersService {
           userId,
           discountAmount,
           coupons: [{ id: effectiveCoupon.id, usesCount: effectiveCoupon.usesCount }]
+        }).catch((error: unknown) => {
+          // Lost the last use to a concurrent checkout. A CONFLICT (contention) stays retryable.
+          if (error instanceof AppError && error.code === ERROR_CODES.COUPON_USAGE_EXCEEDED) {
+            unusableCouponId = effectiveCoupon.id;
+          }
+          throw error;
         });
       }
 
@@ -1083,6 +1158,7 @@ export class OrdersService {
               }
             }
           },
+          creditNotes: ORDER_CREDIT_NOTES,
           statusHistory: {
             orderBy: { createdAt: 'desc' }
           }
@@ -1096,6 +1172,9 @@ export class OrdersService {
     }).catch(async (error: unknown) => {
       if (stalePrices.length > 0) {
         await this.rejectStaleCartPrices(stalePrices);
+      }
+      if (unusableCouponId) {
+        await this.rejectUnusableCartCoupon(userId, unusableCouponId);
       }
       throw error;
     });
@@ -1171,6 +1250,7 @@ export class OrdersService {
             }
           }
         },
+        creditNotes: ORDER_CREDIT_NOTES,
         statusHistory: {
           orderBy: { createdAt: 'desc' }
         }
@@ -1239,6 +1319,36 @@ export class OrdersService {
 
     const content = await this.readInvoicePdfSelfHealing(order.id, invoice, 'customer');
     return { invoiceNumber: invoice.invoiceNumber, content };
+  }
+
+  /** PDF of a credit note on one of the customer's own orders. */
+  async getMyCreditNotePdf(userId: string, orderId: string, creditNoteNumber: string): Promise<Buffer> {
+    return this.loadCreditNotePdf({ orderId, creditNoteNumber, userId }, 'customer');
+  }
+
+  /** PDF of a credit note on any order. */
+  async adminGetCreditNotePdf(orderId: string, creditNoteNumber: string): Promise<Buffer> {
+    return this.loadCreditNotePdf({ orderId, creditNoteNumber }, 'admin');
+  }
+
+  /** Same audience rule as invoices: only an admin sees a store configuration problem. */
+  private async loadCreditNotePdf(
+    key: { orderId: string; creditNoteNumber: string; userId?: string },
+    audience: 'admin' | 'customer'
+  ): Promise<Buffer> {
+    const content = await readCreditNotePdf(this.fastify.prisma, this.invoiceStorage, key).catch(
+      (error: unknown) => {
+        if (audience === 'customer' && error instanceof AppError && error.statusCode < 500) {
+          this.fastify.log?.warn({ err: error, orderId: key.orderId }, 'credit note PDF could not be produced');
+          return null;
+        }
+        throw error;
+      }
+    );
+    if (!content) {
+      throw new AppError(ERROR_CODES.NOT_FOUND, 'Credit note not found', 404);
+    }
+    return content;
   }
 
   /**
@@ -1397,6 +1507,7 @@ export class OrdersService {
               }
             }
           },
+          creditNotes: ORDER_CREDIT_NOTES,
           statusHistory: {
             orderBy: { createdAt: 'desc' }
           }
@@ -1510,6 +1621,7 @@ export class OrdersService {
               }
             }
           },
+          creditNotes: ORDER_CREDIT_NOTES,
           statusHistory: {
             orderBy: { createdAt: 'desc' }
           }
@@ -1795,7 +1907,8 @@ export class OrdersService {
 
     const cartService = new CartService(this.fastify);
     const serviceability = await cartService.checkPincodeServiceability(shippingAddress.pincode, {
-      deliveryEnabled
+      deliveryEnabled,
+      paymentMode: 'PREPAID'
     });
     if (!serviceability.serviceable) {
       throw new AppError(ERROR_CODES.PINCODE_NOT_SERVICEABLE, 'Delivery is unavailable for this pincode', 422);
@@ -1880,7 +1993,14 @@ export class OrdersService {
     const couponsEnabled = await isStorefrontCouponsEnabled(this.fastify.prisma);
     const effectiveCoupon = this.resolveCheckoutCoupon(cart.coupon, couponsEnabled, deliveryEnabled);
     if (effectiveCoupon) {
-      await this.validateOrderCoupon(effectiveCoupon, subtotal, userId, cart.items, this.fastify.prisma);
+      await this.validateOrderCoupon(effectiveCoupon, subtotal, userId, cart.items, this.fastify.prisma).catch(
+        (error: unknown) => {
+          if (error instanceof AppError) {
+            return this.rejectUnusableCartCoupon(userId, effectiveCoupon.id);
+          }
+          throw error;
+        }
+      );
     }
     const discountAmount = this.calculateOrderDiscount(subtotal, effectiveCoupon, cart.items);
 
@@ -1909,6 +2029,13 @@ export class OrdersService {
     this.assertDeliveryChargeWasShown(input.shippingChargePaise, group.shippingCharge);
     const shippingCharge = group.shippingCharge;
     const total = group.total;
+    await this.assertShippingChargeAsShown(cartService, {
+      userId,
+      cartId: cart.id,
+      pincode: shippingAddress.pincode,
+      paymentMode: 'PREPAID',
+      chargePaise: shippingCharge
+    });
 
     await this.checkoutRisk.assertInitiatePaymentAllowed({
       userId,
@@ -1916,6 +2043,22 @@ export class OrdersService {
       orderTotalPaise: total,
       ...(opts?.clientIp !== undefined ? { clientIp: opts.clientIp } : {})
     });
+
+    // Hold the stock for as long as this session can be paid. The cart's own hold may have
+    // lapsed while it sat idle, and then the last unit could sell while the customer pays.
+    const now = new Date();
+    await this.holdStockForCheckout(
+      cart.id,
+      cart.items.map((item) => ({
+        variantId: item.variantId,
+        // A live hold above the cart quantity also covers an order awaiting its payment retry.
+        quantity: Math.max(
+          item.quantity,
+          (cart.reservations ?? []).find((row) => row.variantId === item.variantId && row.expiresAt > now)
+            ?.quantity ?? 0
+        )
+      }))
+    );
 
     let razorpayOrder: { providerOrderId: string; amount: number; currency: string };
     try {
@@ -2030,7 +2173,7 @@ export class OrdersService {
     // Idempotency: if order already confirmed for this Razorpay order, return it.
     const existing = await this.fastify.prisma.payment.findFirst({
       where: { providerOrderId: input.razorpayOrderId },
-      include: { order: { include: { items: true, payment: true, invoice: { select: { invoiceNumber: true, pdfUrl: true, issuedAt: true } }, shipment: { include: { events: { orderBy: { occurredAt: 'desc' } } } }, statusHistory: { orderBy: { createdAt: 'desc' } }, couponUsages: { include: { coupon: { select: { code: true } } } } } } }
+      include: { order: { include: { items: true, payment: true, invoice: { select: { invoiceNumber: true, pdfUrl: true, issuedAt: true } }, shipment: { include: { events: { orderBy: { occurredAt: 'desc' } } } }, creditNotes: ORDER_CREDIT_NOTES, statusHistory: { orderBy: { createdAt: 'desc' } }, couponUsages: { include: { coupon: { select: { code: true } } } } } } }
     });
     if (existing?.order) {
       // Any order already materialised for this Razorpay order (CONFIRMED, or auto-cancelled
@@ -2137,8 +2280,22 @@ export class OrdersService {
           }
         });
 
-        await tx.cartItem.deleteMany({ where: { cartId: session.cartId } });
-        await tx.cart.update({ where: { id: session.cartId }, data: { couponId: null } });
+        // Take only what was paid for out of the cart: anything added while the payment window
+        // was open is not part of this order and must still be there afterwards.
+        for (const item of session.items) {
+          const cartLine = { cartId: session.cartId, variantId: item.variantId };
+          await tx.cartItem.deleteMany({ where: { ...cartLine, quantity: { lte: item.quantity } } });
+          await tx.cartItem.updateMany({
+            where: { ...cartLine, quantity: { gt: item.quantity } },
+            data: { quantity: { decrement: item.quantity } }
+          });
+        }
+        if (session.couponId) {
+          await tx.cart.updateMany({
+            where: { id: session.cartId, couponId: session.couponId },
+            data: { couponId: null }
+          });
+        }
 
         // The money is already captured: from here on NOTHING may throw for a business
         // reason, or the rollback strands the payment with no order. A coupon whose last
@@ -2210,7 +2367,7 @@ export class OrdersService {
             payment: true,
             invoice: { select: { invoiceNumber: true, pdfUrl: true, issuedAt: true } },
             shipment: { include: { events: { orderBy: { occurredAt: 'desc' } } } },
-            statusHistory: { orderBy: { createdAt: 'desc' } },
+            creditNotes: ORDER_CREDIT_NOTES, statusHistory: { orderBy: { createdAt: 'desc' } },
             couponUsages: { include: { coupon: { select: { code: true } } } }
           }
         });
@@ -2301,6 +2458,7 @@ export class OrdersService {
           entity?: {
             id?: string;
             amount?: number;
+            notes?: unknown;
           };
         };
       };
@@ -2352,6 +2510,8 @@ export class OrdersService {
       typeof refundEntity?.amount === 'number' && Number.isInteger(refundEntity.amount) && refundEntity.amount > 0
         ? refundEntity.amount
         : null;
+    // Lets the credit note credit the goods that came back. Absent for any other refund.
+    const returnRequestId = readReturnRequestIdFromRefundNotes(refundEntity?.notes);
     const markerEvent = providerRefundId ? `${normalizedEvent}#${providerRefundId}` : normalizedEvent;
     const normalizedEventId = eventIdHeader?.trim();
     let eventIdKey: string | null = null;
@@ -2391,6 +2551,7 @@ export class OrdersService {
         providerPaymentId,
         ...(providerRefundId ? { providerRefundId } : {}),
         ...(refundAmountPaise !== null ? { refundAmountPaise } : {}),
+        ...(returnRequestId ? { returnRequestId } : {}),
         payloadMetadata: {
           source: 'razorpay-webhook',
           payloadHash,
@@ -3354,6 +3515,7 @@ export class OrdersService {
             }
           }
         },
+        creditNotes: ORDER_CREDIT_NOTES,
         statusHistory: {
           orderBy: { createdAt: 'desc' }
         }
@@ -3507,6 +3669,7 @@ export class OrdersService {
             }
           },
           shipment: true,
+          creditNotes: ORDER_CREDIT_NOTES,
           statusHistory: {
             orderBy: { createdAt: 'desc' }
           }
@@ -3637,6 +3800,7 @@ export class OrdersService {
                 }
               }
             },
+            creditNotes: ORDER_CREDIT_NOTES,
             statusHistory: {
               orderBy: { createdAt: 'desc' }
             }
@@ -3759,6 +3923,7 @@ export class OrdersService {
               }
             }
           },
+          creditNotes: ORDER_CREDIT_NOTES,
           statusHistory: {
             orderBy: { createdAt: 'desc' }
           }
@@ -3875,6 +4040,7 @@ export class OrdersService {
         },
         shipment: true,
         items: true,
+        creditNotes: ORDER_CREDIT_NOTES,
         statusHistory: {
           orderBy: { createdAt: 'desc' }
         },
@@ -3936,7 +4102,8 @@ export class OrdersService {
       awbNumber: existing.shipment?.awbNumber ?? null,
       hasCompleteShippingAddress: this.hasCompleteShippingAddress(existing.shippingAddress),
       hasItems: existing.items.length > 0,
-      pickupPincodeConfigured: Boolean(pickupPincode)
+      pickupPincodeConfigured: Boolean(pickupPincode),
+      selectedShippingProvider: existing.selectedShippingProvider
     });
     if (!shipState.canShipNow) {
       throw new AppError(
@@ -4041,7 +4208,9 @@ export class OrdersService {
         422
       );
     }
-    if (existing.shipment?.awbNumber) {
+    // A booking the courier cancelled leaves its dead AWB behind. That is the very case this
+    // action exists for, so only a live AWB blocks it.
+    if (existing.shipment?.awbNumber && existing.shipment.status !== ShipmentStatus.CANCELLED) {
       throw new AppError(
         ERROR_CODES.VALIDATION_ERROR,
         `This order already has AWB ${existing.shipment.awbNumber}.`,
@@ -4116,19 +4285,31 @@ export class OrdersService {
           status: ShipmentStatus.BOOKED,
           awbNumber,
           trackingUrl,
-          ...(providerShipmentId ? { shiprocketShipmentId: providerShipmentId } : {})
+          // Nothing of an earlier booking may be printed, picked up or cancelled for this one.
+          labelUrl: null,
+          pickupScheduledDate: null,
+          estimatedDelivery: null,
+          shiprocketShipmentId: providerShipmentId
         }
       });
 
+      if (existing.status !== OrderStatus.SHIPPED) {
+        await this.updateOrderStatusWithCas({
+          tx,
+          orderId: existing.id,
+          fromStatus: existing.status,
+          toStatus: OrderStatus.SHIPPED
+        });
+      }
       await tx.order.update({
         where: { id: existing.id },
         data: {
-          ...(existing.status === OrderStatus.SHIPPED ? {} : { status: OrderStatus.SHIPPED }),
           // The order is genuinely booked now, so any recorded booking failure is history.
           shipmentBookingError: null,
           shipmentBookingFailedAt: null,
-          // Needed by any later cancel, which Shiprocket keys by ORDER id.
-          ...(providerOrderId ? { shiprocketOrderId: providerOrderId } : {})
+          // Needed by any later cancel, which Shiprocket keys by ORDER id. Null when unknown:
+          // the cancel then looks it up from the AWB.
+          shiprocketOrderId: providerOrderId
         } as Record<string, unknown>
       });
 
@@ -4274,7 +4455,15 @@ export class OrdersService {
       if (!provider?.schedulePickup) {
         throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Delhivery adapter is not configured', 501);
       }
-      result = await provider.schedulePickup(shipmentExt.awbNumber ?? '');
+      // One Delhivery request covers the whole warehouse, so announce every parcel waiting there.
+      const expectedPackageCount = await this.fastify.prisma.shipment.count({
+        where: {
+          provider: ShippingProvider.DELHIVERY,
+          status: ShipmentStatus.BOOKED,
+          awbNumber: { not: null }
+        }
+      });
+      result = await provider.schedulePickup(shipmentExt.awbNumber ?? '', { expectedPackageCount });
     } else {
       // Shiprocket (and legacy single-provider) path
       const shiprocketShipmentId = await this.resolveShiprocketShipmentId({
@@ -4446,6 +4635,7 @@ export class OrdersService {
         include: {
           payment: true,
           shipment: true,
+          creditNotes: ORDER_CREDIT_NOTES,
           statusHistory: {
             orderBy: { createdAt: 'desc' }
           },
@@ -4581,6 +4771,7 @@ export class OrdersService {
               }
             }
           },
+          creditNotes: ORDER_CREDIT_NOTES,
           statusHistory: {
             orderBy: { createdAt: 'desc' }
           }
@@ -4975,52 +5166,18 @@ export class OrdersService {
       variant: { productId: string; product: { categoryId: string } };
     }>
   ) {
-    const scope = this.parseCouponScope(coupon.applicableTo);
-    if (!scope) {
-      return items.reduce((sum, item) => sum + item.priceSnapshot * item.quantity, 0);
-    }
-
-    const scopedProductIds = new Set(scope.productIds ?? []);
-    const scopedCategoryIds = new Set(scope.categoryIds ?? []);
+    const scope = parseCouponScope(coupon.applicableTo);
     return items.reduce((sum, item) => {
-      const isProductMatch = scopedProductIds.has(item.variant.productId);
-      const isCategoryMatch = scopedCategoryIds.has(item.variant.product.categoryId);
-      if (isProductMatch || isCategoryMatch) {
-        return sum + item.priceSnapshot * item.quantity;
-      }
-      return sum;
+      const covered = couponScopeCoversLine(scope, {
+        productId: item.variant.productId,
+        categoryId: item.variant.product.categoryId
+      });
+      return covered ? sum + item.priceSnapshot * item.quantity : sum;
     }, 0);
   }
 
-  private parseCouponScope(value: Prisma.JsonValue | null): CouponScope | null {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      return null;
-    }
-
-    const record = value as Record<string, unknown>;
-    const productIds = Array.isArray(record.productIds)
-      ? record.productIds.filter(
-          (item): item is string => typeof item === 'string' && item.length > 0
-        )
-      : undefined;
-    const categoryIds = Array.isArray(record.categoryIds)
-      ? record.categoryIds.filter(
-          (item): item is string => typeof item === 'string' && item.length > 0
-        )
-      : undefined;
-
-    if ((productIds?.length ?? 0) === 0 && (categoryIds?.length ?? 0) === 0) {
-      return null;
-    }
-
-    return {
-      ...(productIds && productIds.length > 0 ? { productIds } : {}),
-      ...(categoryIds && categoryIds.length > 0 ? { categoryIds } : {})
-    };
-  }
-
   private hasCouponScope(coupon: Coupon) {
-    return this.parseCouponScope(coupon.applicableTo) !== null;
+    return parseCouponScope(coupon.applicableTo) !== null;
   }
 
   private async enqueueAnalyticsEvent(
@@ -5075,7 +5232,9 @@ export class OrdersService {
     if (!awbNumber) {
       return;
     }
-    if (shipment?.status === 'CANCELLED' || shipment?.status === 'DELIVERED') {
+    // Nothing left to cancel at the courier. The RTO cases matter: "parcel came back, cancel the
+    // order to refund it" is the normal way to close them, and the courier would only refuse.
+    if (['CANCELLED', 'DELIVERED', 'RTO_INITIATED', 'RTO_DELIVERED'].includes(shipment?.status ?? '')) {
       return;
     }
 
@@ -5083,8 +5242,10 @@ export class OrdersService {
       await this.enqueueOutboxMessage(
         'shipping',
         'cancel-shipment',
-        { orderId, awbNumber },
-        `cancel-shipment:${orderId}`
+        // No fixed job id: BullMQ drops a second add with the id of a completed (24 h) or failed
+        // (7 d) job, so a cancel after an earlier failure, or of a re-shipped parcel, never
+        // reached the courier. The worker skips an AWB that is already cancelled.
+        { orderId, awbNumber }
       );
     } catch (error) {
       await sendTechnicalFailureAlert({
@@ -5338,6 +5499,10 @@ export class OrdersService {
       );
     }
 
+    // Before anything changes: an order that can no longer be fulfilled must not be paid for,
+    // only to be cancelled and refunded after capture.
+    await this.restoreCheckoutReservationsForOrder(userId, orderId);
+
     if (order.status === OrderStatus.PAYMENT_FAILED) {
       await this.fastify.prisma.$transaction(async (tx) => {
         const transitioned = await tx.order.updateMany({
@@ -5369,65 +5534,73 @@ export class OrdersService {
       });
     }
 
-    await this.restoreCheckoutReservationsForOrder(userId, orderId);
-
     return this.initiatePayment(userId, { orderId }, opts);
   }
 
+  /**
+   * Hold the stock of an unpaid order again, on top of whatever the customer's cart holds now.
+   * Refuses when the stock or the coupon is gone, before the customer pays.
+   */
   private async restoreCheckoutReservationsForOrder(userId: string, orderId: string): Promise<void> {
     const order = await this.fastify.prisma.order.findFirst({
       where: { id: orderId, userId },
       select: {
-        items: {
-          select: {
-            variantId: true,
-            quantity: true
-          }
-        }
+        coupons: { select: { id: true, usesCount: true, maxUsesTotal: true, maxUsesPerUser: true } },
+        items: { select: { variantId: true, quantity: true } }
       }
     });
     if (!order || order.items.length === 0) {
       return;
     }
+    for (const coupon of order.coupons) {
+      await assertCouponWithinUsageLimits(this.fastify.prisma, coupon, userId, orderId);
+    }
 
     const cart = await this.fastify.prisma.cart.findFirst({
       where: { userId },
-      select: { id: true }
+      select: { id: true, items: { select: { variantId: true, quantity: true } } }
     });
     if (!cart) {
       return;
     }
 
-    const reservationDelegate = (
-      this.fastify.prisma as unknown as {
-        cartReservation?: {
-          upsert: (args: unknown) => Promise<unknown>;
-        };
-      }
-    ).cartReservation;
-    if (!reservationDelegate?.upsert) {
-      return;
-    }
-
-    const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+    const orderedByVariant = new Map<string, number>();
     for (const item of order.items) {
-      await reservationDelegate.upsert({
-        where: {
-          cartId_variantId: {
-            cartId: cart.id,
-            variantId: item.variantId
-          }
-        },
-        create: {
-          cartId: cart.id,
-          variantId: item.variantId,
-          quantity: item.quantity,
-          expiresAt
-        },
-        update: {
-          quantity: item.quantity,
-          expiresAt
-        }
+      orderedByVariant.set(item.variantId, (orderedByVariant.get(item.variantId) ?? 0) + item.quantity);
+    }
+    const holds: Array<{ variantId: string; quantity: number }> = [];
+    for (const [variantId, ordered] of orderedByVariant) {
+      const inventory = await this.fastify.prisma.inventory.findUnique({
+        where: { variantId },
+        select: { quantity: true }
+      });
+      const heldElsewhere = await this.fastify.prisma.cartReservation.aggregate({
+        where: { variantId, cartId: { not: cart.id }, expiresAt: { gt: new Date() } },
+        _sum: { quantity: true }
+      });
+      const available = (inventory?.quantity ?? 0) - (heldElsewhere._sum.quantity ?? 0);
+      if (available < ordered) {
+        throw new AppError(ERROR_CODES.INSUFFICIENT_STOCK, `Insufficient stock for variant ${variantId}`, 422);
+      }
+      // One row holds both the order and the units still in the cart, so replacing the cart's
+      // hold with the order quantity alone would put the shopper's own cart units back on sale.
+      const inCart = cart.items.find((item) => item.variantId === variantId)?.quantity ?? 0;
+      holds.push({ variantId, quantity: Math.min(ordered + inCart, available) });
+    }
+    await this.holdStockForCheckout(cart.id, holds);
+  }
+
+  /** Hold stock on a cart for the 30 minutes a checkout session or payment retry stays payable. */
+  private async holdStockForCheckout(
+    cartId: string,
+    holds: Array<{ variantId: string; quantity: number }>
+  ): Promise<void> {
+    const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+    for (const { variantId, quantity } of holds) {
+      await this.fastify.prisma.cartReservation.upsert({
+        where: { cartId_variantId: { cartId, variantId } },
+        create: { cartId, variantId, quantity, expiresAt },
+        update: { quantity, expiresAt }
       });
     }
   }
@@ -5886,7 +6059,7 @@ export class OrdersService {
             'initiate-razorpay-refund',
             {
               orderId: returnRequest.orderId,
-              reason: `Refund for approved return request ${returnRequestId}`,
+              reason: buildReturnRefundReason(returnRequestId),
               refundAmountPaise: refundPlan.amountPaise,
               initiatedBy: 'ADMIN'
             },
@@ -6110,6 +6283,13 @@ export class OrdersService {
         pdfUrl: string | null;
         issuedAt: Date;
       } | null;
+      creditNotes: Array<{
+        creditNoteNumber: string;
+        amountPaise: number;
+        reason: string;
+        issuedAt: Date;
+        invoice: { invoiceNumber: string };
+      }>;
       shipment: {
         id: string;
         provider: string;
@@ -6244,7 +6424,13 @@ export class OrdersService {
         };
       }),
       statusHistory: order.statusHistory
-        .filter((history) => exposeInternalReferences || !isMerchantOnlyRefundNote(history.note))
+        .filter(
+          (history) =>
+            exposeInternalReferences ||
+            (!isMerchantOnlyRefundNote(history.note) &&
+              !isMerchantOnlyShipmentNote(history.note) &&
+              !history.note?.startsWith(OrdersService.legacyCreditNotePrefix))
+        )
         .map((history) => ({
         ...history,
         note: exposeInternalReferences
@@ -6252,14 +6438,13 @@ export class OrdersService {
           : this.sanitizeCustomerVisibleNote(history.note),
         createdAt: history.createdAt.toISOString()
       })),
-      creditNotes: order.statusHistory
-        .map((history) => this.parseCreditNoteAudit(history.note))
-        .filter(
-          (
-            entry
-          ): entry is { creditNoteNumber: string; originalInvoiceNumber: string; reason: string } =>
-            entry !== null
-        ),
+      creditNotes: (order.creditNotes ?? []).map((note) => ({
+        creditNoteNumber: note.creditNoteNumber,
+        originalInvoiceNumber: note.invoice.invoiceNumber,
+        reason: note.reason,
+        amountPaise: note.amountPaise,
+        issuedAt: note.issuedAt.toISOString()
+      })),
       payment: order.payment
         ? {
             ...(exposeInternalReferences ? { id: order.payment.id } : {}),
@@ -6329,36 +6514,6 @@ export class OrdersService {
             phone: null
           }
     };
-  }
-
-  private parseCreditNoteAudit(
-    note: string | null
-  ): { creditNoteNumber: string; originalInvoiceNumber: string; reason: string } | null {
-    if (!note || !note.startsWith(OrdersService.creditNoteAuditPrefix)) {
-      return null;
-    }
-    const payloadText = note.slice(OrdersService.creditNoteAuditPrefix.length);
-    try {
-      const payload = JSON.parse(payloadText) as {
-        creditNoteNumber?: string;
-        originalInvoiceNumber?: string;
-        reason?: string;
-      };
-      if (!payload.creditNoteNumber || !payload.originalInvoiceNumber || !payload.reason) {
-        return null;
-      }
-      return {
-        creditNoteNumber: payload.creditNoteNumber,
-        originalInvoiceNumber: payload.originalInvoiceNumber,
-        reason: payload.reason
-      };
-    } catch (err) {
-      this.fastify.log.warn(
-        { err, context: 'parseCreditNoteInfo' },
-        'Malformed credit note payload in DB — credit note details will be omitted from invoice'
-      );
-      return null;
-    }
   }
 
   private async resolvePickupPincode(): Promise<string | null> {
@@ -6668,9 +6823,8 @@ export class OrdersService {
     // anywhere. Editing lines is therefore refused once money has been captured.
     //
     // Why refuse rather than auto-refund the difference: an invoice has already been issued
-    // for the captured figure and this codebase has no credit notes, so an automatic partial
-    // refund would leave a legal record that disagrees with the money — trading a silent
-    // money bug for a silent invoice bug. Refusing produces no wrong refund at all, and the
+    // for the captured figure and it is never rewritten, so an edited order would disagree
+    // with its own legal record. Refusing produces no wrong refund at all, and the
     // correct operation already exists and is well tested: cancel + refund (full or partial)
     // and re-place. An increase has no top-up mechanism in the codebase at all.
     //
@@ -6876,6 +7030,31 @@ export class OrdersService {
   }
 
   /**
+   * Compare-and-set on the order status that reports a lost race instead of throwing, for
+   * callers that must keep what they already wrote in the same transaction.
+   */
+  private async tryClaimOrderStatus(
+    tx: Prisma.TransactionClient,
+    orderId: string,
+    fromStatus: OrderStatus,
+    toStatus: OrderStatus
+  ): Promise<boolean> {
+    try {
+      await this.updateOrderStatusWithCas({ tx, orderId, fromStatus, toStatus });
+      return true;
+    } catch (error) {
+      if (error instanceof AppError && error.code === ERROR_CODES.CONFLICT) {
+        this.fastify.log?.warn(
+          { orderId, fromStatus, toStatus },
+          'courier sync lost the order-status race; skipping its side-effects'
+        );
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  /**
    * Pull the latest status directly from the shipping provider and update our DB.
    * Used when a webhook was missed (e.g. configured after a status change already occurred).
    */
@@ -6893,7 +7072,7 @@ export class OrdersService {
             user: { select: { email: true, phone: true } },
             payment: { select: { status: true, providerPaymentId: true, amount: true } },
             items: { select: { variantId: true, quantity: true } },
-            statusHistory: { select: { triggeredBy: true } }
+            statusHistory: { select: { triggeredBy: true, note: true } }
           }
         }
       }
@@ -6936,7 +7115,18 @@ export class OrdersService {
     const latestStatus = tracking.status;
     const nextShipmentStatus = mapShipmentWebhookStatus(latestStatus);
 
-    if (!nextShipmentStatus) {
+    // Reports a person has to decide on (partial delivery, lost, returned): shown on the order
+    // timeline and emailed to the store. They never move money or stock.
+    const review = resolveShipmentReview({
+      statusText: latestStatus,
+      mappedStatus: nextShipmentStatus,
+      orderStatus: shipment.order.status,
+      awb: shipment.awbNumber
+    });
+    const newReview =
+      review && !shipment.order.statusHistory.some((entry) => entry.note === review.note) ? review : null;
+
+    if (!nextShipmentStatus && !newReview) {
       return {
         synced: false,
         message: `Provider status "${latestStatus}" has no mapped internal status`,
@@ -6945,8 +7135,8 @@ export class OrdersService {
       };
     }
 
-    const nextOrderStatus = mapShipmentStatusToOrderStatus(nextShipmentStatus);
-    const shipmentChanged = nextShipmentStatus !== shipment.status;
+    const nextOrderStatus = nextShipmentStatus ? mapShipmentStatusToOrderStatus(nextShipmentStatus) : null;
+    const shipmentChanged = nextShipmentStatus !== null && nextShipmentStatus !== shipment.status;
     // The order can lag behind the shipment (e.g. the DELIVERED webhook arrived while
     // a direct transition was disallowed) — sync must repair that even when the
     // shipment status itself is already up to date.
@@ -6961,14 +7151,18 @@ export class OrdersService {
     // the authority, so walk the order back to the stage the shipment is
     // actually at. Narrow by design (see ORDER_COURIER_CORRECTIONS) and never
     // reachable from a webhook, which can arrive out of order.
-    const courierStage = mapShipmentStatusToCourierOrderStage(nextShipmentStatus);
+    // A parcel that is lost or on its way back is not out for delivery either; back at
+    // SHIPPED the merchant can cancel and refund it, which OUT_FOR_DELIVERY does not allow.
+    const courierStage: OrderStatus | null =
+      (nextShipmentStatus ? mapShipmentStatusToCourierOrderStage(nextShipmentStatus) : null) ??
+      (isParcelOffRoute(review) ? OrderStatus.SHIPPED : null);
     const orderAhead =
       !orderLagging &&
       courierStage != null &&
       shipment.order.status !== courierStage &&
       canCorrectOrderFromCourierEvidence(shipment.order.status, courierStage);
 
-    if (!shipmentChanged && !orderLagging && !orderAhead) {
+    if (!shipmentChanged && !orderLagging && !orderAhead && !newReview) {
       return {
         synced: false,
         message: `Status already up to date: ${shipment.status}`,
@@ -6977,85 +7171,44 @@ export class OrdersService {
       };
     }
 
-    await this.fastify.prisma.$transaction(async (tx) => {
-      if (shipmentChanged) {
-        await tx.shipment.update({
-          where: { id: shipment.id },
+    // What THIS call changed. A webhook, the background poll or a second click may be applying
+    // the same courier status at the same time; whoever claims a transition owns everything
+    // that follows from it (refund, restock, COD, notifications), the others do nothing.
+    const outcome = await this.fastify.prisma.$transaction(async (tx) => {
+      let statusClaimed = false;
+      let correctionClaimed = false;
+
+      if (nextShipmentStatus && shipmentChanged) {
+        const claimed = await tx.shipment.updateMany({
+          where: { id: shipment.id, status: shipment.status, awbNumber: shipment.awbNumber },
           data: { status: nextShipmentStatus }
         });
+        if (claimed.count === 0) {
+          return { shipmentCurrent: false, statusClaimed, correctionClaimed };
+        }
       }
 
-      if (tracking.events.length > 0) {
-        await tx.shipmentEvent.createMany({
-          data: tracking.events.map((event) => {
-            // Guard against provider timestamps Date can't parse — an Invalid
-            // Date reaching Prisma throws and turns the whole sync into a 500.
-            const parsed = event.occurredAt ? new Date(event.occurredAt) : null;
-            return {
-              shipmentId: shipment.id,
-              status: event.status,
-              description: event.description,
-              location: event.location ?? null,
-              occurredAt: parsed && !Number.isNaN(parsed.getTime()) ? parsed : new Date()
-            };
-          }),
-          skipDuplicates: false
-        });
-      }
+      await recordNewShipmentScans(tx, shipment.id, tracking.events);
 
       if (orderAhead && courierStage) {
-        await tx.order.update({
-          where: { id: shipment.order.id },
-          data: { status: courierStage }
-        });
-        await tx.orderStatusHistory.create({
-          data: {
-            orderId: shipment.order.id,
-            fromStatus: shipment.order.status,
-            toStatus: courierStage,
-            triggeredBy: 'COURIER_SYNC_CORRECTION',
-            note:
-              `Corrected from ${shipment.provider} tracking: courier reports ${latestStatus}, ` +
-              `so the order was ahead of the shipment`
-          }
-        });
+        correctionClaimed = await this.tryClaimOrderStatus(tx, shipment.order.id, shipment.order.status, courierStage);
+        if (correctionClaimed) {
+          await tx.orderStatusHistory.create({
+            data: {
+              orderId: shipment.order.id,
+              fromStatus: shipment.order.status,
+              toStatus: courierStage,
+              triggeredBy: 'COURIER_SYNC_CORRECTION',
+              note:
+                `Corrected from ${shipment.provider} tracking: courier reports ${latestStatus}, ` +
+                `so the order was ahead of the shipment`
+            }
+          });
+        }
       }
 
-      if (
-        nextOrderStatus &&
-        shipment.order.status !== nextOrderStatus &&
-        canTransitionOrder(shipment.order.status, nextOrderStatus)
-      ) {
-        // Claim the transition with the same compare-and-set the customer/admin cancel
-        // paths use. Two concurrent manual syncs both read `CONFIRMED` off the snapshot
-        // above; without this gate both would flip the order and both would run the
-        // cancel side-effects (double restore, double refund). Exactly one claim wins —
-        // the loser leaves the status alone and skips the side-effects, but still keeps
-        // the tracking events it just wrote rather than rolling the whole sync back.
-        let statusClaimed = true;
-        try {
-          await this.updateOrderStatusWithCas({
-            tx,
-            orderId: shipment.order.id,
-            fromStatus: shipment.order.status as OrderStatus,
-            toStatus: nextOrderStatus
-          });
-        } catch (casError) {
-          if (casError instanceof AppError && casError.code === ERROR_CODES.CONFLICT) {
-            statusClaimed = false;
-            this.fastify.log?.warn(
-              {
-                shipmentId: shipment.id,
-                orderId: shipment.order.id,
-                fromStatus: shipment.order.status,
-                toStatus: nextOrderStatus
-              },
-              'courier sync lost the order-status race; skipping duplicate cancel side-effects'
-            );
-          } else {
-            throw casError;
-          }
-        }
+      if (nextOrderStatus && orderLagging) {
+        statusClaimed = await this.tryClaimOrderStatus(tx, shipment.order.id, shipment.order.status, nextOrderStatus);
 
         if (statusClaimed) {
           await tx.orderStatusHistory.create({
@@ -7100,51 +7253,58 @@ export class OrdersService {
         // COD collected on delivery — capture the payment (idempotent), matching
         // the webhook/poll behaviour.
         if (
+          statusClaimed &&
           nextOrderStatus === OrderStatus.DELIVERED &&
           shipment.order.paymentMode === 'COD' &&
-          shipment.order.payment &&
-          shipment.order.payment.status !== PaymentStatus.CAPTURED
+          shipment.order.payment
         ) {
           await tx.payment.updateMany({
-            where: { orderId: shipment.order.id, status: { not: PaymentStatus.CAPTURED } },
+            where: {
+              orderId: shipment.order.id,
+              // Only a payment that never held money: a sync must not undo a refund.
+              status: { in: [PaymentStatus.CREATED, PaymentStatus.FAILED] }
+            },
             data: { status: PaymentStatus.CAPTURED, capturedAt: new Date() }
           });
         }
       }
+
+      if (newReview) {
+        const statusNow = correctionClaimed && courierStage ? courierStage : shipment.order.status;
+        await tx.orderStatusHistory.create({
+          data: {
+            orderId: shipment.order.id,
+            fromStatus: statusNow,
+            toStatus: statusNow,
+            triggeredBy: 'SHIPPING_WEBHOOK',
+            note: newReview.note
+          }
+        });
+      }
+
+      return { shipmentCurrent: true, statusClaimed, correctionClaimed };
     });
+
+    if (!outcome.shipmentCurrent) {
+      return {
+        synced: false,
+        message: 'This shipment was updated at the same moment. Refresh the page to see its latest status.',
+        shipmentStatus: shipment.status,
+        orderStatus: shipment.order.status
+      };
+    }
+
+    const orderStatusNow: OrderStatus =
+      outcome.statusClaimed && nextOrderStatus
+        ? nextOrderStatus
+        : outcome.correctionClaimed && courierStage
+          ? courierStage
+          : shipment.order.status;
 
     // Post-transaction side-effects for a sync-detected transition (mirrors the
     // shipping worker; the outbox jobIds match the worker's so whichever path
     // runs first wins and the other dedups — no double notification/refund).
-    if (orderLagging && nextOrderStatus === OrderStatus.CANCELLED) {
-      const cancelEmail = shipment.order.user?.email ?? null;
-      const cancelPhone = shipment.order.user?.phone ?? null;
-      if (cancelEmail || cancelPhone) {
-        try {
-          await this.enqueueOutboxMessage(
-            'notifications',
-            'send-primary',
-            {
-              email: cancelEmail,
-              phone: cancelPhone,
-              template: 'OrderCancelled',
-              data: {
-                orderId: shipment.order.id,
-                orderNumber: shipment.order.orderNumber ?? shipment.order.id,
-                awb: shipment.awbNumber ?? ''
-              }
-            },
-            // Same dedup key as the shipping worker's cancel notification so a
-            // near-simultaneous poll/webhook can never double-notify.
-            `shipping:primary:${shipment.order.id}:cancelled-webhook`
-          );
-        } catch (error) {
-          this.fastify.log?.error(
-            { orderId: shipment.order.id, err: error },
-            'Failed to enqueue cancellation notification from manual sync'
-          );
-        }
-      }
+    if (outcome.statusClaimed && nextOrderStatus === OrderStatus.CANCELLED) {
       const payment = shipment.order.payment;
       const shouldRefund =
         payment != null &&
@@ -7171,49 +7331,81 @@ export class OrdersService {
         }
       }
     }
-    if (orderLagging && nextOrderStatus === OrderStatus.DELIVERED) {
-      const email = shipment.order.user?.email ?? null;
-      const phone = shipment.order.user?.phone ?? null;
-      if (email || phone) {
+    // Customer message for the transition, from the same builder and with the same dedup id as
+    // the webhook and the poll. Once this call has moved the shipment, those two see "no
+    // change" and stay silent, so every status has to be announced from here as well.
+    if (nextShipmentStatus && (shipmentChanged || outcome.statusClaimed)) {
+      const notification = buildShipmentStatusNotification(
+        {
+          id: shipment.order.id,
+          orderNumber: shipment.order.orderNumber,
+          status: orderStatusNow,
+          previousStatus: shipment.order.status,
+          email: shipment.order.user?.email ?? null,
+          phone: shipment.order.user?.phone ?? null,
+          estimatedDelivery: shipment.estimatedDelivery,
+          trackingUrl: shipment.trackingUrl
+        },
+        nextShipmentStatus,
+        shipment.awbNumber,
+        latestStatus
+      );
+      if (notification) {
         try {
-          await this.enqueueOutboxMessage(
-            'notifications',
-            'send-primary',
-            {
-              email,
-              phone,
-              template: 'OrderDelivered',
-              data: {
-                orderId: shipment.order.id,
-                orderNumber: shipment.order.orderNumber ?? shipment.order.id,
-                awb: shipment.awbNumber ?? ''
-              }
-            },
-            // Same dedup key as the shipping worker's delivered notification.
-            `shipping:primary:${shipment.order.id}:delivered`
-          );
+          await this.enqueueOutboxMessage('notifications', 'send-primary', notification.payload, notification.jobId);
         } catch (error) {
           this.fastify.log?.error(
             { orderId: shipment.order.id, err: error },
-            'Failed to enqueue delivered notification from manual sync'
+            'Failed to enqueue shipment notification from manual sync'
           );
         }
+      }
+    }
+    if (newReview?.email) {
+      try {
+        const settings = await this.fastify.prisma.storeSettings.findUnique({
+          where: { singletonKey: 'default' },
+          select: { contactEmail: true }
+        });
+        if (settings?.contactEmail) {
+          await this.enqueueOutboxMessage(
+            'notifications',
+            'send-email',
+            {
+              to: settings.contactEmail,
+              template: 'AdminShipmentReview',
+              data: {
+                orderId: shipment.order.id,
+                orderNumber: shipment.order.orderNumber ?? shipment.order.id,
+                awb: shipment.awbNumber,
+                headline: newReview.headline,
+                detail: newReview.detail
+              }
+            },
+            shipmentReviewJobId(shipment.order.id, shipment.awbNumber, newReview.kind)
+          );
+        }
+      } catch (error) {
+        this.fastify.log?.error(
+          { orderId: shipment.order.id, err: error },
+          'Failed to enqueue courier-report email from manual sync'
+        );
       }
     }
 
     return {
       synced: true,
-      message: shipmentChanged
-        ? `Synced: ${shipment.status} → ${nextShipmentStatus}`
-        : orderAhead
-          ? `Order status corrected to match the courier: ${shipment.order.status} → ${courierStage as string}`
-          : `Order status repaired: ${shipment.order.status} → ${nextOrderStatus}`,
-      shipmentStatus: nextShipmentStatus,
-      orderStatus: orderLagging
-        ? (nextOrderStatus as string)
-        : orderAhead
-          ? (courierStage as string)
-          : shipment.order.status
+      message: newReview
+        ? `${newReview.headline}. ${newReview.detail}`
+        : shipmentChanged
+          ? `Synced: ${shipment.status} → ${nextShipmentStatus}`
+          : outcome.correctionClaimed
+            ? `Order status corrected to match the courier: ${shipment.order.status} → ${orderStatusNow}`
+            : outcome.statusClaimed
+              ? `Order status repaired: ${shipment.order.status} → ${orderStatusNow}`
+              : 'This order was updated at the same moment. Refresh the page to see its latest status.',
+      shipmentStatus: nextShipmentStatus ?? shipment.status,
+      orderStatus: orderStatusNow
     };
   }
 

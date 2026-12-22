@@ -6,7 +6,7 @@ import { ERROR_CODES } from '@common/errors/error-codes';
 import { recordFlashSaleAdmission, recordFlashSaleShardContention } from '@common/observability/metrics';
 import { redactSensitiveData } from '@common/security/redaction';
 import { ShippingProviderAdapter } from '@common/interfaces/shipping-provider.interface';
-import type { DeliveryRateResult, ServiceabilityResult } from '@common/interfaces/shipping-provider.interface';
+import type { DeliveryRateResult, ServiceabilityOptions, ServiceabilityResult } from '@common/interfaces/shipping-provider.interface';
 import { isDeliveryEnabled } from '@common/reliability/delivery-mode';
 import { resolvePickupPincode } from '@common/shipping/resolve-pickup-pincode';
 import { assertCouponWithinUsageLimits } from '@common/coupons/coupon-usage';
@@ -26,6 +26,7 @@ import {
 } from '@common/shipping/local-delivery';
 import { classifyLocalDeliverySplit } from '@common/shipping/local-delivery-split';
 import { resolveLineItemGstRatePercent } from '@common/shipping/product-tax-fields';
+import { couponScopeCoversLine, parseCouponScope, type CouponScope } from '@common/coupons/coupon-scope';
 import { buildOrderGstTaxLines, summarizeGstTaxLines } from '@common/gst/inclusive-gst';
 import { resolveGstCheckoutContext } from '@common/gst/gst-billing';
 import { classifyInterStateSupply } from '@common/gst/pincode-state';
@@ -55,6 +56,16 @@ function isConfigNotReadyRejection(result: PromiseSettledResult<unknown>): boole
 const GUEST_CART_TTL_DAYS = 30;
 const GUEST_COUPON_USAGE_TTL_SECONDS = 365 * 24 * 60 * 60;
 const CART_RESERVATION_TTL_MINUTES = Number(process.env.CART_RESERVATION_TTL_MINUTES ?? 20);
+/**
+ * Longest a cart may keep renewing one hold, counted from when the hold was first taken.
+ * Every cart touch pushes the expiry forward, so without a ceiling a shopper (or script)
+ * that re-quantifies a line every few minutes would keep the last units off sale for ever.
+ * Never shorter than one TTL.
+ */
+const CART_RESERVATION_MAX_HOLD_MINUTES = Math.max(
+  Number(process.env.CART_RESERVATION_MAX_HOLD_MINUTES ?? 120) || 120,
+  CART_RESERVATION_TTL_MINUTES
+);
 const HOT_SKU_VARIANT_IDS = new Set(
   (process.env.HOT_SKU_VARIANT_IDS ?? '')
     .split(',')
@@ -94,11 +105,6 @@ const CART_ITEMS_INCLUDE = {
   }
 } as const;
 
-type CouponScope = {
-  productIds?: string[];
-  categoryIds?: string[];
-};
-
 export class CartService {
   constructor(private readonly fastify: FastifyInstance) {}
 
@@ -106,37 +112,19 @@ export class CartService {
     tx: Prisma.TransactionClient,
     input: { itemId: string; expectedQuantity: number; nextQuantity: number }
   ): Promise<void> {
-    const cartItemDelegate = tx.cartItem as unknown as {
-      updateMany?: (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => Promise<{ count: number }>;
-      update: (args: { where: { id: string }; data: Record<string, unknown> }) => Promise<unknown>;
-    };
-    const preferUpdateForMock =
-      typeof cartItemDelegate.update === 'function' &&
-      'mock' in (cartItemDelegate.update as unknown as Record<string, unknown>);
-
-    if (cartItemDelegate.updateMany && !preferUpdateForMock) {
-      const updateResult = await cartItemDelegate.updateMany({
-        where: {
-          id: input.itemId,
-          quantity: input.expectedQuantity
-        },
-        data: {
-          quantity: input.nextQuantity
-        }
-      });
-
-      if (updateResult.count === 0) {
-        throw new AppError(ERROR_CODES.CONFLICT, 'Cart item changed concurrently. Please retry.', 409);
-      }
-      return;
-    }
-
-    await cartItemDelegate.update({
-      where: { id: input.itemId },
+    const updateResult = await tx.cartItem.updateMany({
+      where: {
+        id: input.itemId,
+        quantity: input.expectedQuantity
+      },
       data: {
         quantity: input.nextQuantity
       }
     });
+
+    if (updateResult.count === 0) {
+      throw new AppError(ERROR_CODES.CONFLICT, 'Cart item changed concurrently. Please retry.', 409);
+    }
   }
 
   async getCart(userId: string | undefined, sessionToken: string | undefined) {
@@ -294,6 +282,7 @@ export class CartService {
       }
       await this.upsertReservation(cart.id, variant.id, requestedQuantity, tx);
       await this.extendCartReservationWindow(cart.id, tx);
+      await this.restoreLapsedReservations(cart.id, tx);
     });
 
     const updated = await this.getCartWithItems(cart.id);
@@ -335,6 +324,7 @@ export class CartService {
       });
       await this.upsertReservation(cart.id, item.variant.id, input.quantity, tx);
       await this.extendCartReservationWindow(cart.id, tx);
+      await this.restoreLapsedReservations(cart.id, tx);
     });
 
     const updated = await this.getCartWithItems(cart.id);
@@ -362,6 +352,7 @@ export class CartService {
         });
       }
       await this.extendCartReservationWindow(cart.id, tx);
+      await this.restoreLapsedReservations(cart.id, tx);
     });
     const updated = await this.getCartWithItems(cart.id);
     await this.enqueueAnalyticsEvent(
@@ -450,39 +441,45 @@ export class CartService {
         const existing = await tx.cartItem.findFirst({
           where: { cartId: userCart.id, variantId: guestItem.variantId }
         });
+        const wantedQuantity = (existing?.quantity ?? 0) + guestItem.quantity;
+        // The guest cart is this same shopper: its own hold on the item being merged is not
+        // someone else's stock, so both carts are excluded from the "reserved elsewhere" sum.
+        const available = await this.resolveAvailableInventory(guestItem.variantId, userCart.id, tx, guestCart.id);
+        // A short line is merged at what is in stock instead of throwing. This runs at sign-in:
+        // an exception rolls back every line, and the shopper finds an empty cart. A line with
+        // nothing available keeps the guest quantity, and checkout names it as out of stock.
+        const mergedQuantity =
+          available > 0
+            ? Math.max(Math.min(wantedQuantity, available), existing?.quantity ?? 0)
+            : (existing?.quantity ?? guestItem.quantity);
         if (existing) {
-          const mergedQuantity = existing.quantity + guestItem.quantity;
-          const available = await this.resolveAvailableInventory(guestItem.variantId, userCart.id, tx);
-          this.assertInventory(available, mergedQuantity);
-          await this.updateCartItemQuantityWithCas(tx, {
-            itemId: existing.id,
-            expectedQuantity: existing.quantity,
-            nextQuantity: mergedQuantity
-          });
-          await this.upsertReservation(
-            userCart.id,
-            guestItem.variantId,
-            mergedQuantity,
-            tx,
-            guestReservation?.expiresAt ?? this.buildReservationExpiryDate()
-          );
+          if (mergedQuantity !== existing.quantity) {
+            await this.updateCartItemQuantityWithCas(tx, {
+              itemId: existing.id,
+              expectedQuantity: existing.quantity,
+              nextQuantity: mergedQuantity
+            });
+          }
         } else {
-          const available = await this.resolveAvailableInventory(guestItem.variantId, userCart.id, tx);
-          this.assertInventory(available, guestItem.quantity);
           await tx.cartItem.create({
             data: {
               cartId: userCart.id,
               variantId: guestItem.variantId,
-              quantity: guestItem.quantity,
+              quantity: mergedQuantity,
               priceSnapshot: guestItem.priceSnapshot
             }
           });
+        }
+        const heldQuantity = Math.min(mergedQuantity, available);
+        if (heldQuantity > 0) {
           await this.upsertReservation(
             userCart.id,
             guestItem.variantId,
-            guestItem.quantity,
+            heldQuantity,
             tx,
-            guestReservation?.expiresAt ?? this.buildReservationExpiryDate()
+            guestReservation
+              ? { expiresAt: guestReservation.expiresAt, heldSince: guestReservation.createdAt }
+              : undefined
           );
         }
       }
@@ -504,6 +501,7 @@ export class CartService {
 
       await tx.cart.delete({ where: { id: guestCart.id } });
       await this.extendCartReservationWindow(userCart.id, tx);
+      await this.restoreLapsedReservations(userCart.id, tx);
       const merged = await this.getCartWithItems(userCart.id, tx);
       return {
         cart: await this.serializeCartForClient(merged, false, tx),
@@ -575,14 +573,21 @@ export class CartService {
   }
 
   /**
+   * Whether any configured courier, or the merchant's own local delivery, reaches a pincode.
+   * With no options this is the plain "do you deliver here?" question. Checkout also names the
+   * payment mode, because a courier can reach a pincode and still not collect cash there.
+   *
    * @param options.deliveryEnabled - The delivery mode this checkout already resolved. Pass it
    *   from order creation so one request never mixes two modes; omitted, the live switch is read.
    */
-  async checkPincodeServiceability(pincode: string, options?: { deliveryEnabled?: boolean }) {
+  async checkPincodeServiceability(
+    pincode: string,
+    { deliveryEnabled: resolvedMode, ...options }: ServiceabilityOptions & { deliveryEnabled?: boolean } = {}
+  ) {
     // Delivery switched off: there is no serviceability gate and no provider is ever called.
     // The pincode is still collected because it decides CGST/SGST vs IGST on the invoice.
     const deliveryEnabled =
-      options?.deliveryEnabled ?? (await isDeliveryEnabled(this.fastify.prisma, this.fastify.log));
+      resolvedMode ?? (await isDeliveryEnabled(this.fastify.prisma, this.fastify.log));
     if (!deliveryEnabled) {
       return { pincode, serviceable: true };
     }
@@ -615,7 +620,7 @@ export class CartService {
     );
     try {
       const results = await Promise.allSettled(
-        adapters.map((a) => a.checkServiceability(pincode, originPincode))
+        adapters.map((a) => a.checkServiceability(pincode, originPincode, options))
       );
       const responded = results.filter(
         (r): r is PromiseFulfilledResult<ServiceabilityResult> => r.status === 'fulfilled'
@@ -718,6 +723,7 @@ export class CartService {
       taxProfile
         ? this.buildDeliveryTaxBreakup({
             items: cart.items,
+            couponScope: parseCouponScope(cart.coupon?.applicableTo),
             discountPaise: discountForTax,
             // Merchant-fulfilled local delivery is same-city by construction.
             isInterState: opts?.forceIntraState ? false : taxProfile.isInterState
@@ -871,8 +877,13 @@ export class CartService {
     items: Array<{
       quantity: number;
       priceSnapshot: number;
-      variant: { gstRatePercent: number; product: { attributes: Prisma.JsonValue } | null };
+      variant: {
+        gstRatePercent: number;
+        productId: string;
+        product: { attributes: Prisma.JsonValue; categoryId: string } | null;
+      };
     }>;
+    couponScope: CouponScope | null;
     discountPaise: number;
     isInterState: boolean;
   }) {
@@ -886,7 +897,11 @@ export class CartService {
         taxRatePercent: resolveLineItemGstRatePercent(
           item.variant.gstRatePercent,
           item.variant.product?.attributes ?? null
-        )
+        ),
+        discountEligible: couponScopeCoversLine(input.couponScope, {
+          productId: item.variant.productId,
+          categoryId: item.variant.product?.categoryId
+        })
       })),
       discountPaise: input.discountPaise,
       isInterState: input.isInterState
@@ -946,7 +961,14 @@ export class CartService {
     if (input.shiprocketAdapter) activeAdapters.push({ key: 'SHIPROCKET', adapter: input.shiprocketAdapter });
 
     const serviceabilityResults = await Promise.allSettled(
-      activeAdapters.map(({ adapter }) => adapter.checkServiceability(input.pincode, input.pickupPincode))
+      // Asked for this parcel and payment mode: a courier that reaches the pincode may still
+      // refuse the weight, or not collect cash there.
+      activeAdapters.map(({ adapter }) =>
+        adapter.checkServiceability(input.pincode, input.pickupPincode, {
+          paymentMode: input.paymentMode,
+          totalWeightGrams
+        })
+      )
     );
 
     // Quote from every provider that either explicitly reported serviceable, OR failed
@@ -1209,6 +1231,40 @@ export class CartService {
       };
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * True when the delivery charge last shown for this pincode and payment mode is not the one
+   * about to be charged (the cart, the rate or the local-delivery settings moved since). The
+   * outdated quote is dropped, so the customer is asked to review a given change exactly once,
+   * even on a storefront that does not re-quote before resubmitting.
+   */
+  async discardMovedShippingQuote(input: {
+    userId: string;
+    cartId: string;
+    pincode: string;
+    paymentMode: 'COD' | 'PREPAID';
+    chargePaise: number;
+  }): Promise<boolean> {
+    const key = this.buildShippingQuoteKey(input.userId, undefined, input.pincode, input.paymentMode);
+    if (!key) return false;
+    try {
+      const raw = await this.fastify.redis.get(key);
+      const shown = raw ? (JSON.parse(raw) as { cartId?: string; shippingChargePaise?: number }) : null;
+      if (
+        shown?.cartId !== input.cartId ||
+        typeof shown.shippingChargePaise !== 'number' ||
+        shown.shippingChargePaise === input.chargePaise
+      ) {
+        return false;
+      }
+      await this.fastify.redis.del(key);
+      return true;
+    } catch (error) {
+      // A cache problem must never block a checkout.
+      this.fastify.log?.warn({ err: error, key }, 'discardMovedShippingQuote: failed to compare delivery quote');
+      return false;
     }
   }
 
@@ -1670,7 +1726,9 @@ export class CartService {
   private async resolveAvailableInventory(
     variantId: string,
     currentCartId: string,
-    tx?: Prisma.TransactionClient
+    tx?: Prisma.TransactionClient,
+    /** Another cart of the same shopper (the guest cart during a sign-in merge). */
+    alsoOwnCartId?: string
   ): Promise<number> {
     const client = tx ?? this.fastify.prisma;
     const inventoryDelegate = (client as unknown as { inventory?: Prisma.TransactionClient['inventory'] }).inventory;
@@ -1689,7 +1747,7 @@ export class CartService {
     const reservedByOtherCarts = await reservationDelegate.aggregate({
       where: {
         variantId,
-        cartId: { not: currentCartId },
+        cartId: alsoOwnCartId ? { notIn: [currentCartId, alsoOwnCartId] } : { not: currentCartId },
         expiresAt: { gt: new Date() }
       },
       _sum: { quantity: true }
@@ -1698,12 +1756,30 @@ export class CartService {
     return Math.max((inventory?.quantity ?? 0) - reservedQuantity, 0);
   }
 
+  /**
+   * True when a hold taken at `heldSince` cannot be renewed for another full TTL without
+   * passing CART_RESERVATION_MAX_HOLD_MINUTES. Such a hold runs out where it is; once the
+   * minute-by-minute sweep has removed the lapsed row, the cart may take a new hold if the
+   * stock is still there.
+   */
+  private isReservationHoldCapped(heldSince: Date): boolean {
+    return heldSince.getTime() <= this.reservationRenewalCutoff().getTime();
+  }
+
+  /** Holds first taken at or before this moment are at their ceiling. */
+  private reservationRenewalCutoff(): Date {
+    return new Date(
+      Date.now() + (CART_RESERVATION_TTL_MINUTES - CART_RESERVATION_MAX_HOLD_MINUTES) * 60 * 1000
+    );
+  }
+
   private async upsertReservation(
     cartId: string,
     variantId: string,
     quantity: number,
     tx?: Prisma.TransactionClient,
-    expiresAt?: Date
+    /** Carries a hold over from another cart (sign-in merge) with its age, so moving it is not a renewal. */
+    carriedHold?: { expiresAt: Date; heldSince: Date }
   ): Promise<void> {
     const client = tx ?? this.fastify.prisma;
     const reservationDelegate = (client as unknown as { cartReservation?: Prisma.TransactionClient['cartReservation'] })
@@ -1711,23 +1787,31 @@ export class CartService {
     if (!reservationDelegate) {
       return;
     }
+    const where = { cartId_variantId: { cartId, variantId } };
+    const current = await reservationDelegate.findUnique({
+      where,
+      select: { expiresAt: true, createdAt: true }
+    });
+    const now = new Date();
+    const expiresAt = carriedHold?.expiresAt ?? this.buildReservationExpiryDate();
+    let window: { expiresAt?: Date; createdAt?: Date } = { expiresAt };
+    if (current && this.isReservationHoldCapped(current.createdAt)) {
+      // Changing the quantity must not renew a hold that has reached its ceiling.
+      window = {};
+    } else if (current && current.expiresAt <= now) {
+      // The previous hold lapsed while the cart was idle: this is a new one.
+      window = { expiresAt, createdAt: now };
+    }
     await reservationDelegate.upsert({
-      where: {
-        cartId_variantId: {
-          cartId,
-          variantId
-        }
-      },
+      where,
       create: {
         cartId,
         variantId,
         quantity,
-        expiresAt: expiresAt ?? this.buildReservationExpiryDate()
+        expiresAt,
+        ...(carriedHold ? { createdAt: carriedHold.heldSince } : {})
       },
-      update: {
-        quantity,
-        expiresAt: expiresAt ?? this.buildReservationExpiryDate()
-      }
+      update: { quantity, ...window }
     });
   }
 
@@ -1738,63 +1822,69 @@ export class CartService {
     if (!reservationDelegate) {
       return;
     }
+    const expiresAt = this.buildReservationExpiryDate();
     await reservationDelegate.updateMany({
       where: {
         cartId,
-        expiresAt: { gt: new Date() }
+        // Live holds only, and never backwards: checkout grants a longer window than the cart.
+        expiresAt: { gt: new Date(), lt: expiresAt },
+        createdAt: { gt: this.reservationRenewalCutoff() }
       },
-      data: {
-        expiresAt: this.buildReservationExpiryDate()
-      }
+      data: { expiresAt }
     });
+  }
+
+  /**
+   * Take the hold again for cart lines whose reservation lapsed while the cart sat idle.
+   * Extending only touches holds that are still alive, so without this one idle period left
+   * the rest of the cart unprotected for good. Each line takes what is available now (other
+   * carts may have claimed the stock since); a line that finds nothing simply stays unheld.
+   */
+  private async restoreLapsedReservations(cartId: string, tx: Prisma.TransactionClient): Promise<void> {
+    const reservationDelegate = (tx as unknown as { cartReservation?: Prisma.TransactionClient['cartReservation'] })
+      .cartReservation;
+    if (!reservationDelegate) {
+      return;
+    }
+    const items = await tx.cartItem.findMany({
+      where: { cartId },
+      select: { variantId: true, quantity: true }
+    });
+    const reservations = await reservationDelegate.findMany({
+      where: { cartId },
+      select: { variantId: true, expiresAt: true, createdAt: true }
+    });
+    const now = new Date();
+    const holdByVariant = new Map(reservations.map((reservation) => [reservation.variantId, reservation]));
+    for (const item of items) {
+      const hold = holdByVariant.get(item.variantId);
+      if (hold && (hold.expiresAt > now || this.isReservationHoldCapped(hold.createdAt))) {
+        continue;
+      }
+      const available = await this.resolveAvailableInventory(item.variantId, cartId, tx);
+      const quantity = Math.min(item.quantity, available);
+      if (quantity > 0) {
+        await this.upsertReservation(cartId, item.variantId, quantity, tx);
+      }
+    }
   }
 
   private resolveCouponEligibleSubtotal(
     coupon: Coupon,
     items: Array<{ priceSnapshot: number; quantity: number; variant: { productId: string; product: { categoryId: string } } }>
   ) {
-    const scope = this.parseCouponScope(coupon.applicableTo);
-    if (!scope) {
-      return items.reduce((sum, item) => sum + item.priceSnapshot * item.quantity, 0);
-    }
-
-    const scopedProductIds = new Set(scope.productIds ?? []);
-    const scopedCategoryIds = new Set(scope.categoryIds ?? []);
+    const scope = parseCouponScope(coupon.applicableTo);
     return items.reduce((sum, item) => {
-      const isProductMatch = scopedProductIds.has(item.variant.productId);
-      const isCategoryMatch = scopedCategoryIds.has(item.variant.product.categoryId);
-      if (isProductMatch || isCategoryMatch) {
-        return sum + item.priceSnapshot * item.quantity;
-      }
-      return sum;
+      const covered = couponScopeCoversLine(scope, {
+        productId: item.variant.productId,
+        categoryId: item.variant.product?.categoryId
+      });
+      return covered ? sum + item.priceSnapshot * item.quantity : sum;
     }, 0);
   }
 
-  private parseCouponScope(value: Prisma.JsonValue | null): CouponScope | null {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      return null;
-    }
-
-    const record = value as Record<string, unknown>;
-    const productIds = Array.isArray(record.productIds)
-      ? record.productIds.filter((item): item is string => typeof item === 'string' && item.length > 0)
-      : undefined;
-    const categoryIds = Array.isArray(record.categoryIds)
-      ? record.categoryIds.filter((item): item is string => typeof item === 'string' && item.length > 0)
-      : undefined;
-
-    if ((productIds?.length ?? 0) === 0 && (categoryIds?.length ?? 0) === 0) {
-      return null;
-    }
-
-    return {
-      ...(productIds && productIds.length > 0 ? { productIds } : {}),
-      ...(categoryIds && categoryIds.length > 0 ? { categoryIds } : {})
-    };
-  }
-
   private hasCouponScope(coupon: Coupon) {
-    return this.parseCouponScope(coupon.applicableTo) !== null;
+    return parseCouponScope(coupon.applicableTo) !== null;
   }
 
   private buildExpiryDate() {

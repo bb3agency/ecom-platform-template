@@ -32,6 +32,13 @@ import {
   readBookingIntentMeta
 } from '@common/shipping/booking-intent';
 import type { CreateShipmentInput, ShipmentLookupResult } from '@common/interfaces/shipping-provider.interface';
+import { recordNewShipmentScans } from '@common/shipping/shipment-events';
+import { shouldApplyShipmentStatus } from '@common/shipping/shipment-progress';
+import { resolveShipmentReview, shipmentReviewJobId, type ShipmentReview } from '@common/shipping/shipment-review';
+import {
+  buildShipmentStatusNotification,
+  type ShipmentNotificationOrderContext
+} from '@common/shipping/shipment-status-notification';
 import { sendTechnicalFailureAlert } from '../../src/modules/notifications/notification-failure-alert';
 
 const workerLog = pino({ name: 'shipping-worker' });
@@ -53,15 +60,20 @@ type ShippingWebhookJobData = {
   status: string;
   description: string;
   location: string | null;
-  occurredAt: string;
+  /** Null when the courier sent no usable time. */
+  occurredAt: string | null;
   shiprocketShipmentId?: string;
   payload?: string;
   payloadMetadata?: Record<string, unknown>;
 };
 
-function parseWebhookOccurredAt(raw: string): Date {
+/** The event's own time, or null. (`new Date(null)` would be a valid date in 1970.) */
+function parseWebhookOccurredAt(raw: string | null | undefined): Date | null {
+  if (!raw) {
+    return null;
+  }
   const parsed = new Date(raw);
-  return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
 type CreateShipmentJobData = {
@@ -185,95 +197,21 @@ async function enqueueOutboxJob(
   });
 }
 
-type ShipmentNotificationOrderContext = {
-  id: string;
-  orderNumber: string | null;
-  email: string | null;
-  phone: string | null;
-  estimatedDelivery: Date | null;
-  trackingUrl: string | null;
-};
-
 /**
- * Single source of truth for shipment-status-driven customer notifications.
- * Used by BOTH the webhook path and the background poll path so that whichever
- * detects the transition first fires the correct template — and the status-scoped
- * dedup jobId (e.g. `shipping-primary-<id>-delivered`) means the other path is a
- * no-op. Callers MUST only invoke this when the shipment status actually changed
- * to `nextShipmentStatus` in the current transaction (durable dedup via the
- * Shipment.status column), so a repeated poll never re-sends.
+ * Emits the customer notification for a shipment transition (see
+ * common/shipping/shipment-status-notification.ts, shared with the admin sync).
  */
 async function emitShipmentStatusNotification(
   tx: Prisma.TransactionClient,
   notificationsQueue: NotificationsQueue,
   order: ShipmentNotificationOrderContext,
   nextShipmentStatus: ShipmentStatus,
-  resolvedAwb: string
+  resolvedAwb: string,
+  courierStatusText: string
 ): Promise<void> {
-  const { id: orderId, email, phone } = order;
-  const contact = Boolean(email || phone);
-
-  if (nextShipmentStatus === 'IN_TRANSIT' && contact) {
-    const estimatedDaysFromDelivery = order.estimatedDelivery
-      ? Math.max(1, Math.round((order.estimatedDelivery.getTime() - Date.now()) / (24 * 60 * 60 * 1000)))
-      : undefined;
-    const estimatedDeliveryText =
-      estimatedDaysFromDelivery != null
-        ? `Estimated delivery in ${estimatedDaysFromDelivery} day${estimatedDaysFromDelivery === 1 ? '' : 's'}. `
-        : '';
-    await enqueueNotificationOutboxOrQueue(tx, notificationsQueue, 'send-primary', {
-      email,
-      phone,
-      template: 'OrderShipped',
-      data: {
-        orderId,
-        orderNumber: order.orderNumber ?? orderId,
-        awb: resolvedAwb,
-        trackingUrl: order.trackingUrl ?? '',
-        estimatedDeliveryText,
-        ...(estimatedDaysFromDelivery != null ? { estimatedDays: estimatedDaysFromDelivery } : {})
-      }
-    }, `shipping:primary:${orderId}:in-transit`);
-    return;
-  }
-
-  if (nextShipmentStatus === 'OUT_FOR_DELIVERY' && contact) {
-    await enqueueNotificationOutboxOrQueue(tx, notificationsQueue, 'send-primary', {
-      email,
-      phone,
-      template: 'OutForDelivery',
-      data: { orderId, orderNumber: order.orderNumber ?? orderId, awb: resolvedAwb }
-    }, `shipping:primary:${orderId}:out-for-delivery`);
-    return;
-  }
-
-  if (nextShipmentStatus === 'DELIVERED' && contact) {
-    await enqueueNotificationOutboxOrQueue(tx, notificationsQueue, 'send-primary', {
-      email,
-      phone,
-      template: 'OrderDelivered',
-      data: { orderId, orderNumber: order.orderNumber ?? orderId, awb: resolvedAwb }
-    }, `shipping:primary:${orderId}:delivered`);
-    return;
-  }
-
-  if (nextShipmentStatus === 'FAILED_DELIVERY' && contact) {
-    await enqueueNotificationOutboxOrQueue(tx, notificationsQueue, 'send-primary', {
-      email,
-      phone,
-      template: 'FailedDelivery',
-      data: { orderId, orderNumber: order.orderNumber ?? orderId, awb: resolvedAwb }
-    }, `shipping:primary:${orderId}:failed-delivery`);
-    return;
-  }
-
-  if (nextShipmentStatus === 'CANCELLED' && contact) {
-    await enqueueNotificationOutboxOrQueue(tx, notificationsQueue, 'send-primary', {
-      email,
-      phone,
-      template: 'OrderCancelled',
-      data: { orderId, orderNumber: order.orderNumber ?? orderId, awb: resolvedAwb }
-    }, `shipping:primary:${orderId}:cancelled-webhook`);
+  const notification = buildShipmentStatusNotification(order, nextShipmentStatus, resolvedAwb, courierStatusText);
+  if (notification) {
+    await enqueueNotificationOutboxOrQueue(tx, notificationsQueue, 'send-primary', notification.payload, notification.jobId);
   }
 }
 
@@ -342,6 +280,100 @@ async function runShipmentCancellationSideEffects(
       `initiate-razorpay-refund:${order.id}:full:courier-cancel`
     );
   }
+}
+
+/**
+ * Marks a COD payment as collected once its order is DELIVERED. Callers must hold the
+ * DELIVERED transition (or know the order already is): a courier "delivered" on an order
+ * that is cancelled here is not proof that we were paid.
+ */
+async function captureCodOnDelivery(
+  tx: Prisma.TransactionClient,
+  order: { id: string; paymentMode?: string | null; payment: { status: string } | null }
+): Promise<boolean> {
+  if (order.paymentMode !== 'COD' || !order.payment || order.payment.status === 'CAPTURED') {
+    return false;
+  }
+  const result = await tx.payment.updateMany({
+    // Only a payment that never held money: a repeated "delivered" must not undo a refund.
+    where: { orderId: order.id, status: { in: ['CREATED', 'FAILED'] } },
+    data: { status: 'CAPTURED', capturedAt: new Date() }
+  });
+  return result.count > 0;
+}
+
+/**
+ * Puts a courier report that needs a human decision in front of the merchant: a row on the
+ * order timeline (hidden from the customer) and an email to the store contact. Moves no
+ * money and no stock. Written once per parcel and kind.
+ */
+async function recordShipmentReview(
+  tx: Prisma.TransactionClient,
+  notificationsQueue: NotificationsQueue,
+  order: {
+    id: string;
+    orderNumber: string | null;
+    status: OrderStatus;
+    statusHistory: ReadonlyArray<{ note?: string | null }>;
+  },
+  awb: string,
+  review: ShipmentReview
+): Promise<void> {
+  if (order.statusHistory.some((entry) => entry.note === review.note)) {
+    return;
+  }
+  await tx.orderStatusHistory.create({
+    data: {
+      orderId: order.id,
+      fromStatus: order.status,
+      toStatus: order.status,
+      triggeredBy: 'SHIPPING_WEBHOOK',
+      note: review.note
+    }
+  });
+  if (!review.email) {
+    return;
+  }
+  const settings = await tx.storeSettings.findUnique({
+    where: { singletonKey: 'default' },
+    select: { contactEmail: true }
+  });
+  if (!settings?.contactEmail) {
+    return;
+  }
+  await enqueueNotificationOutboxOrQueue(
+    tx,
+    notificationsQueue,
+    'send-email',
+    {
+      to: settings.contactEmail,
+      template: 'AdminShipmentReview',
+      data: {
+        orderId: order.id,
+        orderNumber: order.orderNumber ?? order.id,
+        awb,
+        headline: review.headline,
+        detail: review.detail
+      }
+    },
+    shipmentReviewJobId(order.id, awb, review.kind)
+  );
+}
+
+/**
+ * Compare-and-set on the shipment: only the writer that saw the current status AND the
+ * current AWB may move it, so a poll, a webhook and a re-ship cannot overwrite each other.
+ */
+async function claimShipmentStatus(
+  tx: Prisma.TransactionClient,
+  shipment: { id: string; status: ShipmentStatus; awbNumber: string | null },
+  data: Prisma.ShipmentUpdateManyMutationInput & { status: ShipmentStatus }
+): Promise<boolean> {
+  const result = await tx.shipment.updateMany({
+    where: { id: shipment.id, status: shipment.status, awbNumber: shipment.awbNumber },
+    data
+  });
+  return result.count > 0;
 }
 
 async function upsertShipmentCompat(
@@ -460,7 +492,58 @@ export function createShippingWorker(
   type BookableOrder = {
     id: string;
     orderNumber?: string | null;
+    /** Order status when this booking started; SHIPPED means "attach an AWB to a shipped order". */
+    status: OrderStatus;
     user?: { email: string | null; phone: string | null } | null;
+  };
+
+  /**
+   * The identifier the courier cancels this booking by, or null when the courier already
+   * holds it as cancelled.
+   *
+   * Delhivery cancels by AWB. Shiprocket's /orders/cancel only understands its own ORDER id:
+   * a shipment id or an AWB in its place cancels nothing. So without a stored order id it is
+   * looked up from the AWB, and when that fails this throws: a person must cancel the parcel
+   * in the dashboard, which is far better than reporting a cancellation that never happened.
+   */
+  const resolveCancelIdentifier = async (
+    adapter: NonNullable<typeof shippingProvider>,
+    provider: ShippingProvider,
+    booking: { awbNumber: string; shiprocketOrderId?: string | null | undefined }
+  ): Promise<string | null> => {
+    if (provider !== ShippingProvider.SHIPROCKET) {
+      return booking.awbNumber;
+    }
+    if (booking.shiprocketOrderId) {
+      return booking.shiprocketOrderId;
+    }
+    const lookup = await adapter.findShipmentByAwb?.(booking.awbNumber);
+    if (lookup?.state === 'cancelled') {
+      return null;
+    }
+    if (lookup?.state === 'found' && lookup.shiprocketOrderId) {
+      return lookup.shiprocketOrderId;
+    }
+    throw new Error(
+      `Cannot cancel AWB ${booking.awbNumber} at Shiprocket: its Shiprocket order id is not known here and could not ` +
+        'be looked up. The parcel is still booked. Cancel it in the Shiprocket dashboard.'
+    );
+  };
+
+  /** Cancels a booking at the courier. Returns only when the courier confirmed it. */
+  const cancelBookingAtCourier = async (
+    adapter: NonNullable<typeof shippingProvider>,
+    provider: ShippingProvider,
+    booking: { awbNumber: string; shiprocketOrderId?: string | null | undefined }
+  ): Promise<void> => {
+    const identifier = await resolveCancelIdentifier(adapter, provider, booking);
+    if (identifier === null) {
+      return;
+    }
+    const result = await adapter.cancelShipment(identifier);
+    if (!result.cancelled) {
+      throw new Error(`${provider} did not confirm the cancellation of AWB ${booking.awbNumber}`);
+    }
   };
 
   /**
@@ -491,10 +574,18 @@ export function createShippingWorker(
           }
         }
       });
-      // Recovery case: the order is already SHIPPED but carries no AWB, so this booking
-      // attaches the missing one rather than performing a transition.
-      const freshNeedsAwbRecovery =
-        freshOrder?.status === OrderStatus.SHIPPED && !freshOrder.shipment?.awbNumber;
+      // The booking is persisted before this runs, so a SHIPPED order normally carries THIS
+      // AWB by now. Two ways to get here, and neither may cancel the parcel:
+      //  - the order was SHIPPED from the start (marked by hand, or a re-ship after the
+      //    courier cancelled): the booking attaches its AWB, there is no transition;
+      //  - another run already shipped the order with this same booking: nothing is left.
+      const carriesThisBooking =
+        !freshOrder?.shipment?.awbNumber || freshOrder.shipment.awbNumber === booking.awbNumber;
+      const alreadyShipped = freshOrder?.status === OrderStatus.SHIPPED && carriesThisBooking;
+      if (alreadyShipped && order.status !== OrderStatus.SHIPPED) {
+        return;
+      }
+      const freshNeedsAwbRecovery = alreadyShipped;
       if (
         !freshOrder ||
         freshOrder.status === OrderStatus.CANCELLED ||
@@ -558,19 +649,12 @@ export function createShippingWorker(
     if (!outcome.cancelBooking) {
       return;
     }
-    // be-rel-06: Shiprocket's /orders/cancel keys off the Shiprocket ORDER id —
-    // the AWB cancels nothing there. Same precedence as the cancel-shipment job.
-    // Delhivery cancels by AWB.
-    const cancelIdentifier =
-      provider === ShippingProvider.SHIPROCKET
-        ? (booking.shiprocketOrderId ?? booking.shiprocketShipmentId ?? booking.awbNumber)
-        : booking.awbNumber;
     try {
       if (!adapter) {
         throw new Error(`No ${provider} adapter configured to cancel orphaned booking ${booking.awbNumber}`);
       }
       // Use the same adapter that created the AWB, not the global env-based one.
-      await adapter.cancelShipment(cancelIdentifier);
+      await cancelBookingAtCourier(adapter, provider, booking);
       await prisma.shipment.updateMany({
         where: { orderId: order.id, awbNumber: booking.awbNumber },
         data: { status: ShipmentStatus.CANCELLED }
@@ -689,18 +773,52 @@ export function createShippingWorker(
    * with no AWB, keyed by our client reference (the order number). Compare-and-set
    * on `awbNumber: null` so a concurrently stored booking is never demoted.
    * Returns the intent's Shipment id when known.
+   *
+   * Re-ship (`existing.status` CANCELLED): the row still carries the DEAD booking, so it is
+   * matched on exactly that AWB and everything that belonged to it is cleared. Leaving any
+   * of it would print the old label, or cancel the old courier order, for the new parcel.
    */
   const writeBookingIntent = async (input: {
     orderId: string;
     clientReference: string;
     provider: ShippingProvider;
-    existing: { id: string; webhookPayload?: unknown } | null | undefined;
+    existing:
+      | { id: string; status?: ShipmentStatus; awbNumber?: string | null; webhookPayload?: unknown }
+      | null
+      | undefined;
   }): Promise<string | undefined> => {
     const { orderId, clientReference, provider, existing } = input;
     const webhookPayload = buildBookingIntentPayload(
       clientReference,
       readBookingIntentMeta(existing?.webhookPayload)
     ) as unknown as Prisma.InputJsonValue;
+    if (existing?.status === ShipmentStatus.CANCELLED) {
+      const replaced = await prisma.$transaction(async (tx) => {
+        const cleared = await tx.shipment.updateMany({
+          where: { id: existing.id, status: ShipmentStatus.CANCELLED, awbNumber: existing.awbNumber ?? null },
+          data: {
+            provider,
+            status: ShipmentStatus.PENDING,
+            awbNumber: null,
+            trackingUrl: null,
+            labelUrl: null,
+            shiprocketShipmentId: null,
+            pickupScheduledDate: null,
+            estimatedDelivery: null,
+            webhookPayload
+          }
+        });
+        if (cleared.count === 0) {
+          return false;
+        }
+        await tx.order.updateMany({ where: { id: orderId }, data: { shiprocketOrderId: null } });
+        return true;
+      });
+      if (!replaced) {
+        throw new Error(`Shipment for order ${orderId} changed while recording the booking intent — retrying`);
+      }
+      return existing.id;
+    }
     if (existing) {
       const updated = await prisma.shipment.updateMany({
         where: { id: existing.id, awbNumber: null },
@@ -717,11 +835,21 @@ export function createShippingWorker(
     return created?.id;
   };
 
-  /** Drops an intent that provably has no live booking behind it (CAS on PENDING + no AWB). */
+  /**
+   * Drops an intent that provably has no live booking behind it (CAS on PENDING + no AWB).
+   * A re-ship intent sits on a row that already has tracking events, which cannot be deleted
+   * (and should not be): that one goes back to CANCELLED, from where it can be shipped again.
+   */
   const releaseBookingIntent = async (shipmentId: string): Promise<void> => {
-    await prisma.shipment.deleteMany({
-      where: { id: shipmentId, status: ShipmentStatus.PENDING, awbNumber: null }
+    const deleted = await prisma.shipment.deleteMany({
+      where: { id: shipmentId, status: ShipmentStatus.PENDING, awbNumber: null, events: { none: {} } }
     });
+    if (deleted.count === 0) {
+      await prisma.shipment.updateMany({
+        where: { id: shipmentId, status: ShipmentStatus.PENDING, awbNumber: null },
+        data: { status: ShipmentStatus.CANCELLED }
+      });
+    }
   };
 
   /**
@@ -783,9 +911,11 @@ export function createShippingWorker(
   const reconcileBookingIntent = async (intent: StaleBookingIntent): Promise<void> => {
     const { order, provider } = intent;
     const adapter = adapterForProvider(provider);
-    // Look up under the reference this attempt actually used, not the bare order number:
-    // after an abandoned attempt the courier holds the order under `<orderNumber>-R<n>`.
-    const clientReference = resolveBookingClientReference(order.orderNumber, order.shipmentBookingAttempt);
+    // Look up under the reference that was actually SENT, as recorded in the intent. The
+    // attempt counter on the order may have moved on since, and searching a reference no
+    // booking ever carried answers "not found", which is read as "safe to book again".
+    const currentReference = resolveBookingClientReference(order.orderNumber, order.shipmentBookingAttempt);
+    const clientReference = readBookingIntentMeta(intent.webhookPayload)?.clientReference ?? currentReference;
     const lookup = await lookUpInFlightBooking(adapter, provider, clientReference);
 
     if (hasAwb(lookup)) {
@@ -799,8 +929,11 @@ export function createShippingWorker(
       await releaseBookingIntent(intent.id);
       // The courier will not reuse a cancelled reference, so burn it: the next booking
       // goes out as `<orderNumber>-R<n>` and creates a fresh courier order. Without this
-      // every re-ship from admin hit the same cancelled record forever.
-      await burnBookingReference(order.id);
+      // every re-ship from admin hit the same cancelled record forever. Skipped when the
+      // order has already moved on to a newer reference.
+      if (clientReference === currentReference) {
+        await burnBookingReference(order.id);
+      }
       await alertBookingIntent(
         order.id,
         `Booking intent for order ${order.orderNumber} released: ${provider} reports the reference as cancelled. ` +
@@ -810,7 +943,12 @@ export function createShippingWorker(
     }
 
     const partial = lookup.state === 'found';
-    const shippable = order.status === OrderStatus.CONFIRMED || order.status === OrderStatus.PROCESSING;
+    // SHIPPED counts: an intent on a shipped order is a re-ship, or the recovery of an order
+    // marked shipped by hand. create-shipment books both.
+    const shippable =
+      order.status === OrderStatus.CONFIRMED ||
+      order.status === OrderStatus.PROCESSING ||
+      order.status === OrderStatus.SHIPPED;
 
     if (!shippable) {
       if (partial) {
@@ -819,7 +957,12 @@ export function createShippingWorker(
             `Order ${order.orderNumber} is ${order.status} but ${provider} holds an order for it without an AWB — cancel it at the courier manually.`
           );
         }
-        await adapter.cancelShipment(lookup.shiprocketOrderId);
+        const cancelled = await adapter.cancelShipment(lookup.shiprocketOrderId);
+        if (!cancelled.cancelled) {
+          throw new Error(
+            `${provider} did not confirm the cancellation of the order it holds for ${order.orderNumber} — cancel it at the courier manually.`
+          );
+        }
       }
       await releaseBookingIntent(intent.id);
       return;
@@ -967,6 +1110,12 @@ export function createShippingWorker(
         const rebookingCancelledShipment =
           data.rebook === true && order.shipment?.status === ShipmentStatus.CANCELLED;
         const needsBooking = needsAwbRecovery || rebookingCancelledShipment;
+        if (order.shipment?.status === ShipmentStatus.CANCELLED && !rebookingCancelledShipment) {
+          return;
+        }
+        if (order.status === OrderStatus.CANCELLED || order.status === OrderStatus.REFUNDED) {
+          return;
+        }
         if (order.status === OrderStatus.OUT_FOR_DELIVERY || order.status === OrderStatus.DELIVERED) {
           return;
         }
@@ -1019,7 +1168,7 @@ export function createShippingWorker(
         // The reference the courier knows this order by. After an abandoned attempt it
         // carries a `-R<n>` suffix, because couriers refuse to reuse a cancelled
         // reference. Booking and lookup must both use this exact value.
-        const bookingClientReference = resolveBookingClientReference(
+        const currentClientReference = resolveBookingClientReference(
           order.orderNumber,
           (order as Record<string, unknown>)['shipmentBookingAttempt'] as number | null | undefined
         );
@@ -1030,10 +1179,16 @@ export function createShippingWorker(
         // definite "not found" may book again. A failed lookup throws (BullMQ
         // retries) — never book blind.
         let resumeProviderOrder: CreateShipmentInput['existingProviderOrder'];
+        let bookingClientReference = currentClientReference;
         if (order.shipment && isBookingIntent(order.shipment)) {
           const intentProvider = order.shipment.provider;
           const lookupAdapter = adapterForProvider(intentProvider);
-          const lookup = await lookUpInFlightBooking(lookupAdapter, intentProvider, bookingClientReference);
+          // Ask for the reference that was actually sent (recorded in the intent). The
+          // counter on the order may have been advanced since, and a lookup under a
+          // reference never sent answers "not found", i.e. "safe to book again".
+          const sentReference =
+            readBookingIntentMeta(order.shipment.webhookPayload)?.clientReference ?? currentClientReference;
+          const lookup = await lookUpInFlightBooking(lookupAdapter, intentProvider, sentReference);
           if (hasAwb(lookup)) {
             const booking = bookingFromLookup(lookup);
             await persistCourierBooking({
@@ -1045,7 +1200,9 @@ export function createShippingWorker(
             await finalizeBookedShipment({ order, provider: intentProvider, adapter: lookupAdapter, booking });
             return;
           }
-          if (lookup.state === 'cancelled') {
+          // Already retired (the courier refused it as cancelled on an earlier attempt): fall
+          // through and book under the current reference.
+          if (lookup.state === 'cancelled' && sentReference === currentClientReference) {
             // Burn the dead reference now so the admin's next "Ship order" books a fresh
             // courier order instead of hitting the same cancelled record again.
             await releaseBookingIntent(order.shipment.id);
@@ -1061,6 +1218,7 @@ export function createShippingWorker(
                 `${intentProvider} holds an order for ${order.orderNumber} without an AWB or shipment id — manual action required.`
               );
             }
+            bookingClientReference = sentReference;
             resumeProviderOrder = {
               shiprocketShipmentId: lookup.shiprocketShipmentId,
               ...(lookup.shiprocketOrderId ? { shiprocketOrderId: lookup.shiprocketOrderId } : {})
@@ -1280,7 +1438,9 @@ export function createShippingWorker(
             ? ShippingProvider.SHIPROCKET
             : envProviderKey === 'delhivery'
               ? ShippingProvider.DELHIVERY
-              : null);
+              : rebookingCancelledShipment
+                ? (order.shipment?.provider ?? null)
+                : null);
         const intentShipmentId = intentProvider
           ? await writeBookingIntent({
               orderId: order.id,
@@ -1372,7 +1532,7 @@ export function createShippingWorker(
           where: { orderId: data.orderId },
           select: {
             provider: true,
-            shiprocketShipmentId: true,
+            status: true,
             awbNumber: true,
             order: {
               select: { shiprocketOrderId: true }
@@ -1382,6 +1542,12 @@ export function createShippingWorker(
 
         if (!existingShipment) {
           return; // No shipment to cancel.
+        }
+        if (
+          existingShipment.awbNumber === data.awbNumber &&
+          existingShipment.status === ShipmentStatus.CANCELLED
+        ) {
+          return; // Already cancelled: an earlier run, the courier, or a duplicate request.
         }
 
         const cancelAdapterKey: 'delhivery' | 'shiprocket' | null =
@@ -1415,18 +1581,13 @@ export function createShippingWorker(
           cancelAdapter = shippingProvider;
         }
 
-        // Shiprocket's /orders/cancel expects the Shiprocket ORDER id — passing the
-        // shipment id or AWB cancels nothing in their dashboard. Prefer the stored
-        // order id, then the shipment id (legacy rows), then the AWB as a last
-        // resort. Delhivery cancels by AWB via /api/p/edit/.
-        const cancelIdentifier =
-          cancelAdapterKey === 'shiprocket'
-            ? (existingShipment.order?.shiprocketOrderId ??
-               existingShipment.shiprocketShipmentId ??
-               data.awbNumber)
-            : data.awbNumber;
-
-        await cancelAdapter.cancelShipment(cancelIdentifier);
+        // The stored Shiprocket order id belongs to the CURRENT booking. After a re-ship, a
+        // cancel for the previous AWB must not use it, or it would cancel the live parcel.
+        await cancelBookingAtCourier(cancelAdapter, existingShipment.provider, {
+          awbNumber: data.awbNumber,
+          shiprocketOrderId:
+            existingShipment.awbNumber === data.awbNumber ? existingShipment.order?.shiprocketOrderId : null
+        });
 
         await prisma.shipment.updateMany({
           where: {
@@ -1485,7 +1646,7 @@ export function createShippingWorker(
                 user: { select: { email: true, phone: true } },
                 payment: { select: { status: true, providerPaymentId: true, amount: true } },
                 items: { select: { variantId: true, quantity: true } },
-                statusHistory: { select: { triggeredBy: true } }
+                statusHistory: { select: { triggeredBy: true, note: true } }
               }
             }
           },
@@ -1507,10 +1668,14 @@ export function createShippingWorker(
                 canTransitionOrder(shipment.order.status, repairOrderStatus)
               ) {
                 await prisma.$transaction(async (tx) => {
-                  await tx.order.update({
-                    where: { id: shipment.order.id },
-                    data: { status: repairOrderStatus }
+                  const promoted = await updateOrderStatusWithCasCompat(tx, {
+                    orderId: shipment.order.id,
+                    fromStatus: shipment.order.status,
+                    toStatus: repairOrderStatus
                   });
+                  if (!promoted) {
+                    return; // A webhook or a sync got there first; it did the rest too.
+                  }
                   await tx.orderStatusHistory.create({
                     data: {
                       orderId: shipment.order.id,
@@ -1522,16 +1687,7 @@ export function createShippingWorker(
                   });
 
                   // COD collected at the doorstep — capture the payment (idempotent).
-                  if (
-                    shipment.order.paymentMode === 'COD' &&
-                    shipment.order.payment &&
-                    shipment.order.payment.status !== 'CAPTURED'
-                  ) {
-                    await tx.payment.updateMany({
-                      where: { orderId: shipment.order.id, status: { not: 'CAPTURED' } },
-                      data: { status: 'CAPTURED', capturedAt: new Date() }
-                    });
-                  }
+                  await captureCodOnDelivery(tx, shipment.order);
 
                   // Emit the "delivered" notification that was missed when the order
                   // status lagged (root cause of the missing delivered notification).
@@ -1542,13 +1698,16 @@ export function createShippingWorker(
                     {
                       id: shipment.order.id,
                       orderNumber: shipment.order.orderNumber ?? null,
+                      status: repairOrderStatus,
+                      previousStatus: shipment.order.status,
                       email: shipment.order.user?.email ?? null,
                       phone: shipment.order.user?.phone ?? null,
                       estimatedDelivery: shipment.estimatedDelivery ?? null,
                       trackingUrl: shipment.trackingUrl ?? null
                     },
                     'DELIVERED',
-                    shipment.awbNumber ?? ''
+                    shipment.awbNumber ?? '',
+                    'DELIVERED'
                   );
                 });
               }
@@ -1576,51 +1735,56 @@ export function createShippingWorker(
             if (!pollAdapter) continue;
             const tracking = await pollAdapter.trackShipment(shipment.awbNumber);
             const nextShipmentStatus = mapShipmentWebhookStatus(tracking.status);
-
-            if (!nextShipmentStatus) continue;
-
-            const nextOrderStatus = mapShipmentStatusToOrderStatus(nextShipmentStatus);
-            const shipmentChanged = nextShipmentStatus !== shipment.status;
+            const nextOrderStatus = nextShipmentStatus ? mapShipmentStatusToOrderStatus(nextShipmentStatus) : null;
+            const shipmentChanged = nextShipmentStatus !== null && nextShipmentStatus !== shipment.status;
+            const priorOrderStatus = shipment.order.status;
             // Repair a lagging order even when the shipment status is already current
             // (e.g. shipment DELIVERED landed while the order transition was blocked).
             const orderLagging =
               nextOrderStatus != null &&
-              shipment.order.status !== nextOrderStatus &&
-              canTransitionOrder(shipment.order.status, nextOrderStatus);
+              priorOrderStatus !== nextOrderStatus &&
+              canTransitionOrder(priorOrderStatus, nextOrderStatus);
+            const review = resolveShipmentReview({
+              statusText: tracking.status,
+              mappedStatus: nextShipmentStatus,
+              orderStatus: priorOrderStatus,
+              awb: shipment.awbNumber
+            });
+            const reviewIsNew =
+              review !== null && !shipment.order.statusHistory.some((entry) => entry.note === review.note);
 
-            if (!shipmentChanged && !orderLagging) continue;
+            if (!shipmentChanged && !orderLagging && !reviewIsNew) {
+              // Rotate it to the back of the queue. The run takes the 50 least recently
+              // touched rows, so parcels that never change would otherwise fill every run.
+              await prisma.shipment.updateMany({
+                where: { id: shipment.id, status: shipment.status },
+                data: { updatedAt: new Date() }
+              });
+              continue;
+            }
 
             await prisma.$transaction(async (tx) => {
-              if (shipmentChanged) {
-                await tx.shipment.update({
-                  where: { id: shipment.id },
-                  data: { status: nextShipmentStatus }
-                });
-              }
-
-              if (tracking.events.length > 0) {
-                await tx.shipmentEvent.createMany({
-                  data: tracking.events.map((event) => ({
-                    shipmentId: shipment.id,
-                    status: event.status,
-                    description: event.description,
-                    location: event.location ?? null,
-                    occurredAt: event.occurredAt ? new Date(event.occurredAt) : new Date()
-                  })),
-                  skipDuplicates: true
-                });
-              }
-
-              const priorOrderStatus = shipment.order.status;
               if (
-                nextOrderStatus &&
-                priorOrderStatus !== nextOrderStatus &&
-                canTransitionOrder(priorOrderStatus, nextOrderStatus)
+                nextShipmentStatus &&
+                shipmentChanged &&
+                !(await claimShipmentStatus(tx, shipment, { status: nextShipmentStatus }))
               ) {
-                await tx.order.update({
-                  where: { id: shipment.order.id },
-                  data: { status: nextOrderStatus }
+                return; // Moved on since this run read it; the other writer did the rest.
+              }
+
+              await recordNewShipmentScans(tx, shipment.id, tracking.events);
+
+              if (nextOrderStatus && orderLagging) {
+                const claimed = await updateOrderStatusWithCasCompat(tx, {
+                  orderId: shipment.order.id,
+                  fromStatus: priorOrderStatus,
+                  toStatus: nextOrderStatus
                 });
+                if (!claimed) {
+                  // Roll the shipment write back too, so the next run sees both afresh
+                  // instead of a terminal shipment beside an order nobody finished.
+                  throw new Error(`Order ${shipment.order.id} changed while its courier status was applied`);
+                }
                 await tx.orderStatusHistory.create({
                   data: {
                     orderId: shipment.order.id,
@@ -1632,16 +1796,8 @@ export function createShippingWorker(
                 });
 
                 // COD collected on delivery — capture the payment (idempotent).
-                if (
-                  nextOrderStatus === 'DELIVERED' &&
-                  shipment.order.paymentMode === 'COD' &&
-                  shipment.order.payment &&
-                  shipment.order.payment.status !== 'CAPTURED'
-                ) {
-                  await tx.payment.updateMany({
-                    where: { orderId: shipment.order.id, status: { not: 'CAPTURED' } },
-                    data: { status: 'CAPTURED', capturedAt: new Date() }
-                  });
+                if (nextOrderStatus === 'DELIVERED') {
+                  await captureCodOnDelivery(tx, shipment.order);
                 }
 
                 // Courier-driven cancellation detected by the poll: same side-effects
@@ -1667,21 +1823,40 @@ export function createShippingWorker(
                 }
               }
 
+              const orderStatusNow = nextOrderStatus && orderLagging ? nextOrderStatus : priorOrderStatus;
+              if (review) {
+                await recordShipmentReview(
+                  tx,
+                  notificationsQueue,
+                  {
+                    id: shipment.order.id,
+                    orderNumber: shipment.order.orderNumber ?? null,
+                    status: orderStatusNow,
+                    statusHistory: shipment.order.statusHistory
+                  },
+                  shipment.awbNumber ?? '',
+                  review
+                );
+              }
+
               // Customer notification for the shipment transition (deduped on change).
-              if (shipmentChanged) {
+              if (nextShipmentStatus && shipmentChanged) {
                 await emitShipmentStatusNotification(
                   tx,
                   notificationsQueue,
                   {
                     id: shipment.order.id,
                     orderNumber: shipment.order.orderNumber ?? null,
+                    status: orderStatusNow,
+                    previousStatus: priorOrderStatus,
                     email: shipment.order.user?.email ?? null,
                     phone: shipment.order.user?.phone ?? null,
                     estimatedDelivery: shipment.estimatedDelivery ?? null,
                     trackingUrl: shipment.trackingUrl ?? null
                   },
                   nextShipmentStatus,
-                  shipment.awbNumber ?? ''
+                  shipment.awbNumber ?? '',
+                  tracking.status
                 );
               }
             });
@@ -1738,10 +1913,18 @@ export function createShippingWorker(
                 },
                 statusHistory: {
                   select: {
-                    triggeredBy: true
+                    triggeredBy: true,
+                    note: true
                   }
                 }
               }
+            },
+            // Newest scan that has really happened: what an out-of-order event is judged against.
+            events: {
+              where: { occurredAt: { lte: new Date() } },
+              orderBy: { occurredAt: 'desc' },
+              take: 1,
+              select: { occurredAt: true }
             }
           }
         });
@@ -1750,173 +1933,161 @@ export function createShippingWorker(
           return;
         }
 
-        const resolvedAwb = data.awb.trim() || shipment.awbNumber;
+        const resolvedAwb = data.awb.trim() || shipment.awbNumber || '';
+        const occurredAt = parseWebhookOccurredAt(data.occurredAt);
         // Durable dedup: only emit customer notifications when the shipment status
         // actually transitions in THIS transaction. Whichever path (webhook or the
         // background poll) writes the new status first fires the notification; the
         // other sees no change and is a silent no-op — no duplicate messages.
-        const previousShipmentStatus = shipment.status;
-        const shipmentDidChange = Boolean(nextShipmentStatus) && nextShipmentStatus !== previousShipmentStatus;
+        const applyStatus =
+          nextShipmentStatus !== null &&
+          shouldApplyShipmentStatus({
+            current: shipment.status,
+            next: nextShipmentStatus,
+            occurredAt,
+            latestScanAt: shipment.events?.[0]?.occurredAt ?? null
+          });
 
-        if (nextShipmentStatus) {
-          await tx.shipment.update({
-            where: { id: shipment.id },
-            data: {
-              status: nextShipmentStatus,
-              webhookPayload: resolveWebhookPayload(data)
-            }
+        if (nextShipmentStatus && applyStatus) {
+          const claimed = await claimShipmentStatus(tx, shipment, {
+            status: nextShipmentStatus,
+            webhookPayload: resolveWebhookPayload(data)
           });
-        } else {
-          await tx.shipment.update({
-            where: { id: shipment.id },
-            data: {
-              webhookPayload: resolveWebhookPayload(data)
-            }
-          });
+          if (!claimed) {
+            // Another writer moved it since the read above. Retry on fresh state.
+            throw new Error(`Shipment ${shipment.id} changed while a courier event was applied — retrying`);
+          }
         }
 
+        // Always keep the event, applied or not, so the timeline is complete.
         await tx.shipmentEvent.create({
           data: {
             shipmentId: shipment.id,
             status: data.status,
             location: data.location ?? null,
             description: data.description,
-            occurredAt: parseWebhookOccurredAt(data.occurredAt)
+            occurredAt: occurredAt ?? new Date()
           }
         });
 
-        const email = shipment.order.user?.email ?? null;
-        const phone = shipment.order.user?.phone ?? null;
-        const notificationContext: ShipmentNotificationOrderContext = {
-          id: shipment.order.id,
-          orderNumber: shipment.order.orderNumber ?? null,
-          email,
-          phone,
-          estimatedDelivery: shipment.estimatedDelivery ?? null,
-          trackingUrl: shipment.trackingUrl ?? null
-        };
+        // A status we already hold still counts: it can repair an order that lagged behind.
+        // One that was refused as out of order does not.
+        const statusHolds = nextShipmentStatus !== null && (applyStatus || nextShipmentStatus === shipment.status);
+        const priorOrderStatus = shipment.order.status;
+        let orderStatusNow: OrderStatus = priorOrderStatus;
 
-        const nextOrderStatus = nextShipmentStatus ? mapShipmentStatusToOrderStatus(nextShipmentStatus) : null;
-        if (nextOrderStatus && shipment.order.status !== nextOrderStatus && canTransitionOrder(shipment.order.status, nextOrderStatus)) {
-          const priorOrderStatus = shipment.order.status;
+        const nextOrderStatus =
+          nextShipmentStatus && statusHolds ? mapShipmentStatusToOrderStatus(nextShipmentStatus) : null;
+        if (
+          nextOrderStatus &&
+          priorOrderStatus !== nextOrderStatus &&
+          canTransitionOrder(priorOrderStatus, nextOrderStatus)
+        ) {
           const updated = await updateOrderStatusWithCasCompat(tx, {
             orderId: shipment.order.id,
             fromStatus: priorOrderStatus,
             toStatus: nextOrderStatus
           });
+          if (!updated) {
+            throw new Error(`Order ${shipment.order.id} changed while a courier event was applied — retrying`);
+          }
+          orderStatusNow = nextOrderStatus;
 
-          if (updated) {
-            await tx.orderStatusHistory.create({
-              data: {
-                orderId: shipment.order.id,
-                fromStatus: priorOrderStatus,
-                toStatus: nextOrderStatus,
-                triggeredBy: 'SHIPPING_WEBHOOK',
-                note: `Shipment status changed to ${data.status}`
-              }
-            });
-
-            // Courier-driven cancellation: run the SAME side-effects as an admin
-            // cancel — restore inventory, release coupons, refund captured prepaid.
-            if (nextOrderStatus === 'CANCELLED') {
-              await runShipmentCancellationSideEffects(
-                tx,
-                {
-                  id: shipment.order.id,
-                  paymentMode: shipment.order.paymentMode ?? null,
-                  items: shipment.order.items,
-                  statusHistory: shipment.order.statusHistory,
-                  payment: shipment.order.payment
-                    ? {
-                        status: shipment.order.payment.status,
-                        providerPaymentId: shipment.order.payment.providerPaymentId ?? null,
-                        amount: shipment.order.payment.amount
-                      }
-                    : null
-                },
-                priorOrderStatus
-              );
+          await tx.orderStatusHistory.create({
+            data: {
+              orderId: shipment.order.id,
+              fromStatus: priorOrderStatus,
+              toStatus: nextOrderStatus,
+              triggeredBy: 'SHIPPING_WEBHOOK',
+              note: `Shipment status changed to ${data.status}`
             }
+          });
+
+          // Courier-driven cancellation: run the SAME side-effects as an admin
+          // cancel — restore inventory, release coupons, refund captured prepaid.
+          if (nextOrderStatus === 'CANCELLED') {
+            await runShipmentCancellationSideEffects(
+              tx,
+              {
+                id: shipment.order.id,
+                paymentMode: shipment.order.paymentMode ?? null,
+                items: shipment.order.items,
+                statusHistory: shipment.order.statusHistory,
+                payment: shipment.order.payment
+                  ? {
+                      status: shipment.order.payment.status,
+                      providerPaymentId: shipment.order.payment.providerPaymentId ?? null,
+                      amount: shipment.order.payment.amount
+                    }
+                  : null
+              },
+              priorOrderStatus
+            );
           }
         }
 
         // Customer notification for the shipment transition (deduped on actual change).
-        if (shipmentDidChange && nextShipmentStatus) {
+        if (nextShipmentStatus && applyStatus) {
           await emitShipmentStatusNotification(
             tx,
             notificationsQueue,
-            notificationContext,
+            {
+              id: shipment.order.id,
+              orderNumber: shipment.order.orderNumber ?? null,
+              status: orderStatusNow,
+              previousStatus: priorOrderStatus,
+              email: shipment.order.user?.email ?? null,
+              phone: shipment.order.user?.phone ?? null,
+              estimatedDelivery: shipment.estimatedDelivery ?? null,
+              trackingUrl: shipment.trackingUrl ?? null
+            },
             nextShipmentStatus,
-            resolvedAwb ?? ''
+            resolvedAwb,
+            data.status
           );
         }
 
-        if (nextShipmentStatus === 'DELIVERED') {
-          const deliveredOrder = shipment.order as typeof shipment.order & { paymentMode?: string | null };
-          if (deliveredOrder.paymentMode === 'COD') {
-            const existingPayment = deliveredOrder.payment;
-            if (existingPayment && existingPayment.status !== 'CAPTURED') {
-              const paymentDelegate = tx.payment as unknown as {
-                updateMany?: (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => Promise<{ count: number }>;
-                update: (args: { where: { orderId: string }; data: Record<string, unknown> }) => Promise<unknown>;
-              };
-              const preferUpdateForMock =
-                typeof paymentDelegate.update === 'function' &&
-                'mock' in (paymentDelegate.update as unknown as Record<string, unknown>);
-
-              let markedCaptured = false;
-              if (paymentDelegate.updateMany && !preferUpdateForMock) {
-                const captureResult = await paymentDelegate.updateMany({
-                  where: {
-                    orderId: shipment.order.id,
-                    status: {
-                      not: 'CAPTURED'
-                    }
-                  },
-                  data: { status: 'CAPTURED', capturedAt: new Date() }
-                });
-                markedCaptured = captureResult.count > 0;
-              } else {
-                await paymentDelegate.update({
-                  where: { orderId: shipment.order.id },
-                  data: { status: 'CAPTURED', capturedAt: new Date() }
-                });
-                markedCaptured = true;
-              }
-
-              if (markedCaptured) {
-                await tx.orderStatusHistory.create({
-                  data: {
-                    orderId: shipment.order.id,
-                    fromStatus: OrderStatus.DELIVERED,
-                    toStatus: OrderStatus.DELIVERED,
-                    triggeredBy: 'SHIPPING_WEBHOOK',
-                    note: 'COD payment marked as collected by Shiprocket on delivery'
-                  }
-                });
-              }
+        // Cash counts as collected only once the ORDER is delivered: a "delivered" scan on
+        // an order that is cancelled here is reported to the merchant instead (below).
+        if (
+          nextShipmentStatus === 'DELIVERED' &&
+          statusHolds &&
+          orderStatusNow === OrderStatus.DELIVERED &&
+          (await captureCodOnDelivery(tx, shipment.order))
+        ) {
+          await tx.orderStatusHistory.create({
+            data: {
+              orderId: shipment.order.id,
+              fromStatus: OrderStatus.DELIVERED,
+              toStatus: OrderStatus.DELIVERED,
+              triggeredBy: 'SHIPPING_WEBHOOK',
+              note: 'COD payment marked as collected by the courier on delivery'
             }
-          }
-          // Customer "delivered" notification is emitted by emitShipmentStatusNotification
-          // above (gated on the actual shipment-status change).
+          });
         }
 
-        if (nextShipmentStatus === 'RTO_INITIATED') {
-          const settings = await tx.storeSettings.findUnique({
-            where: { singletonKey: 'default' },
-            select: { contactEmail: true }
-          });
-          const adminEmail = settings?.contactEmail ?? null;
-          if (adminEmail) {
-            await enqueueNotificationOutboxOrQueue(tx, notificationsQueue, 'send-primary', {
-              email: adminEmail,
-              template: 'OrderCancelled',
-              data: {
-                orderId: shipment.order.id,
+        const review =
+          nextShipmentStatus === null || statusHolds
+            ? resolveShipmentReview({
+                statusText: data.status,
+                mappedStatus: nextShipmentStatus,
+                orderStatus: priorOrderStatus,
                 awb: resolvedAwb
-              }
-            }, `shipping:primary:${shipment.order.id}:rto-initiated`);
-          }
+              })
+            : null;
+        if (review) {
+          await recordShipmentReview(
+            tx,
+            notificationsQueue,
+            {
+              id: shipment.order.id,
+              orderNumber: shipment.order.orderNumber ?? null,
+              status: orderStatusNow,
+              statusHistory: shipment.order.statusHistory
+            },
+            resolvedAwb,
+            review
+          );
         }
       });
     },

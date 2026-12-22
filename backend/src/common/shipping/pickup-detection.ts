@@ -11,16 +11,24 @@
  * from "scheduling" pickup on later orders.
  */
 const EXISTING_PICKUP_PATTERNS: RegExp[] = [
-  /already.*pickup/,
-  /pickup.*already/,
-  /already.*scheduled/,
-  /already.*queue/,
-  /in pickup queue/,
-  /pickup.*exist/,
-  /open pickup/,
-  /pending pickup/,
-  /pr_exist/,
-  /duplicate pickup/
+  /\bin (?:the )?pickup queue\b/,
+  /\bpickup(?: request)?(?: \d+)? (?:is |has been |was )?already (?:exists?|scheduled|generated|raised|created|requested|booked)\b/,
+  /\balready (?:has|have|exists?)(?: an?)?(?: open| pending)? pickup\b/,
+  /\balready (?:scheduled|raised|requested|generated)(?: an?| for)? pickup\b/,
+  /\b(?:pickup|request) (?:is |has been )?already (?:in )?queued?\b/,
+  /\b(?:open|pending|duplicate) pickup\b/,
+  /\bpr_exist["']?\s*[:=]\s*["']?true\b/
+];
+
+/**
+ * Sentences about something else that share those words: a missing pickup ADDRESS, or no open
+ * pickup at all. Reading one as "already arranged" hides the "Schedule pickup" button and the
+ * parcel is never collected, so these always win.
+ */
+const NOT_A_PICKUP_PATTERNS: RegExp[] = [
+  /\bnot? (?:exist|found|match)/,
+  /\bno (?:open|pending|existing) pickup/,
+  /\bpickup (?:location|address|pincode|point|warehouse)\b[^.]*\balready\b/
 ];
 
 export function isExistingPickupMessage(raw: unknown): boolean {
@@ -28,29 +36,65 @@ export function isExistingPickupMessage(raw: unknown): boolean {
     return false;
   }
   const text = raw.toLowerCase();
-  return EXISTING_PICKUP_PATTERNS.some((pattern) => pattern.test(text));
+  return (
+    !NOT_A_PICKUP_PATTERNS.some((pattern) => pattern.test(text)) &&
+    EXISTING_PICKUP_PATTERNS.some((pattern) => pattern.test(text))
+  );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
 /**
- * Scans a provider JSON payload for an "already scheduled" signal by checking
- * common message/error fields and, as a backstop, the whole serialized body.
+ * Reads the "already scheduled" signal from a provider JSON body: the explicit `pr_exist`
+ * flag (Delhivery) or a message in one of the known text fields, at the top level or inside
+ * `response` / `data`. Nothing else in the body is searched.
  */
 export function payloadIndicatesExistingPickup(payload: Record<string, unknown>): boolean {
-  const candidateFields = ['message', 'error', 'rmk', 'remarks', 'detail', 'reason'];
-  for (const field of candidateFields) {
-    const value = payload[field];
-    if (typeof value === 'string' && isExistingPickupMessage(value)) {
-      return true;
+  if (payload.pr_exist === true || payload.pr_exist === 'true') {
+    return true;
+  }
+  const textFields = ['message', 'error', 'rmk', 'remarks', 'detail', 'reason', 'data'];
+  for (const source of [payload, payload.response, payload.data]) {
+    if (!isRecord(source)) {
+      continue;
     }
-    if (Array.isArray(value) && value.some((item) => isExistingPickupMessage(item))) {
-      return true;
+    for (const field of textFields) {
+      const value = source[field];
+      const texts = Array.isArray(value) ? value : [value];
+      if (texts.some((text) => isExistingPickupMessage(text))) {
+        return true;
+      }
     }
   }
-  try {
-    return isExistingPickupMessage(JSON.stringify(payload));
-  } catch {
-    return false;
+  return false;
+}
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
+/**
+ * Reads the start of the slot a courier names in its own words, e.g. Delhivery's
+ * "...Already Exist for 16 Jun in slot 18:00 - 21:00" (IST). Null when it names none.
+ */
+export function parsePickupSlot(raw: unknown, now: Date = new Date()): string | null {
+  if (typeof raw !== 'string') {
+    return null;
   }
+  const match = raw.match(/\bfor\s+(\d{1,2})\s+([a-z]{3})[a-z]*\s+(?:(\d{4})\s+)?in\s+slot\s+(\d{1,2}):(\d{2})/i);
+  const month = match?.[2] ? MONTHS.indexOf(match[2].toLowerCase()) : -1;
+  if (!match || month < 0) {
+    return null;
+  }
+  const pad = (value: string | number | undefined) => String(value).padStart(2, '0');
+  const slotIn = (year: number) =>
+    new Date(`${year}-${pad(month + 1)}-${pad(match[1])}T${pad(match[4])}:${match[5]}:00+05:30`);
+  let slot = slotIn(match[3] ? Number(match[3]) : now.getUTCFullYear());
+  // No year in the text: "2 Jan" read in late December is next year.
+  if (!match[3] && slot.getTime() < now.getTime() - 180 * 24 * 60 * 60 * 1000) {
+    slot = slotIn(now.getUTCFullYear() + 1);
+  }
+  return Number.isNaN(slot.getTime()) ? null : slot.toISOString();
 }
 
 /**

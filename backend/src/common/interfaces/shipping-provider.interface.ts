@@ -71,6 +71,12 @@ export type TrackShipmentResult = {
   providerPayload: Record<string, unknown>;
 };
 
+/** What the serviceability answer should be for. Omitted fields keep the prepaid / 500 g default. */
+export type ServiceabilityOptions = {
+  paymentMode?: 'COD' | 'PREPAID';
+  totalWeightGrams?: number;
+};
+
 export type ServiceabilityResult = {
   pincode: string;
   serviceable: boolean;
@@ -103,8 +109,14 @@ export type DeliveryRateResult = {
   providerPayload: Record<string, unknown>;
 };
 
+export type SchedulePickupOptions = {
+  /** Parcels waiting at the warehouse. Used by couriers that take one request per warehouse. */
+  expectedPackageCount?: number;
+};
+
 export type SchedulePickupResult = {
   scheduled: boolean;
+  /** The slot the courier agreed to. Absent when it did not name one. */
   pickupScheduledDate?: string;
   pickupTokenNumber?: string;
   /**
@@ -166,10 +178,18 @@ export type ShipmentLookupResult =
 export interface ShippingProviderAdapter {
   createShipment(input: CreateShipmentInput): Promise<CreateShipmentResult>;
   trackShipment(awbNumber: string): Promise<TrackShipmentResult>;
+  /**
+   * Cancels a booking: by AWB at Delhivery, by Shiprocket ORDER id at Shiprocket. Must not
+   * report `cancelled: true` unless the courier confirmed it; the caller refunds on it.
+   */
   cancelShipment(awbNumber: string): Promise<{ cancelled: boolean; providerPayload: Record<string, unknown> }>;
-  checkServiceability(pincode: string, originPincode?: string): Promise<ServiceabilityResult>;
+  checkServiceability(
+    pincode: string,
+    originPincode?: string,
+    options?: ServiceabilityOptions
+  ): Promise<ServiceabilityResult>;
   calculateDeliveryRate(input: DeliveryRateInput): Promise<DeliveryRateResult>;
-  schedulePickup?(shiprocketShipmentId: string): Promise<SchedulePickupResult>;
+  schedulePickup?(shiprocketShipmentId: string, options?: SchedulePickupOptions): Promise<SchedulePickupResult>;
   generateLabel?(shiprocketShipmentId: string): Promise<GenerateLabelResult>;
   /** Look a booking up by our client reference (order number). Throws when the answer is not definite. */
   findShipmentByReference?(clientReference: string): Promise<ShipmentLookupResult>;
