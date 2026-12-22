@@ -1699,6 +1699,18 @@ export function createShippingWorker(
         });
 
         for (const shipment of activeShipments) {
+          // Send every row to the back of the queue first, whatever happens to it below. The run
+          // takes the 50 least recently touched rows, so parcels that are skipped, unchanged or
+          // whose tracking call fails would otherwise fill every run and block all the others.
+          try {
+            await prisma.shipment.updateMany({
+              where: { id: shipment.id, status: shipment.status },
+              data: { updatedAt: new Date() }
+            });
+          } catch {
+            // Only the order of the next run depends on it.
+          }
+
           if (!shipment.awbNumber || !orderHasDelivery(shipment.order)) continue;
 
           // Repair lane — shipment is terminally delivered; promote the lagging order
@@ -1798,12 +1810,6 @@ export function createShippingWorker(
               review !== null && !shipment.order.statusHistory.some((entry) => entry.note === review.note);
 
             if (!shipmentChanged && !orderLagging && !reviewIsNew) {
-              // Rotate it to the back of the queue. The run takes the 50 least recently
-              // touched rows, so parcels that never change would otherwise fill every run.
-              await prisma.shipment.updateMany({
-                where: { id: shipment.id, status: shipment.status },
-                data: { updatedAt: new Date() }
-              });
               continue;
             }
 

@@ -114,8 +114,12 @@ function createStore(seed: {
     shipment: {
       findFirst: async ({ where }: { where: Row }) => (matches(live.shipment, where) ? fullShipment() : null),
       findMany: async ({ where }: { where: Row }) => {
-        const { order: _order, ...own } = where;
-        return matches(live.shipment, own) ? [fullShipment()] : [];
+        const row = { ...live.shipment };
+        const hits = (part: Row): boolean => {
+          const { order, OR, ...own } = part as { order?: Row; OR?: Row[] } & Row;
+          return matches(row, own) && (!order || matches(live.order, order)) && (!OR || OR.some(hits));
+        };
+        return hits(where) ? [fullShipment()] : [];
       },
       updateMany: cas('shipment'),
       update: updateById('shipment'),
@@ -497,6 +501,17 @@ describe('background poll', () => {
   it('touches a shipment that did not change, so it does not block the next batch', async () => {
     const store = createStore({ shipment: { status: 'IN_TRANSIT', updatedAt: new Date(0) } });
     adapter.trackShipment.mockResolvedValue({ status: 'In Transit', events: [], providerPayload: {} });
+    await boot(store)('poll-shipment-statuses');
+    expect(Number(store.state().shipment.updatedAt)).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['the courier does not answer for', { status: 'IN_TRANSIT' }, {}],
+    ['belongs to an order without delivery', { status: 'IN_TRANSIT' }, { deliveryEnabled: false }],
+    ['is delivered on an order that cannot follow', { status: 'DELIVERED' }, { status: 'PENDING_PAYMENT' }]
+  ])('also moves a parcel that %s behind the others', async (_label, shipment, order) => {
+    const store = createStore({ shipment: { ...shipment, updatedAt: new Date(0) }, order });
+    adapter.trackShipment.mockRejectedValue(new Error('unknown AWB'));
     await boot(store)('poll-shipment-statuses');
     expect(Number(store.state().shipment.updatedAt)).toBeGreaterThan(0);
   });
