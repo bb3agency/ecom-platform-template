@@ -186,6 +186,28 @@ describe('reconciliation worker', () => {
     );
   });
 
+  it.each([
+    ['confirmed for days with no shipment', 'CONFIRMED'],
+    ['shipped with no shipment row', 'SHIPPED']
+  ])('raises nothing for an order placed without delivery: %s', async (_name, status) => {
+    createReconciliationWorker({} as never, workerDeps);
+    const order = {
+      id: 'order_1',
+      status,
+      createdAt: new Date(Date.now() - 6 * 24 * 60 * 60 * 1000),
+      payment: { status: 'CAPTURED' },
+      shipment: null
+    };
+    orders = [{ ...order, deliveryEnabled: false }];
+    await processor?.({ name: 'run-order-lifecycle-check' });
+    expect(issueCreate).not.toHaveBeenCalled();
+
+    // The same order WITH delivery is still reported when it claims to be shipped.
+    orders = [{ ...order, deliveryEnabled: true }];
+    await processor?.({ name: 'run-order-lifecycle-check' });
+    expect(issueCreate).toHaveBeenCalledTimes(status === 'SHIPPED' ? 1 : 0);
+  });
+
   it('auto-heals captured payment orders stuck in pending payment by enqueuing process-order-update', async () => {
     createReconciliationWorker({} as never, workerDeps);
     orders = [

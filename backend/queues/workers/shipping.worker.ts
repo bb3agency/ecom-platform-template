@@ -1,3 +1,4 @@
+import pino from 'pino';
 import { Queue, Worker, type ConnectionOptions } from 'bullmq';
 import { OrderStatus, ShippingProvider, ShipmentStatus, type Prisma, PrismaClient as RealPrismaClient } from '@prisma/client';
 import { canTransitionOrder } from '@common/orders/order-state-machine';
@@ -7,6 +8,7 @@ import {
   createShippingAdapterForProvider
 } from '@modules/shipping/shipping-provider';
 import { resolveGstInvoicingEnabled } from '@common/invoicing/gst-invoicing-flag';
+import { orderHasDelivery } from '@common/reliability/delivery-mode';
 import { restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
 import { releaseCouponUsageForOrder } from '@common/coupons/coupon-usage';
 import { resolvePickupPincode } from '@common/shipping/resolve-pickup-pincode';
@@ -31,6 +33,8 @@ import {
 } from '@common/shipping/booking-intent';
 import type { CreateShipmentInput, ShipmentLookupResult } from '@common/interfaces/shipping-provider.interface';
 import { sendTechnicalFailureAlert } from '../../src/modules/notifications/notification-failure-alert';
+
+const workerLog = pino({ name: 'shipping-worker' });
 
 type NotificationsQueue = Pick<Queue, 'add'>;
 
@@ -936,6 +940,16 @@ export function createShippingWorker(
           return;
         }
 
+        // Same defense for an order placed while the delivery switch was off. Follows the
+        // order's own stamp, never the live switch: older orders keep shipping normally.
+        if (!orderHasDelivery(order)) {
+          workerLog.warn(
+            { orderId: order.id },
+            'Dropped a shipment booking for an order placed without delivery'
+          );
+          return;
+        }
+
         // An order reaches SHIPPED without an AWB when an admin advanced the status by
         // hand instead of using Ship order, so the courier never received it. Booking
         // still has to run for it: only treat SHIPPED as done when a real AWB exists.
@@ -1480,7 +1494,7 @@ export function createShippingWorker(
         });
 
         for (const shipment of activeShipments) {
-          if (!shipment.awbNumber) continue;
+          if (!shipment.awbNumber || !orderHasDelivery(shipment.order)) continue;
 
           // Repair lane — shipment is terminally delivered; promote the lagging order
           // from local state without hitting the provider.
@@ -1731,7 +1745,8 @@ export function createShippingWorker(
             }
           }
         });
-        if (!shipment) {
+        // A stray event must never move an order that was placed without delivery.
+        if (!shipment || !orderHasDelivery(shipment.order)) {
           return;
         }
 

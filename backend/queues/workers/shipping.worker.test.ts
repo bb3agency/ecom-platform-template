@@ -291,6 +291,40 @@ describe('shipping worker error and retry behavior', () => {
   });
 
 
+  it('never books a courier for an order placed without delivery', async () => {
+    boot();
+    state.tx.order.findUnique.mockResolvedValue({
+      id: 'order_nd',
+      orderNumber: 'ORD-ND',
+      status: 'CONFIRMED',
+      deliveryEnabled: false,
+      payment: { status: 'CAPTURED' },
+      shipment: null,
+      items: []
+    });
+    await state.processor?.({ name: 'create-shipment', data: { orderId: 'order_nd' } });
+    expect(state.createShipment).not.toHaveBeenCalled();
+    expect(state.shipment.create).not.toHaveBeenCalled();
+    expect(state.tx.shipment.create).not.toHaveBeenCalled();
+  });
+
+  it('a stray courier event never moves an order placed without delivery', async () => {
+    boot();
+    state.tx.shipment.findFirst.mockResolvedValue({
+      id: 'shipment_1',
+      status: 'PENDING',
+      awbNumber: 'AWB1',
+      order: { id: 'order_nd', status: 'CONFIRMED', deliveryEnabled: false, user: null, payment: null, items: [], statusHistory: [] }
+    });
+    await state.processor?.({
+      name: 'update-shipment-status',
+      data: { awb: 'AWB1', status: 'Delivered', description: '', location: null, occurredAt: new Date().toISOString() }
+    });
+    expect(state.tx.shipment.update).not.toHaveBeenCalled();
+    expect(state.tx.order.update).not.toHaveBeenCalled();
+    expect(state.notificationsAdd).not.toHaveBeenCalled();
+  });
+
   // Regression: an order manually advanced to SHIPPED from the admin status UI never had
   // an AWB booked. The worker used to return early for anything SHIPPED, so the AWB could
   // never be obtained and the label never printed. Booking must still run in that state.

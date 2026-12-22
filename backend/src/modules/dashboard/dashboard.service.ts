@@ -112,8 +112,10 @@ export class DashboardService {
     // equals the list it links to — the orders list filters by a single status.
     const [ordersToFulfil, ordersProcessing, ordersAwaitingPayment, refundsOwed, returnsToReview, reviewsToModerate, inventory, reserved] =
       await Promise.all([
-        prisma.order.count({ where: { status: OrderStatus.CONFIRMED } }),
-        prisma.order.count({ where: { status: OrderStatus.PROCESSING } }),
+        // Orders placed without delivery end at CONFIRMED, so they are never waiting to ship.
+        // Same filters as GET /admin/orders?status=...&deliveryEnabled=true.
+        prisma.order.count({ where: { status: OrderStatus.CONFIRMED, deliveryEnabled: true } }),
+        prisma.order.count({ where: { status: OrderStatus.PROCESSING, deliveryEnabled: true } }),
         prisma.order.count({ where: { status: OrderStatus.PENDING_PAYMENT } }),
         // Cancelled orders whose refund never completed — same predicate as
         // GET /admin/orders?refund=owed.
