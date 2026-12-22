@@ -165,6 +165,8 @@ Two paths catch these.
 
 `refund-orphan-capture` always re-checks for a local `Payment` and refunds **only** Razorpay orders whose notes prove this platform created them (`notes.userId` / `notes.orderId`); payment-link / POS captures are left alone. It alerts `OrphanPaymentCapture` after refunding.
 
+**Wrong amount captured.** Razorpay's `payment.captured` payload (`payload.payment.entity.amount`, paise) and the scheduled reconciliation are both compared with `Payment.amount` and `Order.total`. A difference raises one critical `CAPTURED_AMOUNT_MISMATCH` issue and one alert. The captured payment and the order are kept: compare them in the Razorpay Dashboard, then refund or collect the difference. Exactly "order + reported gateway fee" is not flagged.
+
 Issue resolution: `RAZORPAY_CAPTURE_WEBHOOK_MISSING` resolves only when the local `Payment` now carries that capture (leaving the window is not a fix). Orphan and duplicate issues resolve when a **complete** (non-truncated) scan no longer sees them (refunded, recorded after all, or older than the window).
 
 Controls:

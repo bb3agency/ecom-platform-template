@@ -909,6 +909,15 @@ New `ReconciliationIssue` types (rows keyed `aggregateRef = <pay_id>:<type>`):
 | `RAZORPAY_CAPTURE_WEBHOOK_MISSING` | auto-heal (synthetic `payment.captured` → `process-order-update`) | `manual_review` when the order is no longer awaiting payment |
 | `RAZORPAY_ORPHAN_CAPTURE` | auto-refund via `refund-orphan-capture` | Alert `OrphanPaymentCapture` after refunding |
 | `RAZORPAY_DUPLICATE_CAPTURE` | none — manual review | Alert `RazorpayDuplicateCapture`; never auto-refunded |
+| `CAPTURED_AMOUNT_MISMATCH` | none — manual review | The gateway captured a different amount than the order was sold for. The order is kept; alert `CapturedAmountMismatch`. Clears when the payment is fully refunded |
+
+Order lifecycle check (hourly, rows keyed `<orderId>:<type>`). Every type now closes itself once the order no longer shows the problem, and orders older than 7 days are re-checked when they or their payment change:
+
+| Issue type | Default action | Notes |
+|---|---|---|
+| `CONFIRMED_ORDER_NOT_PROCESSED` | auto-heal (re-queues `process-order-update`) while the order is `CONFIRMED`, else manual review | Confirmed over 15 min ago but stock deduction, invoice and messages never ran |
+| `REFUNDED_STATUS_MISMATCH` | auto-heal only where the order state machine allows `REFUNDED`; writes a history row | `SHIPPED` / `OUT_FOR_DELIVERY` stay listed for manual review |
+| `ORDER_CONFIRMED_WITHOUT_CAPTURED_PAYMENT` | none — manual review | Prepaid orders only; COD is collected on delivery |
 
 **Where they show:** `GET /api/v1/admin/analytics/reconciliation-issues` (`analytics:read`) and the technical-failure alert emails (§8.1). The template has no admin console page for reconciliation issues yet. A run that hits the 20-page bound alerts `RazorpayCaptureReconcileTruncated`. The two auto actions follow `RECONCILIATION_AUTO_HEAL_ISSUES` (both in the default set; remove them to keep detection without the action).
 

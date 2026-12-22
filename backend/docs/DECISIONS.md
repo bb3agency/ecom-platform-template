@@ -138,7 +138,7 @@
 1. Default `RECONCILIATION_AUTO_HEAL_ISSUES` (unset) = `PAYMENT_CAPTURED_ORDER_NOT_CONFIRMED`, `REFUNDED_STATUS_MISMATCH`, `STALE_PENDING_PAYMENT`.
 2. `ORDER_SHIPPED_WITHOUT_SHIPMENT` remains detected; heal policy = manual review. Open issues auto-resolve when a shipment row exists.
 3. `REFUNDED_STATUS_MISMATCH` heal restores inventory (when applicable), releases coupon usage, clears unfinalized coupon links.
-4. Stale `PAYMENT_FAILED` cleanup runs under the `STALE_PENDING_PAYMENT` heal key; issue logged as `STALE_PAYMENT_FAILED`.
+4. ~~Stale `PAYMENT_FAILED` cleanup runs under the `STALE_PENDING_PAYMENT` heal key; issue logged as `STALE_PAYMENT_FAILED`.~~ Superseded 2026-12-23: each status is gated by its own issue type (both are in the default set), so removing a type from the list really switches that heal off.
 
 **Affected files:** `reconciliation.worker.ts`, `ENV_VS_DB_CONFIG_REFERENCE.md`, `BACKEND_GO_LIVE_CHECKLIST.md`.
 

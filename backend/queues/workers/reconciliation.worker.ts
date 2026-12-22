@@ -1,7 +1,15 @@
-import { OrderStatus, PaymentStatus, Prisma, PrismaClient as RealPrismaClient } from '@prisma/client';
+import {
+  OrderStatus,
+  PaymentMode,
+  PaymentStatus,
+  Prisma,
+  PrismaClient as RealPrismaClient,
+  type ShipmentStatus
+} from '@prisma/client';
 import { Queue, Worker, type ConnectionOptions } from 'bullmq';
 import { releaseCouponUsageForOrder, clearUnfinalizedCouponLinks } from '@common/coupons/coupon-usage';
 import { releaseReservationsForOrder } from '@common/orders/release-reservations';
+import { canTransitionOrder } from '@common/orders/order-state-machine';
 import { restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
 import {
   RAZORPAY_CAPTURE_RECONCILE_JOB,
@@ -18,6 +26,10 @@ import { defaultJobOptions } from '../queue-registry';
 import { RAZORPAY_RECONCILE_ISSUE, runRazorpayCaptureReconcile } from './razorpay-capture-reconcile';
 
 const STALE_PENDING_PAYMENT_MS = 30 * 60 * 1000;
+/** Scan orders that were created, changed, or had their payment change within this window. */
+const SCAN_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+/** Long enough for the outbox relay plus every BullMQ attempt of process-order-update. */
+const UNPROCESSED_ORDER_GRACE_MS = 15 * 60 * 1000;
 
 // Runtime-configurable auto-heal set.
 // Set RECONCILIATION_AUTO_HEAL_ISSUES to a comma-separated list of issue types
@@ -30,6 +42,8 @@ const DEFAULT_AUTO_HEAL_ISSUES = [
   'PAYMENT_CAPTURED_ORDER_NOT_CONFIRMED',
   'REFUNDED_STATUS_MISMATCH',
   'STALE_PENDING_PAYMENT',
+  'STALE_PAYMENT_FAILED',
+  'CONFIRMED_ORDER_NOT_PROCESSED',
   RAZORPAY_RECONCILE_ISSUE.webhookMissing,
   RAZORPAY_RECONCILE_ISSUE.orphanCapture
 ];
@@ -70,12 +84,165 @@ export function buildHealJobId(orderId: string, nowMs: number = Date.now()): str
   return `reconcile-process-order-update-${orderId}-${Math.floor(nowMs / HEAL_JOB_BUCKET_MS)}`;
 }
 
+/** History triggers the order-processing worker writes once stock, invoice and messages are done. */
+const SIDE_EFFECTS_DONE_TRIGGERS: ReadonlySet<string> = new Set(['COD_ORDER_CREATED', 'PREPAID_CONFIRMED']);
+
 type IssueCheckOrder = {
   id: string;
   status: OrderStatus;
+  createdAt: Date;
+  paymentMode: PaymentMode;
   payment: { status: PaymentStatus } | null;
-  shipment: { id: string } | null;
+  shipment: { id: string; status: ShipmentStatus } | null;
+  statusHistory: Array<{ triggeredBy: string; fromStatus: OrderStatus | null; toStatus: OrderStatus }>;
 };
+
+type LifecycleIssueType =
+  | 'ORDER_CONFIRMED_WITHOUT_CAPTURED_PAYMENT'
+  | 'PAYMENT_CAPTURED_ORDER_NOT_CONFIRMED'
+  | 'ORDER_SHIPPED_WITHOUT_SHIPMENT'
+  | 'REFUNDED_STATUS_MISMATCH'
+  | 'STALE_PAYMENT_FAILED'
+  | 'STALE_PENDING_PAYMENT'
+  | 'SHIPMENT_TERMINAL_STATE_MISMATCH'
+  | 'CONFIRMED_ORDER_NOT_PROCESSED';
+
+type LifecycleIssue = { issueType: LifecycleIssueType; details: Record<string, unknown> };
+
+function isAwaitingPayment(status: OrderStatus): boolean {
+  return status === OrderStatus.PENDING_PAYMENT || status === OrderStatus.PAYMENT_FAILED;
+}
+
+function staleIssueType(status: OrderStatus): 'STALE_PAYMENT_FAILED' | 'STALE_PENDING_PAYMENT' {
+  return status === OrderStatus.PAYMENT_FAILED ? 'STALE_PAYMENT_FAILED' : 'STALE_PENDING_PAYMENT';
+}
+
+/**
+ * An order BORN confirmed (COD, or confirm-prepaid) whose side-effect job never completed:
+ * no stock deducted, no invoice, no message. Orders confirmed by the old webhook flow are
+ * confirmed and processed in one transaction, so they cannot be in this state.
+ */
+function isConfirmedButUnprocessed(order: IssueCheckOrder, nowMs: number): boolean {
+  const age = nowMs - order.createdAt.getTime();
+  if (age < UNPROCESSED_ORDER_GRACE_MS || age > SCAN_WINDOW_MS) {
+    return false;
+  }
+  if (isAwaitingPayment(order.status) || order.status === OrderStatus.CANCELLED || order.status === OrderStatus.REFUNDED) {
+    return false;
+  }
+  const history = order.statusHistory;
+  return (
+    history.some((entry) => entry.fromStatus === null && entry.toStatus === OrderStatus.CONFIRMED) &&
+    !history.some((entry) => SIDE_EFFECTS_DONE_TRIGGERS.has(entry.triggeredBy))
+  );
+}
+
+/** process-order-update only runs the side effects of an order that is still CONFIRMED and paid (or COD). */
+function canHealUnprocessed(order: IssueCheckOrder): boolean {
+  return (
+    order.status === OrderStatus.CONFIRMED &&
+    (order.paymentMode === PaymentMode.COD ||
+      order.payment?.status === PaymentStatus.CAPTURED ||
+      order.payment?.status === PaymentStatus.PARTIALLY_REFUNDED)
+  );
+}
+
+/**
+ * Every lifecycle problem an order shows right now. Used both to raise issues and to
+ * decide that an open one is over, so the two can never disagree.
+ */
+function detectLifecycleIssues(order: IssueCheckOrder, nowMs: number): LifecycleIssue[] {
+  const issues: LifecycleIssue[] = [];
+  const paymentStatus = order.payment?.status ?? null;
+
+  // COD collects at the door, so an uncaptured payment is normal there; a partly refunded
+  // payment was captured.
+  if (
+    order.status === OrderStatus.CONFIRMED &&
+    order.paymentMode !== PaymentMode.COD &&
+    paymentStatus !== PaymentStatus.CAPTURED &&
+    paymentStatus !== PaymentStatus.PARTIALLY_REFUNDED
+  ) {
+    issues.push({
+      issueType: 'ORDER_CONFIRMED_WITHOUT_CAPTURED_PAYMENT',
+      details: { orderStatus: order.status, paymentStatus, severity: 'critical', healPolicy: 'manual_review' }
+    });
+  }
+
+  if (isAwaitingPayment(order.status) && paymentStatus === PaymentStatus.CAPTURED) {
+    issues.push({
+      issueType: 'PAYMENT_CAPTURED_ORDER_NOT_CONFIRMED',
+      details: { orderStatus: order.status, paymentStatus, severity: 'critical', healPolicy: 'auto_heal_safe' }
+    });
+  }
+
+  if (order.status === OrderStatus.SHIPPED && !order.shipment) {
+    issues.push({
+      issueType: 'ORDER_SHIPPED_WITHOUT_SHIPMENT',
+      details: { orderStatus: order.status, severity: 'high', healPolicy: 'manual_review' }
+    });
+  }
+
+  if (paymentStatus === PaymentStatus.REFUNDED && order.status !== OrderStatus.REFUNDED) {
+    issues.push({
+      issueType: 'REFUNDED_STATUS_MISMATCH',
+      details: {
+        orderStatus: order.status,
+        paymentStatus,
+        severity: 'high',
+        // A refunded parcel that is still travelling must be cancelled or delivered first.
+        healPolicy: canTransitionOrder(order.status, OrderStatus.REFUNDED) ? 'auto_heal_safe' : 'manual_review'
+      }
+    });
+  }
+
+  if (isAwaitingPayment(order.status) && nowMs - order.createdAt.getTime() > STALE_PENDING_PAYMENT_MS) {
+    issues.push({
+      issueType: staleIssueType(order.status),
+      details: {
+        orderStatus: order.status,
+        ageSeconds: Math.floor((nowMs - order.createdAt.getTime()) / 1000),
+        severity: 'medium',
+        healPolicy: 'auto_heal_safe'
+      }
+    });
+  }
+
+  if (
+    (order.status === OrderStatus.DELIVERED ||
+      order.status === OrderStatus.REFUNDED ||
+      order.status === OrderStatus.CANCELLED) &&
+    order.shipment &&
+    order.shipment.status !== 'DELIVERED' &&
+    order.shipment.status !== 'CANCELLED' &&
+    order.shipment.status !== 'RTO_DELIVERED'
+  ) {
+    issues.push({
+      issueType: 'SHIPMENT_TERMINAL_STATE_MISMATCH',
+      details: {
+        orderStatus: order.status,
+        shipmentStatus: order.shipment.status,
+        severity: 'medium',
+        healPolicy: 'manual_review'
+      }
+    });
+  }
+
+  if (isConfirmedButUnprocessed(order, nowMs)) {
+    issues.push({
+      issueType: 'CONFIRMED_ORDER_NOT_PROCESSED',
+      details: {
+        orderStatus: order.status,
+        paymentStatus,
+        paymentMode: order.paymentMode,
+        severity: 'critical',
+        healPolicy: canHealUnprocessed(order) ? 'auto_heal_safe' : 'manual_review'
+      }
+    });
+  }
+
+  return issues;
+}
 
 type ReconciliationWorkerDeps = {
   PrismaClient?: typeof RealPrismaClient;
@@ -155,7 +322,7 @@ export function createReconciliationWorker(
        * order, so cost does not grow with lifetime order volume.
        */
       const resolveClearedIssues = async (
-        issueType: string,
+        issueType: LifecycleIssueType,
         isStillBroken: (order: IssueCheckOrder) => boolean
       ): Promise<void> => {
         let issueCursor: string | undefined;
@@ -180,8 +347,11 @@ export function createReconciliationWorker(
               select: {
                 id: true,
                 status: true,
+                createdAt: true,
+                paymentMode: true,
                 payment: { select: { status: true } },
-                shipment: { select: { id: true } }
+                shipment: { select: { id: true, status: true } },
+                statusHistory: { select: { triggeredBy: true, fromStatus: true, toStatus: true } }
               }
             });
             const cleared = checked
@@ -202,17 +372,24 @@ export function createReconciliationWorker(
       try {
         const pageSize = 200;
         let cursor: string | undefined;
+        const nowMs = Date.now();
+        const scanSince = new Date(nowMs - SCAN_WINDOW_MS);
         // deterministic page walk to avoid partial scans under growth.
         while (true) {
           const orders = await prisma.order.findMany({
             where: {
-              createdAt: {
-                gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
-              }
+              // Not only new orders: one that breaks on day 8 (a refund, a late webhook)
+              // was invisible when only the creation date counted.
+              OR: [
+                { createdAt: { gte: scanSince } },
+                { updatedAt: { gte: scanSince } },
+                { payment: { is: { updatedAt: { gte: scanSince } } } }
+              ]
             },
             include: {
               payment: true,
-              shipment: true
+              shipment: true,
+              statusHistory: { select: { triggeredBy: true, fromStatus: true, toStatus: true } }
             },
             take: pageSize,
             ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
@@ -220,98 +397,8 @@ export function createReconciliationWorker(
           });
 
           for (const order of orders) {
-            const issues: Array<{ issueType: string; details: Record<string, unknown> }> = [];
+            const issues = detectLifecycleIssues(order, nowMs);
             const paymentStatus = order.payment?.status ?? null;
-            if (order.status === OrderStatus.CONFIRMED && paymentStatus !== PaymentStatus.CAPTURED) {
-              issues.push({
-                issueType: 'ORDER_CONFIRMED_WITHOUT_CAPTURED_PAYMENT',
-                details: {
-                  orderStatus: order.status,
-                  paymentStatus,
-                  severity: 'critical',
-                  healPolicy: 'manual_review'
-                }
-              });
-            }
-
-            if (
-              (order.status === OrderStatus.PENDING_PAYMENT || order.status === OrderStatus.PAYMENT_FAILED) &&
-              paymentStatus === PaymentStatus.CAPTURED
-            ) {
-              issues.push({
-                issueType: 'PAYMENT_CAPTURED_ORDER_NOT_CONFIRMED',
-                details: {
-                  orderStatus: order.status,
-                  paymentStatus,
-                  severity: 'critical',
-                  healPolicy: 'auto_heal_safe'
-                }
-              });
-            }
-
-            if (order.status === OrderStatus.SHIPPED && !order.shipment) {
-              issues.push({
-                issueType: 'ORDER_SHIPPED_WITHOUT_SHIPMENT',
-                details: {
-                  orderStatus: order.status,
-                  severity: 'high',
-                  healPolicy: 'manual_review'
-                }
-              });
-            }
-
-            if (
-              order.payment &&
-              order.payment.status === PaymentStatus.REFUNDED &&
-              order.status !== OrderStatus.REFUNDED
-            ) {
-              issues.push({
-                issueType: 'REFUNDED_STATUS_MISMATCH',
-                details: {
-                  orderStatus: order.status,
-                  paymentStatus: order.payment.status,
-                  severity: 'high',
-                  healPolicy: 'manual_review'
-                }
-              });
-            }
-
-            if (
-              (order.status === OrderStatus.PENDING_PAYMENT ||
-                order.status === OrderStatus.PAYMENT_FAILED) &&
-              Date.now() - order.createdAt.getTime() > STALE_PENDING_PAYMENT_MS
-            ) {
-              issues.push({
-                issueType:
-                  order.status === OrderStatus.PAYMENT_FAILED
-                    ? 'STALE_PAYMENT_FAILED'
-                    : 'STALE_PENDING_PAYMENT',
-                details: {
-                  orderStatus: order.status,
-                  ageSeconds: Math.floor((Date.now() - order.createdAt.getTime()) / 1000),
-                  severity: 'medium',
-                  healPolicy: 'auto_heal_safe'
-                }
-              });
-            }
-
-            if (
-              (order.status === OrderStatus.DELIVERED || order.status === OrderStatus.REFUNDED || order.status === OrderStatus.CANCELLED) &&
-              order.shipment &&
-              order.shipment.status !== 'DELIVERED' &&
-              order.shipment.status !== 'CANCELLED' &&
-              order.shipment.status !== 'RTO_DELIVERED'
-            ) {
-              issues.push({
-                issueType: 'SHIPMENT_TERMINAL_STATE_MISMATCH',
-                details: {
-                  orderStatus: order.status,
-                  shipmentStatus: order.shipment.status,
-                  severity: 'medium',
-                  healPolicy: 'manual_review'
-                }
-              });
-            }
 
             for (const issue of issues) {
               const aggregateRef = issueKey(order.id, issue.issueType);
@@ -360,12 +447,32 @@ export function createReconciliationWorker(
             }
 
             if (
+              SAFE_AUTO_HEAL_ISSUES.has('CONFIRMED_ORDER_NOT_PROCESSED') &&
+              isConfirmedButUnprocessed(order, nowMs) &&
+              canHealUnprocessed(order)
+            ) {
+              // Same job the checkout queued. The handler returns early if the original
+              // finished meanwhile, and stock movements are keyed per order line, so a
+              // race cannot deduct twice. Resolved once the history row exists.
+              await getOrderProcessingQueue().add(
+                'process-order-update',
+                {
+                  orderId: order.id,
+                  toStatus: OrderStatus.CONFIRMED,
+                  triggeredBy: order.paymentMode === PaymentMode.COD ? 'COD_ORDER_CREATED' : 'PREPAID_CONFIRMED',
+                  note: 'Auto-heal: order was confirmed but never processed'
+                },
+                { jobId: `reconcile-unprocessed-${buildHealJobId(order.id, nowMs)}` }
+              );
+            }
+
+            if (
               order.payment &&
               order.payment.status === PaymentStatus.REFUNDED &&
-              order.status !== OrderStatus.REFUNDED &&
+              canTransitionOrder(order.status, OrderStatus.REFUNDED) &&
               SAFE_AUTO_HEAL_ISSUES.has('REFUNDED_STATUS_MISMATCH')
             ) {
-              await prisma.$transaction(async (tx) => {
+              const refundHealed = await prisma.$transaction(async (tx) => {
                 const orderDelegate = tx.order as unknown as {
                   findUnique?: (args: {
                     where: { id: string };
@@ -396,10 +503,13 @@ export function createReconciliationWorker(
                     })
                   : null;
                 const priorStatus = snapshot?.status ?? order.status;
+                if (!canTransitionOrder(priorStatus, OrderStatus.REFUNDED)) {
+                  return false;
+                }
                 let healed = false;
                 if (typeof orderDelegate.updateMany === 'function') {
                   const result = await orderDelegate.updateMany({
-                    where: { id: order.id, status: { not: OrderStatus.REFUNDED } },
+                    where: { id: order.id, status: priorStatus },
                     data: { status: OrderStatus.REFUNDED }
                   });
                   healed = result.count > 0;
@@ -411,6 +521,15 @@ export function createReconciliationWorker(
                   healed = true;
                 }
                 if (healed) {
+                  await tx.orderStatusHistory.create({
+                    data: {
+                      orderId: order.id,
+                      fromStatus: priorStatus,
+                      toStatus: OrderStatus.REFUNDED,
+                      triggeredBy: 'RECONCILIATION',
+                      note: 'Auto-heal: the payment is fully refunded but the order was not marked refunded'
+                    }
+                  });
                   if (
                     snapshot &&
                     (priorStatus === OrderStatus.CONFIRMED || priorStatus === OrderStatus.PROCESSING)
@@ -432,18 +551,21 @@ export function createReconciliationWorker(
                   await releaseCouponUsageForOrder(tx, order.id);
                   await clearUnfinalizedCouponLinks(tx, order.id);
                 }
+                return healed;
               });
-              await prisma.reconciliationIssue.updateMany({
-                where: {
-                  aggregateRef: issueKey(order.id, 'REFUNDED_STATUS_MISMATCH'),
-                  issueType: 'REFUNDED_STATUS_MISMATCH',
-                  isResolved: false
-                },
-                data: {
-                  isResolved: true,
-                  resolvedAt: new Date()
-                }
-              });
+              if (refundHealed) {
+                await prisma.reconciliationIssue.updateMany({
+                  where: {
+                    aggregateRef: issueKey(order.id, 'REFUNDED_STATUS_MISMATCH'),
+                    issueType: 'REFUNDED_STATUS_MISMATCH',
+                    isResolved: false
+                  },
+                  data: {
+                    isResolved: true,
+                    resolvedAt: new Date()
+                  }
+                });
+              }
             }
 
             const paymentBlocksStaleCancel =
@@ -455,7 +577,8 @@ export function createReconciliationWorker(
                 order.status === OrderStatus.PAYMENT_FAILED) &&
               Date.now() - order.createdAt.getTime() > STALE_PENDING_PAYMENT_MS &&
               !paymentBlocksStaleCancel &&
-              SAFE_AUTO_HEAL_ISSUES.has('STALE_PENDING_PAYMENT')
+              // Each status has its own kill switch, matching the issue type it is listed under.
+              SAFE_AUTO_HEAL_ISSUES.has(staleIssueType(order.status))
             ) {
               const staleFromStatus = order.status;
               await prisma.$transaction(async (tx) => {
@@ -501,16 +624,8 @@ export function createReconciliationWorker(
               });
               await prisma.reconciliationIssue.updateMany({
                 where: {
-                  aggregateRef: issueKey(
-                    order.id,
-                    staleFromStatus === OrderStatus.PAYMENT_FAILED
-                      ? 'STALE_PAYMENT_FAILED'
-                      : 'STALE_PENDING_PAYMENT'
-                  ),
-                  issueType:
-                    staleFromStatus === OrderStatus.PAYMENT_FAILED
-                      ? 'STALE_PAYMENT_FAILED'
-                      : 'STALE_PENDING_PAYMENT',
+                  aggregateRef: issueKey(order.id, staleIssueType(staleFromStatus)),
+                  issueType: staleIssueType(staleFromStatus),
                   isResolved: false
                 },
                 data: {
@@ -525,11 +640,28 @@ export function createReconciliationWorker(
         }
 
         await resolveClearedIssues('ORDER_SHIPPED_WITHOUT_SHIPMENT', (order) => order.shipment === null);
-        await resolveClearedIssues(
+        // Every other type is over as soon as the order no longer shows it, however it got
+        // fixed: by a heal, a late webhook or a person.
+        for (const issueType of [
           'PAYMENT_CAPTURED_ORDER_NOT_CONFIRMED',
+          'ORDER_CONFIRMED_WITHOUT_CAPTURED_PAYMENT',
+          'REFUNDED_STATUS_MISMATCH',
+          'SHIPMENT_TERMINAL_STATE_MISMATCH',
+          'STALE_PENDING_PAYMENT',
+          'STALE_PAYMENT_FAILED'
+        ] as const) {
+          await resolveClearedIssues(issueType, (order) =>
+            detectLifecycleIssues(order, nowMs).some((issue) => issue.issueType === issueType)
+          );
+        }
+        // Leaving the detection window is not a fix: only the worker's own history row, or
+        // the order ending, closes this one.
+        await resolveClearedIssues(
+          'CONFIRMED_ORDER_NOT_PROCESSED',
           (order) =>
-            (order.status === OrderStatus.PENDING_PAYMENT || order.status === OrderStatus.PAYMENT_FAILED) &&
-            order.payment?.status === PaymentStatus.CAPTURED
+            order.status !== OrderStatus.CANCELLED &&
+            order.status !== OrderStatus.REFUNDED &&
+            !order.statusHistory.some((entry) => SIDE_EFFECTS_DONE_TRIGGERS.has(entry.triggeredBy))
         );
       } finally {
         await healQueue.current?.close();
