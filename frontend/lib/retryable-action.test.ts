@@ -67,7 +67,7 @@ describe("customer order actions keep their idempotency key across retries", () 
     expect(keys).toEqual(["k1", "k2", "k3", "k4"]);
   });
 
-  it("shares the key between two clicks on the same action", async () => {
+  it("sends one request for two clicks on the same action", async () => {
     let n = 0;
     const action = createRetryableAction(() => `k${(n += 1)}`);
     const keys: string[] = [];
@@ -77,6 +77,6 @@ describe("customer order actions keep their idempotency key across retries", () 
         await Promise.resolve();
       });
     await Promise.all([click(), click()]);
-    expect(keys).toEqual(["k1", "k1"]);
+    expect(keys).toEqual(["k1"]);
   });
 });

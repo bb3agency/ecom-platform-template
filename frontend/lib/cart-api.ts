@@ -1,4 +1,5 @@
 import { createIdempotencyKey } from "@/lib/idempotency";
+import { createRetryableAction, type RetryableAction } from "@/lib/retryable-action";
 import { storefrontApiClient } from "@/lib/storefront-api-client";
 import type { Cart, DeliveryRates } from "@/types/cart";
 import {
@@ -15,11 +16,49 @@ export interface UpdateCartItemInput {
   quantity: number;
 }
 
+/**
+ * Adding an item (and a guest applying a limited coupon) is not repeatable: tapping again
+ * after a timeout must replay the first request, not add a second one. Any cart the
+ * server has shown since ends that: tapping again then means "one more".
+ */
+const addItemAction = createRetryableAction();
+const applyCouponAction = createRetryableAction();
+/**
+ * A replayed response carries no Set-Cookie. A guest whose very first cart call was lost
+ * never got a cart_session cookie, and a replay would show a cart the browser cannot
+ * open. So guests replay only once a cart response has reached this page.
+ */
+let guestCartReceived = false;
+
+async function cartRequest(request: Promise<Cart>, accessToken: string | null | undefined): Promise<Cart> {
+  const cart = await request;
+  addItemAction.reset();
+  applyCouponAction.reset();
+  if (!accessToken) guestCartReceived = true;
+  return cart;
+}
+
+function runCartAction(
+  action: RetryableAction,
+  payload: unknown,
+  accessToken: string | null | undefined,
+  request: (idempotencyKey: string) => Promise<Cart>,
+): Promise<Cart> {
+  // On the server this module is shared by every visitor, so nothing is remembered there.
+  const canReplay = typeof window !== "undefined" && (Boolean(accessToken) || guestCartReceived);
+  if (!canReplay) return cartRequest(request(createIdempotencyKey()), accessToken);
+  // The signed-in state is part of the action: a guest cart and an account cart differ.
+  return cartRequest(action.run({ payload, signedIn: Boolean(accessToken) }, request), accessToken);
+}
+
 export async function getCart(accessToken?: string | null): Promise<Cart> {
-  return storefrontApiClient<Cart>("/cart", {
-    method: "GET",
-    accessToken: accessToken ?? null,
-  });
+  return cartRequest(
+    storefrontApiClient<Cart>("/cart", {
+      method: "GET",
+      accessToken: accessToken ?? null,
+    }),
+    accessToken,
+  );
 }
 
 export async function addCartItem(
@@ -27,12 +66,14 @@ export async function addCartItem(
   accessToken?: string | null,
 ): Promise<Cart> {
   const body = addCartItemInputSchema.parse(input);
-  return storefrontApiClient<Cart>("/cart/items", {
-    method: "POST",
-    accessToken: accessToken ?? null,
-    idempotencyKey: createIdempotencyKey(),
-    body: JSON.stringify(body),
-  });
+  return runCartAction(addItemAction, body, accessToken, (idempotencyKey) =>
+    storefrontApiClient<Cart>("/cart/items", {
+      method: "POST",
+      accessToken: accessToken ?? null,
+      idempotencyKey,
+      body: JSON.stringify(body),
+    }),
+  );
 }
 
 export async function updateCartItem(
@@ -41,36 +82,48 @@ export async function updateCartItem(
   accessToken?: string | null,
 ): Promise<Cart> {
   const body = updateCartItemInputSchema.parse(input);
-  return storefrontApiClient<Cart>(`/cart/items/${id}`, {
-    method: "PATCH",
-    accessToken: accessToken ?? null,
-    body: JSON.stringify(body),
-  });
+  return cartRequest(
+    storefrontApiClient<Cart>(`/cart/items/${id}`, {
+      method: "PATCH",
+      accessToken: accessToken ?? null,
+      body: JSON.stringify(body),
+    }),
+    accessToken,
+  );
 }
 
 export async function removeCartItem(
   id: string,
   accessToken?: string | null,
 ): Promise<Cart> {
-  return storefrontApiClient<Cart>(`/cart/items/${id}`, {
-    method: "DELETE",
-    accessToken: accessToken ?? null,
-  });
+  return cartRequest(
+    storefrontApiClient<Cart>(`/cart/items/${id}`, {
+      method: "DELETE",
+      accessToken: accessToken ?? null,
+    }),
+    accessToken,
+  );
 }
 
 export async function clearCart(accessToken?: string | null): Promise<Cart> {
-  return storefrontApiClient<Cart>("/cart", {
-    method: "DELETE",
-    accessToken: accessToken ?? null,
-  });
+  return cartRequest(
+    storefrontApiClient<Cart>("/cart", {
+      method: "DELETE",
+      accessToken: accessToken ?? null,
+    }),
+    accessToken,
+  );
 }
 
 export async function mergeCart(accessToken: string): Promise<Cart> {
-  return storefrontApiClient<Cart>("/cart/merge", {
-    method: "POST",
+  return cartRequest(
+    storefrontApiClient<Cart>("/cart/merge", {
+      method: "POST",
+      accessToken,
+      body: JSON.stringify({}),
+    }),
     accessToken,
-    body: JSON.stringify({}),
-  });
+  );
 }
 
 export async function checkPincodeServiceability(
@@ -101,19 +154,25 @@ export async function applyCartCoupon(
   code: string,
   accessToken?: string | null,
 ): Promise<Cart> {
-  return storefrontApiClient<Cart>("/cart/coupon", {
-    method: "POST",
-    accessToken: accessToken ?? null,
-    idempotencyKey: createIdempotencyKey(),
-    body: JSON.stringify({ code: code.trim() }),
-  });
+  const body = { code: code.trim() };
+  return runCartAction(applyCouponAction, body, accessToken, (idempotencyKey) =>
+    storefrontApiClient<Cart>("/cart/coupon", {
+      method: "POST",
+      accessToken: accessToken ?? null,
+      idempotencyKey,
+      body: JSON.stringify(body),
+    }),
+  );
 }
 
 export async function removeCartCoupon(
   accessToken?: string | null,
 ): Promise<Cart> {
-  return storefrontApiClient<Cart>("/cart/coupon", {
-    method: "DELETE",
-    accessToken: accessToken ?? null,
-  });
+  return cartRequest(
+    storefrontApiClient<Cart>("/cart/coupon", {
+      method: "DELETE",
+      accessToken: accessToken ?? null,
+    }),
+    accessToken,
+  );
 }
