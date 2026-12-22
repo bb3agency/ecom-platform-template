@@ -61,6 +61,7 @@ export function cleanHistoryNote(note: string | null | undefined): string {
   return (note ?? "")
     .replace(/\s*\[admin:[^\]]+\]\s*/g, " ")
     .replace(/\((\d+) paise\)/g, (_m, paise: string) => `(${formatPaise(Number(paise))})`)
+    .replace(/\) by upi — ref /, ") by UPI — ref ")
     .replace(/\)\s+by\s+[a-z_]+$/i, ")")
     .trim();
 }

@@ -26,7 +26,7 @@ describe("describeHistoryEvent", () => {
     expect(row("Refund paid outside the gateway (500 paise) by upi — ref UTR1 [admin:abc-123]")).toEqual({
       kind: "refund-done",
       label: "Refund paid by hand",
-      note: "Refund paid outside the gateway (₹5) by upi — ref UTR1",
+      note: "Refund paid outside the gateway (₹5) by UPI — ref UTR1",
     });
     expect(row("Refund retry requested (500 paise) [admin:abc-123]")).toMatchObject({
       kind: "refund-retry",
