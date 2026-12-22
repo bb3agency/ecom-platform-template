@@ -44,7 +44,14 @@ function apply(row: Record<string, unknown>, data: Record<string, unknown>): voi
   }
 }
 
-function build(opts: { status?: OrderStatus; paymentMode?: 'COD' | 'PREPAID'; payment?: Partial<PaymentRow> } = {}) {
+function build(
+  opts: {
+    status?: OrderStatus;
+    paymentMode?: 'COD' | 'PREPAID';
+    provider?: 'LOCAL' | 'SHIPROCKET';
+    payment?: Partial<PaymentRow>;
+  } = {}
+) {
   const cod = opts.paymentMode === 'COD';
   const payment: PaymentRow = {
     id: 'pay_row',
@@ -63,7 +70,7 @@ function build(opts: { status?: OrderStatus; paymentMode?: 'COD' | 'PREPAID'; pa
     orderNumber: 'ORD-1',
     status: opts.status ?? OrderStatus.DELIVERED,
     paymentMode: opts.paymentMode ?? 'PREPAID',
-    selectedShippingProvider: 'SHIPROCKET',
+    selectedShippingProvider: opts.provider ?? 'SHIPROCKET',
     subtotal: 30000,
     discountAmount: 0,
     updatedAt: new Date(0),
@@ -311,6 +318,45 @@ describe('adminUpdateOrderStatus refunds', () => {
     expect(h.jobs()).toHaveLength(0);
     expect(h.history.at(-1)!.note).toMatch(/^Refund still owed \(32000 paise\)/);
     expect(h.order.status).toBe('DELIVERED');
+  });
+});
+
+describe('local COD order marked delivered', () => {
+  const note = 'COD payment marked as collected on local delivery';
+  const deliver = (h: ReturnType<typeof build>) =>
+    h.service.adminUpdateOrderStatus('order_1', { status: OrderStatus.DELIVERED });
+  const local = (status: PaymentStatus, payment: Partial<PaymentRow> = {}) =>
+    build({
+      status: OrderStatus.OUT_FOR_DELIVERY,
+      paymentMode: 'COD',
+      provider: 'LOCAL',
+      payment: { status, ...payment }
+    });
+
+  it.each([PaymentStatus.CREATED, PaymentStatus.FAILED])('records the cash for a %s payment', async (status) => {
+    const h = local(status);
+    await deliver(h);
+    expect(h.payment).toMatchObject({ status: 'CAPTURED', capturedAt: expect.any(Date) });
+    expect(h.history.filter((row) => row.note === note)).toHaveLength(1);
+  });
+
+  it.each([PaymentStatus.PARTIALLY_REFUNDED, PaymentStatus.REFUNDED])('never turns a %s payment back into CAPTURED', async (status) => {
+    const h = local(status, { refundedAmountPaise: 32000 });
+    await deliver(h);
+    expect(h.order.status).toBe('DELIVERED');
+    expect(h.payment.status).toBe(status);
+    expect(h.history.some((row) => row.note === note)).toBe(false);
+  });
+
+  it('does not record the cash twice when another path captured it after the order was read', async () => {
+    const h = local(PaymentStatus.CREATED);
+    const capturedAt = new Date(0);
+    const stale = await h.db.order.findUnique();
+    h.db.order.findUnique.mockResolvedValueOnce(stale);
+    Object.assign(h.payment, { status: PaymentStatus.CAPTURED, capturedAt });
+    await deliver(h);
+    expect(h.payment).toMatchObject({ status: 'CAPTURED', capturedAt });
+    expect(h.history.some((row) => row.note === note)).toBe(false);
   });
 });
 

@@ -3648,22 +3648,28 @@ export class OrdersService {
         if (
           input.status === OrderStatus.DELIVERED &&
           existing.paymentMode === 'COD' &&
-          existing.payment &&
-          existing.payment.status !== PaymentStatus.CAPTURED
+          existing.payment
         ) {
-          await tx.payment.update({
-            where: { orderId: existing.id },
+          const collected = await tx.payment.updateMany({
+            // Only a payment that never held money: this must not undo a refund, or
+            // re-date a capture another path has just recorded.
+            where: {
+              orderId: existing.id,
+              status: { in: [PaymentStatus.CREATED, PaymentStatus.FAILED] }
+            },
             data: { status: PaymentStatus.CAPTURED, capturedAt: new Date() }
           });
-          await tx.orderStatusHistory.create({
-            data: {
-              orderId: existing.id,
-              fromStatus: OrderStatus.DELIVERED,
-              toStatus: OrderStatus.DELIVERED,
-              triggeredBy: 'ADMIN',
-              note: 'COD payment marked as collected on local delivery'
-            }
-          });
+          if (collected.count > 0) {
+            await tx.orderStatusHistory.create({
+              data: {
+                orderId: existing.id,
+                fromStatus: OrderStatus.DELIVERED,
+                toStatus: OrderStatus.DELIVERED,
+                triggeredBy: 'ADMIN',
+                note: 'COD payment marked as collected on local delivery'
+              }
+            });
+          }
         }
       }
 
