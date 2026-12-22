@@ -17,6 +17,7 @@ import { FastifyInstance } from 'fastify';
 import { generateUniqueOrderNumber } from './order-number';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { requestInProgressError } from '@common/errors/request-in-progress';
 import { escapeCsvCell } from '@common/security/csv-cell';
 import { decryptOpsConfigValue } from '@common/security/ops-config-crypto';
 import { isProductionLikeEnv } from '@common/security/webhook-allowlist';
@@ -2193,7 +2194,7 @@ export class OrdersService {
     const captureKey = this.buildScopedKey('rzp:confirm-prepaid', input.checkoutSessionId);
     const captureLock = await this.fastify.redis.set(captureKey, '1', 'EX', 86400, 'NX');
     if (captureLock !== 'OK') {
-      throw new AppError(ERROR_CODES.CONFLICT, 'Payment confirmation already in progress for this session', 409);
+      throw requestInProgressError('Payment confirmation already in progress for this session');
     }
 
     // What the customer agreed to and paid for, even if the switch moved since.
