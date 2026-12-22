@@ -12,6 +12,52 @@ Each entry MUST carry the **Propagation** block (layers · migration · flag · 
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-22
+
+### Fixed - requests
+- **A retried request ran its action a second time.** The idempotency layer sent the stored answer but did not end the request, so the handler ran again behind a correct-looking reply. Proven on a live system: one retried `POST /orders` placed two orders once the cart had been filled again. Affected every route that takes an `idempotency-key`, in every release so far.
+- "Not now" refusals (409 `CONFLICT`, 429) are no longer stored for 24 hours, so trying again with the same key works. A request that is still running answers `CONFLICT` with `details.hintKey: "request_in_progress"`.
+- Stored answers are replayed intact instead of with values redacted.
+- **A browser update no longer signs people out.** Sessions were tied to the exact browser string, version included. Existing sessions stay valid.
+
+### Fixed - refunds and stock
+- A refund that could not be sent is recorded as money owed (`Payment.refundOwedPaise`) and listed until it is settled. Cash on delivery refunds are never faked: the merchant pays and records it (`POST /admin/orders/:id/refund/manual`).
+- Refunding a duplicate capture in the Razorpay Dashboard no longer marks the good order as refunded.
+- Refund jobs queued by an older version cannot pay twice; refunds in flight during the upgrade are carried over as owed.
+- A full refund of an order that never left the store returns its stock, once. Such an order can no longer be shipped while the refund runs.
+- An order's side effects (stock, confirmation message, invoice) are queued in the same transaction as the order, so a crash cannot lose them. Orders that missed theirs in the last 7 days are repaired by reconciliation.
+- Cancels, item edits and return requests lock the order first. The same item cannot be returned twice.
+
+### Fixed - courier
+- **Delhivery status updates were refused on servers running in UTC**, because their times carry no time zone. Courier times are now read as Indian time and late scans are accepted.
+- The courier can no longer collect an outdated cash amount: items cannot be edited while a booking exists, and a booking whose amount changed is cancelled and made again.
+- Cancel requests, partial deliveries, returns to origin and lost parcels no longer count as delivered or cancelled. Parcels that cannot be read no longer block the status poll. A re-shipped parcel is announced to the customer.
+- Manual AWB and pickup are safe to repeat. An order nobody can deliver to is refused at checkout instead of being accepted.
+
+### Fixed - checkout, invoices, cart
+- The customer is never charged a total they have not seen; items added while a payment is open stay in the cart; coupon limits hold under concurrency.
+- An issued invoice is frozen. Refunds issue numbered credit notes (`CRN-YYYY-#####`). A coupon limited to some products is taxed and refunded on those lines only. An order edited before dispatch gets a new invoice and the old number is kept as cancelled.
+
+### Added
+- `GET /orders/:id/credit-notes/:creditNoteNumber/pdf` and the `/admin` equivalent. Order export accepts the `refund` and `deliveryEnabled` filters of the list.
+- Reconciliation issues `CONFIRMED_ORDER_NOT_PROCESSED`, `CAPTURED_AMOUNT_MISMATCH`, `SOLD_STOCK_NOT_DEDUCTED`, `STALE_PAYMENT_FAILED`. Emails `AdminShipmentReview` and `InvoiceOutOfDate`.
+- Optional `CART_RESERVATION_MAX_HOLD_MINUTES` (default 120).
+
+### Removed
+- `PAYMENT_PROVIDER_FAILOVER_ENABLED`, which never did anything.
+
+**Propagation:**
+- Severity: **CRITICAL** - Layers: Prisma, idempotency, auth, orders, payments, invoices, shipping, cart, coupons, all workers
+- Migration: **YES** - `20261223030000`, `20261223040000`, `20261224010000`. Additive, with a backfill of refunds in flight.
+- Flag: none - Design impact: none - Breaking: NO. New refusals: item edit 409 while a booking exists or stock moved, 422 when an increase has no stock; ship 422 during a full refund.
+- **Before deploying:**
+  - Set `SHIPROCKET_WEBHOOK_TOKEN` / `DELHIVERY_WEBHOOK_TOKEN` in the Ops console and at the courier (since 0.6.2).
+  - Check that courier credentials are saved. Without them, pincodes outside local delivery are now undeliverable.
+  - If `RECONCILIATION_AUTO_HEAL_ISSUES` is an explicit list, add the new issues you want repaired. If it is present but EMPTY, every automatic repair is off: remove the line.
+- **After deploying:** compare "refund still owed" entries from the time of the deploy with the Razorpay Dashboard before retrying them. Customers of repaired orders may get a late confirmation message. Stock that was already wrong needs one manual count.
+- Cancelled invoice numbers must be reported in GSTR-1; have an accountant check a sample credit note and a replaced invoice.
+- Rollback: revert the commit; columns and tables can stay. Do not run old and new workers side by side.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added
