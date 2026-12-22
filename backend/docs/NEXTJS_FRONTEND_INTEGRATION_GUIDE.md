@@ -775,8 +775,8 @@ Prefix all paths with **`/api/v1/admin`**. All require **ADMIN JWT** + permissio
 
 | Admin UI module | API | Operator capability |
 | --- | --- | --- |
-| **Overview / KPIs** | `GET .../dashboard/kpis` (`period`, custom `from`/`to`) | Today / 7d / 30d / custom revenue and order KPIs |
-| **Sales chart** | `GET .../dashboard/sales-chart` (`granularity`) | Hour / day / week trends |
+| **Overview / KPIs** | `GET .../dashboard/kpis` (`period`, custom `from`/`to`) | Today / 7d / 30d / custom revenue and order KPIs. The named periods are whole business days (IST), today included |
+| **Sales chart** | `GET .../dashboard/sales-chart` (`granularity`) | Hour / day / week trends. Bucket keys are store time (IST): `2026-10-05`, `2026-10-05T14`; weeks start on Monday |
 | **Top products** | `GET .../dashboard/top-products` (`limit`) | Best sellers slice |
 | **Product list** | `GET .../products` | Paginated catalogue management |
 | **Product create / edit** | `POST .../products`, `GET/PATCH .../products/:id`, `DELETE .../products/:id`, `DELETE .../products/:id/permanent` | Full lifecycle; PATCH/POST support `isActive`, `isFeatured`, `metaDescription` (short SEO text, max 500). **`DELETE .../:id`** = **Deactivate** (soft — reversible). **`DELETE .../:id/permanent`** = irreversible hard delete (`409` if orders/reviews). UI: `AdminProductEditor.tsx`, `AdminProductsList.tsx`, row menu `AdminRowActionsMenu.tsx`. Create form requires **Category**, **URL Slug**, variants. |

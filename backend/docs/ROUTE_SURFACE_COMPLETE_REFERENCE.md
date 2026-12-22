@@ -590,7 +590,7 @@ Customer management includes **read** access to profiles and order history, and 
 All require admin JWT + `settings:read` (GET) or `settings:write` (PATCH).
 
 ### `GET /PATCH /api/v1/admin/settings/store`
-Store profile: store name, contact email, support phone, address, logo URL, timezone, currency.
+Store profile: store name, contact email, support phone, address, logo URL, currency. There is no timezone setting: the business day is India Standard Time everywhere.
 
 ### `GET /PATCH /api/v1/admin/settings/shipping`
 Shipping configuration: default courier provider, free shipping threshold (paise), flat rate, COD surcharge.
@@ -695,7 +695,7 @@ All require admin JWT. All pass through `loadShedGuard`. Rate-limited by `adminR
 
 | Route | Permission | What it does |
 |---|---|---|
-| `GET /admin/analytics/revenue` | `analytics:read` | Revenue totals, order counts, refund totals. Query: `from`, `to`, `granularity`. |
+| `GET /admin/analytics/revenue` | `analytics:read` | Revenue totals, order counts, refund totals. Query: `from`, `to`, `granularity`. Buckets are store time (IST); without `from` the range is the last 30 business days, today included. |
 | `GET /admin/analytics/revenue/export` | `analytics:export` | Revenue data as CSV file download. |
 | `GET /admin/analytics/funnel` | `analytics:read` | Checkout funnel drop-off rates (add-to-cart → checkout → payment). |
 | `GET /admin/analytics/category-breakdown` | `analytics:read` | Revenue split by category. |

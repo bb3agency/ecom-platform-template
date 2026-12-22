@@ -5,6 +5,7 @@ import path from 'node:path';
 import { FastifyInstance } from 'fastify';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { bucketKey, startOfBusinessDays } from '@common/time/business-day';
 import { redactSensitiveData } from '@common/security/redaction';
 import { sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
 import {
@@ -91,7 +92,7 @@ export class AnalyticsService {
 
     const grouped = new Map<string, { revenuePaise: number; ordersCount: number }>();
     for (const order of orders) {
-      const bucket = this.getBucket(order.createdAt, granularity);
+      const bucket = bucketKey(order.createdAt, granularity);
       const current = grouped.get(bucket);
       if (current) {
         current.revenuePaise += order.total;
@@ -1136,27 +1137,11 @@ export class AnalyticsService {
 
   private resolveRange(fromInput?: string, toInput?: string) {
     const to = toInput ? new Date(toInput) : new Date();
-    const from = fromInput ? new Date(fromInput) : new Date(to.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const from = fromInput ? new Date(fromInput) : startOfBusinessDays(to, 30);
 
     if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || from > to) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Invalid date range', 400);
     }
     return { from, to };
   }
-
-  private getBucket(value: Date, granularity: AnalyticsGranularity) {
-    if (granularity === 'hour') {
-      return value.toISOString().slice(0, 13);
-    }
-    if (granularity === 'week') {
-      const weekStart = new Date(value);
-      const day = weekStart.getUTCDay();
-      const diff = day === 0 ? -6 : 1 - day;
-      weekStart.setUTCDate(weekStart.getUTCDate() + diff);
-      weekStart.setUTCHours(0, 0, 0, 0);
-      return weekStart.toISOString().slice(0, 10);
-    }
-    return value.toISOString().slice(0, 10);
-  }
 }
-

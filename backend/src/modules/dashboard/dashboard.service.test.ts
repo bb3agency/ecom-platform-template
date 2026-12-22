@@ -80,8 +80,8 @@ describe('DashboardService date-window and empty-data behavior', () => {
 
     const result = await service.getSalesChart({ granularity: 'day' });
 
-    // Default window is 30 days back from now → 31 calendar-day buckets, all zero.
-    expect(result.points.length).toBeGreaterThanOrEqual(30);
+    // The default window is 30 whole business days, today included.
+    expect(result.points).toHaveLength(30);
     expect(result.points.every((p) => p.ordersCount === 0 && p.revenuePaise === 0)).toBe(true);
   });
 
@@ -168,18 +168,34 @@ describe('DashboardService action queue and status counts', () => {
   });
 });
 
+describe('DashboardService "today"', () => {
+  it('starts at midnight in India, not at midnight on the server', async () => {
+    const prisma = {
+      $transaction: async () => [0, { _sum: { total: null } }, 0],
+      order: { count: vi.fn(), aggregate: vi.fn() },
+      user: { count: vi.fn() }
+    };
+    const service = new DashboardService({ prisma } as unknown as FastifyInstance);
+    // 01:30 on 5 October in India.
+    const result = await service.getKpis({ period: 'today', to: '2026-10-04T20:00:00.000Z' });
+    expect(result.from).toBe('2026-10-04T18:30:00.000Z');
+  });
+});
+
 describe('DashboardService sales chart zero-fill', () => {
   it('emits a bucket for every day in range, including days with no orders', async () => {
     const findMany = vi.fn().mockResolvedValue([
-      { createdAt: new Date('2026-10-02T10:00:00.000Z'), total: 1000 },
+      // 00:30 on 2 October in India, still 1 October in UTC.
+      { createdAt: new Date('2026-10-01T19:00:00.000Z'), total: 1000 },
       { createdAt: new Date('2026-10-04T10:00:00.000Z'), total: 2500 }
     ]);
     const service = new DashboardService({ prisma: { order: { findMany } } } as unknown as FastifyInstance);
 
     const result = await service.getSalesChart({
       granularity: 'day',
-      from: '2026-10-01T00:00:00.000Z',
-      to: '2026-10-05T23:59:59.000Z'
+      // 1 to 5 October as the admin console sends it.
+      from: '2026-09-30T18:30:00.000Z',
+      to: '2026-10-05T18:29:59.999Z'
     });
 
     expect(result.points.map((p) => p.bucket)).toEqual([
