@@ -135,6 +135,8 @@ Create it in WhatsApp Manager with category Authentication, button **Copy code**
 > descriptor; ordinary templates keep the plain body-params path.
 
 ### `order_confirmed`
+
+> **Stores with delivery switched off:** if the approved text promises dispatch or tracking, get a reworded version approved in Meta (same name and variables) before turning delivery off. The approved text lives with Meta, so the backend cannot change it.
 **Body:**
 ```
 Thank you for shopping with {{1}}! Your order {{2}} is confirmed and is now being prepared for dispatch. We'll notify you as soon as it ships.

@@ -302,10 +302,14 @@ Check if a pincode is serviceable. Body: `{ pincode }`. Returns `{ serviceable }
 ### `GET /api/v1/cart/delivery-rates`
 Get delivery rate estimates for the cart. Query: `pincode` (required), `paymentMode` (optional, `PREPAID` | `COD`, default `PREPAID`). Multi-provider: checks serviceability across all configured providers, quotes each serviceable (or transiently-errored) provider, and returns the cheapest by true cost. `PINCODE_NOT_SERVICEABLE` (422) fires only when every provider explicitly reported the pincode not-serviceable; if providers were serviceable/unknown but no rate could be fetched, a 503 is returned instead. COD and prepaid quotes may differ.
 
+**While delivery is off** the answer is still a valid quote: `shippingCharge: 0`, the same `taxBreakup`, and no provider call. `estimatedDays` is a required field and carries a placeholder `1`; do not show it. `POST /cart/check-pincode` reports every pincode serviceable.
+
 When the merchant has GST billing enabled, the response also carries `taxBreakup` `{ gstBillingEnabled, isInterState, taxableAmountPaise, cgstPaise, sgstPaise, igstPaise }` — the GST carved OUT of the GST-inclusive GOODS total (items − discount) using the same math as the invoice PDF, so checkout and invoice always reconcile. `taxable + CGST + SGST + IGST === goods total`, which never changes; **delivery/shipping is untaxed and excluded from the tax base** (merchant policy 2026-08-10). Intra vs inter-state is classified from the admin pickup pincode vs the buyer's pincode (3-digit PIN-prefix dataset, `@common/gst/pincode-state`; typed state names only disambiguate shared prefixes or act as fallback). Absent when GST billing is off, and omitted (never an error) if breakup computation fails — a tax display must not block a quote.
 
 ### `GET /api/v1/store/config`
 Public runtime storefront configuration. No auth. Returns `isCodEnabled`, `minOrderValuePaise`, `mobileOtpSignupEnabled`, merchant toggles (`reviewsEnabled`, `returnsEnabled`), and mirrors of backend `FEATURE_*` flags (`couponsEnabled`, `wishlistEnabled`, `gstInvoicingEnabled`). Does not expose GSTIN or secrets.
+
+`deliveryEnabled` mirrors the ops delivery switch. While it is `false`, `isCodEnabled` and `returnsEnabled` are always `false`, whatever the merchant toggles say.
 
 ---
 
@@ -315,6 +319,8 @@ All require **customer JWT**. Rate-limited by `checkoutMutation`. All write rout
 
 ### `POST /api/v1/orders`
 **COD only** — create a COD order from the current cart. Body includes shipping address, `paymentMode: 'COD'`, coupon if applied. Returns the created order immediately in `CONFIRMED` state. **Do not call this for PREPAID orders** — use `POST /payments/prepare-checkout` instead.
+
+**While delivery is off** COD is refused with `409 DELIVERY_DISABLED`. A PREPAID checkout has no serviceability gate, no delivery charge and no provider, and the order ends at `CONFIRMED`. The mode is fixed at `prepare-checkout`, so flipping the switch while the customer is paying does not change that order. If a checkout page showed a zero delivery charge and delivery has since been turned back on, `409 PRICE_CHANGED` (without `details.items`) asks it to reload the quote.
 
 **`409 PRICE_CHANGED` (backend-core 0.5.0):** checkout re-prices every cart line against the live variant price. If a line's add-time `priceSnapshot` is stale, the cart is re-priced (outside the rejected transaction, so the update sticks) and the call fails with `error.details.items = [{ variantId, previousPricePaise, currentPricePaise }]`. The frontend reloads cart + delivery quote, shows the new total, and the next submit uses a new idempotency key.
 
@@ -346,6 +352,8 @@ Track a shipment by AWB number. Public, no auth required. Returns courier status
 
 ### `POST /api/v1/orders/:id/return-requests`
 Create a return request for a delivered order. Body: `{ items: [{ orderItemId, quantity, reason? }], reason }`. Returns request with status `REQUESTED`. Guards: 400 when the merchant has disabled returns (`StoreSettings.returnsEnabled`, Admin → Settings); 409 `CONFLICT` while an earlier request for the same order is still open (`REQUESTED`/`APPROVED`/`PICKED_UP`).
+
+`409 DELIVERY_DISABLED` for an order placed without delivery (`order.deliveryEnabled === false`).
 
 ---
 
@@ -398,7 +406,7 @@ Time-series revenue data for the sales chart. Query: `from`, `to`, `granularity`
 Top-selling products by revenue or quantity. Query: `from`, `to`, `limit`.
 
 ### `GET /api/v1/admin/dashboard/action-queue`
-**`dashboard:read`.** What needs the merchant now — the dashboard leads with it. No query. Returns `ordersToFulfil` (CONFIRMED), `ordersProcessing` (PROCESSING), `ordersAwaitingPayment` (PENDING_PAYMENT), `refundsOwed` (cancelled orders whose refund never completed; equals `GET /admin/orders?refund=owed`), `returnsToReview` (REQUESTED), `reviewsToModerate` (unapproved), `lowStockVariants` / `outOfStockVariants` (available = on hand − live cart reservations; same rule as `GET /admin/inventory/low-stock`, so the two counts sum to that list's length), `generatedAt`. Every count is a single filter so it equals the list it links to. Read-only; touches Order, ReturnRequest, Review, Inventory, CartReservation.
+**`dashboard:read`.** What needs the merchant now — the dashboard leads with it. No query. Returns `ordersToFulfil` (CONFIRMED, delivery orders only), `ordersProcessing` (PROCESSING, delivery orders only), `ordersAwaitingPayment` (PENDING_PAYMENT), `refundsOwed` (cancelled orders whose refund never completed; equals `GET /admin/orders?refund=owed`), `returnsToReview` (REQUESTED), `reviewsToModerate` (unapproved), `lowStockVariants` / `outOfStockVariants` (available = on hand − live cart reservations; same rule as `GET /admin/inventory/low-stock`, so the two counts sum to that list's length), `generatedAt`. Every count is a single filter so it equals the list it links to. Read-only; touches Order, ReturnRequest, Review, Inventory, CartReservation.
 
 ### `GET /api/v1/admin/dashboard/order-status-counts`
 **`orders:read`.** Query (required): `from`, `to` (ISO date-time). Order counts per status for the window **and** the equal-length window immediately before it, in one call: `{ from, to, previousFrom, previousTo, current: { total, byStatus }, previous: { total, byStatus } }`. `byStatus` always carries all nine `OrderStatus` keys (zero-filled). Powers the orders overview strip (replaced eight list calls). **400** when `from > to`.
@@ -477,7 +485,7 @@ Manual stock adjustment for a variant. Body: `{ quantity, note? }`. Creates an a
 
 | Route | What it does |
 |---|---|
-| `GET /api/v1/admin/orders` | Paginated, filterable order table. Query: `status`, `from`, `to`, `search`, `paymentMode`, `sort`, `refund=owed` (cancelled provider-paid orders whose refund never completed — same predicate as the dashboard `refundsOwed` count), `page`, `limit`. |
+| `GET /api/v1/admin/orders` | Paginated, filterable order table. Query: `status`, `from`, `to`, `search`, `paymentMode`, `deliveryEnabled`, `sort`, `refund=owed` (cancelled provider-paid orders whose refund never completed — same predicate as the dashboard `refundsOwed` count), `page`, `limit`. |
 | `GET /api/v1/admin/orders/board` | Kanban-style board with counts by status column. |
 | `GET /api/v1/admin/orders/export` | CSV export of orders matching current filters. Returns file download. Passes through `loadShedGuard`. Requires `orders:export` permission. |
 | `GET /api/v1/admin/orders/:id` | Full order detail: items, pricing, payment status, shipping info, timeline. |
@@ -511,6 +519,8 @@ Manual stock adjustment for a variant. Body: `{ quantity, note? }`. Creates an a
 |---|---|
 | `POST /api/v1/admin/orders/:id/cancel` | Admin-side order cancellation. Triggers refund if payment was captured. Body: `{ reason? }`. Reason is tagged with admin ID. |
 | `POST /api/v1/admin/orders/:id/refund/retry` | **`orders:refund`**, idempotency key required. Re-queues the refund for a cancelled order whose refund is still owed (`refundOwed` on the admin order detail: nothing refunded, nothing with the provider). Refunds the remaining amount; the refunds worker's CAS gate makes a double refund impossible even if an automatic retry runs at the same moment. **409** when nothing is owed. A failure restarts the automatic retry schedule. Writes a `Refund retry requested` history row. Returns the admin order detail. |
+
+**Orders placed without delivery** (`order.deliveryEnabled === false`): ship, manual AWB, schedule pickup, print label, courier check, shipping-message resend, and every manual status except `CANCELLED`/`REFUNDED` answer `409 DELIVERY_DISABLED`. This follows the order, not the current switch.
 
 ### Shipment list route — `shipments:read` permission
 
@@ -870,7 +880,7 @@ Required before any critical ops mutation. The flow is:
 #### `POST /api/v1/ops/otp/request`
 **`ops:write`** — Sends an OTP to the ops user's registered email.
 
-**Body:** `{ action }` — must be one of: `config-save`, `load-shed-change`, `user-deactivate`, `admin-user-deactivate`, `system-restart`, `invite-revoke`. Any other value → `400 VALIDATION_ERROR`.
+**Body:** `{ action }` — must be one of: `config-save`, `load-shed-change`, `user-deactivate`, `admin-user-deactivate`, `system-restart`, `invite-revoke`, `delivery-mode`. Any other value → `400 VALIDATION_ERROR`.
 
 Returns `{ challengeId, expiresAt }`. Challenge TTL: 10 minutes; max 3 verify attempts.
 
@@ -941,6 +951,18 @@ Load shedding has four modes: `normal` → `reduced` → `emergency` → `mainte
 
 #### `POST /api/v1/ops/load-shed`
 **`ops:write`** — Apply a mode change immediately after OTP confirmation. Body: `{ mode, reason, challengeId, otpCode }` (reason min 10 chars). Returns `{ mode, updated, phase, pendingUntil }`. Setting `mode: 'maintenance'` writes a durable Postgres-backed `MaintenanceState` row (Redis cache + fallback), starts a 2-minute `pending` phase, and enqueues a `maintenance-activation` job that pauses outbox + producer queues, drains BullMQ active counts, drains `PENDING_PAYMENT` orders, flips the durable row to `active`, then resumes every queue (background work like notifications/refunds keeps flowing while Nginx serves the static maintenance page at the edge). **Resume failure on this maintenance path is logged as `warn` only (not as a technical alert) — historically this is the silent failure mode that caused notification outages until the worker boot self-heal was added (see §19 step 7 and `OPS_CONTROL_PLANE_GUIDE.md` §9.2).** Setting any other mode while currently `maintenance` clears `phase`/`pendingUntil`/`activatedAt` on the durable row; no extra job is needed because queues were already resumed at the end of the activation handler, and any in-flight activation job that fires after the exit re-checks the durable state and becomes a no-op. The durable row survives Redis flushes, container restarts, and database failovers — maintenance exits only via this endpoint.
+
+---
+
+### Delivery mode
+
+The delivery on/off switch. One durable Postgres row (`DeliveryModeState`), no restart needed. No row, or a row that cannot be read, means **enabled**. It decides only what **new checkouts** do; each order keeps the mode it was placed under in `Order.deliveryEnabled`. Design: `docs/DELIVERY_DISENGAGE_MODE.md`.
+
+#### `GET /api/v1/ops/delivery-mode`
+**`ops:read`** — Returns `{ deliveryEnabled, reason, setAt, setByOpsUserId, openDeliveryOrders }`. The three middle fields are `null` until the switch is first used. `openDeliveryOrders` counts orders placed with delivery that are still `CONFIRMED`, `PROCESSING`, `SHIPPED` or `OUT_FOR_DELIVERY`; these still have to be shipped after a flip to off.
+
+#### `POST /api/v1/ops/delivery-mode`
+**`ops:write`** — Body `{ deliveryEnabled, reason, challengeId, otpCode }` (reason 10-500 chars). **OTP required:** action `delivery-mode`. Returns `{ deliveryEnabled, updated, setAt }`; `updated` is `false` when the switch already had that value (the write is still recorded and audited as `DELIVERY_MODE_CHANGE`).
 
 ---
 
@@ -1054,7 +1076,7 @@ Runtime config is overlaid fresh on each worker boot. Per-template channel routi
 | Storefront | `GET /api/v1/reviews/recent` | Public homepage testimonials — latest approved reviews with written body on active products (`limit` default 3) |
 | Customer | `GET /api/v1/reviews/product/:slug` | Public, no auth |
 | Customer | `GET /api/v1/reviews/me` | Own reviews only |
-| Customer | `POST /api/v1/reviews` | Submit review — starts in `PENDING` state |
+| Customer | `POST /api/v1/reviews` | Submit review — starts in `PENDING` state. Needs a `DELIVERED` order, or a `CONFIRMED` one placed without delivery |
 | Admin | `GET /api/v1/admin/reviews` | Moderation queue |
 | Admin | `PATCH /api/v1/admin/reviews/:id/moderate` | Approve or reject |
 
@@ -1155,12 +1177,13 @@ Reviews are only visible on the storefront after admin approval.
 3. All requests → Cookie automatically included → opsAuthGuard validates
 ```
 
-**Critical Operations Requiring OTP (5 Endpoints):**
+**Critical Operations Requiring OTP:**
 
 | Endpoint | Permission | OTP Required | Purpose |
 |----------|------------|--------------|---------|
 | `POST /ops/config/save` | ops:write | ✅ Yes | Save runtime config |
 | `POST /ops/load-shed` | ops:write | ✅ Yes | Change load-shed mode (incl. `maintenance`) |
+| `POST /ops/delivery-mode` | ops:write | ✅ Yes | Turn delivery on/off for new checkouts |
 | `POST /ops/system/restart` | ops:write | ✅ Yes | Schedule restart |
 | `POST /ops/users/:id/deactivate` | ops:write | ✅ Yes | Deactivate ops user |
 | `POST /ops/invites/:id/revoke` | ops:write | ✅ Yes | Revoke pending invite |
