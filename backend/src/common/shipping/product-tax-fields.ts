@@ -15,11 +15,18 @@ export const INVOICE_HSN_MISSING_LABEL = 'N/A';
  */
 const DEFAULT_GST_RATE_PERCENT = 5;
 
+/** GST slabs, past and present, that a rate stored as a fraction (0.18 for 18%) can stand for. */
+const GST_SLABS_STORED_AS_FRACTION = new Set([3, 5, 12, 18, 28, 40]);
+
 /**
  * The rate the admin EXPLICITLY stored on the product (attributes.gstRate), or
  * null when none was ever set. Distinguishing "explicitly 0" from "absent" is
  * load-bearing: 0 means a NIL-rated good and must be honoured, absent means the
  * platform default applies.
+ *
+ * The value is a percentage and is used exactly as stored: 0.25 (rough diamonds) and 1.5 (cut
+ * diamonds) are real slabs. A value below 1 is read as a fraction only when that gives a GST
+ * slab, so a legacy 0.18 still bills 18%.
  */
 export function readExplicitGstRatePercentFromProductAttributes(attributes: unknown): number | null {
   if (!attributes || typeof attributes !== 'object' || Array.isArray(attributes)) {
@@ -29,13 +36,14 @@ export function readExplicitGstRatePercentFromProductAttributes(attributes: unkn
   if (typeof rawRate !== 'number' || Number.isNaN(rawRate)) {
     return null;
   }
-  if (rawRate > 0 && rawRate < 1) {
-    return Math.round(rawRate * 100);
-  }
   if (rawRate <= 0) {
     return 0;
   }
-  return Math.round(rawRate);
+  const asFraction = Math.round(rawRate * 100);
+  if (rawRate < 1 && GST_SLABS_STORED_AS_FRACTION.has(asFraction)) {
+    return asFraction;
+  }
+  return rawRate;
 }
 
 export function readGstRatePercentFromProductAttributes(attributes: unknown): number {
@@ -48,7 +56,9 @@ export function resolveVariantTaxFieldsFromProductAttributes(attributes: unknown
 } {
   return {
     hsnCode: resolveExplicitShippingHsn({ productAttributes: attributes }),
-    gstRatePercent: readGstRatePercentFromProductAttributes(attributes)
+    // The variant column is an Int. It is only a fallback copy: the exact rate is always read
+    // from the product attributes first (resolveLineItemGstRatePercent).
+    gstRatePercent: Math.round(readGstRatePercentFromProductAttributes(attributes))
   };
 }
 

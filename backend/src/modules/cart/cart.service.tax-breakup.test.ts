@@ -24,7 +24,10 @@ const STORE_SETTINGS = {
   pickupPincode: '500001'
 };
 
-function createFastify(settings: Record<string, unknown> | null): FastifyInstance {
+function createFastify(
+  settings: Record<string, unknown> | null,
+  coupon: Record<string, unknown> | null = null
+): FastifyInstance {
   return {
     prisma: {
       storeSettings: {
@@ -33,7 +36,7 @@ function createFastify(settings: Record<string, unknown> | null): FastifyInstanc
       cart: {
         findUnique: vi.fn().mockResolvedValue({
           id: 'cart_1',
-          coupon: null,
+          coupon,
           items: [
             {
               quantity: 2,
@@ -117,6 +120,26 @@ describe('CartService delivery-rates GST tax breakup', () => {
       sgstPaise: 0,
       igstPaise: 8959
     });
+  });
+
+  it('takes a product-scoped discount off the taxable value of that product only', async () => {
+    const service = new CartService(
+      createFastify(
+        { ...STORE_SETTINGS, couponsEnabled: true },
+        {
+          id: 'coupon_1',
+          code: 'P1OFF',
+          type: 'FLAT_AMOUNT_OFF',
+          value: 10000,
+          applicableTo: { productIds: ['p1'] }
+        }
+      )
+    );
+    const result = await service.getDeliveryRates('user_1', undefined, '560037');
+
+    // p1: ₹600 − ₹100 at 5% → tax 2381. p2 was not discounted: ₹400 at 18% → tax 6102.
+    // Spreading the ₹100 over both lines would understate the 18% tax by ₹6.10.
+    expect(result.taxBreakup).toMatchObject({ igstPaise: 2381 + 6102, taxableAmountPaise: 90000 - 8483 });
   });
 
   it('omits the breakup entirely when GST billing is disabled', async () => {

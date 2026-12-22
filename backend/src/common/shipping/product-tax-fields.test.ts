@@ -53,6 +53,15 @@ describe('product-tax-fields', () => {
     expect(resolveLineItemGstRatePercent(null, null)).toBe(5);
   });
 
+  it('bills a fractional slab as stored instead of multiplying it by 100', () => {
+    expect(resolveLineItemGstRatePercent(5, { gstRate: 0.25 })).toBe(0.25);
+    expect(resolveLineItemGstRatePercent(5, { gstRate: 1.5 })).toBe(1.5);
+    // A rate stored as a fraction still means the slab it stands for.
+    expect(resolveLineItemGstRatePercent(5, { gstRate: 0.18 })).toBe(18);
+    // The variant copy is an integer column.
+    expect(resolveVariantTaxFieldsFromProductAttributes({ gstRate: 0.25 }).gstRatePercent).toBe(0);
+  });
+
   it('keeps hsn precedence on the variant for invoice line items', () => {
     expect(
       resolveInvoiceHsnCode({

@@ -25,6 +25,7 @@ import {
 } from '@common/shipping/local-delivery';
 import { classifyLocalDeliverySplit } from '@common/shipping/local-delivery-split';
 import { resolveLineItemGstRatePercent } from '@common/shipping/product-tax-fields';
+import { couponScopeCoversLine, parseCouponScope, type CouponScope } from '@common/coupons/coupon-scope';
 import { buildOrderGstTaxLines, summarizeGstTaxLines } from '@common/gst/inclusive-gst';
 import { resolveGstCheckoutContext } from '@common/gst/gst-billing';
 import { classifyInterStateSupply } from '@common/gst/pincode-state';
@@ -102,11 +103,6 @@ const CART_ITEMS_INCLUDE = {
     }
   }
 } as const;
-
-type CouponScope = {
-  productIds?: string[];
-  categoryIds?: string[];
-};
 
 export class CartService {
   constructor(private readonly fastify: FastifyInstance) {}
@@ -700,6 +696,7 @@ export class CartService {
       taxProfile
         ? this.buildDeliveryTaxBreakup({
             items: cart.items,
+            couponScope: parseCouponScope(cart.coupon?.applicableTo),
             discountPaise: discountForTax,
             // Merchant-fulfilled local delivery is same-city by construction.
             isInterState: opts?.forceIntraState ? false : taxProfile.isInterState
@@ -817,8 +814,13 @@ export class CartService {
     items: Array<{
       quantity: number;
       priceSnapshot: number;
-      variant: { gstRatePercent: number; product: { attributes: Prisma.JsonValue } | null };
+      variant: {
+        gstRatePercent: number;
+        productId: string;
+        product: { attributes: Prisma.JsonValue; categoryId: string } | null;
+      };
     }>;
+    couponScope: CouponScope | null;
     discountPaise: number;
     isInterState: boolean;
   }) {
@@ -832,7 +834,11 @@ export class CartService {
         taxRatePercent: resolveLineItemGstRatePercent(
           item.variant.gstRatePercent,
           item.variant.product?.attributes ?? null
-        )
+        ),
+        discountEligible: couponScopeCoversLine(input.couponScope, {
+          productId: item.variant.productId,
+          categoryId: item.variant.product?.categoryId
+        })
       })),
       discountPaise: input.discountPaise,
       isInterState: input.isInterState
@@ -1784,48 +1790,18 @@ export class CartService {
     coupon: Coupon,
     items: Array<{ priceSnapshot: number; quantity: number; variant: { productId: string; product: { categoryId: string } } }>
   ) {
-    const scope = this.parseCouponScope(coupon.applicableTo);
-    if (!scope) {
-      return items.reduce((sum, item) => sum + item.priceSnapshot * item.quantity, 0);
-    }
-
-    const scopedProductIds = new Set(scope.productIds ?? []);
-    const scopedCategoryIds = new Set(scope.categoryIds ?? []);
+    const scope = parseCouponScope(coupon.applicableTo);
     return items.reduce((sum, item) => {
-      const isProductMatch = scopedProductIds.has(item.variant.productId);
-      const isCategoryMatch = scopedCategoryIds.has(item.variant.product.categoryId);
-      if (isProductMatch || isCategoryMatch) {
-        return sum + item.priceSnapshot * item.quantity;
-      }
-      return sum;
+      const covered = couponScopeCoversLine(scope, {
+        productId: item.variant.productId,
+        categoryId: item.variant.product?.categoryId
+      });
+      return covered ? sum + item.priceSnapshot * item.quantity : sum;
     }, 0);
   }
 
-  private parseCouponScope(value: Prisma.JsonValue | null): CouponScope | null {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      return null;
-    }
-
-    const record = value as Record<string, unknown>;
-    const productIds = Array.isArray(record.productIds)
-      ? record.productIds.filter((item): item is string => typeof item === 'string' && item.length > 0)
-      : undefined;
-    const categoryIds = Array.isArray(record.categoryIds)
-      ? record.categoryIds.filter((item): item is string => typeof item === 'string' && item.length > 0)
-      : undefined;
-
-    if ((productIds?.length ?? 0) === 0 && (categoryIds?.length ?? 0) === 0) {
-      return null;
-    }
-
-    return {
-      ...(productIds && productIds.length > 0 ? { productIds } : {}),
-      ...(categoryIds && categoryIds.length > 0 ? { categoryIds } : {})
-    };
-  }
-
   private hasCouponScope(coupon: Coupon) {
-    return this.parseCouponScope(coupon.applicableTo) !== null;
+    return parseCouponScope(coupon.applicableTo) !== null;
   }
 
   private buildExpiryDate() {
