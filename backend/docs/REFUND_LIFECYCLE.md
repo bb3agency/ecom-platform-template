@@ -121,6 +121,8 @@ The migration runs shortly before the new workers start. If Razorpay confirms su
 
 A **full** refund of a `SHIPPED` or `OUT_FOR_DELIVERY` order is refused with 409, because those orders cannot become `REFUNDED`: cancel a shipped order instead. Part refunds are allowed at any stage.
 
+**A full refund stops the shipment.** While the whole remaining payment is owed or with the provider, the order cannot be shipped: `canShipNow` is false with a reason, `POST …/ship` answers 422, and a local delivery order cannot be moved to `SHIPPED`, `OUT_FOR_DELIVERY` or `DELIVERED` (409). The shipping worker checks again before it books. If the refund was requested while the courier was being called, it cancels that booking at the courier and leaves the order where it was.
+
 Where it surfaces:
 - **Admin order detail:** `refundOwed: { amountPaise, channel: GATEWAY | MANUAL, autoRetrying, lastError, lastFailedAt } | null`. `autoRetrying` and `lastError` come from the latest refund failure note.
 - **`GET /api/v1/admin/orders?refund=owed`:** the same predicate (`refundOwedWhere()`).

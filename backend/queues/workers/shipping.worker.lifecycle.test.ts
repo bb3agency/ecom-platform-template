@@ -123,7 +123,7 @@ function createStore(seed: { order?: Row; shipment?: Row; payment?: Row }) {
       findMany: async () => live.events,
       createMany: async ({ data }: { data: Row[] }) => live.events.push(...data)
     },
-    payment: { updateMany: cas('payment') },
+    payment: { updateMany: cas('payment'), findUnique: async () => ({ ...live.payment }) },
     orderStatusHistory: { create: async ({ data }: { data: Row }) => live.history.push(data) },
     outboxMessage: { create: async ({ data }: { data: Row }) => live.outbox.push(data) },
     storeSettings: {
@@ -272,6 +272,38 @@ describe('re-shipping after the courier cancelled the booking', () => {
 
     expect(adapter.createShipment).not.toHaveBeenCalled();
     expect(store.state().shipment).toMatchObject({ status: 'BOOKED', awbNumber: 'AWB-REAL' });
+  });
+});
+
+describe('an order whose whole payment is being refunded', () => {
+  const refund = { refundedAmountPaise: 0, refundPendingAmountPaise: 0, refundOwedPaise: 0 };
+  const store = (payment: Row) =>
+    createStore({
+      order: { status: 'CONFIRMED' },
+      shipment: { status: 'CANCELLED', awbNumber: 'AWB-DEAD' },
+      payment: { ...refund, ...payment }
+    });
+
+  it('is never booked', async () => {
+    const s = store({ refundOwedPaise: 50000 });
+    await boot(s)('create-shipment', { orderId: 'o1', rebook: true });
+    expect(adapter.createShipment).not.toHaveBeenCalled();
+    expect(s.state().order.status).toBe('CONFIRMED');
+  });
+
+  it('is cancelled at the courier when the refund was requested during the booking', async () => {
+    const s = store({});
+    adapter.createShipment.mockImplementation(async () => {
+      Object.assign(s.state().payment, { refundOwedPaise: 50000 });
+      return { awbNumber: 'AWB-NEW', shiprocketOrderId: 'SR-NEW', providerPayload: {} };
+    });
+    adapter.cancelShipment.mockResolvedValue({ cancelled: true, providerPayload: {} });
+    await boot(s)('create-shipment', { orderId: 'o1', rebook: true });
+
+    expect(adapter.cancelShipment).toHaveBeenCalledTimes(1);
+    expect(s.state().order.status).toBe('CONFIRMED');
+    expect(s.state().shipment).toMatchObject({ status: 'CANCELLED', awbNumber: 'AWB-NEW' });
+    expect(templates(s)).not.toContain('OrderShipped');
   });
 });
 

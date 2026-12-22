@@ -13,6 +13,7 @@ import { restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-
 import { releaseCouponUsageForOrder } from '@common/coupons/coupon-usage';
 import { resolvePickupPincode } from '@common/shipping/resolve-pickup-pincode';
 import { resolveBookingClientReference } from '@common/shipping/booking-client-reference';
+import { isFullRefundOutstanding } from '@common/payments/full-refund-outstanding';
 import {
   resolveDefaultShippingHsn,
   resolveShippingHsnCode
@@ -468,6 +469,9 @@ function estimatedDaysFrom(estimatedDelivery: Date | null | undefined): number |
   return Math.max(0, Math.ceil((estimatedDelivery.getTime() - Date.now()) / (24 * 60 * 60 * 1000)));
 }
 
+/** Undoes the SHIPPED transition when all the money of the order is going back. */
+class OrderBeingRefundedError extends Error {}
+
 export function createShippingWorker(
   connection: ConnectionOptions,
   notificationsQueueArg?: NotificationsQueue,
@@ -610,6 +614,11 @@ export function createShippingWorker(
         outcome.cancelBooking = true;
         return;
       }
+      // Read after the status change: it holds the order row, which a refund request takes too,
+      // so one of the two always sees the other.
+      if (!alreadyShipped && isFullRefundOutstanding(await tx.payment.findUnique({ where: { orderId: order.id } }))) {
+        throw new OrderBeingRefundedError();
+      }
 
       const providerLabel = provider === ShippingProvider.SHIPROCKET ? 'Shiprocket' : 'Delhivery';
       await tx.orderStatusHistory.create({
@@ -644,6 +653,10 @@ export function createShippingWorker(
           }
         }, `shipping:primary:${order.id}:shipped`);
       }
+    }).catch((error: unknown) => {
+      // Rolled back, so the order is not shipped. The parcel must not leave either.
+      if (!(error instanceof OrderBeingRefundedError)) throw error;
+      outcome.cancelBooking = true;
     });
 
     if (!outcome.cancelBooking) {
@@ -1224,6 +1237,13 @@ export function createShippingWorker(
               ...(lookup.shiprocketOrderId ? { shiprocketOrderId: lookup.shiprocketOrderId } : {})
             };
           }
+        }
+
+        // Checked here and not earlier: a booking the courier already holds was handled above
+        // (and cancelled again if need be). From this line on a new one would be made.
+        if (isFullRefundOutstanding(order.payment)) {
+          workerLog.warn({ orderId: order.id }, 'Dropped a shipment booking: the order is being refunded in full');
+          return;
         }
 
         const pickupPincode = await resolvePickupPincode(prisma);

@@ -29,6 +29,7 @@ import {
 import { parseBoxPresets } from '@common/shipping/select-box-preset';
 import { normalizeShippingWebhookPayload, readStrictDelhiveryOccurredAt } from '@common/shipping/normalize-shipping-webhook-payload';
 import { isDeliveryEnabled, orderHasDelivery } from '@common/reliability/delivery-mode';
+import { isFullRefundOutstanding, type RefundProgress } from '@common/payments/full-refund-outstanding';
 import { buildWebhookInboxRedriveSpec, type WebhookInboxRedriveSpec } from '@common/reliability/webhook-inbox-reclaim';
 import type { CheckoutRiskAssessmentPort } from '@common/interfaces/checkout-risk.interface';
 import { PaymentProviderAdapter } from '@common/interfaces/payment-provider.interface';
@@ -107,6 +108,15 @@ const ORDER_CREDIT_NOTES = {
     invoice: { select: { invoiceNumber: true } }
   },
   orderBy: { issuedAt: 'asc' }
+} as const;
+
+/** What `isFullRefundOutstanding` needs, for the lists that select columns. */
+const REFUND_PROGRESS_SELECT = {
+  status: true,
+  amount: true,
+  refundedAmountPaise: true,
+  refundPendingAmountPaise: true,
+  refundOwedPaise: true
 } as const;
 
 /**
@@ -378,7 +388,7 @@ export class OrdersService {
   private resolveShipActionState(input: {
     status: OrderStatus;
     paymentMode?: string;
-    paymentStatus?: string | null;
+    payment: RefundProgress | null;
     shipmentStatus?: string | null;
     awbNumber?: string | null;
     hasCompleteShippingAddress?: boolean;
@@ -445,6 +455,12 @@ export class OrdersService {
         shipBlockReason: reasonByStatus[input.status] ?? 'Order is not in a shippable state.'
       };
     }
+    if (isFullRefundOutstanding(input.payment)) {
+      return {
+        canShipNow: false,
+        shipBlockReason: 'All the money for this order is being refunded, so it must not be shipped.'
+      };
+    }
     if (canRebookCancelledShipment) {
       return { canShipNow: true, shipBlockReason: null };
     }
@@ -458,7 +474,7 @@ export class OrdersService {
     }
     if (
       (input.paymentMode ?? 'PREPAID') !== 'COD' &&
-      input.paymentStatus !== PaymentStatus.CAPTURED
+      input.payment?.status !== PaymentStatus.CAPTURED
     ) {
       return {
         canShipNow: false,
@@ -3237,7 +3253,7 @@ export class OrdersService {
           payment: {
             select: {
               method: true,
-              status: true
+              ...REFUND_PROGRESS_SELECT
             }
           },
           shipment: {
@@ -3258,7 +3274,7 @@ export class OrdersService {
           status: item.status,
           paymentMode:
             ((item as Record<string, unknown>)['paymentMode'] as string | undefined) ?? 'PREPAID',
-          paymentStatus: item.payment?.status ?? null,
+          payment: item.payment,
           shipmentStatus: item.shipment?.status ?? null,
           awbNumber: item.shipment?.awbNumber ?? null,
           selectedShippingProvider:
@@ -3334,11 +3350,7 @@ export class OrdersService {
             status: true
           }
         },
-        payment: {
-          select: {
-            status: true
-          }
-        }
+        payment: { select: REFUND_PROGRESS_SELECT }
       }
     });
 
@@ -3387,7 +3399,7 @@ export class OrdersService {
           status: order.status,
           paymentMode:
             ((order as Record<string, unknown>)['paymentMode'] as string | undefined) ?? 'PREPAID',
-          paymentStatus: order.payment?.status ?? null,
+          payment: order.payment,
           shipmentStatus: order.shipment?.status ?? null,
           awbNumber: order.shipment?.awbNumber ?? null,
           selectedShippingProvider:
@@ -3779,6 +3791,18 @@ export class OrdersService {
         throw new AppError(
           ERROR_CODES.INVALID_STATUS_TRANSITION,
           `A courier order cannot be moved to ${input.status.replace(/_/g, ' ').toLowerCase()} by hand. ${guidance}`,
+          409
+        );
+      }
+
+      if (
+        manualFulfilmentStatuses.includes(input.status) &&
+        (existing.status === OrderStatus.CONFIRMED || existing.status === OrderStatus.PROCESSING) &&
+        isFullRefundOutstanding(existing.payment)
+      ) {
+        throw new AppError(
+          ERROR_CODES.CONFLICT,
+          'All the money for this order is being refunded, so it must not be handed over.',
           409
         );
       }
@@ -4198,7 +4222,7 @@ export class OrdersService {
     const shipState = this.resolveShipActionState({
       status: existing.status,
       paymentMode: existing.paymentMode ?? 'PREPAID',
-      paymentStatus: existing.payment?.status ?? null,
+      payment: existing.payment,
       shipmentStatus: existing.shipment?.status ?? null,
       awbNumber: existing.shipment?.awbNumber ?? null,
       hasCompleteShippingAddress: this.hasCompleteShippingAddress(existing.shippingAddress),
@@ -6615,7 +6639,7 @@ export class OrdersService {
       status: order.status,
       paymentMode:
         ((order as Record<string, unknown>)['paymentMode'] as string | undefined) ?? 'PREPAID',
-      paymentStatus: order.payment?.status ?? null,
+      payment: order.payment,
       shipmentStatus: order.shipment?.status ?? null,
       awbNumber: order.shipment?.awbNumber ?? null,
       hasCompleteShippingAddress: this.hasCompleteShippingAddress(order.shippingAddress),

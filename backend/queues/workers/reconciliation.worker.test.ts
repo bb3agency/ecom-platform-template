@@ -31,7 +31,7 @@ describe('reconciliation worker', () => {
     lowStockAlerted: false
   }));
   const inventoryAdjustmentCreate = vi.fn(async () => undefined);
-  const orderFindUnique = vi.fn(async () => ({
+  const orderFindUnique = vi.fn(async (): Promise<Record<string, unknown>> => ({
     id: 'order_refund',
     status: 'CONFIRMED',
     paymentMode: 'PREPAID',
