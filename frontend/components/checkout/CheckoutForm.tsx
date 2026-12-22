@@ -7,7 +7,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import Link from "next/link";
 import { useSafeRouter } from "@/lib/use-safe-router";
-import { MapPin, AlertTriangle, ShoppingBag, Truck, Tag } from "lucide-react";
+import { MapPin, AlertTriangle, Info, Receipt, ShoppingBag, Truck, Tag } from "lucide-react";
 import {
   checkPincodeServiceability,
   getCart,
@@ -23,17 +23,22 @@ import {
 } from "./LocalDeliveryNotices";
 import {
   buildCheckoutFingerprint,
+  buildDeliveryQuoteFields,
   confirmWithRetry,
   findMatchingSavedAddress,
   getCheckoutSubmitState,
+  hasDeliverySwitchFlipped,
   isOutcomeUnknownError,
   isPriceChangedError,
   refreshAfterPriceChange,
+  resolveCheckoutTotalPaise,
   resolveSubmitAttemptKeys,
   settleSubmitAttemptKeys,
+  shouldRecheckDeliverySwitch,
   type SubmitAttemptKeys,
 } from "@/lib/checkout-submit";
 import { buildCheckoutOutcomeUrl } from "@/lib/checkout-outcome";
+import { deliveryModeChangedMessage } from "@/lib/delivery-mode";
 import { createIdempotencyKey } from "@/lib/idempotency";
 import { useAuthStore } from "@/stores/auth";
 import { useCartStore } from "@/stores/cart";
@@ -50,7 +55,7 @@ import { formatPrice } from "@/lib/format-price";
 import { CartLineProductDetails } from "@/components/cart/CartLineProductDetails";
 import { useCartSync } from "@/hooks/use-cart-sync";
 import { getCartLineImageAlt, getCartLineImageUrl } from "@/lib/cart-line-display";
-import { useStoreConfig } from "@/components/providers/StoreConfigProvider";
+import { useRefreshStoreConfig, useStoreConfig } from "@/components/providers/StoreConfigProvider";
 import { formatAppliedCouponLabel, isFreeShippingCoupon } from "@/lib/coupon-display";
 import type { DeliveryTaxBreakup } from "@/types/cart";
 
@@ -159,10 +164,17 @@ export function CheckoutForm() {
   // Which pincode we have already auto-opened the blocking notice for, so switching payment
   // mode (or re-applying a coupon) does not re-open a modal the customer just dismissed.
   const announcedPincodeRef = useRef<string | null>(null);
+  // Delivery switched off: GST breakup for the entered pincode. Display only; it never gates
+  // the button and never changes the total.
+  const [taxPreview, setTaxPreview] = useState<{ pincode: string; breakup: DeliveryTaxBreakup } | null>(null);
+  // Set when delivery was switched on or off while this page was open.
+  const [deliveryChangeNotice, setDeliveryChangeNotice] = useState<string | null>(null);
   const [couponCode, setCouponCode] = useState("");
   const [couponLoading, setCouponLoading] = useState(false);
   const [couponError, setCouponError] = useState<string | null>(null);
-  const { couponsEnabled, isCodEnabled, minOrderValuePaise, configAvailable } = useStoreConfig();
+  const { deliveryEnabled, couponsEnabled, isCodEnabled, minOrderValuePaise, configAvailable } =
+    useStoreConfig();
+  const refreshStoreConfig = useRefreshStoreConfig();
   // Bumped after the mount-time coupon reset so the cart re-syncs from the
   // server AFTER the removal — otherwise an in-flight initial getCart could
   // resolve later and restore the stale coupon it fetched pre-removal.
@@ -263,11 +275,55 @@ export function CheckoutForm() {
   }, [accessToken, storefrontSessionStatus]);
 
   const pincode = useWatch({ control: form.control, name: "pincode" });
-  const paymentMode = useWatch({ control: form.control, name: "paymentMode" });
+  const chosenPaymentMode = useWatch({ control: form.control, name: "paymentMode" });
+  // Orders are prepaid only while delivery is off, whatever was selected before the switch.
+  const paymentMode = deliveryEnabled ? chosenPaymentMode : "PREPAID";
+
+  // The switch flipped while the page was open (settings refresh on focus, on submit, or after
+  // the server refused the order): say so and show totals from a freshly loaded cart. A payment
+  // that is already captured keeps the terms it was made under, so it is left alone.
+  const renderedDeliveryRef = useRef(deliveryEnabled);
+  useEffect(() => {
+    if (renderedDeliveryRef.current === deliveryEnabled) return;
+    renderedDeliveryRef.current = deliveryEnabled;
+    if (!deliveryEnabled) form.setValue("paymentMode", "PREPAID");
+    if (pendingConfirmation) return;
+    setCheckoutError(null);
+    setDeliveryChangeNotice(deliveryModeChangedMessage(deliveryEnabled));
+    void getCart(useAuthStore.getState().accessToken ?? accessToken)
+      .then(setCart)
+      .catch(() => {
+        // Keep the last known cart. The backend prices the order again on submit.
+      });
+  }, [accessToken, deliveryEnabled, form, pendingConfirmation, setCart]);
+
+  const cartTotalPaise = cart?.total;
+  useEffect(() => {
+    if (deliveryEnabled || !accessToken || pincode?.length !== 6) {
+      setTaxPreview(null);
+      return;
+    }
+    let cancelled = false;
+    void getDeliveryRates(pincode, accessToken, "PREPAID")
+      .then((rates) => {
+        if (!cancelled) {
+          setTaxPreview(rates.taxBreakup ? { pincode, breakup: rates.taxBreakup } : null);
+        }
+      })
+      .catch(() => {
+        // The breakup is informational (GST is included in the total); show the total without it.
+        if (!cancelled) setTaxPreview(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken, deliveryEnabled, pincode, cartTotalPaise]);
 
   useEffect(() => {
-    if (!accessToken || !pincode || pincode.length !== 6) {
+    // Delivery off: nothing to quote. Also clears whatever a quote left behind before the flip.
+    if (!deliveryEnabled || !accessToken || !pincode || pincode.length !== 6) {
       setShippingQuote(null);
+      setShippingQuoteLoading(false);
       setShippingQuoteError(null);
       // Clear the blocking verdict too. Without this, editing a blocked pincode down to
       // 5 digits would leave checkoutBlocked stuck true (and a stale notice on screen) with no
@@ -337,7 +393,7 @@ export function CheckoutForm() {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, pincode, paymentMode, cart?.coupon?.id, quoteRetryNonce]);
+  }, [accessToken, deliveryEnabled, pincode, paymentMode, cart?.coupon?.id, quoteRetryNonce]);
 
   const clearSavedAddressOnManualEdit = () => {
     if (selectedAddressId) setSelectedAddressId(null);
@@ -436,7 +492,7 @@ export function CheckoutForm() {
   const cartDiscount = couponsEnabled ? (cart?.discountAmount ?? 0) : 0;
   const hasAppliedCoupon = couponsEnabled && Boolean(cart?.coupon);
   const appliedCouponLabel = formatAppliedCouponLabel(couponsEnabled ? cart?.coupon : null);
-  const freeShippingCouponApplied = couponsEnabled && isFreeShippingCoupon(cart?.coupon);
+  const freeShippingCouponApplied = deliveryEnabled && couponsEnabled && isFreeShippingCoupon(cart?.coupon);
   const cartPayableTotal = cart?.total ?? cartSubtotal;
   const effectiveMinOrderPaise = cart?.minOrderValuePaise ?? minOrderValuePaise;
   const meetsMinimumOrder =
@@ -445,22 +501,30 @@ export function CheckoutForm() {
   const belowMinOrder = configAvailable && !meetsMinimumOrder && effectiveMinOrderPaise > 0;
   // Local-delivery-only items that cannot reach the entered pincode hard-block checkout: the
   // customer has to remove them (the backend refuses the order either way).
-  const checkoutBlocked = !configAvailable || belowMinOrder || blockedLocalDelivery !== null;
+  const checkoutBlocked =
+    !configAvailable || belowMinOrder || (deliveryEnabled && blockedLocalDelivery !== null);
   const pincodeComplete = pincode?.length === 6;
   // A quote only counts for the pincode + payment mode it was computed for —
   // otherwise a tap right after switching to COD would use the prepaid quote.
   const hasShippingQuote =
+    deliveryEnabled &&
     shippingQuote !== null &&
     !shippingQuoteError &&
     shippingQuote.pincode === pincode &&
     shippingQuote.paymentMode === paymentMode;
   const activeQuote = hasShippingQuote ? shippingQuote : null;
   const shippingCharge = activeQuote?.shippingCharge ?? 0;
-  const taxBreakup = activeQuote?.taxBreakup ?? null;
-  const estimatedPayableTotal = activeQuote
-    ? Math.max(cartPayableTotal + shippingCharge, 0)
-    : cartPayableTotal;
+  const taxPreviewBreakup = taxPreview?.pincode === pincode ? (taxPreview?.breakup ?? null) : null;
+  const taxBreakup = deliveryEnabled ? (activeQuote?.taxBreakup ?? null) : taxPreviewBreakup;
+  const estimatedPayableTotal = resolveCheckoutTotalPaise({
+    deliveryEnabled,
+    cartTotalPaise: cartPayableTotal,
+    quotedShippingPaise: activeQuote ? activeQuote.shippingCharge : null,
+  });
+  /** With delivery off there is nothing left to add, so the total is final, not an estimate. */
+  const totalIsComplete = !deliveryEnabled || hasShippingQuote;
   const submitState = getCheckoutSubmitState({
+    deliveryEnabled,
     submitting,
     configAvailable,
     belowMinOrder,
@@ -554,7 +618,9 @@ export function CheckoutForm() {
       (err.code === "CONFIG_NOT_READY" || err.code === "INTERNAL_ERROR")
     ) {
       setError(
-        "Our payment or delivery service is temporarily unavailable. Please try COD, or contact us to complete your order.",
+        deliveryEnabled
+          ? "Our payment or delivery service is temporarily unavailable. Please try COD, or contact us to complete your order."
+          : "Our payment service is temporarily unavailable. Please try again in a few minutes, or contact us to complete your order.",
       );
     } else {
       setError(getApiErrorMessage(err));
@@ -573,10 +639,12 @@ export function CheckoutForm() {
       return;
     }
     setError(null);
+    setDeliveryChangeNotice(null);
     setSubmitting(true);
     let attemptKeys: SubmitAttemptKeys | null = null;
     try {
-      if (!isCodEnabled && values.paymentMode === "COD") {
+      const submitPaymentMode = deliveryEnabled ? values.paymentMode : "PREPAID";
+      if (!isCodEnabled && submitPaymentMode === "COD") {
         setError("COD is currently unavailable. Please choose prepaid.");
         setSubmitting(false);
         return;
@@ -588,14 +656,24 @@ export function CheckoutForm() {
         setSubmitting(false);
         return;
       }
-      if (values.paymentMode === "COD" && !activeQuote) {
+      if (submitPaymentMode === "COD" && !activeQuote) {
         // COD commits to a total immediately — never before the delivery charge is shown.
         setError("We need to show your delivery charge before placing a COD order. Please wait or retry the estimate.");
         setSubmitting(false);
         return;
       }
-      const pincodeResult = await checkPincodeServiceability(values.pincode);
-      if (!pincodeResult.serviceable) {
+      const [deliverySwitchFlipped, pincodeResult] = await Promise.all([
+        hasDeliverySwitchFlipped(deliveryEnabled, refreshStoreConfig),
+        // No pincode gate while delivery is off: the address only goes on the invoice.
+        deliveryEnabled ? checkPincodeServiceability(values.pincode) : null,
+      ]);
+      if (deliverySwitchFlipped) {
+        // The total on screen is out of date. The effect above explains it and reloads the cart;
+        // the customer reviews the new total before anything is charged.
+        setSubmitting(false);
+        return;
+      }
+      if (pincodeResult && !pincodeResult.serviceable) {
         setError("Delivery is not available at this pincode.");
         setSubmitting(false);
         return;
@@ -631,14 +709,12 @@ export function CheckoutForm() {
 
       const quoteFields = {
         notes: values.notes,
-        selectedShippingProvider: activeQuote?.selectedShippingProvider,
-        shippingChargePaise: activeQuote?.shippingCharge,
-        courierCompanyId: activeQuote?.courierCompanyId,
+        ...buildDeliveryQuoteFields(deliveryEnabled, activeQuote),
       };
       const destination = addressId ? { addressId } : { shippingAddress: enteredAddress };
 
       // COD: create order directly (order confirmed immediately)
-      if (values.paymentMode === "COD") {
+      if (submitPaymentMode === "COD") {
         const orderInput: CreateOrderInput = { ...destination, paymentMode: "COD", ...quoteFields };
         attemptKeys = resolveSubmitAttemptKeys(
           submitKeysRef.current,
@@ -736,6 +812,9 @@ export function CheckoutForm() {
         submitKeysRef.current = settleSubmitAttemptKeys(attemptKeys, err);
       }
       reportSubmitError(err);
+      // If the refusal came from a flipped delivery switch, the refreshed settings replace this
+      // error with an explanation and the updated total.
+      if (shouldRecheckDeliverySwitch(err)) void refreshStoreConfig();
       setSubmitting(false);
     }
   });
@@ -745,6 +824,8 @@ export function CheckoutForm() {
   const labelCls = "block text-sm font-medium text-foreground";
   const fieldCls = "grid gap-1.5";
   const errorTextCls = "text-xs text-destructive";
+  // Browser autofill section: the address is only a billing address while delivery is off.
+  const addressSection = deliveryEnabled ? "shipping" : "billing";
   const { errors } = form.formState;
   /** aria wiring: invalid state + description pointing at the field's error text. */
   const fieldA11y = (name: AddressFieldName) =>
@@ -773,6 +854,14 @@ export function CheckoutForm() {
             Store settings are temporarily unavailable. Please refresh the page before placing an order.
           </div>
         ) : null}
+        <div role="status" aria-live="polite" className="contents">
+          {deliveryChangeNotice && !pendingConfirmation ? (
+            <div className="flex items-start gap-2 rounded-xl border border-warning-soft bg-warning-soft px-4 py-3 text-sm text-warning">
+              <Info className="mt-0.5 size-4 shrink-0" aria-hidden />
+              {deliveryChangeNotice}
+            </div>
+          ) : null}
+        </div>
         {belowMinOrder ? (
           <div className="flex items-start gap-2 rounded-xl border border-warning-soft bg-warning-soft px-4 py-3">
             <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
@@ -783,16 +872,21 @@ export function CheckoutForm() {
           </div>
         ) : null}
 
-        {/* ── Shipping Details ─────────────────────────────────────────── */}
+        {/* ── Address (delivery, or billing and contact when delivery is off) ── */}
         <div className="overflow-hidden rounded-xl border border-border bg-card">
           <div className="border-b border-border bg-muted px-5 py-3.5">
             <h2 className="flex items-center gap-2 text-sm font-bold text-primary">
               <MapPin className="size-4 text-accent" aria-hidden />
-              Shipping Details
+              {deliveryEnabled ? "Shipping Details" : "Billing and contact details"}
             </h2>
           </div>
 
           <div className="grid gap-4 p-5">
+            {deliveryEnabled ? null : (
+              <p className="text-sm text-muted-foreground">
+                Used for your invoice, and so the store can contact you about this order.
+              </p>
+            )}
             {/* Saved Addresses */}
             {savedAddresses.length > 0 && (
               <div className="grid gap-2">
@@ -831,7 +925,7 @@ export function CheckoutForm() {
                   id="fullName"
                   className={inputCls}
                   placeholder="John Doe"
-                  autoComplete="shipping name"
+                  autoComplete={`${addressSection} name`}
                   {...fieldA11y("fullName")}
                   {...registerAddressField("fullName")}
                 />
@@ -845,7 +939,7 @@ export function CheckoutForm() {
                   inputMode="tel"
                   className={inputCls}
                   placeholder="9876543210"
-                  autoComplete="shipping tel"
+                  autoComplete={`${addressSection} tel`}
                   {...fieldA11y("phone")}
                   {...registerAddressField("phone")}
                 />
@@ -859,7 +953,7 @@ export function CheckoutForm() {
                 id="line1"
                 className={inputCls}
                 placeholder="House/Flat No., Street, Locality"
-                autoComplete="shipping address-line1"
+                autoComplete={`${addressSection} address-line1`}
                 {...fieldA11y("line1")}
                 {...registerAddressField("line1")}
               />
@@ -874,7 +968,7 @@ export function CheckoutForm() {
                 id="line2"
                 className={inputCls}
                 placeholder="Landmark, apartment, etc."
-                autoComplete="shipping address-line2"
+                autoComplete={`${addressSection} address-line2`}
                 {...fieldA11y("line2")}
                 {...registerAddressField("line2")}
               />
@@ -887,7 +981,7 @@ export function CheckoutForm() {
                 <input
                   id="city"
                   className={inputCls}
-                  autoComplete="shipping address-level2"
+                  autoComplete={`${addressSection} address-level2`}
                   {...fieldA11y("city")}
                   {...registerAddressField("city")}
                 />
@@ -898,7 +992,7 @@ export function CheckoutForm() {
                 <input
                   id="state"
                   className={inputCls}
-                  autoComplete="shipping address-level1"
+                  autoComplete={`${addressSection} address-level1`}
                   {...fieldA11y("state")}
                   {...registerAddressField("state")}
                 />
@@ -912,7 +1006,7 @@ export function CheckoutForm() {
                   pattern="[0-9]*"
                   maxLength={6}
                   className={inputCls}
-                  autoComplete="shipping postal-code"
+                  autoComplete={`${addressSection} postal-code`}
                   {...fieldA11y("pincode")}
                   {...registerAddressField("pincode")}
                 />
@@ -945,17 +1039,17 @@ export function CheckoutForm() {
               <span>Pay Online</span>
               <span className="ml-auto rounded-full bg-secondary px-2 py-0.5 text-xs font-bold text-primary">UPI · Cards · Wallets</span>
             </label>
-            {isCodEnabled ? (
+            {deliveryEnabled && isCodEnabled ? (
               <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-border bg-muted px-4 py-3.5 text-sm font-bold text-primary transition-all has-[:checked]:border-primary has-[:checked]:bg-card has-[:checked]:shadow-sm">
                 <input type="radio" value="COD" className="size-4 accent-accent" {...form.register("paymentMode")} />
                 <span>Cash on Delivery</span>
                 <span className="ml-auto rounded-full bg-secondary px-2 py-0.5 text-xs font-bold text-primary">Pay on arrival</span>
               </label>
-            ) : (
+            ) : deliveryEnabled ? (
               <p className="rounded-xl border border-border bg-muted px-4 py-3 text-xs font-medium text-muted-foreground">
                 Cash on Delivery is currently disabled.
               </p>
-            )}
+            ) : null}
           </fieldset>
         </div>
 
@@ -1017,7 +1111,11 @@ export function CheckoutForm() {
             <textarea
               id="notes"
               className="min-h-[80px] w-full rounded-xl border border-border bg-muted px-4 py-3 text-sm font-medium text-primary placeholder:text-muted-foreground focus:border-primary focus:bg-card focus:outline-none focus:ring-2 focus:ring-primary/10"
-              placeholder="Special delivery instructions, preferred delivery time, etc."
+              placeholder={
+                deliveryEnabled
+                  ? "Special delivery instructions, preferred delivery time, etc."
+                  : "Anything the store should know about your order"
+              }
               {...form.register("notes")}
             />
           </div>
@@ -1089,7 +1187,11 @@ export function CheckoutForm() {
         <div className="overflow-hidden rounded-xl border border-border bg-card">
           <div className="border-b border-border bg-muted px-5 py-3.5">
             <h2 className="flex items-center gap-2 text-sm font-bold text-primary">
-              <Truck className="size-4 text-accent" aria-hidden />
+              {deliveryEnabled ? (
+                <Truck className="size-4 text-accent" aria-hidden />
+              ) : (
+                <Receipt className="size-4 text-accent" aria-hidden />
+              )}
               Order Total
             </h2>
           </div>
@@ -1110,20 +1212,23 @@ export function CheckoutForm() {
                 <span className="font-bold">Free shipping</span>
               </div>
             )}
-            <div className="flex items-center justify-between">
-              <span className="text-muted-foreground">Shipping</span>
-              <span className={`font-semibold ${shippingQuoteLoading ? "animate-pulse text-muted-foreground" : "text-primary"}`}>
-                {shippingQuoteLoading
-                  ? "Calculating…"
-                  : shippingQuoteError
-                    ? "—"
-                    : pincode?.length === 6
-                      ? hasShippingQuote
-                        ? shippingCharge === 0 ? "Free" : formatPrice(shippingCharge)
-                        : "—"
-                      : <span className="text-xs text-muted-foreground">Enter pincode</span>}
-              </span>
-            </div>
+            {/* Absent, not "Free", while delivery is off: the store is not shipping anything. */}
+            {deliveryEnabled ? (
+              <div className="flex items-center justify-between">
+                <span className="text-muted-foreground">Shipping</span>
+                <span className={`font-semibold ${shippingQuoteLoading ? "animate-pulse text-muted-foreground" : "text-primary"}`}>
+                  {shippingQuoteLoading
+                    ? "Calculating…"
+                    : shippingQuoteError
+                      ? "—"
+                      : pincode?.length === 6
+                        ? hasShippingQuote
+                          ? shippingCharge === 0 ? "Free" : formatPrice(shippingCharge)
+                          : "—"
+                        : <span className="text-xs text-muted-foreground">Enter pincode</span>}
+                </span>
+              </div>
+            ) : null}
             {shippingQuoteError && (
               <div className="rounded-xl bg-warning-soft px-3 py-2 text-xs font-medium text-warning" role="status">
                 <p>{shippingQuoteError}</p>
@@ -1167,8 +1272,7 @@ export function CheckoutForm() {
                 Prices are GST-inclusive, so this is carved OUT of the goods total
                 (which never changes): CGST+SGST within the store's state, IGST
                 otherwise. Delivery/shipping is untaxed and not part of the breakup. */}
-            {hasShippingQuote &&
-              taxBreakup &&
+            {taxBreakup &&
               taxBreakup.cgstPaise + taxBreakup.sgstPaise + taxBreakup.igstPaise > 0 && (
                 <div className="grid gap-1.5 rounded-xl border border-border bg-muted/50 px-3 py-2.5 text-xs">
                   <p className="font-bold text-muted-foreground">Tax breakup (included in total)</p>
@@ -1197,11 +1301,11 @@ export function CheckoutForm() {
               )}
             <div className="flex items-center justify-between rounded-xl bg-muted px-4 py-3">
               <span className="font-heading font-bold text-primary">
-                {hasShippingQuote ? "Estimated total" : "Cart total"}
+                {!deliveryEnabled ? "Total" : hasShippingQuote ? "Estimated total" : "Cart total"}
               </span>
               <span className="font-heading text-xl font-extrabold text-accent">{formatPrice(estimatedPayableTotal)}</span>
             </div>
-            {!hasShippingQuote && pincode?.length !== 6 && (
+            {!totalIsComplete && pincode?.length !== 6 && (
               <p className="text-xs text-muted-foreground">Enter a valid pincode to preview shipping cost.</p>
             )}
           </div>
@@ -1276,7 +1380,7 @@ export function CheckoutForm() {
         ) : null}
         <div className="mx-auto flex max-w-lg items-center gap-3">
           <div className="min-w-0 flex-1">
-            <p className="text-xs text-muted-foreground">{hasShippingQuote ? "Total" : "Total before delivery"}</p>
+            <p className="text-xs text-muted-foreground">{totalIsComplete ? "Total" : "Total before delivery"}</p>
             <p className="font-heading text-lg font-bold text-foreground tabular">{formatPrice(estimatedPayableTotal)}</p>
           </div>
           {pendingConfirmation ? (

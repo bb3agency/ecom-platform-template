@@ -189,6 +189,11 @@ export async function confirmWithRetry<T>(
 // ── Submit button state ──────────────────────────────────────────────────────
 
 export interface CheckoutSubmitStateInput {
+  /**
+   * Live delivery switch. While false there is no quote to wait for and nothing about delivery
+   * may block the button; only online payment is offered. Missing means delivery is on.
+   */
+  deliveryEnabled?: boolean;
   submitting: boolean;
   configAvailable: boolean;
   belowMinOrder: boolean;
@@ -213,6 +218,10 @@ export interface CheckoutSubmitState {
  * quote exists for this pincode/mode — the customer must see the delivery
  * charge before committing to a COD total. Prepaid can continue without a
  * quote: Razorpay shows the backend-computed amount before anything is paid.
+ *
+ * With delivery switched off none of the delivery conditions apply. They are skipped here, not
+ * just left unset by the caller, so a quote still in flight when the switch flips cannot leave
+ * the button stuck.
  */
 export function getCheckoutSubmitState(input: CheckoutSubmitStateInput): CheckoutSubmitState {
   const blocked = (label: string, shortLabel = label): CheckoutSubmitState => ({
@@ -225,6 +234,9 @@ export function getCheckoutSubmitState(input: CheckoutSubmitStateInput): Checkou
   if (input.submitting) return blocked("Processing…");
   if (!input.configAvailable) return blocked("Store settings unavailable", "Unavailable");
   if (input.belowMinOrder) return blocked("Minimum order not met");
+  if (input.deliveryEnabled === false) {
+    return { disabled: false, label: "Place Order — Pay Online", shortLabel: "Place order" };
+  }
   if (input.blockedLocalDelivery) return blocked("Remove undeliverable items to continue", "Remove items");
   if (input.pincodeComplete && input.shippingQuoteLoading) {
     return blocked("Calculating delivery…", "Calculating…");
@@ -300,4 +312,96 @@ export function shouldRedirectPaymentToLogin({
   if (!isReady || !orderId) return false;
   if (accessToken) return false;
   return sessionStatus !== "checking";
+}
+
+// ── Delivery switch (GET /store/config → deliveryEnabled) ────────────────────
+
+export interface CheckoutTotalInput {
+  deliveryEnabled: boolean;
+  /** `cart.total` from the backend (after discount, before delivery). */
+  cartTotalPaise: number;
+  /** Delivery charge of the quote for the current pincode + mode; null when there is none. */
+  quotedShippingPaise: number | null;
+}
+
+/**
+ * Total shown at checkout. With delivery off it is the backend's cart total and nothing else,
+ * even if a quote from before the flip is still in memory.
+ */
+export function resolveCheckoutTotalPaise({
+  deliveryEnabled,
+  cartTotalPaise,
+  quotedShippingPaise,
+}: CheckoutTotalInput): number {
+  if (!deliveryEnabled || quotedShippingPaise === null) return cartTotalPaise;
+  return Math.max(cartTotalPaise + quotedShippingPaise, 0);
+}
+
+export interface DeliveryQuoteFields {
+  selectedShippingProvider?: "DELHIVERY" | "SHIPROCKET" | "LOCAL";
+  shippingChargePaise?: number;
+  courierCompanyId?: number;
+}
+
+/** Quote fields for the order request; none at all while delivery is off. */
+export function buildDeliveryQuoteFields(
+  deliveryEnabled: boolean,
+  quote: {
+    selectedShippingProvider?: DeliveryQuoteFields["selectedShippingProvider"];
+    shippingCharge: number;
+    courierCompanyId?: number;
+  } | null,
+): DeliveryQuoteFields {
+  if (!deliveryEnabled) return {};
+  return {
+    selectedShippingProvider: quote?.selectedShippingProvider,
+    shippingChargePaise: quote?.shippingCharge,
+    courierCompanyId: quote?.courierCompanyId,
+  };
+}
+
+interface DeliverySwitchReading {
+  deliveryEnabled: boolean;
+  configAvailable: boolean;
+}
+
+/** How long Place Order waits for the settings re-check before going ahead without it. */
+export const DELIVERY_SWITCH_CHECK_TIMEOUT_MS = 3_000;
+
+/**
+ * Re-reads the store settings right before an order is placed and reports whether delivery was
+ * switched on or off since the page was rendered. The customer must then review the new total
+ * instead of paying one they did not see. If the settings cannot be read in time this answers
+ * false: the backend still validates the order, and a slow settings call must not block sales.
+ */
+export async function hasDeliverySwitchFlipped(
+  renderedDeliveryEnabled: boolean,
+  refresh: () => Promise<DeliverySwitchReading>,
+  timeoutMs: number = DELIVERY_SWITCH_CHECK_TIMEOUT_MS,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), timeoutMs);
+  });
+  try {
+    const fresh = await Promise.race([refresh().catch(() => null), timeout]);
+    return fresh !== null && fresh.configAvailable && fresh.deliveryEnabled !== renderedDeliveryEnabled;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * A 4xx on submit may mean the switch flipped between the check and the request (for example
+ * COD refused because delivery is now off). Worth re-reading the settings; sign-in problems and
+ * price changes have their own handling.
+ */
+export function shouldRecheckDeliverySwitch(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 401 &&
+    error.status !== 408
+  );
 }

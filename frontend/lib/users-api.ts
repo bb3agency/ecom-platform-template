@@ -55,6 +55,8 @@ export interface UserOrder {
   total: number;
   createdAt: string;
   invoice?: { hasPdf?: boolean } | null;
+  /** Recorded when the order was placed. False: delivery happens outside this store. Missing = true. */
+  deliveryEnabled?: boolean;
 }
 
 export async function getMyOrders(accessToken: string): Promise<UserOrder[]> {

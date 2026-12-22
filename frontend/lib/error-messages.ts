@@ -24,6 +24,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   COUPON_EXPIRED: "This coupon has expired.",
   COUPON_USAGE_EXCEEDED: "This coupon has reached its usage limit.",
   PINCODE_NOT_SERVICEABLE: "Delivery is not available for this pincode. Try another address.",
+  DELIVERY_DISABLED: "This store does not handle delivery, so this is not available.",
   RATE_LIMIT_EXCEEDED: "Too many attempts. Please wait a moment and try again.",
   ORDER_NOT_FOUND: "Order not found.",
   CONFIG_NOT_READY:
@@ -41,6 +42,12 @@ const RETRYABLE_CODES = new Set([
   "ops_audit_chain_lock_timeout",
 ]);
 
+/**
+ * Codes whose server message is crafted, user-safe copy. DELIVERY_DISABLED covers both "pay
+ * online instead of COD" and "this order is not delivered by the store", so one fixed text
+ * would be wrong for half of the cases.
+ */
+const SERVER_COPY_CODES = new Set(["CONFLICT", "VALIDATION_ERROR", "DELIVERY_DISABLED"]);
 const CONFLICT_CODES = new Set(["CONFLICT", "IDEMPOTENCY_CONFLICT"]);
 
 const AUTH_FAILURE_CODES = new Set([
@@ -149,7 +156,7 @@ export function getApiErrorMessage(error: unknown): string {
     if (
       serverMessage &&
       !GENERIC_BACKEND_MESSAGES.has(serverMessage) &&
-      (error.code === "CONFLICT" || error.code === "VALIDATION_ERROR")
+      SERVER_COPY_CODES.has(error.code)
     ) {
       return serverMessage;
     }
@@ -252,7 +259,7 @@ export function getApiErrorMessageWithHint(error: unknown): string {
     if (
       serverMessage &&
       !GENERIC_BACKEND_MESSAGES.has(serverMessage) &&
-      (error.code === "CONFLICT" || error.code === "VALIDATION_ERROR")
+      SERVER_COPY_CODES.has(error.code)
     ) {
       return serverMessage;
     }

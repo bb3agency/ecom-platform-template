@@ -74,6 +74,8 @@ export interface OrderSummary {
   selectedShippingProvider?: "DELHIVERY" | "SHIPROCKET" | "LOCAL" | null;
   /** Merchant-fulfilled local delivery order — no courier or AWB will ever exist. */
   isLocalDelivery?: boolean;
+  /** Recorded when the order was placed. False: delivery happens outside this store. Missing = true. */
+  deliveryEnabled?: boolean;
   discountAmount: number;
   couponCode?: string | null;
   total: number;
