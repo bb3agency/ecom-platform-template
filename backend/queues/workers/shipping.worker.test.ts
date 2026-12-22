@@ -358,9 +358,9 @@ describe('shipping worker error and retry behavior', () => {
       name: 'update-shipment-status',
       data: { awb: 'AWB-OLD', status: 'Delivered', description: '', location: null, occurredAt: new Date().toISOString() }
     });
-    expect(state.tx.payment.update).toHaveBeenCalledWith(
+    expect(state.tx.payment.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { orderId: 'order_old' },
+        where: expect.objectContaining({ orderId: 'order_old' }),
         data: expect.objectContaining({ status: 'CAPTURED' })
       })
     );

@@ -194,9 +194,14 @@ describe('reconciliation worker', () => {
     const order = {
       id: 'order_1',
       status,
+      paymentMode: 'PREPAID',
       createdAt: new Date(Date.now() - 6 * 24 * 60 * 60 * 1000),
       payment: { status: 'CAPTURED' },
-      shipment: null
+      shipment: null,
+      statusHistory: [
+        { triggeredBy: 'SYSTEM', fromStatus: null, toStatus: 'CONFIRMED' },
+        { triggeredBy: 'PREPAID_CONFIRMED', fromStatus: 'CONFIRMED', toStatus: 'CONFIRMED' }
+      ]
     };
     orders = [{ ...order, deliveryEnabled: false }];
     await processor?.({ name: 'run-order-lifecycle-check' });
