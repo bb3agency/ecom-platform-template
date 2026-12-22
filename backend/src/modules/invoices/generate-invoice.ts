@@ -479,7 +479,8 @@ export function resolveInvoiceLineWeightGrams(
   return snapshotWeightGrams ?? currentVariantWeightGrams ?? null;
 }
 
-const INVOICE_ORDER_INCLUDE = {
+/** The order relations the invoice lines are built from. */
+export const INVOICE_ORDER_INCLUDE = {
   user: {
     select: { email: true }
   },
@@ -506,6 +507,82 @@ const INVOICE_ORDER_INCLUDE = {
   }
 } as const;
 
+/** What the invoice lines are built from. */
+type InvoiceLineSource = Pick<LoadedInvoiceOrder, 'items' | 'discountAmount' | 'coupons'>;
+
+/** The invoice lines of an order: net of the discount its coupon gave, GST carved out. */
+function buildOrderInvoiceLines(
+  order: InvoiceLineSource,
+  options: { gstBilling: boolean; isInterState: boolean }
+) {
+  const couponScope = parseCouponScope(order.coupons?.[0]?.applicableTo);
+  return buildInvoiceTaxLines({
+    items: order.items.map((item: InvoiceOrderItem) => {
+      const attributes = item.variant?.product?.attributes ?? null;
+      return {
+        name: item.productName,
+        hsnCode: resolveInvoiceHsnCode({
+          variantHsnCode: item.variant?.hsnCode,
+          productAttributes: attributes
+        }),
+        quantity: item.quantity,
+        weightGrams: resolveInvoiceLineWeightGrams(item.weightGrams, item.variant?.weight),
+        unitPricePaise: item.unitPrice,
+        lineTotalPaise: item.totalPrice,
+        taxRatePercent: options.gstBilling
+          ? resolveLineItemGstRatePercent(item.variant?.gstRatePercent, attributes)
+          : 0,
+        discountEligible: couponScopeCoversLine(couponScope, {
+          productId: item.variant?.productId,
+          categoryId: item.variant?.product?.categoryId
+        })
+      };
+    }),
+    // Delivery/shipping is intentionally NOT in the tax base and NOT an item row —
+    // it is billed untaxed in the totals section only (merchant policy 2026-08-10).
+    discountPaise: order.discountAmount,
+    isInterState: options.isInterState
+  });
+}
+
+export type InvoicedOrder = InvoiceLineSource & {
+  subtotal: number;
+  invoice?: { documentSnapshot: unknown } | null;
+};
+
+/**
+ * What the customer paid for each order line, net of the discount. The issued invoice decides;
+ * without one (or when it does not describe the order any more) the lines are built the same
+ * way the invoice would be.
+ */
+export function resolveInvoicedLines(
+  order: InvoicedOrder
+): Array<{ orderItemId: string; quantity: number; netPaise: number }> {
+  const snapshot = readInvoiceSnapshot(order.invoice?.documentSnapshot);
+  const lines =
+    snapshot && snapshotMatchesOrder(snapshot, order)
+      ? snapshot.document.lineItems.map((line, index) => ({ id: snapshot.lineOrderItemIds[index] ?? '', line }))
+      : buildOrderInvoiceLines(order, { gstBilling: false, isInterState: false }).map((line, index) => ({
+          id: order.items[index]?.id ?? '',
+          line
+        }));
+  return lines.map(({ id, line }) => ({ orderItemId: id, quantity: line.quantity, netPaise: line.lineTotalPaise }));
+}
+
+/** Whether the invoice still bills the order's current lines and discount. */
+function snapshotMatchesOrder(snapshot: InvoiceDocumentSnapshot, order: InvoicedOrder): boolean {
+  const { document, lineOrderItemIds } = snapshot;
+  return (
+    document.subtotalPaise === order.subtotal &&
+    document.discountPaise === order.discountAmount &&
+    document.lineItems.length === order.items.length &&
+    order.items.every((item) => {
+      const line = document.lineItems[lineOrderItemIds.indexOf(item.id)];
+      return line?.quantity === item.quantity && line.unitPricePaise === item.unitPrice;
+    })
+  );
+}
+
 /**
  * Build what the invoice prints from the live order, catalogue and settings: the line
  * items (GST carved out of the GST-inclusive amounts — never added on top), totals and
@@ -528,34 +605,7 @@ function buildInvoiceSnapshot(
     buyer: { pincode: shippingAddress.pincode, stateName: shippingAddress.state }
   });
   const gstBilling = sellerProfile.gstBillingEnabled;
-  const couponScope = parseCouponScope(order.coupons?.[0]?.applicableTo);
-  const lineItems = buildInvoiceTaxLines({
-    items: order.items.map((item: InvoiceOrderItem) => {
-      const attributes = item.variant?.product?.attributes ?? null;
-      return {
-        name: item.productName,
-        hsnCode: resolveInvoiceHsnCode({
-          variantHsnCode: item.variant?.hsnCode,
-          productAttributes: attributes
-        }),
-        quantity: item.quantity,
-        weightGrams: resolveInvoiceLineWeightGrams(item.weightGrams, item.variant?.weight),
-        unitPricePaise: item.unitPrice,
-        lineTotalPaise: item.totalPrice,
-        taxRatePercent: gstBilling
-          ? resolveLineItemGstRatePercent(item.variant?.gstRatePercent, attributes)
-          : 0,
-        discountEligible: couponScopeCoversLine(couponScope, {
-          productId: item.variant?.productId,
-          categoryId: item.variant?.product?.categoryId
-        })
-      };
-    }),
-    // Delivery/shipping is intentionally NOT in the tax base and NOT an item row —
-    // it is billed untaxed in the totals section only (merchant policy 2026-08-10).
-    discountPaise: order.discountAmount,
-    isInterState
-  });
+  const lineItems = buildOrderInvoiceLines(order, { gstBilling, isInterState });
 
   const cgstPaise = lineItems.reduce((sum, item) => sum + item.cgstPaise, 0);
   const sgstPaise = lineItems.reduce((sum, item) => sum + item.sgstPaise, 0);

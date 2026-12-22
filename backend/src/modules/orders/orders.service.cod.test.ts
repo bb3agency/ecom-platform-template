@@ -520,7 +520,10 @@ describe('OrdersService createReturnRequest', () => {
           findFirst: vi.fn().mockResolvedValue({ ...deliveredOrder, status: OrderStatus.CONFIRMED })
         },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ returnsEnabled: true }) },
-        returnRequest: { findFirst: vi.fn().mockResolvedValue(null) }
+        returnRequest: {
+          findFirst: vi.fn().mockResolvedValue(null),
+          findMany: vi.fn().mockResolvedValue([])
+        }
       },
       log: baseLog(),
       queues: baseQueues(),
@@ -538,7 +541,11 @@ describe('OrdersService createReturnRequest', () => {
       prisma: {
         order: { findFirst: vi.fn().mockResolvedValue(deliveredOrder) },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ returnsEnabled: true }) },
-        returnRequest: { create: returnRequestCreate, findFirst: vi.fn().mockResolvedValue(null) }
+        returnRequest: {
+          create: returnRequestCreate,
+          findFirst: vi.fn().mockResolvedValue(null),
+          findMany: vi.fn().mockResolvedValue([])
+        }
       },
       log: baseLog(),
       queues: baseQueues(),
@@ -551,12 +558,40 @@ describe('OrdersService createReturnRequest', () => {
     expect(returnRequestCreate).not.toHaveBeenCalled();
   });
 
+  it('refuses units of an item that already came back and were refunded', async () => {
+    const returnRequestCreate = vi.fn().mockResolvedValue({ id: 'rr_2', createdAt: new Date() });
+    const fastify = {
+      prisma: {
+        order: { findFirst: vi.fn().mockResolvedValue(deliveredOrder) },
+        storeSettings: { findUnique: vi.fn().mockResolvedValue({ returnsEnabled: true }) },
+        returnRequest: {
+          create: returnRequestCreate,
+          findFirst: vi.fn().mockResolvedValue(null),
+          findMany: vi.fn().mockResolvedValue([{ items: [{ orderItemId: 'oi_1', quantity: 1 }] }])
+        }
+      },
+      log: baseLog(),
+      queues: baseQueues(),
+      redis: { set: vi.fn() }
+    } as unknown as FastifyInstance;
+    const service = new OrdersService(fastify);
+    const request = (quantity: number) =>
+      service.createReturnRequest('user_1', 'order_1', { items: [{ orderItemId: 'oi_1', quantity }], reason: 'damaged' });
+
+    await expect(request(2)).rejects.toMatchObject({ code: 'VALIDATION_ERROR', statusCode: 400 });
+    expect(returnRequestCreate).not.toHaveBeenCalled();
+    await expect(request(1)).resolves.toMatchObject({ id: 'rr_2' });
+  });
+
   it('throws NOT_FOUND for unknown orderItemId', async () => {
     const fastify = {
       prisma: {
         order: { findFirst: vi.fn().mockResolvedValue(deliveredOrder) },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ returnsEnabled: true }) },
-        returnRequest: { findFirst: vi.fn().mockResolvedValue(null) }
+        returnRequest: {
+          findFirst: vi.fn().mockResolvedValue(null),
+          findMany: vi.fn().mockResolvedValue([])
+        }
       },
       log: baseLog(),
       queues: baseQueues(),
@@ -580,7 +615,11 @@ describe('OrdersService createReturnRequest', () => {
       prisma: {
         order: { findFirst: vi.fn().mockResolvedValue(deliveredOrder) },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ returnsEnabled: true }) },
-        returnRequest: { create: returnRequestCreate, findFirst: vi.fn().mockResolvedValue(null) }
+        returnRequest: {
+          create: returnRequestCreate,
+          findFirst: vi.fn().mockResolvedValue(null),
+          findMany: vi.fn().mockResolvedValue([])
+        }
       },
       log: baseLog(),
       queues: baseQueues(),
@@ -602,7 +641,11 @@ describe('OrdersService createReturnRequest', () => {
       prisma: {
         order: { findFirst: vi.fn().mockResolvedValue(deliveredOrder) },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ returnsEnabled: false }) },
-        returnRequest: { create: returnRequestCreate, findFirst: vi.fn().mockResolvedValue(null) }
+        returnRequest: {
+          create: returnRequestCreate,
+          findFirst: vi.fn().mockResolvedValue(null),
+          findMany: vi.fn().mockResolvedValue([])
+        }
       },
       log: baseLog(),
       queues: baseQueues(),

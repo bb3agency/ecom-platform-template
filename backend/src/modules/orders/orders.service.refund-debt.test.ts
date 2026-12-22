@@ -74,7 +74,7 @@ function build(
     subtotal: 30000,
     discountAmount: 0,
     updatedAt: new Date(0),
-    items: [{ id: 'oi_1', variantId: 'v1', quantity: 3, unitPrice: 10000 }],
+    items: [{ id: 'oi_1', variantId: 'v1', quantity: 3, unitPrice: 10000, totalPrice: 30000 }],
     invoice: null,
     shipment: null,
     statusHistory: [

@@ -57,6 +57,13 @@ import {
   regenerateInvoicePdfForOrder
 } from '@modules/invoices/generate-invoice';
 import { readCreditNotePdf } from '@modules/invoices/generate-credit-note';
+import {
+  RETURN_PRICING_SELECT,
+  priceReturn,
+  readReturnedQuantities,
+  withReturnRefunds,
+  type PricedReturnItem
+} from '@modules/invoices/return-pricing';
 import { buildReturnRefundReason, readReturnRequestIdFromRefundNotes } from '@common/orders/return-refund-reason';
 import {
   sendNotificationFailureAlert,
@@ -5941,6 +5948,18 @@ export class OrdersService {
       );
     }
 
+    // Units that already came back and were refunded cannot be returned a second time.
+    const settledReturns = await this.fastify.prisma.returnRequest.findMany({
+      where: { orderId, status: 'REFUNDED' },
+      select: { items: true }
+    });
+    const returnable = new Map(order.items.map((item) => [item.id, item.quantity]));
+    for (const { items } of settledReturns) {
+      for (const [orderItemId, units] of readReturnedQuantities(items)) {
+        returnable.set(orderItemId, (returnable.get(orderItemId) ?? 0) - units);
+      }
+    }
+
     for (const reqItem of input.items) {
       const orderItem = order.items.find((oi) => oi.id === reqItem.orderItemId);
       if (!orderItem) {
@@ -5950,7 +5969,9 @@ export class OrdersService {
           404
         );
       }
-      if (reqItem.quantity <= 0 || reqItem.quantity > orderItem.quantity) {
+      const left = (returnable.get(orderItem.id) ?? 0) - reqItem.quantity;
+      returnable.set(orderItem.id, left);
+      if (reqItem.quantity <= 0 || left < 0) {
         throw new AppError(
           ERROR_CODES.VALIDATION_ERROR,
           `Invalid return quantity for item ${reqItem.orderItemId}`,
@@ -6067,77 +6088,6 @@ export class OrdersService {
     return `admin:${adminUserId}`;
   }
 
-  /**
-   * Price a return request's `items` JSON into the amount of money that must go back.
-   *
-   * Rule (stated once, here, because every caller must mean the same thing by it):
-   *   refund = Σ(orderItem.unitPrice × returnedQty)  −  that value's pro-rata share of the
-   *            order-level `discountAmount`,  and never any part of `shippingCharge`.
-   *
-   * - **Returned lines only.** A return is line-level and partial, so the whole order's total
-   *   is the wrong number. Quantities are clamped to the quantity actually ordered.
-   * - **Tax rides along.** This codebase stores GST *inclusive* in `unitPrice` (there is no
-   *   separate tax column on Order or OrderItem — `total = subtotal + shippingCharge −
-   *   discountAmount`), so the tax on a returned line is refunded automatically and in
-   *   exactly the proportion it was charged. Nothing extra to apportion.
-   * - **Discount is apportioned, not ignored.** The customer paid the discounted price, so
-   *   refunding the undiscounted line value would hand back more than was ever collected.
-   *   The share is `round(grossReturned × discountAmount / subtotal)` against the ORDER's
-   *   own pre-edit subtotal, which is the base the discount was computed on.
-   * - **Shipping is never refunded on a return.** Delivery was performed and paid for; a
-   *   return is not a cancellation. (A cancellation, which does refund shipping, is the
-   *   separate `cancelMyOrder` / `adminCancelOrder` path.)
-   * - **Never over-refund.** The result is clamped to the payment's remaining refundable
-   *   balance; the refunds worker clamps again atomically, so under-refunding leaves a
-   *   visible owed balance while over-refunding is impossible.
-   */
-  private resolveReturnRefundAmountPaise(
-    rawItems: unknown,
-    order: {
-      subtotal: number;
-      discountAmount: number;
-      items: Array<{ id: string; quantity: number; unitPrice: number }>;
-    }
-  ): number {
-    const lines = Array.isArray(rawItems) ? rawItems : [];
-    const requested = new Map<string, number>();
-    for (const line of lines) {
-      if (!line || typeof line !== 'object') {
-        continue;
-      }
-      const { orderItemId, quantity } = line as { orderItemId?: unknown; quantity?: unknown };
-      if (typeof orderItemId !== 'string' || typeof quantity !== 'number' || !Number.isFinite(quantity)) {
-        continue;
-      }
-      const qty = Math.trunc(quantity);
-      if (qty <= 0) {
-        continue;
-      }
-      requested.set(orderItemId, (requested.get(orderItemId) ?? 0) + qty);
-    }
-
-    let grossReturnedPaise = 0;
-    const orderItems = Array.isArray(order.items) ? order.items : [];
-    for (const orderItem of orderItems) {
-      const capped = Math.min(requested.get(orderItem.id) ?? 0, orderItem.quantity);
-      if (capped <= 0) {
-        continue;
-      }
-      grossReturnedPaise += capped * orderItem.unitPrice;
-    }
-
-    if (grossReturnedPaise <= 0) {
-      return 0;
-    }
-
-    const discountShare =
-      order.discountAmount > 0 && order.subtotal > 0
-        ? Math.round((grossReturnedPaise * order.discountAmount) / order.subtotal)
-        : 0;
-
-    return Math.max(grossReturnedPaise - discountShare, 0);
-  }
-
   async adminUpdateReturnRequest(
     adminUserId: string,
     returnRequestId: string,
@@ -6186,17 +6136,15 @@ export class OrdersService {
       | { kind: 'PROVIDER'; amountPaise: number }
       | { kind: 'MANUAL'; amountPaise: number; reason: string };
     let refundPlan: ReturnRefundPlan | null = null;
+    let pricedItems: PricedReturnItem[] = [];
 
     if (shouldRestock) {
       const orderForRefund = await this.fastify.prisma.order.findUnique({
         where: { id: returnRequest.orderId },
         select: {
-          id: true,
+          ...RETURN_PRICING_SELECT,
           status: true,
           paymentMode: true,
-          subtotal: true,
-          discountAmount: true,
-          items: { select: { id: true, quantity: true, unitPrice: true } },
           payment: {
             select: {
               status: true,
@@ -6210,7 +6158,9 @@ export class OrdersService {
       });
 
       if (orderForRefund) {
-        const amountPaise = this.resolveReturnRefundAmountPaise(returnRequest.items, orderForRefund);
+        // Clamped below to what the payment can still give back.
+        pricedItems = priceReturn(orderForRefund, returnRequestId, returnRequest.items);
+        const amountPaise = pricedItems.reduce((total, item) => total + item.refundPaise, 0);
         const payment = orderForRefund.payment;
         const refundable = payment
           ? Math.max(payment.amount - payment.refundedAmountPaise - payment.refundPendingAmountPaise, 0)
@@ -6268,7 +6218,12 @@ export class OrdersService {
         // restock side of this transition.
         const claimed = await tx.returnRequest.updateMany({
           where: { id: returnRequestId, status: fromStatus },
-          data: { status: input.status, adminNote }
+          data: {
+            status: input.status,
+            adminNote,
+            // The price of each line stays with the return: its credit note credits exactly these.
+            ...(pricedItems.length > 0 ? { items: withReturnRefunds(returnRequest.items, pricedItems) } : {})
+          }
         });
         if (claimed.count === 0) {
           throw new AppError(ERROR_CODES.CONFLICT, 'Return request state changed concurrently', 409);

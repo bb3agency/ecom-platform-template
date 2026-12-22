@@ -109,7 +109,7 @@ Plus a 10-minute grace period after the cancel, so the normal refund job (which 
 
 | Event | Effect on `refundOwedPaise` |
 |---|---|
-| Return request → `REFUNDED` | + the returned lines (capped at what the payment can still give back), in the same transaction |
+| Return request → `REFUNDED` | + the invoiced (after-discount) value of the returned units, capped at what the payment can still give back, in the same transaction. A coupon limited to some products lowers only those lines. The price of each line is kept in `ReturnRequest.items[].refundPaise` and its credit note credits exactly that; parts of one line add up to its invoiced value (`src/modules/invoices/return-pricing.ts`) |
 | Admin sets status `REFUNDED` on an order that is not cancelled | + the amount. **409** while an earlier debt is still open, so a double-click cannot owe it twice |
 | `refund.processed` (also for refunds made in the Razorpay Dashboard) | − the amount that moved |
 | `refund.failed` / provider refusal | unchanged: still owed |
