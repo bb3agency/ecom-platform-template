@@ -77,7 +77,10 @@ function MockPrismaClient() {
   let lastOrderRead: unknown = null;
   return {
     order: {
-      findUnique: async (args: unknown) => (lastOrderRead = await state.tx.order.findUnique(args)),
+      findUnique: async (args: unknown): Promise<unknown> => {
+        lastOrderRead = (await state.tx.order.findUnique(args)) as unknown;
+        return lastOrderRead;
+      },
       // Used outside $transaction to record a terminal booking failure on the order.
       update: state.orderUpdateTopLevel
     },
