@@ -102,7 +102,8 @@ export interface OpsOverview {
     restartPendingKeys: string[];
   };
   queues: {
-    deadLetterTotal: number;
+    /** Null when the queue could not be read. */
+    deadLetterTotal: number | null;
     deadLetterBySource: Array<{ queue: string; count: number }>;
     items: Array<{ name: string; waiting: number; active: number; delayed: number; failed: number }>;
   };
@@ -269,6 +270,25 @@ export interface OpsPendingOtpItem {
   id: string;
   action: string;
   expiresAt: string;
+}
+
+export interface OpsDeadLetterEntry {
+  id: string;
+  sourceQueue: string;
+  jobName: string;
+  jobId: string;
+  errorMessage: string;
+  failedAt: string;
+  status: "REPLAYABLE" | "IN_PROGRESS" | "DONE" | "GONE" | "NOT_ALLOWED";
+  /** Why it cannot be replayed. Null when it can. */
+  note: string | null;
+}
+
+export interface OpsDeadLetterPage {
+  items: OpsDeadLetterEntry[];
+  page: number;
+  limit: number;
+  total: number;
 }
 
 export interface OpsDlqSummary {
@@ -770,6 +790,17 @@ export async function getOpsMetricsTextClient(): Promise<string> {
 
 export async function getOpsDlqSummaryClient(): Promise<OpsDlqSummary> {
   return opsFetch<OpsDlqSummary>("/ops/queues/dlq/summary");
+}
+
+export async function getOpsDeadLettersClient(query: { page: number; limit: number }): Promise<OpsDeadLetterPage> {
+  return opsFetch<OpsDeadLetterPage>(buildPath("/ops/queues/dlq/entries", query));
+}
+
+/** Runs the original job once more. A second replay of the same job gets a 409. */
+export async function replayOpsDeadLetterClient(
+  id: string,
+): Promise<{ replayed: boolean; sourceQueue: string; jobName: string; jobId: string }> {
+  return opsFetch(`/ops/queues/dlq/entries/${encodeURIComponent(id)}/replay`, { method: "POST" });
 }
 
 /** Bull Board runs on the API host and uses the `ops_session` cookie set there. */

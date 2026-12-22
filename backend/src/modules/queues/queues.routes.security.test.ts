@@ -2,6 +2,7 @@ import Fastify, { FastifyInstance } from 'fastify';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { Queue } from 'bullmq';
 import { OpsPermissionValue } from '@common/auth/ops-permissions';
+import { registerGlobalErrorHandler } from '@common/errors/error-handler';
 import { OpsService } from '@modules/ops/ops.service';
 
 /**
@@ -22,6 +23,7 @@ vi.mock('@common/guards/ops-auth.guard', () => ({
   })
 }));
 
+import { DeadLetterReplayService } from './dead-letter-replay.service';
 import { registerQueuesRoutes } from './queues.routes';
 
 function buildQueue() {
@@ -38,8 +40,7 @@ function buildQueue() {
     getCompletedCount: vi.fn().mockResolvedValue(0),
     getFailedCount: vi.fn().mockResolvedValue(0),
     getDelayedCount: vi.fn().mockResolvedValue(0),
-    getWaiting: vi.fn().mockResolvedValue([]),
-    getCompleted: vi.fn().mockResolvedValue([])
+    getJobs: vi.fn().mockResolvedValue([])
   };
   Object.setPrototypeOf(queue, Queue.prototype);
   return queue;
@@ -48,6 +49,8 @@ function buildQueue() {
 async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify();
   app.decorate('redis', { get: vi.fn().mockResolvedValue(null) } as never);
+  // Routes with a response schema only serialise the API's own error envelope.
+  await registerGlobalErrorHandler(app);
   const queue = buildQueue();
   app.decorate('queues', { orderProcessing: queue, deadLetter: queue } as never);
   await registerQueuesRoutes(app);
@@ -98,6 +101,33 @@ describe('ops queues surface — Bull Board authorisation', () => {
 
     expect(response.statusCode).toBe(403);
     expect(auditSpy).not.toHaveBeenCalled();
+
+    await app.close();
+  });
+
+  it('replays a dead-lettered job for ops:write only, with one audit row that names the job', async () => {
+    const replaySpy = vi
+      .spyOn(DeadLetterReplayService.prototype, 'replay')
+      .mockImplementation(async (_id, audit) => {
+        const entry = { sourceQueue: 'shipping', jobName: 'create-shipment', jobId: 'ship-1', errorMessage: 'x', failedAt: 'y' };
+        await audit(entry);
+        return entry;
+      });
+    const app = await buildApp();
+    const request = { method: 'POST' as const, url: '/api/v1/ops/queues/dlq/entries/7/replay' };
+
+    expect((await app.inject(request)).statusCode).toBe(403);
+    expect(replaySpy).not.toHaveBeenCalled();
+
+    sessionPermissions.current = ['OPS_READ', 'OPS_WRITE'];
+    const response = await app.inject(request);
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ replayed: true, sourceQueue: 'shipping', jobName: 'create-shipment', jobId: 'ship-1' });
+    expect(auditSpy).toHaveBeenCalledTimes(1);
+    expect(auditSpy.mock.calls[0]?.[0]).toMatchObject({
+      opsUserId: 'ops-1',
+      summary: { entryId: '7', jobId: 'ship-1', sourceQueue: 'shipping' }
+    });
 
     await app.close();
   });

@@ -13,12 +13,10 @@ type DeadLetterWorkerDeps = {
 /**
  * Dead Letter Queue (DLQ) Worker
  *
- * This is a no-op holding pen for terminal failures from all other queues.
- * Jobs land here when they exhaust all retry attempts in their source queue.
- *
- * Ops can inspect and retry jobs via Bull Board UI at /api/v1/ops/queues (ops:read).
- * The worker logs receipt for audit trail and fires a technical failure alert
- * to all ops and admin users — every DLQ arrival is a terminal failure.
+ * Holds a record of every job that gave up on its own queue, and alerts ops and admin
+ * users when one arrives. It does not run the job: retrying a dead-letter entry in Bull
+ * Board only repeats the alert. To run the original job again use Replay on Ops > Queues
+ * (`POST /api/v1/ops/queues/dlq/entries/:id/replay`, DeadLetterReplayService).
  */
 export function createDeadLetterWorker(connection: ConnectionOptions, deps?: DeadLetterWorkerDeps): Worker {
   const PrismaClientCtor = deps?.PrismaClient ?? RealPrismaClient;
@@ -33,9 +31,6 @@ export function createDeadLetterWorker(connection: ConnectionOptions, deps?: Dea
   const worker = new WorkerCtor(
     'dead-letter',
     async (job) => {
-      // No-op: DLQ is a holding pen for admin inspection.
-      // Jobs are retained indefinitely (removeOnComplete: false, removeOnFail: false).
-      // Admins can retry individual jobs via Bull Board UI.
       // DLQ entries are enqueued as 'dead-letter-entry' by worker-logging; the
       // original job/queue names live in the payload. Fall back to job.name for
       // entries added by hand (e.g. Bull Board).

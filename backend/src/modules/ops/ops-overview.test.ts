@@ -8,9 +8,8 @@ import { OpsService } from './ops.service';
 function queue(name: string, counts: Record<string, number>, dlqJobs: Array<{ data?: unknown }> = []): OpsOverviewQueueLike {
   return {
     name,
-    getJobCounts: vi.fn(async () => counts),
-    getWaiting: vi.fn(async () => dlqJobs),
-    getCompleted: vi.fn(async () => [])
+    getJobCounts: vi.fn(async () => (dlqJobs.length > 0 ? { completed: dlqJobs.length } : counts)),
+    getJobs: vi.fn(async (types: string[]) => (types.includes('completed') ? dlqJobs : []))
   };
 }
 
@@ -68,12 +67,20 @@ describe('summarizeOpsQueues', () => {
       getJobCounts: vi.fn(async () => {
         throw new Error('redis down');
       }),
-      getWaiting: vi.fn(async () => []),
-      getCompleted: vi.fn(async () => [])
+      getJobs: vi.fn(async () => [])
     };
     const summary = await summarizeOpsQueues({ shipping: broken });
     expect(summary.items).toEqual([{ name: 'shipping', waiting: 0, active: 0, delayed: 0, failed: 0 }]);
     expect(summary.deadLetterTotal).toBe(0);
+  });
+});
+
+describe('summarizeOpsQueues when the dead-letter queue is unreadable', () => {
+  it('reports the total as unknown, never as zero', async () => {
+    const deadLetter = queue('dead-letter', {});
+    vi.mocked(deadLetter.getJobCounts).mockRejectedValue(new Error('redis down'));
+    const summary = await summarizeOpsQueues({ deadLetter });
+    expect(summary.deadLetterTotal).toBeNull();
   });
 });
 

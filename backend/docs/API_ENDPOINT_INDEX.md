@@ -311,6 +311,8 @@ Ops endpoints are platform/developer controls. Do not expose write controls in n
 | POST | `/api/v1/ops/system/restart` | Schedule process restart — requires OTP (`challengeId`, `otpCode`); `delayMinutes:0` = now, `>0` = deferred (survives logout). Worker runs 6-step drain: pause outboxDispatch → grace (`RESTART_QUEUE_PAUSE_GRACE_MS`) → pause all producer queues → poll `getActiveCount()` until 0 or `RESTART_QUEUE_DRAIN_TIMEOUT_MS` → drain PENDING_PAYMENT orders (`RESTART_PAYMENT_DRAIN_TIMEOUT_MS`) → resume queues → publish restart signal → `process.exit(0)`. Feature-flagged via `RESTART_PAUSE_AND_DRAIN_QUEUES_ENABLED` (default `true`). No queue job lost. |
 | GET | `/api/v1/ops/queues` | BullMQ Bull Board UI — queue dashboard (ops:read) |
 | GET | `/api/v1/ops/queues/dlq/summary` | DLQ summary card — totals and per-source-queue counts (ops:read) |
+| GET | `/api/v1/ops/queues/dlq/entries` | Dead-letter jobs, newest first, with whether each can be replayed (ops:read) |
+| POST | `/api/v1/ops/queues/dlq/entries/:id/replay` | Run a dead-lettered job once more on its own queue (ops:write, audited) |
 
 Setup URL contract:
 

@@ -14,9 +14,15 @@ export const defaultJobOptions: JobsOptions = {
   }
 };
 
+/**
+ * Entries hold customer data and are only ever read by operators, so they are kept for
+ * 90 days and at most 2000 at a time. Every arrival is also alerted and logged. BullMQ
+ * applies the limit to the whole completed set each time an entry completes, so entries
+ * from before the limit existed are trimmed as well.
+ */
 export const dlqJobOptions: JobsOptions = {
   attempts: 1,
-  removeOnComplete: false,
+  removeOnComplete: { age: 90 * 24 * 60 * 60, count: 2000 },
   removeOnFail: false
 };
 

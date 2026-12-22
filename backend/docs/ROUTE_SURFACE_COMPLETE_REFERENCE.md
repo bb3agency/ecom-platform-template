@@ -771,6 +771,8 @@ There are two ops permission levels: `ops:read` < `ops:write`.
 |---|---|---|
 | `GET /api/v1/ops/queues` | `ops:read` | BullMQ Bull Board UI (embedded in the API server). Shows all queues, job counts, failure details. |
 | `GET /api/v1/ops/queues/dlq/summary` | `ops:read` | Summary card: `{ total: number, bySourceQueue: Record<string, number> }` — breakdown keys are source queue names (not `byQueue`). |
+| `GET /api/v1/ops/queues/dlq/entries?page&limit` | `ops:read` | Jobs that gave up, newest first: `id`, `sourceQueue`, `jobName`, `jobId`, `errorMessage`, `failedAt`, `status` (`REPLAYABLE`, `IN_PROGRESS`, `DONE`, `GONE`, `NOT_ALLOWED`) and a `note` saying why it cannot be replayed. The job data (customer details) is never returned. |
+| `POST /api/v1/ops/queues/dlq/entries/:id/replay` | `ops:write` | Retries the **original** failed job in place, so its job id and every provider idempotency key built from it stay the same. `409` with the reason when the job already completed, is running, is older than 7 days, runs on a schedule, carries an expired one-time code, or is an order refund (use **Retry refund** on the order: it works out what is still owed). Two replays at the same moment run the job once. The audit row is written first; if it cannot be written nothing is replayed. |
 
 ---
 
@@ -799,7 +801,7 @@ Body: `{ email, otp }`. Verifies the 6-digit OTP against the pending challenge. 
 - `generatedAt`
 - `loadShed` — same shape as `GET /ops/load-shed` (`mode`, `phase`, `pendingUntil`, `activatedAt`, `reason`)
 - `config` — `runtimeProfile`, `missingRequiredKeys` (strict/production-like profile only; `[]` in development), `restartPendingKeys` (saved DB-overlay keys whose decrypted value differs from this API process's `process.env`, i.e. waiting for an API/worker restart)
-- `queues` — `items[]` (`name`, `waiting`, `active`, `delayed`, `failed` per BullMQ queue, DLQ excluded), `deadLetterTotal`, `deadLetterBySource[]` (`queue`, `count`; same 500 waiting + 500 completed inspection window as `GET /ops/queues/dlq/summary`). A queue that can't be read reports zeros instead of failing the call.
+- `queues` — `items[]` (`name`, `waiting`, `active`, `delayed`, `failed` per BullMQ queue, DLQ excluded), `deadLetterTotal`, `deadLetterBySource[]` (`queue`, `count`). `deadLetterTotal` is the exact count, or `null` when the queue could not be read. A queue that can't be read reports zeros instead of failing the call.
 - `people` — `operatorsActive`, `operatorsTotal`, `merchantAdminsActive` (role ADMIN, not banned), `merchantAdminsTotal`, `pendingOpsInvites`, `pendingAdminInvites` (status CREATED/EMAIL_SENT and not expired)
 - `audit` — `failedLast24h` (FAILED entries in the last 24 h), `recent[]` (latest 6: `id`, `actionType`, `actionStatus`, `createdAt`, `actor`)
 - `pendingOtpChallenges` — the caller's own unexpired PENDING OTP challenges

@@ -1834,6 +1834,8 @@ if (!response.success) {
 ```jsonc
 // GET /api/v1/ops/queues             [ops:read]  — Bull Board UI
 // GET /api/v1/ops/queues/dlq/summary [ops:read]  — DLQ summary card
+// GET /api/v1/ops/queues/dlq/entries [ops:read]  — dead-letter jobs and whether each can be replayed
+// POST /api/v1/ops/queues/dlq/entries/:id/replay [ops:write] — run the original job once more
 ```
 
 ---
