@@ -89,6 +89,8 @@ export interface OrderSummary {
     updatedAt: string;
   }>;
   invoice?: { hasPdf: boolean; invoiceNumber: string; issuedAt: string } | null;
+  /** One per refund against the invoice, oldest first. */
+  creditNotes?: Array<{ creditNoteNumber: string; amountPaise: number; issuedAt: string }>;
   /** Present on order detail / confirm responses; null for orders with no payment row. */
   payment?: OrderPaymentSummary | null;
   shipment?: {
@@ -273,13 +275,35 @@ export async function downloadCustomerInvoicePdf(
   accessToken: string,
   filename: string,
 ): Promise<void> {
-  const url = `${getBrowserApiBaseUrl()}/orders/${orderId}/invoice.pdf`;
-  const response = await fetch(url, {
+  await downloadPdf(`/orders/${orderId}/invoice.pdf`, accessToken, filename, "Unable to download invoice.");
+}
+
+/** Customer credit-note PDF, same authentication as the invoice. */
+export async function downloadCustomerCreditNotePdf(
+  orderId: string,
+  creditNoteNumber: string,
+  accessToken: string,
+): Promise<void> {
+  await downloadPdf(
+    `/orders/${orderId}/credit-notes/${encodeURIComponent(creditNoteNumber)}/pdf`,
+    accessToken,
+    `${creditNoteNumber}.pdf`,
+    "Unable to download credit note.",
+  );
+}
+
+async function downloadPdf(
+  path: string,
+  accessToken: string,
+  filename: string,
+  failureMessage: string,
+): Promise<void> {
+  const response = await fetch(`${getBrowserApiBaseUrl()}${path}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
     credentials: "include",
   });
   if (!response.ok) {
-    throw await parseApiErrorFromResponse(response, "Unable to download invoice.");
+    throw await parseApiErrorFromResponse(response, failureMessage);
   }
   const blob = await response.blob();
   const objectUrl = URL.createObjectURL(blob);

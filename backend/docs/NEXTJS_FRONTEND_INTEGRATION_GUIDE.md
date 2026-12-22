@@ -559,6 +559,7 @@ When `FEATURE_REVIEWS_ENABLED=false`, `/reviews/recent` and `/reviews/product/:s
 - `POST /payments/retry` — PREPAID only; retry for `PAYMENT_FAILED` orders (order must exist from old flow); returns `400 VALIDATION_ERROR` for COD orders. `initiate`/`retry` reuse the existing Razorpay order while the amount is unchanged (backend-core 0.5.0), so an open modal or second tab still matches
 - `GET /orders/:id` — **own orders only**; response includes `paymentMode` field; **filters out `PENDING_PAYMENT` and `PAYMENT_FAILED` orders on customer pages** (only CONFIRMED+ visible)
 - `GET /orders/:id/invoice.pdf` — authenticated customer invoice PDF download (attachment response)
+- `GET /orders/:id/credit-notes/:creditNoteNumber/pdf` — authenticated credit-note PDF download. The order response lists `creditNotes[]` as `{ creditNoteNumber, originalInvoiceNumber, reason, amountPaise, issuedAt }`, one per refund (`downloadCustomerCreditNotePdf` in `lib/orders-api.ts`)
 - `POST /orders/:id/cancel` — **customer:** only from `CONFIRMED` or `PROCESSING`; enforces `cancellationWindowHours` from store settings; enqueues shipment cancel when AWB exists
 - `POST /orders/:id/return-requests` — create return request for `DELIVERED` orders; body: `{ items: [{ orderItemId, quantity, reason? }], reason }`
 - `GET /shipping/track/:awb` — tracking for **customer-owned** orders only

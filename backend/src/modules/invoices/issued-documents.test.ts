@@ -363,7 +363,11 @@ describe('issued invoices and credit notes', () => {
     });
   });
 
-  it('runs from the generate-credit-note job, using the job id when the refund has no id', async () => {
+  it.each([
+    ['the refund id of a cash refund recorded by hand', { providerRefundId: 'manual-0b9f2f0e' }, 'manual-0b9f2f0e'],
+    ['the refund id of a gateway refund', { providerRefundId: 'rfnd_A' }, 'rfnd_A'],
+    ['the job id when the refund has no id', {}, 'generate-credit-note-order_1-20000-20000']
+  ])('runs from the generate-credit-note job, one note keyed by %s', async (_name, refundId, refundKey) => {
     await issueInvoice();
     let process: ((job: Row) => Promise<void>) | undefined;
     function FakeWorker(_name: string, processor: (job: Row) => Promise<void>) {
@@ -378,13 +382,13 @@ describe('issued invoices and credit notes', () => {
     const job = {
       id: 'generate-credit-note-order_1-20000-20000',
       name: 'generate-credit-note',
-      data: { orderId: 'order_1', reason: 'Refund processed (20000 paise)', refundAmountPaise: 20000 }
+      data: { orderId: 'order_1', reason: 'Refund processed (20000 paise)', refundAmountPaise: 20000, ...refundId }
     };
 
     await process!(job);
     await process!(job);
 
     expect(store.notes).toHaveLength(1);
-    expect(store.notes[0]).toMatchObject({ refundKey: job.id, amountPaise: 20000, reason: 'Refund processed' });
+    expect(store.notes[0]).toMatchObject({ refundKey, amountPaise: 20000, reason: 'Refund processed' });
   });
 });

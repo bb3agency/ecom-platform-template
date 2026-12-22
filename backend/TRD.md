@@ -1188,7 +1188,7 @@ const defaultJobOptions = {
 | `confirm-order` | `payment.captured` webhook (legacy webhook payload shape) | **Thin stub.** Resolves `orderId` from payment record and enqueues `process-order-update` with `jobId: confirm-order:<orderId>`. No direct mutations. |
 | `payment-webhook` | Any Razorpay `payment.*` event | For `payment.captured`: enqueues `process-order-update`. For `payment.failed`: updates order/payment status directly. |
 | `generate-invoice` | After `process-order-update` confirms order | Generate PDF, store locally, create Invoice record |
-| `generate-credit-note` | Refund worker completion | Append structured `CREDIT_NOTE|{...}` note in `OrderStatusHistory` for refunded orders. `jobId` deterministic on both outbox and direct BullMQ paths. |
+| `generate-credit-note` | Refund worker completion | Create one `CreditNote` row per refund (`refundKey` unique), then render and store its PDF outside the transaction. `jobId` deterministic on both outbox and direct BullMQ paths. |
 
 #### `notifications`
 
