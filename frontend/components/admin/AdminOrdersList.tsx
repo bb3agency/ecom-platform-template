@@ -40,6 +40,7 @@ import { getBrowserApiBaseUrl, resolveApiBaseUrl } from "@/lib/api-base";
 import { resolveDownloadFilename } from "@/lib/download-filename";
 import { parseApiErrorFromResponse } from "@/lib/api";
 import { getApiErrorMessage } from "@/lib/error-messages";
+import { localDaysBack } from "@/lib/local-day";
 import { isInvoiceEligibleOrderStatus } from "@/lib/order-status-ui";
 import { toast } from "@/lib/toast";
 import { useAuthStore } from "@/stores/auth";
@@ -80,10 +81,7 @@ const ORDER_LIST_FILTERS: AdminListFilterSpecs<OrderListFilters> = {
 };
 
 function defaultExportDates() {
-  const to = new Date();
-  const from = new Date();
-  from.setDate(from.getDate() - 30);
-  return { from: from.toISOString().slice(0, 10), to: to.toISOString().slice(0, 10) };
+  return localDaysBack(30);
 }
 
 function paymentDisplay(order: AdminOrderListItem): { label: string; tone: AdminDotTone } {
