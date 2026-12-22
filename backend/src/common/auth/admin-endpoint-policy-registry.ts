@@ -1,9 +1,11 @@
 import type { AdminPermission, ControlLayer } from './admin-permissions';
+import type { OpsPermissionScope } from './ops-permissions';
 
 export type EndpointPolicy = {
   method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
   path: string;
-  permission: AdminPermission;
+  /** `/ops/*` routes use the ops console's own permissions; merchant admins cannot hold them. */
+  permission: AdminPermission | OpsPermissionScope;
   layer: ControlLayer;
 };
 
@@ -157,7 +159,9 @@ export const ADMIN_ENDPOINT_POLICY_REGISTRY: readonly EndpointPolicy[] = [
   { method: 'POST', path: '/api/v1/ops/users/:opsUserId/deactivate', permission: 'ops:write', layer: 'C' },
   { method: 'GET', path: '/api/v1/ops/admin-users', permission: 'ops:read', layer: 'C' },
   { method: 'POST', path: '/api/v1/ops/admin-users/:adminUserId/deactivate', permission: 'ops:write', layer: 'C' },
+  { method: 'POST', path: '/api/v1/ops/admin-users/:adminUserId/permissions', permission: 'ops:write', layer: 'C' },
   { method: 'GET', path: '/api/v1/ops/audit/logs', permission: 'ops:read', layer: 'C' },
+  { method: 'GET', path: '/api/v1/ops/audit/verify', permission: 'ops:read', layer: 'C' },
   { method: 'POST', path: '/api/v1/ops/auth/logout', permission: 'ops:read', layer: 'C' },
   { method: 'POST', path: '/api/v1/ops/system/restart', permission: 'ops:write', layer: 'C' }
 ];

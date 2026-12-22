@@ -1,10 +1,11 @@
 import { FastifyReply, FastifyRequest } from 'fastify';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { markPermissionGuard } from '@common/auth/route-permission-guards';
 import { hasOpsPermission, OpsPermissionScope } from '@common/auth/ops-permissions';
 
 export function opsPermissionGuard(requiredPermission: OpsPermissionScope) {
-  return async function enforceOpsPermission(request: FastifyRequest, _reply: FastifyReply): Promise<void> {
+  return markPermissionGuard(async function enforceOpsPermission(request: FastifyRequest, _reply: FastifyReply): Promise<void> {
     if (!request.opsUser) {
       throw new AppError(ERROR_CODES.UNAUTHORISED, 'Ops authentication required', 401);
     }
@@ -25,5 +26,5 @@ export function opsPermissionGuard(requiredPermission: OpsPermissionScope) {
     request.opsControlDecision = {
       permission: requiredPermission
     };
-  };
+  });
 }

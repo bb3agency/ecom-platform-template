@@ -156,6 +156,18 @@ describe('AuthService customer OTP hardening', () => {
     expect(h.store.has(`otp:${PHONE}`)).toBe(false);
   });
 
+  it('answers a right code for an unregistered phone like a wrong one, and keeps the code for sign-up', async () => {
+    const h = createHarness();
+    const answer = (otp: string) =>
+      h.service.verifyOtp({ phone: PHONE, otp }, { clientIp: '10.0.0.1' }).catch((error: unknown) => error);
+
+    const right = await answer(OTP);
+    expect(right).toMatchObject({ statusCode: 401, code: 'INVALID_CREDENTIALS' });
+    expect(h.store.has(`otp:${PHONE}`)).toBe(true);
+    const wrong = await answer('000000');
+    expect({ ...(right as object), stack: '' }).toEqual({ ...(wrong as object), stack: '' });
+  });
+
   it('refuses send-otp while the phone-level failure limit is reached, whatever the client headers', async () => {
     const h = createHarness({ userRole: Role.CUSTOMER, otpStored: false });
     h.store.set(`otp:verify-fails:${PHONE}`, '3');
@@ -225,5 +237,56 @@ describe('AuthService refresh token hashing + logout', () => {
     for (const call of h.refreshUpdateMany.mock.calls as unknown as Array<[{ where: unknown }]>) {
       expect(call[0].where).toEqual({ userId: 'customer-1', sessionId: 'sess-current', revokedAt: null });
     }
+  });
+
+  it('gives every sign-in its own server-made session id, whatever the client header says', async () => {
+    const sids: string[] = [];
+    for (let i = 0; i < 2; i += 1) {
+      const h = createHarness({ userRole: Role.CUSTOMER });
+      const result = await h.service.verifyOtp(
+        { phone: PHONE, otp: OTP },
+        { clientIp: '10.0.0.1', risk: { sessionId: 'chosen-by-client' } }
+      );
+      sids.push((jwt.decode(result.refreshToken) as { sid: string }).sid);
+    }
+
+    expect(sids).not.toContain('chosen-by-client');
+    expect(new Set(sids).size).toBe(2);
+  });
+});
+
+describe('AuthService.checkIdentifier', () => {
+  it('says only whether the identifier exists', async () => {
+    const h = createHarness({ userRole: Role.CUSTOMER });
+
+    await expect(h.service.checkIdentifier({ identifier: 'person@example.com' }, '10.0.0.1')).resolves.toEqual({
+      exists: true,
+      identifierType: 'email'
+    });
+  });
+
+  it('stops an address after 60 unknown identifiers in an hour; known ones do not count', async () => {
+    const known = createHarness({ userRole: Role.CUSTOMER });
+    for (let i = 0; i < 70; i += 1) {
+      await known.service.checkIdentifier({ identifier: PHONE }, '10.0.0.1');
+    }
+
+    const unknown = createHarness();
+    unknown.redis.set.mockImplementation(async (key: string, value: string) => {
+      if (!unknown.store.has(key)) unknown.store.set(key, value);
+      return 'OK';
+    });
+    for (let i = 0; i < 60; i += 1) {
+      await expect(
+        unknown.service.checkIdentifier({ identifier: `person${i}@example.com` }, '10.0.0.1')
+      ).resolves.toMatchObject({ exists: false });
+    }
+    await expect(
+      unknown.service.checkIdentifier({ identifier: 'one-more@example.com' }, '10.0.0.1')
+    ).rejects.toMatchObject({ statusCode: 429, code: 'RATE_LIMIT_EXCEEDED' });
+    // Another address is unaffected.
+    await expect(
+      unknown.service.checkIdentifier({ identifier: 'one-more@example.com' }, '10.0.0.2')
+    ).resolves.toMatchObject({ exists: false });
   });
 });

@@ -56,7 +56,7 @@ All subsequent requests:
 - ❌ No key issuance in invite consumption
 - ✅ Browser session is the only authentication mechanism
 
-### 2.2 Privileged Operations Require OTP (6 Endpoints)
+### 2.2 Privileged Operations Require OTP (7 Endpoints)
 
 All critical mutations require a **secondary OTP challenge** (email-based 2FA):
 
@@ -67,7 +67,9 @@ All critical mutations require a **secondary OTP challenge** (email-based 2FA):
 | `POST /api/v1/ops/system/restart` | system-restart | `challengeId`, `otpCode` |
 | `POST /api/v1/ops/users/:id/deactivate` | user-deactivate | `challengeId`, `otpCode` |
 | `POST /api/v1/ops/admin-users/:id/deactivate` | admin-user-deactivate | `challengeId`, `otpCode`, `reason` |
+| `POST /api/v1/ops/admin-users/:id/permissions` | admin-permissions-update | `challengeId`, `otpCode`, `permissions[]`, `reason` |
 | `POST /api/v1/ops/invites/:id/revoke` | invite-revoke | `challengeId`, `otpCode` |
+| `POST /api/v1/ops/admin-invites/:id/revoke` | invite-revoke | `challengeId`, `otpCode` |
 | `POST /api/v1/ops/delivery-mode` | delivery-mode | `challengeId`, `otpCode`, `deliveryEnabled`, `reason` |
 
 **OTP Challenge Pattern:**
@@ -75,6 +77,7 @@ All critical mutations require a **secondary OTP challenge** (email-based 2FA):
 // 1. Request challenge for specific action (body field is `action`, not actionType)
 const { challengeId } = await api.post('/api/v1/ops/otp/request', {
   action: 'system-restart'  // Must match the operation being executed
+  // targetId: '<id>'       // Send it when the action changes one user or invite: the code then works for that record only
 });
 // → OTP sent to ops user's email
 
@@ -98,7 +101,8 @@ await api.post('/api/v1/ops/system/restart', {
 | `system-restart` | `POST /api/v1/ops/system/restart` |
 | `user-deactivate` | `POST /api/v1/ops/users/:opsUserId/deactivate` |
 | `admin-user-deactivate` | `POST /api/v1/ops/admin-users/:adminUserId/deactivate` |
-| `invite-revoke` | `POST /api/v1/ops/invites/:inviteId/revoke` |
+| `admin-permissions-update` | `POST /api/v1/ops/admin-users/:adminUserId/permissions` |
+| `invite-revoke` | `POST /api/v1/ops/invites/:inviteId/revoke`, `POST /api/v1/ops/admin-invites/:inviteId/revoke` |
 | `delivery-mode` | `POST /api/v1/ops/delivery-mode` |
 
 Requests with any other `action` string return `400 VALIDATION_ERROR`. On commit, each critical endpoint passes `expectedAction` into `verifyEmailOtp()` — a challenge issued for `config-save` cannot be used to restart the system (`403 FORBIDDEN` action mismatch).
@@ -109,8 +113,9 @@ Requests with any other `action` string return `400 VALIDATION_ERROR`. On commit
 - **Delivery:** Email via Resend (async, best-effort)
 - **Storage:** SHA256 hash in `OpsOtpChallenge.codeHash`
 - **Lockout:** After max failures, challenge status becomes `FAILED`, must request new
-- **Single-use by default:** Challenge moves to `VERIFIED` on successful verify.
-- **Idempotent retry exception (critical reliability hardening):** If a downstream step fails *after* OTP verification (for example queue enqueue failure during `system-restart`), `verifyEmailOtp()` accepts a retry using the same `challengeId` + same OTP code while the challenge is still within TTL and hash-matches. This prevents "first click fails with transient 500, second click fails with OTP not pending" loops.
+- **Single-use:** A code authorises one request. Using it sets `consumedAt` and stores a hash of the request (method, path, body); a second, different request with the same code gets `409 CONFLICT` (`hintKey: ops_otp_challenge_not_pending`).
+- **Bound to a target when one was named:** If `targetId` was sent to `otp/request`, using the code on another record returns `403` (`hintKey: ops_otp_target_mismatch`). `targetId` is optional: actions without a target, and older clients that don't send it, still work, but such a code is bound to its action only.
+- **Retrying the same request:** Config save, deactivations, permission changes and invite revokes claim the code, change the data and write the audit entry in one database transaction, so a failure leaves the code unused. Restart and load-shed also do work outside the database, so an identical repeat of the same request (same body, same code, within the TTL) is accepted. That covers the automatic retry on `503` with `hintKey: ops_audit_chain_lock_timeout`.
 
 ### 2.3 Permission Model (2 Permissions Only)
 
@@ -144,24 +149,53 @@ Requests with any other `action` string return `400 VALIDATION_ERROR`. On commit
 
 Every ops action is logged to `OpsAuditLog` with cryptographic chain hashing:
 
-```typescript
-// Chain hash computation
-const chainHash = hashChain(previousChainHash, {
-  requestId,
-  actionStatus,
-  requestPath,
-  method,
-  previousState,
-  newState,
-  summary
-});
+```text
+chainHash = SHA256(previousChainHash + canonical JSON of the entry)
 ```
 
-**Properties:**
-- **Immutable sequence:** Each log entry references previous entry's hash
-- **Verification:** Chain can be verified by recomputing hashes
-- **Contention handling:** `503 ops_audit_chain_lock_timeout` for concurrent writes
-- **Lock mechanism:** Redis-based with Lua CAS (compare-and-swap)
+`OpsAuditLog.hashVersion` says which format an entry uses. Old entries were never rewritten.
+
+| Version | Covered by the hash |
+|---------|---------------------|
+| 1 (before this change) | request ID, result, path, method, previous state, new state, summary |
+| 2 (current) | everything in version 1, plus the operator, the action type, the IP address and the time |
+
+**Checking the chain:** `GET /api/v1/ops/audit/verify?limit=1..10000` (`ops:read`, read-only), or **Check integrity** on the audit page. It returns:
+
+- `valid`, `issueCount` and `issues[]` with a `kind`: `CONTENT_CHANGED`, `PREVIOUS_ENTRY_MISSING`, `DUPLICATE_POSITION`, `OLD_FORMAT_AFTER_NEW` or `UNKNOWN_FORMAT`.
+- `complete`: false when `limit` left older entries unchecked. `checkedEntries` and `totalEntries` give the counts.
+- `legacyEntries`: version 1 entries. A change to the operator, action, IP or time of these cannot be detected.
+- `unverifiableEntries`: version 1 entries whose hash cannot be recomputed, because the database does not keep the key order of the stored JSON. Only their position in the chain is checked.
+- `latestHash`: hash of the newest entry.
+
+**What it cannot detect:** deleting the newest entries (compare `totalEntries` or `latestHash` with a copy kept elsewhere), or someone with full database access rewriting the whole chain, since the hash uses no secret key. `OLD_FORMAT_AFTER_NEW` is expected for entries written by the previous release during a rollback or a rolling deploy.
+
+**Audit and change together:** config save, user and admin deactivation, permission changes, and invite creation and revocation write the audit entry in the same transaction as the change, so neither exists without the other.
+
+**Contention:** writers queue on a lock; a writer that waits too long gets `503` with `hintKey: ops_audit_chain_lock_timeout`. Retry it.
+
+### 2.5.1 IP allowlist
+
+Each operator can have a list of allowed addresses, set when they are invited: single IPv4 or IPv6 addresses, or CIDR ranges. An empty list means no restriction.
+
+`OPS_IP_ALLOWLIST_ENFORCED` (backend `.env`, default `false`) decides what happens when a request comes from somewhere else:
+
+| Value | Sign-in and every console request from outside the list |
+|-------|---------------------------------------------------------|
+| `false` | Allowed. A warning is logged and an `IP_ALLOWLIST_VIOLATION` audit entry is written. |
+| `true` | Refused with `403` and `hintKey: ops_ip_not_allowed`, and recorded the same way. |
+
+It ships off because earlier releases stored these lists without enforcing them, so an existing list may be wrong. The key is read only from `.env`, not from the ops console: if a wrong list locks everyone out, set it to `false` on the server and restart the API.
+
+**Turning it on safely**
+
+1. Make sure the API sees real client addresses. It uses `X-Forwarded-For` only from proxies listed in `TRUSTED_PROXY_ALLOWLIST_CIDR`. If that is empty, every visitor appears as Nginx or the Docker gateway. Behind Cloudflare, either add Cloudflare's published ranges to it or have Nginx restore the visitor address; otherwise every visitor appears as a Cloudflare edge server.
+2. Sign in and open the account menu, or call `GET /api/v1/ops/session`. `clientIp` must equal your own public address. If it does not, go back to step 1.
+3. Check that `ipAllowlistStatus` is `allowed` or `unrestricted` for every operator, including the one you would use in an emergency.
+4. Leave it off for a few working days, then filter the audit log for `IP_ALLOWLIST_VIOLATION`. Each entry is a request that would have been refused.
+5. Set `OPS_IP_ALLOWLIST_ENFORCED=true` and restart the API. Keep a server shell open until you have signed in again.
+
+The list is set at invite time and there is no screen to edit it later. To change it, update `OpsUser.ipAllowlist` in the database. Home and mobile connections often change address, so avoid listing them.
 
 ### 2.6 Additional Security Controls
 
@@ -360,8 +394,8 @@ Response fields:
 
 - `id`, `email`, `name`
 - `permissions`
-- `mfaEnabled`
-- `ipAllowlist`
+- `ipAllowlist`, `ipAllowlistStatus` (`unrestricted`, `allowed` or `not_allowed` for this request), `ipAllowlistEnforced`
+- `clientIp`: the address the server sees for this request
 - `lastLoginAt`
 
 ### 6.2 Config foundations (Phase 2)
@@ -424,7 +458,7 @@ Response fields:
 `POST /api/v1/ops/invites` (`ops:write`)
 
 - Creates and emails invite links for new ops users.
-- Required body: `{ email, name, setupBaseUrl }`. Optional: `permissions[]` (backward-compatible input), `ipAllowlist[]` (defaults to `[]`; stored in DB for audit trail but **not enforced**).
+- Required body: `{ email, name, setupBaseUrl }`. Optional: `permissions[]` (backward-compatible input), `ipAllowlist[]` (defaults to `[]`, no restriction; IP addresses or CIDR ranges, anything else is `400`; enforcement: see 2.5.1).
 - Effective permission set is always both `OPS_READ` + `OPS_WRITE`.
 - `setupBaseUrl` input must be base origin only; backend composes `${setupBaseUrl}/ops/setup?token=...`.
 
@@ -452,7 +486,7 @@ Response fields:
 `POST /api/v1/ops/otp/request` (`ops:write`)
 
 - Sends email OTP for privileged write action authorization.
-- Body: `{ action }` where `action` is one of: `config-save`, `load-shed-change`, `user-deactivate`, `system-restart`, `invite-revoke`, `delivery-mode`.
+- Body: `{ action, targetId? }`. Allowed `action` values are in 2.2. Send `targetId` (user or invite ID) for actions that change one record.
 
 `POST /api/v1/ops/otp/verify` (`ops:write`)
 
@@ -470,7 +504,7 @@ Response fields:
 
 - Paginated list of all ops users.
 - Query params: `isActive` (true/false), `page`, `limit`.
-- Returns per user: id, email, name, permissions, mfaEnabled, isActive, ipAllowlist, lastLoginAt, createdAt. **No credential data returned.**
+- Returns per user: id, email, name, permissions, isActive, ipAllowlist, lastLoginAt, createdAt. **No credential data returned.**
 - Use in UI for an operator roster table.
 
 `GET /api/v1/ops/users/:opsUserId` (`ops:read`)
@@ -487,6 +521,15 @@ Response fields:
 - Sets `isActive = false`; appends `USER_DEACTIVATED` audit log entry with target user, email, and reason.
 - Response: `{ opsUserId, deactivated: true }`.
 - **Incident response pattern:** deactivate compromised user immediately, then issue a replacement invite.
+
+`POST /api/v1/ops/admin-users/:adminUserId/permissions` (`ops:write`)
+
+- Replaces a merchant admin's permission set.
+- **Body:** `{ permissions[], reason, challengeId, otpCode }`: at least one permission, reason 10 to 500 characters, code from an `admin-permissions-update` challenge.
+- Only merchant admin permissions are accepted; `ops:*` and `developer:*` return `400`.
+- Takes effect when the admin's access token is next refreshed (within 15 minutes) or at their next sign-in, because permissions are stored in the token.
+- Audited as `ADMIN_PERMISSIONS_UPDATED` with the old and new sets, in the same transaction.
+- Response: `{ adminUserId, permissions }`.
 
 ### 6.6 Load-shed controls
 
@@ -946,7 +989,7 @@ Full detail: `REFUND_LIFECYCLE.md` §9, `SHIPMENT_BOOKING_LIFECYCLE.md`, `ENV_VS
 
 Common error responses:
 
-- `401 UNAUTHORISED`: missing/invalid ops auth or MFA
+- `401 UNAUTHORISED`: missing/invalid ops auth
 - `403 FORBIDDEN`: permission missing or self-deactivation attempted
 - `404 NOT_FOUND`: resource/user missing
 - `409 CONFLICT`: invite/OTP state mismatch (for OTP, usually stale/terminal challenge state)

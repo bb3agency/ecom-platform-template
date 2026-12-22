@@ -84,7 +84,7 @@ Atomic operations and TOCTOU prevention are code-level patterns requiring verifi
 | Dependency outage behavior | During controlled fault drill, `/api/v1/health` returns **503** when DB or Redis is unavailable (`TRD.md` health contract) |
 | Migrations | `prisma migrate deploy` applied for this release SHA |
 | Prisma delegate drift cleanup | Native Prisma delegates are in use (`prisma.returnRequest`, `prisma.storeSettings`) and no drift workaround file/script remains in the repository |
-| Ops MFA nullable migration behavior | `OpsUser.mfaSecretEncrypted` nullable migration is applied and guard fails closed if `mfaEnabled=true` with missing secret |
+| Ops client address | `GET /api/v1/ops/session` returns the operator's real public address in `clientIp` |
 | Nginx | `/api/` → `127.0.0.1:<BACKEND_PORT>`; frontend upstream serves storefront and admin routes (for example `/` and `/admin`) |
 | Nginx security headers | HTTPS server block includes six mandatory headers: `Strict-Transport-Security` (HSTS 2yr + preload), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `X-XSS-Protection: 1; mode=block`, `Permissions-Policy: camera=(), microphone=(), geolocation=(), interest-cohort=()`. Verify against `nginx/client.conf.template`. |
 | Nginx TLS hardening | `ssl_ciphers` ECDHE-only AEAD suite, `ssl_session_cache shared:SSL:10m`, `ssl_session_timeout 1d`, `ssl_session_tickets off`, `ssl_stapling on`, `ssl_stapling_verify on`. |
@@ -324,7 +324,7 @@ Optional evidence: short screen recording walking **dashboard → order → ship
 - 90-day rotation calendar with primary + backup owner assignment
 - Compromise drill evidence (`revoke -> regenerate -> redeploy -> verify`) with measured recovery time
 - Ops invite bootstrap evidence (`ops:newuser` command record, operator identity, timestamp, invite completion proof, and vault receipt)
-- Ops session verification evidence (`GET /api/v1/ops/session` from allowlisted IP with MFA)
+- Ops session verification evidence (`GET /api/v1/ops/session` after email-code sign-in)
 - Razorpay webhook delivery logs + idempotency proof (**AC-05**)
 - Shipping provider dashboard screenshot for AWB (**AC-08**)
 - Sample GST PDF (**AC-12**) — redact if stored externally

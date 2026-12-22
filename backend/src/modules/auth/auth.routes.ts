@@ -1,4 +1,4 @@
-import { FastifyInstance } from 'fastify';
+import { FastifyInstance, FastifyRequest } from 'fastify';
 import { Role } from '@prisma/client';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
@@ -10,8 +10,7 @@ import { rolesGuard } from '@common/guards/roles.guard';
 import { routeRateLimitProfiles } from '@common/rate-limit/rate-limit-policies';
 import { idempotencyOnSend, idempotencyPreHandler } from '@common/idempotency/idempotency';
 import { AuthService } from './auth.service';
-import { AdminInvitesService } from './admin-invites.service';
-import { OpsService } from '@modules/ops/ops.service';
+import { AdminInvitesService, type AdminInviteActor } from './admin-invites.service';
 import {
   buildRefreshTokenClearCookieHeader,
   buildRefreshTokenSetCookieHeader
@@ -92,10 +91,21 @@ function extractAbuseRiskContext(headers: Record<string, unknown>): {
   };
 }
 
+function adminInviteActor(request: FastifyRequest): AdminInviteActor {
+  if (!request.opsUser) {
+    throw new AppError(ERROR_CODES.UNAUTHORISED, 'Ops authentication required', 401);
+  }
+  return {
+    opsUserId: request.opsUser.id,
+    requestIp: request.ip,
+    requestPath: request.url,
+    method: request.method
+  };
+}
+
 export async function registerAuthRoutes(fastify: FastifyInstance): Promise<void> {
   const authService = new AuthService(fastify);
   const adminInvitesService = new AdminInvitesService(fastify);
-  const opsService = new OpsService(fastify);
   fastify.addHook('onSend', async (request, reply, payload) => {
     await idempotencyOnSend(request, reply, payload);
     return payload;
@@ -240,7 +250,7 @@ export async function registerAuthRoutes(fastify: FastifyInstance): Promise<void
         rateLimit: routeRateLimitProfiles.authSensitive
       }
     },
-    async (request) => authService.checkIdentifier(request.body as never)
+    async (request) => authService.checkIdentifier(request.body as never, request.ip)
   );
 
   fastify.post(
@@ -378,7 +388,7 @@ export async function registerAuthRoutes(fastify: FastifyInstance): Promise<void
         setupBaseUrl: string;
       };
       return adminInvitesService.createAdminInvite({
-        ...(request.opsUser?.id ? { createdByOpsUserId: request.opsUser.id } : {}),
+        actor: adminInviteActor(request),
         inviteEmail: body.email,
         inviteName: body.name,
         permissions: body.permissions,
@@ -416,26 +426,13 @@ export async function registerAuthRoutes(fastify: FastifyInstance): Promise<void
       }
     },
     async (request) => {
-      const opsUser = request.opsUser;
-      if (!opsUser) {
-        throw new AppError(ERROR_CODES.UNAUTHORISED, 'Ops authentication required', 401);
-      }
       const params = request.params as { inviteId: string };
       const body = request.body as { challengeId: string; otpCode: string };
-
-      await opsService.verifyEmailOtp({
-        opsUserId: opsUser.id,
-        challengeId: body.challengeId,
-        code: body.otpCode,
-        expectedAction: 'invite-revoke',
-        requestIp: request.ip,
-        requestPath: request.url,
-        method: request.method
-      });
-
       return adminInvitesService.revokeAdminInvite({
         inviteId: params.inviteId,
-        revokerOpsUserId: opsUser.id
+        actor: adminInviteActor(request),
+        challengeId: body.challengeId,
+        otpCode: body.otpCode
       });
     }
   );
@@ -485,10 +482,7 @@ export async function registerAuthRoutes(fastify: FastifyInstance): Promise<void
         rateLimit: routeRateLimitProfiles.opsCritical
       }
     },
-    async (request) => {
-      const opsUser = (request as unknown as { opsUser?: { id: string } }).opsUser;
-      return adminInvitesService.cleanupExpiredAdminInvites(opsUser ? { actorOpsUserId: opsUser.id } : {});
-    }
+    async (request) => adminInvitesService.cleanupExpiredAdminInvites({ actor: adminInviteActor(request) })
   );
 
 }

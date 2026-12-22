@@ -30,7 +30,7 @@ async function main() {
 
   // Grant every known permission so the CI admin passes all adminPermissionGuard checks.
   // The wildcard '*' is NOT recognised by resolveAdminPermissions (filtered by isAdminPermission),
-  // so we must create individual grants. Include 'developer:*' for Layer C operations.
+  // so we must create individual grants. Ops permissions belong to ops users, never to admins.
   const allPermissions = [
     'products:read', 'products:write',
     'categories:read', 'categories:write',
@@ -42,9 +42,7 @@ async function main() {
     'analytics:read', 'analytics:export', 'analytics:replay',
     'orders:read', 'orders:write', 'orders:export', 'orders:refund', 'orders:notify',
     'users:read', 'users:write',
-    'shipments:read', 'payments:read',
-    'ops:read', 'ops:write',
-    'developer:*'
+    'shipments:read', 'payments:read'
   ];
 
   for (const permission of allPermissions) {

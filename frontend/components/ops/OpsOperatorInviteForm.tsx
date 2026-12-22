@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import type { z } from "zod";
+import { useOpsSession } from "@/components/ops/OpsSessionProvider";
 import { OpsField } from "@/components/ops/ui/ops-ui";
 import { Notice } from "@/components/ui/console";
 import { Button } from "@/components/ui/button";
@@ -19,6 +20,7 @@ import {
 } from "@/components/ops/ops-invite-form-utils";
 
 export function OpsOperatorInviteForm({ onCreated, onCancel }: InviteFormProps) {
+  const session = useOpsSession();
   const [submitError, setSubmitError] = useState<string | null>(null);
   const form = useForm<z.infer<typeof operatorSchema>>({
     resolver: zodResolver(operatorSchema),
@@ -72,7 +74,11 @@ export function OpsOperatorInviteForm({ onCreated, onCancel }: InviteFormProps) 
           label="Allowed IP ranges"
           htmlFor="invite-op-ip"
           optional
-          hint="Comma-separated CIDRs, e.g. 203.0.113.10/32. Leave empty to allow any network."
+          hint={`Comma-separated addresses or ranges, e.g. 203.0.113.10, 10.0.0.0/8. Leave empty to allow any network. ${
+            session.ipAllowlistEnforced
+              ? "Requests from anywhere else are refused."
+              : "Enforcement is off on this server, so requests from anywhere else are only recorded in the audit log."
+          }`}
         >
           <Input id="invite-op-ip" className="font-mono" {...form.register("ipAllowlist")} />
         </OpsField>

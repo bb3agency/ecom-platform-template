@@ -17,7 +17,6 @@ export const testDataFactory = {
     name: 'Test Ops User',
     passwordHash: 'hashed_password_not_checked_in_tests',
     permissions: ['OPS_READ', 'OPS_WRITE'],
-    mfaEnabled: false,
     ipAllowlist: ['127.0.0.1/32', '::1'],
     isActive: true,
     lastLoginAt: null,

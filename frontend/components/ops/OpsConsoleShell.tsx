@@ -32,6 +32,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { getApiErrorMessage, isOpsIpNotAllowed } from "@/lib/error-messages";
 import { cn } from "@/lib/utils";
 import { loadShedLabel, loadShedTone } from "@/lib/ops-status-maps";
 import {
@@ -86,7 +87,11 @@ export function OpsConsoleShell({ children }: OpsConsoleShellProps) {
           router.replace("/ops/login");
           return;
         }
-        setSessionError("The ops API didn't respond. Check that the backend is running, then try again.");
+        setSessionError(
+          isOpsIpNotAllowed(err)
+            ? getApiErrorMessage(err)
+            : "The ops API didn't respond. Check that the backend is running, then try again.",
+        );
       });
     return () => {
       cancelled = true;
@@ -392,8 +397,13 @@ function AccountMenu({
             </span>
             <span className="pt-1 text-xs font-normal text-muted-foreground">
               {canWrite ? "Can view and change settings" : "View only"}
-              {session.mfaEnabled ? " · MFA on" : ""}
             </span>
+            {session.clientIp ? (
+              <span className="text-xs font-normal break-all text-muted-foreground">
+                Your IP: <span className="font-mono">{session.clientIp}</span>
+                {session.ipAllowlistStatus === "not_allowed" ? " (not on your allowlist)" : ""}
+              </span>
+            ) : null}
           </DropdownMenuLabel>
         </DropdownMenuGroup>
         <DropdownMenuSeparator />

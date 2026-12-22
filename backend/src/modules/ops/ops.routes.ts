@@ -6,7 +6,8 @@ import { routeRateLimitProfiles } from '@common/rate-limit/rate-limit-policies';
 import { opsAuthGuard } from '@common/guards/ops-auth.guard';
 import { opsPermissionGuard } from '@common/guards/ops-permissions.guard';
 import { OPS_OTP_INPUT_JSON_SCHEMA, parseOpsOtpCodeInput } from './ops-otp-code.js';
-import { OpsService, OPS_BROWSER_SESSION_COOKIE_NAME } from './ops.service';
+import { OpsService, OPS_BROWSER_SESSION_COOKIE_NAME, OPS_CRITICAL_OTP_ACTIONS } from './ops.service';
+import { MERCHANT_GRANTABLE_PERMISSIONS } from '@common/auth/admin-permissions';
 import { OPS_AUDIT_ACTION_TYPES } from './ops-audit-actions';
 import { resolveNotificationRuntimeConfig } from '@common/notifications/notification-runtime-config';
 import { computeWhatsappOtpCost } from '@common/notifications/whatsapp-otp-cost';
@@ -535,17 +536,12 @@ export async function registerOpsRoutes(fastify: FastifyInstance): Promise<void>
           properties: {
             action: {
               type: 'string',
-              enum: [
-                'config-save',
-                'load-shed-change',
-                'user-deactivate',
-                'admin-user-deactivate',
-                'system-restart',
-                'invite-revoke',
-                'delivery-mode'
-              ],
+              enum: [...OPS_CRITICAL_OTP_ACTIONS],
               maxLength: 40
-            }
+            },
+            // The record the action will change (user or invite id). The code then works for that
+            // record only. Optional: untargeted actions and older clients leave it out.
+            targetId: { type: 'string', minLength: 1, maxLength: 80 }
           }
         },
         response: {
@@ -567,10 +563,11 @@ export async function registerOpsRoutes(fastify: FastifyInstance): Promise<void>
       if (!opsUser) {
         throw new AppError(ERROR_CODES.UNAUTHORISED, 'Ops authentication required', 401);
       }
-      const body = request.body as { action: string };
+      const body = request.body as { action: string; targetId?: string };
       return opsService.requestEmailOtp({
         opsUserId: opsUser.id,
         action: body.action,
+        ...(body.targetId ? { targetId: body.targetId } : {}),
         requestIp: request.ip,
         requestPath: request.url,
         method: request.method
@@ -960,13 +957,12 @@ export async function registerOpsRoutes(fastify: FastifyInstance): Promise<void>
                 items: {
                   type: 'object',
                   additionalProperties: false,
-                  required: ['id', 'email', 'name', 'permissions', 'mfaEnabled', 'isActive', 'ipAllowlist', 'lastLoginAt', 'createdAt'],
+                  required: ['id', 'email', 'name', 'permissions', 'isActive', 'ipAllowlist', 'lastLoginAt', 'createdAt'],
                   properties: {
                     id: { type: 'string', maxLength: 80 },
                     email: { type: 'string', maxLength: 160 },
                     name: { type: 'string', maxLength: 160 },
                     permissions: { type: 'array', items: { type: 'string', maxLength: 32 } },
-                    mfaEnabled: { type: 'boolean' },
                     isActive: { type: 'boolean' },
                     ipAllowlist: { type: 'array', items: { type: 'string', maxLength: 120 } },
                     lastLoginAt: { anyOf: [{ type: 'string', maxLength: 40 }, { type: 'null' }] },
@@ -1008,14 +1004,13 @@ export async function registerOpsRoutes(fastify: FastifyInstance): Promise<void>
           200: {
             type: 'object',
             additionalProperties: false,
-            required: ['id', 'email', 'name', 'phone', 'permissions', 'mfaEnabled', 'isActive', 'ipAllowlist', 'lastLoginAt', 'createdAt'],
+            required: ['id', 'email', 'name', 'phone', 'permissions', 'isActive', 'ipAllowlist', 'lastLoginAt', 'createdAt'],
             properties: {
               id: { type: 'string', maxLength: 80 },
               email: { type: 'string', maxLength: 160 },
               name: { type: 'string', maxLength: 160 },
               phone: { anyOf: [{ type: 'string', maxLength: 20 }, { type: 'null' }] },
               permissions: { type: 'array', items: { type: 'string', maxLength: 32 } },
-              mfaEnabled: { type: 'boolean' },
               isActive: { type: 'boolean' },
               ipAllowlist: { type: 'array', items: { type: 'string', maxLength: 120 } },
               lastLoginAt: { anyOf: [{ type: 'string', maxLength: 40 }, { type: 'null' }] },
@@ -1218,6 +1213,73 @@ export async function registerOpsRoutes(fastify: FastifyInstance): Promise<void>
     }
   );
 
+  fastify.post(
+    '/api/v1/ops/admin-users/:adminUserId/permissions',
+    {
+      preHandler: [opsAuthGuard, opsPermissionGuard('ops:write')],
+      config: { rateLimit: routeRateLimitProfiles.opsCritical },
+      schema: {
+        params: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['adminUserId'],
+          properties: {
+            adminUserId: { type: 'string', minLength: 1, maxLength: 80 }
+          }
+        },
+        querystring: emptyObjectSchema,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['permissions', 'reason', 'challengeId', 'otpCode'],
+          properties: {
+            // The full set the admin should hold afterwards, not a change to it.
+            permissions: {
+              type: 'array',
+              minItems: 1,
+              maxItems: 64,
+              items: { type: 'string', enum: [...MERCHANT_GRANTABLE_PERMISSIONS], maxLength: 64 }
+            },
+            reason: { type: 'string', minLength: 10, maxLength: 500 },
+            challengeId: { type: 'string', minLength: 1, maxLength: 80 },
+            otpCode: OPS_OTP_INPUT_JSON_SCHEMA
+          }
+        },
+        response: {
+          200: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['adminUserId', 'permissions'],
+            properties: {
+              adminUserId: { type: 'string', maxLength: 80 },
+              permissions: { type: 'array', items: { type: 'string', maxLength: 64 } }
+            }
+          },
+          ...standardAdminErrorResponses
+        }
+      }
+    },
+    async (request) => {
+      const opsUser = request.opsUser;
+      if (!opsUser) {
+        throw new AppError(ERROR_CODES.UNAUTHORISED, 'Ops authentication required', 401);
+      }
+      const params = request.params as { adminUserId: string };
+      const body = request.body as { permissions: string[]; reason: string; challengeId: string; otpCode: string };
+      return opsService.updateMerchantAdminPermissions({
+        targetAdminUserId: params.adminUserId,
+        requestorOpsUserId: opsUser.id,
+        permissions: body.permissions,
+        reason: body.reason,
+        challengeId: body.challengeId,
+        otpCode: parseOpsOtpCodeInput(body.otpCode, 'otpCode'),
+        requestIp: request.ip,
+        requestPath: request.url,
+        method: request.method
+      });
+    }
+  );
+
   fastify.get(
     '/api/v1/ops/otp/pending',
     {
@@ -1272,15 +1334,27 @@ export async function registerOpsRoutes(fastify: FastifyInstance): Promise<void>
           200: {
             type: 'object',
             additionalProperties: false,
-            required: ['id', 'email', 'name', 'permissions', 'mfaEnabled', 'ipAllowlist', 'lastLoginAt'],
+            required: [
+              'id',
+              'email',
+              'name',
+              'permissions',
+              'ipAllowlist',
+              'lastLoginAt',
+              'clientIp',
+              'ipAllowlistStatus',
+              'ipAllowlistEnforced'
+            ],
             properties: {
               id: { type: 'string', maxLength: 80 },
               email: { type: 'string', maxLength: 160 },
               name: { type: 'string', maxLength: 160 },
               permissions: { type: 'array', items: { type: 'string', maxLength: 32 } },
-              mfaEnabled: { type: 'boolean' },
               ipAllowlist: { type: 'array', items: { type: 'string', maxLength: 120 } },
-              lastLoginAt: { anyOf: [{ type: 'string', maxLength: 40 }, { type: 'null' }] }
+              lastLoginAt: { anyOf: [{ type: 'string', maxLength: 40 }, { type: 'null' }] },
+              clientIp: { type: 'string', maxLength: 64 },
+              ipAllowlistStatus: { type: 'string', enum: ['unrestricted', 'allowed', 'not_allowed'], maxLength: 16 },
+              ipAllowlistEnforced: { type: 'boolean' }
             }
           },
           ...standardAdminErrorResponses
@@ -1292,7 +1366,7 @@ export async function registerOpsRoutes(fastify: FastifyInstance): Promise<void>
       if (!opsUser) {
         throw new AppError(ERROR_CODES.UNAUTHORISED, 'Ops authentication required', 401);
       }
-      return opsService.getOpsSessionProfile(opsUser.id);
+      return opsService.getOpsSessionProfile(opsUser.id, request.ip);
     }
   );
 
@@ -1378,7 +1452,7 @@ export async function registerOpsRoutes(fastify: FastifyInstance): Promise<void>
         challengeId: string;
         otpCode: string;
       };
-      return opsService.setLoadShedModeDirect({
+      return opsService.runOtpProtected(request, opsUser.id, () => opsService.setLoadShedModeDirect({
         request,
         requesterId: opsUser.id,
         mode: body.mode,
@@ -1388,7 +1462,7 @@ export async function registerOpsRoutes(fastify: FastifyInstance): Promise<void>
         requestIp: request.ip,
         requestPath: request.url,
         method: request.method
-      });
+      }));
     }
   );
 
@@ -1546,6 +1620,71 @@ export async function registerOpsRoutes(fastify: FastifyInstance): Promise<void>
     }
   );
 
+  // Recomputes the hash chain. Read-only: it reports problems and changes nothing.
+  fastify.get(
+    '/api/v1/ops/audit/verify',
+    {
+      preHandler: [opsAuthGuard, opsPermissionGuard('ops:read')],
+      config: { rateLimit: routeRateLimitProfiles.opsCritical },
+      schema: {
+        params: emptyObjectSchema,
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            limit: { type: 'integer', minimum: 1, maximum: 10000 }
+          }
+        },
+        response: {
+          200: {
+            type: 'object',
+            additionalProperties: false,
+            required: [
+              'valid',
+              'complete',
+              'checkedAt',
+              'checkedEntries',
+              'totalEntries',
+              'legacyEntries',
+              'unverifiableEntries',
+              'latestHash',
+              'issueCount',
+              'issues'
+            ],
+            properties: {
+              valid: { type: 'boolean' },
+              complete: { type: 'boolean' },
+              checkedAt: { type: 'string', maxLength: 40 },
+              checkedEntries: nonNegativeInteger,
+              totalEntries: nonNegativeInteger,
+              legacyEntries: nonNegativeInteger,
+              unverifiableEntries: nonNegativeInteger,
+              latestHash: { type: ['string', 'null'], maxLength: 80 },
+              issueCount: nonNegativeInteger,
+              issues: {
+                type: 'array',
+                maxItems: 100,
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['id', 'requestId', 'createdAt', 'kind'],
+                  properties: {
+                    id: { type: 'string', maxLength: 80 },
+                    requestId: { type: 'string', maxLength: 160 },
+                    createdAt: { type: 'string', maxLength: 40 },
+                    kind: { type: 'string', maxLength: 40 }
+                  }
+                }
+              }
+            }
+          },
+          ...standardAdminErrorResponses
+        }
+      }
+    },
+    async (request) => opsService.verifyAuditChain(request.query as { limit?: number })
+  );
+
   // ── System restart ────────────────────────────────────────────────────────
 
   fastify.post(
@@ -1586,7 +1725,7 @@ export async function registerOpsRoutes(fastify: FastifyInstance): Promise<void>
         throw new AppError(ERROR_CODES.UNAUTHORISED, 'Ops authentication required', 401);
       }
       const body = request.body as { delayMinutes: number; challengeId: string; otpCode: string };
-      return opsService.scheduleRestart({
+      return opsService.runOtpProtected(request, opsUser.id, () => opsService.scheduleRestart({
         opsUserId: opsUser.id,
         delayMinutes: body.delayMinutes,
         challengeId: body.challengeId,
@@ -1594,7 +1733,7 @@ export async function registerOpsRoutes(fastify: FastifyInstance): Promise<void>
         requestIp: request.ip,
         requestPath: request.url,
         method: request.method
-      });
+      }));
     }
   );
 

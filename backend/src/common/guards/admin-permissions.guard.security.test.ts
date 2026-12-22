@@ -142,47 +142,6 @@ describe('adminPermissionGuard', () => {
     ).resolves.toBeUndefined();
   });
 
-  it('blocks layer C mutation for merchant role', async () => {
-    const guard = adminPermissionGuard('ops:write');
-    const request = {
-      method: 'POST',
-      user: {
-        sub: 'admin_merchant',
-        role: Role.ADMIN,
-        permissions: ['ops:write', 'merchant:*']
-      }
-    } as unknown as AdminGuardRequest;
-    await expect(guard(request, {} as unknown as AdminGuardReply)).rejects.toBeInstanceOf(AppError);
-  });
-
-  it('allows layer C mutation for developer role (including legacy platform scope)', async () => {
-    const guard = adminPermissionGuard('ops:write');
-    const request = {
-      method: 'POST',
-      user: {
-        sub: 'admin_dev',
-        role: Role.ADMIN,
-        permissions: ['ops:write', 'platform:ops:*']
-      }
-    } as unknown as AdminGuardRequest;
-    await expect(guard(request, {} as unknown as AdminGuardReply)).resolves.toBeUndefined();
-    expect(request.adminControlDecision?.role).toBe('developer');
-  });
-
-  it('allows ops write endpoint permission for developer role', async () => {
-    const guard = adminPermissionGuard('ops:write');
-    const request = {
-      method: 'POST',
-      user: {
-        sub: 'admin_dev_approver',
-        role: Role.ADMIN,
-        permissions: ['ops:write', 'developer:*']
-      }
-    } as unknown as AdminGuardRequest;
-    await expect(guard(request, {} as unknown as AdminGuardReply)).resolves.toBeUndefined();
-    expect(request.adminControlDecision?.role).toBe('developer');
-  });
-
   it('allows any listed permission when guard accepts multiple permissions', async () => {
     const guard = adminPermissionGuard('categories:read', 'products:read');
     await expect(

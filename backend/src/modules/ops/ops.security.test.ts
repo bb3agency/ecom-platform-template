@@ -325,31 +325,6 @@ describe('Ops Module Security Tests', () => {
   });
 
   // ============================================================================
-  // MFA ENFORCEMENT (Future)
-  // ============================================================================
-
-  describe('MFA Enforcement (Future)', () => {
-    it('requires MFA verification for users with mfaEnabled=true', () => {
-      const userWithMfa = testDataFactory.opsUser({
-        mfaEnabled: true
-      });
-
-      const userWithoutMfa = testDataFactory.opsUser({
-        mfaEnabled: false
-      });
-
-      expect(userWithMfa.mfaEnabled).toBe(true);
-      expect(userWithoutMfa.mfaEnabled).toBe(false);
-
-      // In real implementation:
-      // if (user.mfaEnabled) {
-      //   session.requiresMfaChallenge = true;
-      //   throw AppError(REQUIRE_MFA, ...)
-      // }
-    });
-  });
-
-  // ============================================================================
   // SECRET HANDLING IN RESPONSES
   // (Ops console receives plaintext secret values by deliberate policy; these
   //  tests cover masking of the `maskedValue` field and audit-summary redaction.)

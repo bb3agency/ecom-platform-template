@@ -108,7 +108,12 @@ export async function isDeliveryEnabled(
   }
 }
 
-/** Persists the switch and drops this process's memo. Other processes follow within 5 s. */
+/** Drops this process's memo. Call it once a new mode is committed; other processes follow within 5 s. */
+export function forgetDeliveryModeMemo(prisma: object): void {
+  memoByClient.delete(prisma);
+}
+
+/** Persists the switch. Inside a transaction, also call `forgetDeliveryModeMemo` after the commit. */
 export async function writeDeliveryMode(
   prisma: DeliveryModeWritePrismaLike,
   row: DeliveryModeRow
@@ -118,7 +123,7 @@ export async function writeDeliveryMode(
     create: { singletonKey: DELIVERY_MODE_SINGLETON_KEY, ...row },
     update: row
   });
-  memoByClient.delete(prisma);
+  forgetDeliveryModeMemo(prisma);
 }
 
 /**

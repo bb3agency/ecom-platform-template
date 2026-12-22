@@ -125,7 +125,7 @@ These must be set in `.env` (or VPS secrets manager) before the process starts. 
 ### Security Salts and Integrity Keys
 
 **`AUDIT_ANCHOR_SECRET`**
-- **What:** HMAC secret used to sign each ops audit log entry's chain hash, creating a tamper-evident linked chain. If an attacker modifies a past audit row, the chain hash verification fails.
+- **What:** HMAC secret used to sign each admin audit log entry's chain hash (the ops audit log uses an unkeyed SHA-256 chain, see `OPS_CONTROL_PLANE_GUIDE.md` 2.5), creating a tamper-evident linked chain. If an attacker modifies a past audit row, the chain hash verification fails.
 - **Mechanism:** `src/common/plugins/observability.plugin.ts` `appendAuditLog()`. Falls back to `JWT_SECRET` if not set — set it independently in production so audit integrity is not coupled to token rotation.
 - **Generation:** `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`
 - **Rotation:** The chain hash of all existing rows is based on the old secret. After rotation, existing rows can no longer be verified with the new secret. Only rotate in case of compromise; treat it as permanent.
@@ -417,6 +417,12 @@ These are stored AES-256-GCM encrypted in the `OpsConfigSecret` table and applie
 - **What:** Legacy TOTP enforcement switch — no longer has any effect. Ops MFA is now implemented as a mandatory email OTP challenge on every privileged write action (`ops:write`); there is no per-user or org-level toggle. Key is retained in env contract for backward-compat but is not read by any live auth path.
 - **Values:** `true` | `false`. **Ignored at runtime.**
 
+**`OPS_IP_ALLOWLIST_ENFORCED`**
+- **What:** Refuses ops sign-in and console requests from addresses outside the operator's `ipAllowlist`. While `false`, such requests are allowed, logged and written to the audit log as `IP_ALLOWLIST_VIOLATION`. Operators with an empty list are never restricted.
+- **Values:** `true` | `false`. Default `false`.
+- **Where:** `.env` only. It cannot be changed from the ops console, so a lock-out can always be undone from the server. Restart the API after changing it.
+- **Before enabling:** follow the steps in `OPS_CONTROL_PLANE_GUIDE.md` 2.5.1. It depends on `TRUSTED_PROXY_ALLOWLIST_CIDR` being right.
+
 **`OPS_METRICS_TOKEN`**
 - **What:** Static bearer token sent as `x-ops-token` header to access `GET /api/v1/ops/metrics` (Prometheus scrape endpoint). Plain string comparison — not a JWT. Configure your Prometheus scraper to send this in its scrape config.
 - **Generation:** `node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"`
@@ -431,7 +437,9 @@ These are stored AES-256-GCM encrypted in the `OpsConfigSecret` table and applie
   - If `socket.remoteAddress` is in this CIDR → trust `X-Forwarded-For` as the real client IP.
   - If not → use `socket.remoteAddress` directly (direct connection, no proxy — spoofed headers ignored).
 - **Format:** e.g. `10.0.0.1/32` (your nginx/LB IP).
-- **Why important:** Required for accurate request IP logging and webhook IP allowlist enforcement.
+- **Behind Cloudflare:** also list Cloudflare's published ranges, or have Nginx restore the visitor address. Otherwise the client IP is a Cloudflare edge server.
+- **If empty:** no forwarded header is trusted, and every visitor has the address of Nginx or the Docker gateway. Per-IP rate limits are then shared by all visitors.
+- **Why important:** Required for accurate request IP logging, per-IP rate limits, and the webhook and ops IP allowlists.
 
 **`REPLAY_APPROVAL_TOKEN`**
 - **What:** Bearer token required to call the analytics data replay endpoints (`POST /api/v1/admin/analytics/replay`). Prevents accidental or unauthorized replay of analytics pipelines. Plain string comparison.

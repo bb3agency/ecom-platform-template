@@ -1184,7 +1184,7 @@ Complete removal of the legacy ops API key authentication path. Ops users now au
 
 *Retained intentionally:*
 - `apiKeyId` / `apiKeyHash` columns on `OpsUser` Prisma model — nullable, no longer populated; retained for backward migration compatibility and DB audit trail
-- `ipAllowlist` field on `OpsUser` and `OpsUserInvite` — stored for audit trail, never enforced at runtime
+- `ipAllowlist` field on `OpsUser` and `OpsUserInvite` — stored for audit trail, never enforced at runtime *(Superseded in December 2026: enforcement is back behind `OPS_IP_ALLOWLIST_ENFORCED`, default off. See `OPS_CONTROL_PLANE_GUIDE.md` 2.5.1.)*
 - `USER_KEY_ROTATED` value in `prisma/migrations/20260518120000_ops_user_mgmt_routes/migration.sql` — migrations are immutable history; enum value simply becomes unused
 
 *Docs updated:*

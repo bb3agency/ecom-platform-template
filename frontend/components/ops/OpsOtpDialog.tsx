@@ -30,7 +30,12 @@ import {
 import { OPS_POPUP_CLASS, OpsField, formatClock, useSecondsUntil } from "@/components/ops/ui/ops-ui";
 import { cn } from "@/lib/utils";
 import { ApiError } from "@/lib/api";
-import { getApiErrorMessageWithHint, isOpsOtpChallengeConsumed, isOpsOtpVerificationError } from "@/lib/error-messages";
+import {
+  getApiErrorMessageWithHint,
+  isOpsAuditLockTimeout,
+  isOpsOtpChallengeConsumed,
+  isOpsOtpVerificationError,
+} from "@/lib/error-messages";
 import { isCompleteOtpCode, normalizeOtpCodeInput } from "@/lib/otp-code";
 import { requestOpsOtpChallenge, type OpsOtpActionType } from "@/lib/ops-client-api";
 
@@ -48,6 +53,8 @@ interface OpsOtpDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   action: OpsOtpActionType;
+  /** The user or invite the action changes. The emailed code names it and works for it only. */
+  targetId?: string;
   title: string;
   description: ReactNode;
   /** Final button, e.g. "Deactivate account". */
@@ -88,13 +95,10 @@ function readAttemptsRemaining(error: unknown): number | null {
   return typeof value === "number" ? value : null;
 }
 
-function isLockTimeout(error: unknown): boolean {
-  return error instanceof ApiError && error.code.toLowerCase() === "ops_audit_chain_lock_timeout";
-}
-
 function OtpDialogBody({
   onOpenChange,
   action,
+  targetId,
   title,
   description,
   confirmLabel,
@@ -130,7 +134,7 @@ function OtpDialogBody({
     setStatus(null);
     setSending(true);
     try {
-      const next = await requestOpsOtpChallenge(action);
+      const next = await requestOpsOtpChallenge(action, targetId);
       setChallenge({ id: next.challengeId, expiresAt: next.expiresAt });
       setCode("");
       setAttemptsLeft(MAX_ATTEMPTS);
@@ -159,7 +163,7 @@ function OtpDialogBody({
       onOpenChange(false);
       return;
     } catch (err) {
-      if (isLockTimeout(err) && lockRetries.current < LOCK_MAX_RETRIES) {
+      if (isOpsAuditLockTimeout(err) && lockRetries.current < LOCK_MAX_RETRIES) {
         lockRetries.current += 1;
         setStatus("The system is busy recording another action. Retrying…");
         window.setTimeout(() => void confirm(), LOCK_RETRY_DELAY_MS);

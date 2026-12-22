@@ -66,7 +66,7 @@ The following controls are normative and must be treated as part of technical ac
 - Admin permission updates are token-issuance scoped (mid-window changes require token revocation/logout for immediate effect).
 - Payment/shipping circuit-breaker state is process-local per replica unless explicitly redesigned for shared state.
 - Prisma delegate drift cleanup is complete: native delegates are used directly (`prisma.returnRequest`, `prisma.storeSettings`) and temporary drift workaround artifacts are removed.
-- `OpsUser.mfaSecretEncrypted` nullable schema behavior is guarded by fail-closed runtime checks when MFA is enabled.
+- `OpsUser.mfaEnabled` / `mfaSecretEncrypted` are unused columns; the emailed code is the second factor for ops.
 - `REFUNDED` transition from admin APIs is deferred/async through the refunds queue, not guaranteed as immediate synchronous status mutation.
 - Frontend delivery is mandatory contract-first simultaneous build + integration via vertical slices (contract -> typed API client -> UI -> real backend integration -> tests), not page-only UI-first delivery.
 - Frontend delivery sequence is mandatory: Foundation -> Ops control plane -> Admin read -> Admin mutation -> Reliability -> Storefront customer journey (see `docs/NEXTJS_FRONTEND_INTEGRATION_GUIDE.md` §1.2).
@@ -1106,7 +1106,7 @@ Public, unauthenticated routes that power the storefront maintenance banner and 
 
 | Method | Path | Auth | Body | Response | Notes |
 |--------|------|------|------|----------|-------|
-| POST | `/otp/request` | Ops auth (`ops:write`) | `{ action, metadata? }` | `{ challengeId, expiresAt }` | Creates `OpsOtpChallenge`; 6-digit OTP sent to ops user email via Resend. Max 3 attempts. |
+| POST | `/otp/request` | Ops auth (`ops:write`) | `{ action, targetId? }` | `{ challengeId, expiresAt }` | Creates `OpsOtpChallenge`; 6-digit OTP sent to ops user email via Resend. Max 3 attempts. |
 | POST | `/otp/verify` | Ops auth + `x-ops-challenge-id` header | `{ otp }` | `{ verified: true, action }` | Transition to `VERIFIED`; failures increment counter; 3 failures → `FAILED`. |
 
 **`[MUST]`** OTP codes are 6-digit numeric (`crypto.randomInt(100000, 999999)`), SHA-256 hashed for storage.
@@ -1152,10 +1152,10 @@ Public, unauthenticated routes that power the storefront maintenance banner and 
 2. Session user `isActive=true` → `401` if deactivated.
 3. For the `ops:write` scope: `challengeId` + `otpCode` in request body match a verified `OpsOtpChallenge` → `403` if missing/expired. (Email OTP challenge — no TOTP/authenticator-app MFA.)
 
-There is no API key path. Access from any IP is allowed; OTP email verification is the sole second factor.
+There is no API key path. OTP email verification is the sole second factor. Requests from outside an operator's `ipAllowlist` are refused when `OPS_IP_ALLOWLIST_ENFORCED=true`, and only recorded otherwise.
 
 **`[MUST]`** Audit logging captures for every ops action:
-- `actionType` (Prisma enum `OpsActionType`): `INVITE_CREATED`, `INVITE_CONSUMED`, `INVITE_EXPIRED_CLEANED`, `INVITE_REVOKED`, `OTP_CHALLENGE_REQUESTED`, `OTP_CHALLENGE_VERIFIED`, `OTP_CHALLENGE_FAILED`, `USER_DEACTIVATED`, `OPS_USER_LOGGED_IN`, `OPS_USER_LOGGED_OUT`, `ENV_READ`, `ENV_UPDATE`, `LOAD_SHED_CHANGE`, `CONTAINER_RESTART`
+- `actionType` (Prisma enum `OpsActionType`): `INVITE_CREATED`, `INVITE_CONSUMED`, `INVITE_EXPIRED_CLEANED`, `INVITE_REVOKED`, `OTP_CHALLENGE_REQUESTED`, `OTP_CHALLENGE_VERIFIED`, `OTP_CHALLENGE_FAILED`, `USER_DEACTIVATED`, `OPS_USER_LOGGED_IN`, `OPS_USER_LOGGED_OUT`, `ENV_READ`, `ENV_UPDATE`, `LOAD_SHED_CHANGE`, `CONTAINER_RESTART`, `QUEUE_MUTATION`, `ADMIN_PERMISSIONS_UPDATED`, `IP_ALLOWLIST_VIOLATION`
 - Actor `opsUserId` and IP
 - `previousChainHash` for tamper-evident chaining
 - `metadata` JSONB for action context
