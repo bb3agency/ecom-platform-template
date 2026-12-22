@@ -181,7 +181,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
   const isCreate = !productId;
   const router = useRouter();
   const api = useAuthenticatedApi();
-  const { adminUser, accessToken } = useAdminAuth();
+  const { adminUser } = useAdminAuth();
   // With delivery off, box sizes and delivery options are hidden. Their stored values stay in
   // state and are saved back unchanged, so nothing is lost if delivery is switched on again.
   const { deliveryEnabled } = useAdminDelivery();
@@ -689,17 +689,9 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
 
         // Upload any pending image files to the newly-created product.
         if (createImageFiles.length > 0) {
-          if (!accessToken) {
-            setError(
-              "Product created but image upload could not start (missing admin session). Add images from the edit page.",
-            );
-            notifyAdminDataChanged(["products", "inventory", "dashboard"]);
-            router.push(`/admin/products/${created.id}`);
-            return;
-          }
           try {
             await uploadAdminProductImages(
-              accessToken,
+              api,
               created.id,
               createImageFiles.map((e) => e.file),
               { altText: created.name, sortOrder: 0 },
@@ -1174,7 +1166,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
   }
 
   async function uploadImageFiles(files: File[], sortOrderOverride?: number) {
-    if (!canWrite || !productId || !accessToken || files.length === 0) return;
+    if (!canWrite || !productId || files.length === 0) return;
     const existingCount = product?.images?.length ?? 0;
     if (existingCount >= MAX_PRODUCT_IMAGES) {
       setError(`A product can have at most ${MAX_PRODUCT_IMAGES} images.`);
@@ -1204,7 +1196,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
     setError(null);
     setSuccess(null);
     try {
-      await uploadAdminProductImages(accessToken, productId, filesToUpload, {
+      await uploadAdminProductImages(api, productId, filesToUpload, {
         altText: newImage.altText.trim() || name.trim() || filesToUpload[0]!.name,
         sortOrder,
       });

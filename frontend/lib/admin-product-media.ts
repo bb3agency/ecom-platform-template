@@ -1,40 +1,19 @@
-import { ApiError, parseApiError } from "@/lib/api";
-import { resolveApiBaseUrl } from "@/lib/api-base";
+import { ApiError } from "@/lib/api";
 import type { AdminProductImage } from "@/lib/admin-api";
+import type { AuthenticatedApiClient } from "@/lib/authenticated-api";
 import { createIdempotencyKey } from "@/lib/idempotency";
 
-function parseUploadResponse(body: unknown): AdminProductImage | AdminProductImage[] {
-  const payload =
-    typeof body === "object" &&
-    body !== null &&
-    "success" in body &&
-    (body as { success: boolean }).success &&
-    "data" in body
-      ? (body as { data: unknown }).data
-      : body;
-
-  if (
-    typeof payload === "object" &&
-    payload !== null &&
-    "items" in payload &&
-    Array.isArray((payload as { items: unknown }).items)
-  ) {
-    return (payload as { items: AdminProductImage[] }).items;
-  }
-
-  return payload as AdminProductImage;
-}
-
+/**
+ * Uploads go through the authenticated client, not a raw `fetch` with the token captured at
+ * render time: a page left open past the token's 15 minutes could not upload anything. The
+ * client repeats the request once after a refresh with the same key, so nothing is stored twice.
+ */
 export async function uploadAdminProductImages(
-  accessToken: string,
+  api: AuthenticatedApiClient,
   productId: string,
   files: File[],
   options: { altText: string; sortOrder: number },
 ): Promise<AdminProductImage[]> {
-  const base = resolveApiBaseUrl();
-  if (!base) {
-    throw new Error("NEXT_PUBLIC_API_BASE_URL is not configured.");
-  }
   if (files.length === 0) {
     throw new ApiError("VALIDATION_ERROR", "Select at least one image file.", 400);
   }
@@ -46,96 +25,26 @@ export async function uploadAdminProductImages(
   form.append("altText", options.altText);
   form.append("sortOrder", String(options.sortOrder));
 
-  const response = await fetch(`${base}/admin/products/${productId}/images/upload`, {
-    method: "POST",
-    credentials: "include",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "idempotency-key": createIdempotencyKey(),
-    },
-    body: form,
-  });
-
-  const body: unknown = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw parseApiError(body, response.status, "Image upload failed");
-  }
-
-  const parsed = parseUploadResponse(body);
-  return Array.isArray(parsed) ? parsed : [parsed];
+  // One file answers with the image itself, several with a list.
+  const saved = await api<AdminProductImage | { items: AdminProductImage[] }>(
+    `/admin/products/${productId}/images/upload`,
+    { method: "POST", idempotencyKey: createIdempotencyKey(), body: form },
+  );
+  return "items" in saved ? saved.items : [saved];
 }
 
 /** Upload the single optional category image (replaces any existing one). Returns the updated category's imageUrl. */
 export async function uploadAdminCategoryImage(
-  accessToken: string,
+  api: AuthenticatedApiClient,
   categoryId: string,
   file: File,
 ): Promise<string> {
-  const base = resolveApiBaseUrl();
-  if (!base) {
-    throw new Error("NEXT_PUBLIC_API_BASE_URL is not configured.");
-  }
-
   const form = new FormData();
   form.append("file", file);
 
-  const response = await fetch(`${base}/admin/categories/${categoryId}/image/upload`, {
-    method: "POST",
-    credentials: "include",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "idempotency-key": createIdempotencyKey(),
-    },
-    body: form,
-  });
-
-  const body: unknown = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw parseApiError(body, response.status, "Image upload failed");
-  }
-
-  const payload =
-    typeof body === "object" && body !== null && "data" in body
-      ? (body as { data: unknown }).data
-      : body;
-  const imageUrl =
-    typeof payload === "object" && payload !== null && "imageUrl" in payload
-      ? (payload as { imageUrl: unknown }).imageUrl
-      : null;
-  return typeof imageUrl === "string" ? imageUrl : "";
-}
-
-export async function uploadAdminProductImage(
-  accessToken: string,
-  productId: string,
-  file: File,
-  options: { altText: string; sortOrder: number },
-): Promise<AdminProductImage> {
-  const base = resolveApiBaseUrl();
-  if (!base) {
-    throw new Error("NEXT_PUBLIC_API_BASE_URL is not configured.");
-  }
-
-  const form = new FormData();
-  form.append("file", file);
-  form.append("altText", options.altText);
-  form.append("sortOrder", String(options.sortOrder));
-
-  const response = await fetch(`${base}/admin/products/${productId}/images/upload`, {
-    method: "POST",
-    credentials: "include",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "idempotency-key": createIdempotencyKey(),
-    },
-    body: form,
-  });
-
-  const body: unknown = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw parseApiError(body, response.status, "Image upload failed");
-  }
-
-  const parsed = parseUploadResponse(body);
-  return Array.isArray(parsed) ? parsed[0]! : parsed;
+  const category = await api<{ imageUrl?: string | null }>(
+    `/admin/categories/${categoryId}/image/upload`,
+    { method: "POST", idempotencyKey: createIdempotencyKey(), body: form },
+  );
+  return category.imageUrl ?? "";
 }

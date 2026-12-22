@@ -1,5 +1,5 @@
-import { apiClient, parseApiError } from "@/lib/api";
-import { resolveApiBaseUrl } from "@/lib/api-base";
+import { apiClient } from "@/lib/api";
+import type { AuthenticatedApiClient } from "@/lib/authenticated-api";
 import { createIdempotencyKey } from "@/lib/idempotency";
 
 export interface GalleryImage {
@@ -37,55 +37,34 @@ export async function fetchPublicGallery(): Promise<PublicGalleryResponse> {
 }
 
 /** Admin — all gallery images (active + hidden), ordered. */
-export async function fetchAdminGallery(accessToken: string): Promise<GalleryImage[]> {
-  const res = await apiClient<{ items: GalleryImage[] }>("/admin/gallery", {
+export async function fetchAdminGallery(api: AuthenticatedApiClient): Promise<GalleryImage[]> {
+  const res = await api<{ items: GalleryImage[] }>("/admin/gallery", {
     method: "GET",
-    accessToken,
   });
   return res.items;
 }
 
 /** Admin — upload a new image (multipart) with optional caption + alt text. */
 export async function uploadGalleryImage(
-  accessToken: string,
+  api: AuthenticatedApiClient,
   file: File,
   options: { caption?: string; altText?: string; capturedAt?: string } = {},
 ): Promise<GalleryImage> {
-  const base = resolveApiBaseUrl();
-  if (!base) {
-    throw new Error("NEXT_PUBLIC_API_BASE_URL is not configured.");
-  }
-
   const form = new FormData();
   form.append("file", file);
   if (options.caption !== undefined) form.append("caption", options.caption);
   if (options.altText !== undefined) form.append("altText", options.altText);
   if (options.capturedAt) form.append("capturedAt", options.capturedAt);
 
-  const response = await fetch(`${base}/admin/gallery`, {
+  return api<GalleryImage>("/admin/gallery", {
     method: "POST",
-    credentials: "include",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "idempotency-key": createIdempotencyKey(),
-    },
+    idempotencyKey: createIdempotencyKey(),
     body: form,
   });
-
-  const body: unknown = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw parseApiError(body, response.status, "Image upload failed");
-  }
-
-  const payload =
-    typeof body === "object" && body !== null && "data" in body
-      ? (body as { data: GalleryImage }).data
-      : (body as GalleryImage);
-  return payload;
 }
 
 export async function updateGalleryImage(
-  accessToken: string,
+  api: AuthenticatedApiClient,
   id: string,
   patch: {
     caption?: string | null;
@@ -96,53 +75,48 @@ export async function updateGalleryImage(
     capturedAt?: string | null;
   },
 ): Promise<GalleryImage> {
-  return apiClient<GalleryImage>(`/admin/gallery/${id}`, {
+  return api<GalleryImage>(`/admin/gallery/${id}`, {
     method: "PATCH",
-    accessToken,
     body: JSON.stringify(patch),
   });
 }
 
 export async function deleteGalleryImage(
-  accessToken: string,
+  api: AuthenticatedApiClient,
   id: string,
 ): Promise<{ message: string }> {
-  return apiClient<{ message: string }>(`/admin/gallery/${id}`, {
+  return api<{ message: string }>(`/admin/gallery/${id}`, {
     method: "DELETE",
-    accessToken,
   });
 }
 
 /** Persist a new display order — `orderedIds` is the full list in the desired order. */
 export async function reorderGallery(
-  accessToken: string,
+  api: AuthenticatedApiClient,
   orderedIds: string[],
 ): Promise<GalleryImage[]> {
-  const res = await apiClient<{ items: GalleryImage[] }>("/admin/gallery/reorder", {
+  const res = await api<{ items: GalleryImage[] }>("/admin/gallery/reorder", {
     method: "PATCH",
-    accessToken,
     body: JSON.stringify({ orderedIds }),
   });
   return res.items;
 }
 
 /** Read the storefront gallery on/off toggle (StoreSettings.galleryEnabled, via the COD settings endpoint). */
-export async function fetchGalleryEnabled(accessToken: string): Promise<boolean> {
-  const res = await apiClient<{ galleryEnabled: boolean }>("/admin/settings/cod", {
+export async function fetchGalleryEnabled(api: AuthenticatedApiClient): Promise<boolean> {
+  const res = await api<{ galleryEnabled: boolean }>("/admin/settings/cod", {
     method: "GET",
-    accessToken,
   });
   return res.galleryEnabled;
 }
 
 /** Toggle the storefront gallery on/off. */
 export async function setGalleryEnabled(
-  accessToken: string,
+  api: AuthenticatedApiClient,
   enabled: boolean,
 ): Promise<boolean> {
-  const res = await apiClient<{ galleryEnabled: boolean }>("/admin/settings/cod", {
+  const res = await api<{ galleryEnabled: boolean }>("/admin/settings/cod", {
     method: "PATCH",
-    accessToken,
     body: JSON.stringify({ galleryEnabled: enabled }),
   });
   return res.galleryEnabled;

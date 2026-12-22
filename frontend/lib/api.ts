@@ -75,7 +75,11 @@ export function parseApiError(
   return new ApiError("UNKNOWN_ERROR", fallbackMessage, status);
 }
 
-function requestTimeoutMs(path: string): number {
+/** Photos over a phone connection: the 30 s of a JSON call would cut a healthy upload off. */
+const UPLOAD_TIMEOUT_MS = 300_000;
+
+function requestTimeoutMs(path: string, isUpload: boolean): number {
+  if (isUpload) return UPLOAD_TIMEOUT_MS;
   if (path.startsWith("/auth/")) {
     return 12_000;
   }
@@ -142,7 +146,7 @@ export async function apiClient<T>(
         ...headers,
       },
     },
-    requestTimeoutMs(path),
+    requestTimeoutMs(path, isFormData),
   );
 
   const body: unknown = await response.json().catch(() => ({}));

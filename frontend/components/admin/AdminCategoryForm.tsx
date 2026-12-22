@@ -23,7 +23,6 @@ import { createIdempotencyKey } from "@/lib/idempotency";
 import { notifyAdminDataChanged } from "@/lib/admin-data-refresh";
 import { uploadAdminCategoryImage } from "@/lib/admin-product-media";
 import { resolveProductImageUrl } from "@/lib/media-url";
-import { useAuthStore } from "@/stores/auth";
 import Image from "next/image";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { cn } from "@/lib/utils";
@@ -122,7 +121,6 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
   const [pendingImageFile, setPendingImageFile] = useState<File | null>(null);
   const [pendingPreviewUrl, setPendingPreviewUrl] = useState<string | null>(null);
   const [uploadingImage, setUploadingImage] = useState(false);
-  const accessToken = useAuthStore((st) => st.accessToken);
   const [isActive, setIsActive] = useState(true);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -209,13 +207,9 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
   async function handleImageFileSelected(file: File | null) {
     if (!file) return;
     if (isEdit && category) {
-      if (!accessToken) {
-        setSubmitError("Session expired — sign in again to upload images.");
-        return;
-      }
       setUploadingImage(true);
       try {
-        const uploadedUrl = await uploadAdminCategoryImage(accessToken, category.id, file);
+        const uploadedUrl = await uploadAdminCategoryImage(api, category.id, file);
         setImageUrl(uploadedUrl);
         notifyAdminDataChanged(["categories", "products", "dashboard"]);
       } catch (err) {
@@ -266,9 +260,9 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
         });
         // Upload the held image now that the category has an id — a failed
         // upload must not roll back the created category.
-        if (pendingImageFile && created?.id && accessToken) {
+        if (pendingImageFile && created?.id) {
           try {
-            await uploadAdminCategoryImage(accessToken, created.id, pendingImageFile);
+            await uploadAdminCategoryImage(api, created.id, pendingImageFile);
           } catch (uploadErr) {
             toast.error(
               `Category created, but the image upload failed: ${getApiErrorMessage(uploadErr)}`,

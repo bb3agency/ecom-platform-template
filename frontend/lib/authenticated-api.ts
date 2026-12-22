@@ -43,7 +43,10 @@ export async function refreshSessionToken(
   return refreshedToken;
 }
 
-export function createAuthenticatedApiClient(deps: AuthenticatedApiDeps) {
+/** `apiClient` with the current session: a 401 refreshes once and repeats the same request. */
+export type AuthenticatedApiClient = <T>(endpoint: string, options?: ApiClientOptions) => Promise<T>;
+
+export function createAuthenticatedApiClient(deps: AuthenticatedApiDeps): AuthenticatedApiClient {
   return async function authenticatedApiClient<T>(
     endpoint: string,
     options: AuthenticatedOptions = {},
