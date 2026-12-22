@@ -135,6 +135,24 @@ const run = (prisma: PrismaClient, alert = vi.fn(async () => undefined), overrid
   });
 
 describe('reclaimStuckWebhookInboxEvents', () => {
+  it('logs what the sweep did, and stays quiet when there was nothing to do', async () => {
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const sweep = (rows: InboxRow[]) =>
+      reclaimStuckWebhookInboxEvents({
+        prisma: createFakePrisma(rows).prisma,
+        sendTechnicalFailureAlert: async () => undefined,
+        config,
+        now: () => NOW,
+        log
+      });
+
+    await sweep([]);
+    expect(log.info).not.toHaveBeenCalled();
+
+    await sweep([makeRow()]);
+    expect(log.info).toHaveBeenCalledWith(expect.objectContaining({ scanned: 1, reEnqueued: 1 }), expect.any(String));
+  });
+
   it('re-drives a stale PROCESSING row through the outbox and marks it ENQUEUED', async () => {
     const fake = createFakePrisma([makeRow()]);
 
