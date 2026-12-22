@@ -101,7 +101,15 @@ type IdempotencyDelegate = {
   }) => Promise<{ id: string }>;
 };
 
-export async function idempotencyPreHandler(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+/**
+ * Answers a repeated key from the stored record. A replay must RETURN the reply: `reply.sent` only
+ * turns true once the async onSend hooks have run, so without it Fastify goes on to the handler
+ * and performs the action a second time behind a correct-looking replay.
+ */
+export async function idempotencyPreHandler(
+  request: FastifyRequest,
+  reply: FastifyReply
+): Promise<FastifyReply | void> {
   const delegate = request.server.prisma.idempotencyRecord as unknown as IdempotencyDelegate;
   const idempotencyKey = getIdempotencyKeyHeader(request);
   if (!idempotencyKey) {
@@ -174,8 +182,7 @@ export async function idempotencyPreHandler(request: FastifyRequest, reply: Fast
     if (existing.status === 'COMPLETED' && existing.responsePayload) {
       recordIdempotencyHit(route, 'replayed');
       reply.header('Idempotent-Replayed', 'true');
-      reply.code(existing.responseStatus ?? 200).send(existing.responsePayload as object);
-      return;
+      return reply.code(existing.responseStatus ?? 200).send(existing.responsePayload as object);
     }
   }
 
@@ -295,8 +302,7 @@ export async function idempotencyPreHandler(request: FastifyRequest, reply: Fast
     if (concurrent.status === 'COMPLETED' && concurrent.responsePayload) {
       recordIdempotencyHit(route, 'replayed');
       reply.header('Idempotent-Replayed', 'true');
-      reply.code(concurrent.responseStatus ?? 200).send(concurrent.responsePayload as object);
-      return;
+      return reply.code(concurrent.responseStatus ?? 200).send(concurrent.responsePayload as object);
     }
 
     throw new AppError(ERROR_CODES.CONFLICT, 'Request with this Idempotency-Key is already processing', 409);
