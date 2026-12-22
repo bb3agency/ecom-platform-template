@@ -16,7 +16,10 @@
 #   TEMPLATE_REMOTE=template ./backend/scripts/check-core-drift.sh
 #   CORE_DRIFT_STRICT=true TEMPLATE_REMOTE=template ./backend/scripts/check-core-drift.sh
 # Requires: jq, git, and a `template` remote pointing at the core template repo.
-# Reads: ../core-manifest.json (relative to repo root) and PLATFORM_VERSION.
+# Reads: PLATFORM_VERSION, and core-manifest.json AS OF each layer's pinned tag — the
+# same copy sync-core.mjs syncs by. (The two layers are pinned and merged separately, so
+# the working-tree manifest, which arrives with the backend sync, may be newer than the
+# frontend pin and would report files that release never delivered.)
 # See backend/docs/PLATFORM_VERSIONING_AND_SYNC_GUIDE.md §7.
 set -euo pipefail
 
@@ -39,8 +42,10 @@ skip_or_fail() {
   exit 0
 }
 
-command -v jq >/dev/null || skip_or_fail "jq not installed"
 [ -f "$MANIFEST" ] || { echo "ERROR: $MANIFEST not found"; exit 2; }
+# Needs no template remote, so it runs before anything that may skip.
+node backend/scripts/check-core-manifest.mjs || exit 1
+command -v jq >/dev/null || skip_or_fail "jq not installed"
 
 # Resolve the pinned core versions -> template tags to diff against.
 be_ver="$(awk -F': ' '/^backend-core:/  {print $2}' PLATFORM_VERSION | tr -d ' \r')"
@@ -83,16 +88,23 @@ check_layer() {
     skip_or_fail "pinned tag $tag not found on $TEMPLATE_REMOTE (is the template tagged & pushed?)"
   fi
 
-  local pathspec=()
-  mapfile -t inc < <(jq -r ".${layer_key}.include[]" "$MANIFEST")
-  mapfile -t exc < <(jq -r ".${layer_key}.exclude[]" "$MANIFEST")
+  local pathspec=() manifest_json
+  manifest_json="$(git show "$tag:$MANIFEST" 2>/dev/null || cat "$MANIFEST")"
+  # tr: jq on Windows ends lines with CRLF, which turns every pathspec into a no-match.
+  mapfile -t inc < <(jq -r ".${layer_key}.include[]" <<<"$manifest_json" | tr -d '\r')
+  mapfile -t exc < <(jq -r ".${layer_key}.exclude[]" <<<"$manifest_json" | tr -d '\r')
+  if [ "${#inc[@]}" -eq 0 ]; then
+    echo "ERROR: no ${layer_key}.include in $MANIFEST at $tag"
+    exit 2
+  fi
   pathspec=("${inc[@]}")
   for e in "${exc[@]}"; do pathspec+=(":(exclude)$e"); done
   for a in "${ALLOW[@]}"; do [ -n "$a" ] && pathspec+=(":(exclude)$a"); done
 
   echo "── Diffing ${layer_key} files against $tag ──"
   local drift
-  drift="$(git diff --name-only "$tag" -- "${pathspec[@]}" 2>/dev/null || true)"
+  # A git error must not read as "no drift".
+  drift="$(git diff --name-only "$tag" -- "${pathspec[@]}")" || { echo "ERROR: git diff against $tag failed"; exit 2; }
   if [ -n "$drift" ]; then
     echo "DRIFT detected in ${layer_key} files (must match $tag):"
     echo "$drift" | sed 's/^/  /'

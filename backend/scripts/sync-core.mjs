@@ -12,10 +12,15 @@
  *   • only genuine overlaps produce conflict markers (which fail CI → resolved in the PR),
  *   • file deletions AND renames between versions ARE applied (the old engine could not),
  *   • the design layer / client extensions / approved-divergence paths are never touched,
- *   • PLATFORM_VERSION only ever ADVANCES (downgrade guard).
+ *   • PLATFORM_VERSION only ever ADVANCES (downgrade guard),
+ *   • WHICH paths are core is read from the REQUESTED TAG's core-manifest.json, so a
+ *     path a release newly declares core is delivered by that same release,
+ *   • a delta that cannot be applied at all fails the run instead of bumping the marker.
  *
  * It does NOT commit — it leaves the working tree ready for a workflow (or a
- * human) to review the diff, then commit + open a PR.
+ * human) to review the diff, then commit + open a PR. Conflicted files keep their
+ * markers in the working tree but leave no unmerged index entries, because git
+ * refuses `checkout -B` / `commit` while any exist.
  *
  * Usage:
  *   node backend/scripts/sync-core.mjs --tag backend-core-v0.1.5 [--remote template]
@@ -30,11 +35,20 @@ import { dirname, join } from 'node:path';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..'); // backend/scripts -> repo root
 
+// Node caps captured output at 1 MiB by default; a release delta can exceed that.
+const MAX_BUFFER = 256 * 1024 * 1024;
+
 function git(args, opts = {}) {
-  return execFileSync('git', args, { cwd: ROOT, encoding: 'utf8', ...opts });
+  return execFileSync('git', args, { cwd: ROOT, encoding: 'utf8', maxBuffer: MAX_BUFFER, ...opts });
 }
-function gitQuiet(args) {
-  return execFileSync('git', args, { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+function gitQuiet(args, opts = {}) {
+  return execFileSync('git', args, {
+    cwd: ROOT,
+    encoding: 'utf8',
+    maxBuffer: MAX_BUFFER,
+    stdio: [opts.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+    ...opts
+  });
 }
 function tagExists(t) {
   try {
@@ -72,15 +86,6 @@ const m = /^(backend|frontend)-core-v(\d+\.\d+\.\d+)$/.exec(tag);
 if (!m) fail(`tag '${tag}' must look like backend-core-vX.Y.Z or frontend-core-vX.Y.Z`);
 const layer = m[1]; // 'backend' | 'frontend'
 const version = m[2];
-
-// ---------- load manifest ----------
-const manifestPath = join(ROOT, 'core-manifest.json');
-if (!existsSync(manifestPath)) fail('core-manifest.json not found at repo root');
-const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-const layerKey = layer === 'backend' ? 'backendCore' : 'frontendCore';
-const includes = manifest[layerKey]?.include ?? [];
-const excludes = manifest[layerKey]?.exclude ?? [];
-if (includes.length === 0) fail(`core-manifest.json has no ${layerKey}.include`);
 
 // ---------- read PLATFORM_VERSION: current pinned version + approved divergences ----------
 const pvPath = join(ROOT, 'PLATFORM_VERSION');
@@ -126,12 +131,6 @@ function toPathspec(p, exclude = false) {
   }
   return exclude ? `:(exclude)${p}` : p;
 }
-const includeSpecs = includes.map((p) => toPathspec(p, false));
-const negatives = [
-  ...excludes.map((p) => toPathspec(p, true)),
-  ...approved.map((p) => toPathspec(p, true))
-];
-
 // ---------- fetch + verify tags ----------
 console.log(
   `Syncing ${layer}-core: ${currentVersion ?? '(unknown)'} → ${version}  (tag ${tag}, remote: ${remote})`
@@ -148,38 +147,162 @@ if (approved.length) {
   console.log(`  Preserving approved-divergence (not overwritten): ${approved.join(', ')}`);
 }
 
+// ---------- load manifest (from the requested tag) ----------
+// The client's own copy describes the PREVIOUS release. Reading it here meant a path a
+// release newly declared core was skipped by that very release: 0.6.1 moved the CSP into
+// proxy.ts, and clients would have lost the old policy without receiving the new one.
+const MANIFEST = 'core-manifest.json';
+function manifestAt(ref) {
+  try {
+    return gitQuiet(['show', `${ref}:${MANIFEST}`]);
+  } catch {
+    return null;
+  }
+}
+function loadManifest() {
+  let text = manifestAt(tag);
+  if (text === null) {
+    // Only a tag older than the manifest itself lands here.
+    console.warn(`  WARN: ${tag} carries no ${MANIFEST} — falling back to this repo's copy.`);
+    if (!existsSync(join(ROOT, MANIFEST))) fail(`${MANIFEST} not found in ${tag} or at repo root`);
+    text = readFileSync(join(ROOT, MANIFEST), 'utf8');
+  }
+  return JSON.parse(text);
+}
+const manifest = loadManifest();
+const layerKey = layer === 'backend' ? 'backendCore' : 'frontendCore';
+/** The layer's core paths as git pathspecs; approved divergences are never core here. */
+function layerSpecs(source) {
+  return [
+    ...(source[layerKey]?.include ?? []).map((p) => toPathspec(p, false)),
+    ...(source[layerKey]?.exclude ?? []).map((p) => toPathspec(p, true)),
+    ...approved.map((p) => toPathspec(p, true))
+  ];
+}
+const includes = manifest[layerKey]?.include ?? [];
+if (includes.length === 0) fail(`${MANIFEST} has no ${layerKey}.include`);
+const coreSpecs = layerSpecs(manifest);
+const negatives = coreSpecs.slice(includes.length);
+
 const oldTag = currentVersion ? `${layer}-core-v${currentVersion}` : null;
 const changelog = layer === 'backend' ? 'backend/CHANGELOG.md' : 'frontend/CHANGELOG.md';
 const conflicts = [];
 
-/** Apply `git diff oldTag..newTag -- <spec>` onto the working tree via 3-way. */
-function applyDelta(pathspecs, label) {
-  const patch = git(['diff', '--binary', oldTag, tag, '--', ...pathspecs, ...negatives]);
-  if (!patch.trim()) {
-    return false; // no change between versions for these paths
+const lines = (out) => out.split('\0').filter(Boolean);
+const literal = (p) => `:(literal)${p}`;
+const excludeLiteral = (p) => `:(exclude,literal)${p}`;
+
+/** Files of the requested tag that the given pathspecs select. */
+function filesInTag(specs) {
+  const emptyTree = git(['hash-object', '-t', 'tree', '--stdin'], { input: '' }).trim();
+  return lines(git(['diff', '--name-only', '--no-renames', '-z', emptyTree, tag, '--', ...specs]));
+}
+
+/**
+ * Files this release newly declares core whose copy here is not the tag's. No sync ever
+ * touched them, so the old tag is not what this repo actually started from:
+ *   stale  — byte-identical to some earlier template version: never edited, just never
+ *            updated, so the tag's version can replace it;
+ *   edited — a real client edit, which the delta must merge into like any other.
+ */
+function newlyCoreFiles(have) {
+  const before = manifestAt(oldTag);
+  if (before === null) return { stale: [], edited: [] };
+  const wasCore = new Set(filesInTag(layerSpecs(JSON.parse(before))));
+  const stale = [];
+  const edited = [];
+  for (const file of filesInTag(coreSpecs)) {
+    if (wasCore.has(file) || !have.has(file)) continue;
+    const mine = git(['rev-parse', `:${file}`]).trim();
+    if (mine === git(['rev-parse', `${tag}:${file}`]).trim()) continue;
+    const history = git(['log', '--format=', '--raw', '--no-abbrev', '--no-renames', tag, '--', literal(file)]);
+    (history.includes(mine) ? stale : edited).push(file);
   }
-  try {
-    // --3way: fall back to a true 3-way merge (leaving conflict markers) where
-    // context doesn't apply cleanly, instead of rejecting the whole patch.
-    git(['apply', '--3way', '--whitespace=nowarn'], { input: patch });
-  } catch (e) {
-    // --3way exits non-zero when it produced conflict markers; that is expected
-    // and recoverable (CI will go red on the markers). A hard failure (base blob
-    // missing, malformed patch) also lands here — surface it but keep going so the
-    // operator sees the full picture.
-    const msg = `${e.stderr || ''}${e.stdout || ''}${e.message || ''}`;
-    const conflicted = msg.match(/with conflicts|U\s+\S+|needs merge/i);
-    if (!conflicted) {
-      console.warn(`  ⚠ ${label}: git apply reported: ${msg.trim().split('\n').slice(0, 3).join(' | ')}`);
+  return { stale, edited };
+}
+
+/**
+ * Unmerged entries → plain working-tree modifications, content (markers included) kept.
+ * `git checkout -B` and `git commit` both refuse to run while unmerged entries exist, so
+ * leaving them made core-sync.yml die instead of opening its has-conflicts PR.
+ */
+function clearUnmergedEntries() {
+  const unmerged = lines(git(['diff', '--name-only', '--diff-filter=U', '-z']));
+  if (unmerged.length === 0) return [];
+  git(['reset', '-q', '--', ...unmerged.map(literal)]);
+  // A path HEAD does not have (a rename target) is untracked after the reset, which hides
+  // it from `git diff --name-only`; intent-to-add makes it show up again.
+  const known = new Set(lines(git(['ls-files', '-z', '--', ...unmerged.map(literal)])));
+  const untracked = unmerged.filter((f) => !known.has(f) && existsSync(join(ROOT, f)));
+  if (untracked.length) git(['add', '-N', '--', ...untracked.map(literal)]);
+  return unmerged;
+}
+
+/** Apply `git diff oldTag..newTag` over the core paths onto the working tree via 3-way. */
+function applyDelta() {
+  const have = new Set(lines(git(['ls-files', '-z'])));
+  const inOldTag = new Set(lines(git(['ls-tree', '-r', '--name-only', '-z', oldTag])));
+
+  // `git apply` is all-or-nothing: ONE hunk against a file this repo does not have rejects
+  // the whole release. Such a file existed at the old tag but was never delivered here (its
+  // path only became core in this release), so take it whole and leave it out of the delta.
+  const undelivered = filesInTag(coreSpecs).filter((f) => !have.has(f) && inOldTag.has(f));
+  const { stale, edited } = newlyCoreFiles(have);
+  const takenWhole = [...undelivered, ...stale];
+  const deleted = (renames) =>
+    lines(git(['diff', '--name-only', renames, '--diff-filter=D', '-z', oldTag, tag, '--', ...coreSpecs]));
+  // Likewise a deletion of something already gone here is a no-op, not an error.
+  const alreadyGone = deleted('--no-renames').filter((f) => !have.has(f));
+  // And one of something edited here cannot be merged: keep the file and report it. (A
+  // rename is not one of these; git merges the edit into the new path.)
+  const editedThenDeleted = deleted('--find-renames').filter(
+    (f) => have.has(f) && git(['rev-parse', `:${f}`]) !== git(['rev-parse', `${oldTag}:${f}`])
+  );
+
+  const patch = git([
+    'diff', '--binary', oldTag, tag, '--',
+    ...coreSpecs,
+    ...[...takenWhole, ...alreadyGone, ...editedThenDeleted].map(excludeLiteral)
+  ]);
+  if (patch.trim()) {
+    try {
+      // --3way: fall back to a true 3-way merge (leaving conflict markers) where
+      // context doesn't apply cleanly, instead of rejecting the whole patch.
+      gitQuiet(['apply', '--3way', '--whitespace=nowarn'], { input: patch });
+    } catch (e) {
+      // Non-zero means either "applied, with conflicts" (recoverable: unmerged entries
+      // exist) or "nothing applied". The latter must stop the run — going on would bump
+      // PLATFORM_VERSION and open a PR claiming a release that was never delivered.
+      conflicts.push(...clearUnmergedEntries());
+      if (conflicts.length === 0) {
+        fail(
+          `the ${oldTag} → ${tag} delta could not be applied; nothing was changed.\n` +
+            `${e.stderr || e.message || ''}`.trim()
+        );
+      }
     }
   }
-  return true;
+  if (takenWhole.length) {
+    git(['checkout', tag, '--', ...takenWhole.map(literal)]);
+    console.log(`  Newly core file(s), taken whole from ${tag}:`);
+    takenWhole.forEach((f) => console.log(`    ${f}`));
+  }
+  for (const f of editedThenDeleted) {
+    console.log(`::warning file=${f}::${tag} deletes this core file, but this repo has its own edit. Delete it, or move it to the client layer.`);
+  }
+  // The drift gate will reject these; say why, and what to do, before it does.
+  for (const f of edited) {
+    console.log(
+      `::warning file=${f}::this release makes the file core, but this repo has its own edit. Take the template's ` +
+        `('git checkout ${tag} -- "${f}"') or list it under approved-divergence in PLATFORM_VERSION.`
+    );
+  }
 }
 
 if (oldTag && tagExists(oldTag)) {
   // ----- normal path: apply ONLY the delta between versions (3-way) -----
   console.log(`  Applying delta ${oldTag} → ${tag} (3-way merge; client edits preserved)`);
-  applyDelta(includeSpecs, 'core');
+  applyDelta();
   // CHANGELOG is append-only, core-OWNED documentation. Clients routinely diverge
   // from it (they don't carry every template entry), so a 3-way delta reliably
   // CONFLICTS and leaves an unmerged index entry that breaks the downstream
@@ -189,17 +312,6 @@ if (oldTag && tagExists(oldTag)) {
     git(['checkout', tag, '--', changelog]);
   } catch {
     /* changelog optional / absent in tag — ignore */
-  }
-
-  // Detect conflict markers left by --3way in any touched file.
-  const touched = [...new Set(git(['diff', '--name-only']).trim().split('\n').filter(Boolean))];
-  for (const f of touched) {
-    try {
-      const content = readFileSync(join(ROOT, f), 'utf8');
-      if (/^<{7}|^={7}$|^>{7}/m.test(content)) conflicts.push(f);
-    } catch {
-      /* deleted/binary — skip */
-    }
   }
 } else {
   // ----- bootstrap path: no known baseline tag → wholesale checkout (old behavior) -----
@@ -240,8 +352,14 @@ console.log('\nFiles changed by sync:');
 console.log(changed ? changed.split('\n').map((l) => '  ' + l).join('\n') : '  (none — already in sync)');
 
 if (conflicts.length) {
-  console.log(`\n⚠ ${conflicts.length} file(s) have CONFLICT MARKERS — resolve them in the PR:`);
+  console.log(`\n⚠ ${conflicts.length} file(s) CONFLICTED — resolve them in the PR:`);
   conflicts.forEach((f) => console.log(`    ${f}`));
+  // A binary conflict has no markers for CI or a reviewer to trip over.
+  for (const f of conflicts) {
+    const path = join(ROOT, f);
+    if (existsSync(path) && /^<{7} /m.test(readFileSync(path, 'utf8'))) continue;
+    console.log(`::warning file=${f}::core-sync could not merge this file and left no conflict markers — compare it with ${tag} by hand.`);
+  }
   console.log('  (These come from client-local edits overlapping the core change. CI will stay red until resolved.)');
 }
 console.log(`\n✅ ${layer}-core synced to ${version}. Review, then commit + open PR.`);
