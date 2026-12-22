@@ -138,6 +138,7 @@ export async function registerQueuesRoutes(fastify: FastifyInstance): Promise<vo
     );
 
     secured.get<{ Querystring: { page?: number; limit?: number } }>('/api/v1/ops/queues/dlq/entries', {
+      preHandler: [opsAuthGuard, opsPermissionGuard('ops:read')],
       schema: opsQueuesDlqEntriesSchema,
       config: {
         rateLimit: routeRateLimitProfiles.opsRead
@@ -150,7 +151,8 @@ export async function registerQueuesRoutes(fastify: FastifyInstance): Promise<vo
       }
     });
 
-    secured.post<{ Params: { id: string } }>(DLQ_REPLAY_ROUTE, {
+    secured.post<{ Params: { id: string } }>('/api/v1/ops/queues/dlq/entries/:id/replay', {
+      preHandler: [opsAuthGuard, opsPermissionGuard('ops:write')],
       schema: opsQueuesDlqReplaySchema,
       config: {
         rateLimit: routeRateLimitProfiles.opsRead

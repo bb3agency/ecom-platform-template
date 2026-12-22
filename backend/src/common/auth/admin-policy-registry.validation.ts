@@ -97,6 +97,9 @@ function parseGuardedRoutesFromWorkspace(workspaceRoot: string): GuardedRouteRec
   }
   records.push({ method: 'GET', path: '/api/v1/ops/queues', permission: 'ops:read' });
   records.push({ method: 'GET', path: '/api/v1/ops/queues/dlq/summary', permission: 'ops:read' });
+  // Registered on the queues plugin scope with a `handler` property, which the parser does not read.
+  records.push({ method: 'GET', path: '/api/v1/ops/queues/dlq/entries', permission: 'ops:read' });
+  records.push({ method: 'POST', path: '/api/v1/ops/queues/dlq/entries/:id/replay', permission: 'ops:write' });
   records.push({ method: 'GET', path: '/api/v1/admin/settings/cod', permission: 'settings:read' });
   records.push({ method: 'PATCH', path: '/api/v1/admin/settings/cod', permission: 'settings:write' });
   records.push({ method: 'GET', path: '/api/v1/admin/settings/box-presets', permission: 'settings:read' });

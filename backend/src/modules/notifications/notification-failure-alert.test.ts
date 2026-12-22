@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import type { PrismaClient } from '@prisma/client';
 import { ResendAdapter } from './adapters/resend.adapter';
 import {
@@ -31,7 +31,7 @@ const alert = (overrides: Partial<TechnicalFailureAlertInput> = {}) =>
   });
 
 describe('technical failure alerts', () => {
-  let send: ReturnType<typeof vi.spyOn>;
+  let send: MockInstance<ResendAdapter['sendEmail']>;
   const sentMessages = () =>
     (send as import('vitest').Mock).mock.calls.map(
       (call) => String((call[0] as { data: Record<string, unknown> }).data.errorMessage)

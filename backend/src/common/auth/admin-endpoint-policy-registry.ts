@@ -92,6 +92,8 @@ export const ADMIN_ENDPOINT_POLICY_REGISTRY: readonly EndpointPolicy[] = [
   { method: 'DELETE', path: '/api/v1/admin/categories/:id/permanent', permission: 'categories:write', layer: 'A' },
   { method: 'GET', path: '/api/v1/ops/queues', permission: 'ops:read', layer: 'C' },
   { method: 'GET', path: '/api/v1/ops/queues/dlq/summary', permission: 'ops:read', layer: 'C' },
+  { method: 'GET', path: '/api/v1/ops/queues/dlq/entries', permission: 'ops:read', layer: 'C' },
+  { method: 'POST', path: '/api/v1/ops/queues/dlq/entries/:id/replay', permission: 'ops:write', layer: 'C' },
   { method: 'GET', path: '/api/v1/admin/reviews/summary', permission: 'reviews:read', layer: 'A' },
   { method: 'GET', path: '/api/v1/admin/reviews', permission: 'reviews:read', layer: 'A' },
   { method: 'PATCH', path: '/api/v1/admin/reviews/:id/moderate', permission: 'reviews:moderate', layer: 'A' },
