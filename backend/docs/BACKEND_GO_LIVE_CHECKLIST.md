@@ -108,7 +108,7 @@ This checklist validates both:
 - [ ] All SLO alert rules in `observability/slo-rules.yml` have corresponding test cases in `observability/slo-rules.test.yml` (including `QueueDLQDepthHigh` and `AuthChallengeFailureSpike`).
 - [ ] `npm run test:slo-rules` passes (requires `promtool` in CI).
 - [ ] System-wide technical failure alerting is verified: at least one active Ops user and one active Admin user exist in DB (`role IN ('OPS', 'ADMIN')`, `isActive: true`). Resend (`RESEND_API_KEY` + `RESEND_FROM`) is configured for alert delivery.
-- [ ] `StoreSettings.storeName` and `StoreSettings.websiteUrl` are populated — alert emails carry client-identifying metadata. No env fallbacks.
+- [ ] `StoreSettings.storeName` is saved in Admin → Settings → Store, and `STOREFRONT_URL` is set — alert emails use both to identify the client. A saved `StoreSettings.websiteUrl` overrides `STOREFRONT_URL`; the store name has no env fallback.
 - [ ] Per-template primary notification channels are configured in `StoreSettings.primaryNotificationChannels` (DB JSON field). All 13 templates have primary channel set (`EMAIL` default). Configure via direct API: `PATCH /api/v1/admin/settings/notifications` with `primaryChannels` payload (admin JWT). **Note:** Merchant admin UI panel for this was removed 2026-06-07 — use the API directly or ops console for channel provider toggles.
 
 ### 2.9 Ops control plane hardening
