@@ -12,6 +12,26 @@ Each entry MUST carry the **Propagation** block (layers · migration · flag · 
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-22
+
+### Fixed
+- **A file that a release newly declares core was never delivered by that release.** `sync-core.mjs` read the client's own `core-manifest.json`, which describes the previous release. frontend-core 0.6.1 moved the CSP out of `next.config.ts` into `proxy.ts`, the manifest still listed the old `middleware.ts`, and the resulting client PR removed the old policy without adding the new one. The engine now reads the manifest from the requested tag, and the drift gate reads each layer's manifest from its pinned tag.
+- **A merge conflict killed the sync run instead of opening a PR.** Conflicted files left unmerged index entries, so the workflow's `git checkout -B` refused to run. The entries are now cleared and the conflict markers kept for the PR.
+- **A delta that could not be applied at all still advanced `PLATFORM_VERSION`.** It now fails the run.
+- **The drift gate hid git errors**, which read as "no drift".
+- **Coupon fixtures in seven test files expired on 31 December 2026**, which would have turned CI red in every repo from 1 January 2027. They now use a date relative to the run.
+
+### Added
+- `check-core-manifest.mjs` (`npm run check:core-manifest`) fails when a manifest include matches no tracked file. It runs in the reliability gates and inside the drift gate, so client CI gets it too.
+- `sync-core.test.js`: end-to-end tests of the sync engine, including the workflow's real shell steps.
+
+**Propagation:**
+- Severity: **HIGH** - Layers: sync tooling, manifest, tests. No runtime backend code changed.
+- Migration: NO - Flag: none - Design impact: none - Breaking: NO.
+- **MERGE THIS BEFORE ANY FRONTEND SYNC, then dispatch (or re-dispatch) frontend-core 0.6.2.** Each client runs its own copy of the sync engine, so a frontend PR generated before this is merged still lacks `proxy.ts`. Close any open frontend-core 0.6.1 sync PR without merging it.
+- This sync also carries 0.6.2's action: set the shipping webhook token(s) before deploying.
+- Rollback: revert the commit.
+
 ## [0.6.2] - 2026-12-22
 
 ### Fixed
