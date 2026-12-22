@@ -24,6 +24,10 @@ export const ERROR_CODES = {
   // figure, with no money movement and an invoice already issued. The admin UI should branch
   // on this to point at the cancel/refund flow instead of retrying the edit.
   ORDER_PAYMENT_CAPTURED: 'ORDER_PAYMENT_CAPTURED',
+  // The delivery layer does not apply: either the ops delivery switch is off (new checkout
+  // asking for COD) or this order was placed while it was off (ship, AWB, pickup, label,
+  // courier check, fulfilment status, return request). Never retryable as-is.
+  DELIVERY_DISABLED: 'DELIVERY_DISABLED',
   RATE_LIMIT_EXCEEDED: 'RATE_LIMIT_EXCEEDED',
   CONFIG_NOT_READY: 'CONFIG_NOT_READY',
   INTERNAL_ERROR: 'INTERNAL_ERROR',

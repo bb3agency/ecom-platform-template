@@ -8,6 +8,7 @@ const DELHIVERY_TEST_BASE_URL = 'https://delhivery.test';
 function createFastifyStub(overrides: Record<string, unknown> = {}): FastifyInstance {
   return {
     prisma: {
+      deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
       storeSettings: {
         findUnique: vi.fn().mockResolvedValue(null)
       }
@@ -83,6 +84,7 @@ describe('CartService delivery utility methods', () => {
     vi.stubEnv('DELHIVERY_BASE_URL', '');
     const fastify = {
       prisma: {
+        deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: {
           findUnique: vi.fn().mockResolvedValue(null)
         },
@@ -112,6 +114,7 @@ describe('CartService delivery utility methods', () => {
   it('throws validation error when delivery rates are requested without cart items', async () => {
     const fastify = {
       prisma: {
+        deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: {
           findUnique: vi.fn().mockResolvedValue(null)
         },
@@ -149,6 +152,7 @@ describe('CartService delivery utility methods', () => {
 
     const fastify = {
       prisma: {
+        deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: {
           findUnique: vi.fn().mockResolvedValue({
             pickupPincode: '110001'
@@ -199,6 +203,7 @@ describe('CartService delivery utility methods', () => {
 
     const fastify = {
       prisma: {
+        deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: {
           findUnique: vi.fn().mockImplementation(({ select }: { select?: Record<string, boolean> }) => {
             if (select?.couponsEnabled) {
@@ -254,6 +259,7 @@ describe('CartService delivery utility methods', () => {
 
     const fastify = {
       prisma: {
+        deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: {
           findUnique: vi.fn().mockResolvedValue({
             pickupPincode: '110001'
@@ -343,6 +349,7 @@ describe('CartService dual-provider delivery rates', () => {
 
     const fastify = {
       prisma: {
+        deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: {
           findUnique: vi.fn().mockImplementation(({ select }: { select?: Record<string, boolean> }) => {
             if (select?.couponsEnabled) return Promise.resolve({ couponsEnabled: false });
@@ -430,6 +437,7 @@ describe('CartService dual-provider delivery rates', () => {
       redis,
       log: { warn: vi.fn() },
       prisma: {
+        deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: {
           findUnique: vi.fn().mockImplementation(({ select }: { select?: Record<string, boolean> }) => {
             if (select?.couponsEnabled) return Promise.resolve({ couponsEnabled: false });
@@ -506,6 +514,7 @@ describe('CartService dual-provider delivery rates', () => {
     const fastify = {
       log: { warn: vi.fn() },
       prisma: {
+        deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: {
           findUnique: vi.fn().mockImplementation(({ select }: { select?: Record<string, boolean> }) => {
             if (select?.couponsEnabled) return Promise.resolve({ couponsEnabled: false });
@@ -568,6 +577,7 @@ describe('CartService dual-provider delivery rates', () => {
     const fastify = {
       log: { warn: vi.fn() },
       prisma: {
+        deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: {
           findUnique: vi.fn().mockImplementation(({ select }: { select?: Record<string, boolean> }) => {
             if (select?.couponsEnabled) return Promise.resolve({ couponsEnabled: false });
@@ -635,6 +645,7 @@ describe('CartService dual-provider delivery rates', () => {
     const fastify = {
       log: { warn: vi.fn() },
       prisma: {
+        deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: {
           findUnique: vi.fn().mockImplementation(({ select }: { select?: Record<string, boolean> }) => {
             if (select?.couponsEnabled) return Promise.resolve({ couponsEnabled: true });
@@ -698,6 +709,7 @@ describe('CartService dual-provider delivery rates', () => {
 
     const fastify = {
       prisma: {
+        deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: {
           findUnique: vi.fn().mockResolvedValue({ pickupPincode: '110001' })
         },

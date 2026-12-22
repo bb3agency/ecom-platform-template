@@ -7,6 +7,7 @@ import { recordFlashSaleAdmission, recordFlashSaleShardContention } from '@commo
 import { redactSensitiveData } from '@common/security/redaction';
 import { ShippingProviderAdapter } from '@common/interfaces/shipping-provider.interface';
 import type { DeliveryRateResult, ServiceabilityResult } from '@common/interfaces/shipping-provider.interface';
+import { isDeliveryEnabled } from '@common/reliability/delivery-mode';
 import { resolvePickupPincode } from '@common/shipping/resolve-pickup-pincode';
 import { assertCouponWithinUsageLimits } from '@common/coupons/coupon-usage';
 import { clampStoredCouponPercentage, MAX_COUPON_PERCENTAGE } from '@common/coupons/percentage-cap';
@@ -573,7 +574,19 @@ export class CartService {
     return this.isNoopMode();
   }
 
-  async checkPincodeServiceability(pincode: string) {
+  /**
+   * @param options.deliveryEnabled - The delivery mode this checkout already resolved. Pass it
+   *   from order creation so one request never mixes two modes; omitted, the live switch is read.
+   */
+  async checkPincodeServiceability(pincode: string, options?: { deliveryEnabled?: boolean }) {
+    // Delivery switched off: there is no serviceability gate and no provider is ever called.
+    // The pincode is still collected because it decides CGST/SGST vs IGST on the invoice.
+    const deliveryEnabled =
+      options?.deliveryEnabled ?? (await isDeliveryEnabled(this.fastify.prisma, this.fastify.log));
+    if (!deliveryEnabled) {
+      return { pincode, serviceable: true };
+    }
+
     // Merchant-fulfilled local delivery: a whitelisted pincode is always serviceable and
     // the courier providers are never consulted (no serviceability calls at all).
     const localSettings = await resolveLocalDeliverySettings(this.fastify.prisma);
@@ -643,6 +656,13 @@ export class CartService {
     const cart = await this.getExistingCartWithItems(userId, sessionToken);
     if (!cart || cart.items.length === 0) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'At least one cart item is required to calculate delivery rates', 400);
+    }
+
+    // Delivery switched off: nothing to quote, so no provider, local-delivery or split logic
+    // runs and no quote is cached. The response keeps the normal shape (zero charge, GST
+    // breakup) so a client that still asks for rates keeps working.
+    if (!(await isDeliveryEnabled(this.fastify.prisma, this.fastify.log))) {
+      return this.buildDeliveryDisabledRates(cart, pincode);
     }
 
     // Decide the fulfilment channel BEFORE quoting. A whitelisted pincode means the merchant
@@ -777,6 +797,42 @@ export class CartService {
       shippingCharge: noopQuote.shippingChargePaise,
       estimatedDays: noopQuote.estimatedDays,
       ...(noopTaxBreakup ? { taxBreakup: noopTaxBreakup } : {})
+    };
+  }
+
+  /** `GET /cart/delivery-rates` while the delivery switch is off: zero charge, no provider. */
+  private async buildDeliveryDisabledRates(
+    cart: {
+      coupon: Coupon | null;
+      items: Array<{
+        quantity: number;
+        priceSnapshot: number;
+        variant: {
+          productId: string;
+          gstRatePercent: number;
+          product: { categoryId: string; attributes: Prisma.JsonValue };
+        };
+      }>;
+    },
+    pincode: string
+  ) {
+    const subtotal = cart.items.reduce((sum, item) => sum + item.priceSnapshot * item.quantity, 0);
+    const couponsEnabled = await isStorefrontCouponsEnabled(this.fastify.prisma);
+    const taxProfile = await this.resolveDeliveryTaxProfile(pincode);
+    const taxBreakup = taxProfile
+      ? this.buildDeliveryTaxBreakup({
+          items: cart.items,
+          discountPaise: couponsEnabled ? this.calculateDiscount(subtotal, cart.coupon, cart.items) : 0,
+          isInterState: taxProfile.isInterState
+        })
+      : null;
+    return {
+      pincode,
+      shippingCharge: 0,
+      // Required by the published response schema (minimum 1). It means nothing here; clients
+      // must hide it when `deliveryEnabled` is false in GET /store/config.
+      estimatedDays: 1,
+      ...(taxBreakup ? { taxBreakup } : {})
     };
   }
 
@@ -1311,6 +1367,19 @@ export class CartService {
       throw new AppError(
         ERROR_CODES.VALIDATION_ERROR,
         'Coupon type BUY_X_GET_Y is deferred and not supported in this release',
+        400
+      );
+    }
+
+    // With delivery switched off there is no charge to waive. Refusing here also clears such a
+    // coupon from a cart it was applied to before the switch (see stripInvalidCouponFromCart).
+    if (
+      coupon.type === CouponType.FREE_SHIPPING &&
+      !(await isDeliveryEnabled(this.fastify.prisma, this.fastify.log))
+    ) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        'This coupon only covers delivery charges, and this store does not charge for delivery.',
         400
       );
     }
