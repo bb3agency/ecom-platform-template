@@ -28,6 +28,7 @@ const REFUND_RULES: Array<{ test: RegExp; kind: HistoryEventKind; label: string 
   { test: /^Refund failed at provider/, kind: "refund-failed", label: "Refund failed" },
   { test: /^Refund failed/, kind: "refund-failed", label: "Refund failed" },
   { test: /^Refund still owed/, kind: "refund-owed", label: "Refund still owed" },
+  { test: /^Stock not returned/, kind: "refund-done", label: "Stock not returned" },
   { test: /^Refund not sent/, kind: "refund-owed", label: "Refund not sent" },
   { test: /^Refund retry requested/, kind: "refund-retry", label: "Refund retried" },
   { test: /^Refund paid outside the gateway/, kind: "refund-done", label: "Refund paid by hand" },

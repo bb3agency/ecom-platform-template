@@ -416,6 +416,28 @@ describe('reconciliation worker', () => {
       });
     });
 
+    it('never restocks an order placed without delivery: the goods may be gone', async () => {
+      createReconciliationWorker({} as never, workerDeps);
+      orders = [refunded('CONFIRMED')];
+      orderFindUnique.mockResolvedValue({
+        id: 'order_x',
+        status: 'CONFIRMED',
+        paymentMode: 'PREPAID',
+        deliveryEnabled: false,
+        items: [{ variantId: 'v1', quantity: 2 }],
+        shipment: null,
+        statusHistory: []
+      });
+
+      await processor?.({ name: 'run-order-lifecycle-check' });
+
+      expect(orderUpdateMany).toHaveBeenCalledWith({
+        where: { id: 'order_x', status: 'CONFIRMED' },
+        data: { status: 'REFUNDED' }
+      });
+      expect(inventoryUpdateMany).not.toHaveBeenCalled();
+    });
+
     it('writes a history row and claims the exact prior status when it heals', async () => {
       createReconciliationWorker({} as never, workerDeps);
       orders = [refunded('DELIVERED')];

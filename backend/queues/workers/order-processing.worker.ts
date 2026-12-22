@@ -15,6 +15,7 @@ import { generateCreditNoteForOrder, type CreditNoteRefund } from '@modules/invo
 import { generateInvoiceForOrder } from '@modules/invoices/generate-invoice';
 import { finalizeCouponUsageForOrder, releaseCouponUsageForOrder } from '@common/coupons/coupon-usage';
 import { lockOrderRow } from '@common/orders/lock-order-row';
+import { restockOnFullRefund } from '@common/orders/restock-on-full-refund';
 import { releaseReservationsForOrder } from '@common/orders/release-reservations';
 import {
   applyStockMovements,
@@ -541,6 +542,8 @@ export function createOrderProcessingWorker(
           return;
         }
 
+        // Before any write: every other path takes the order first and its payment second.
+        await lockOrderRow(tx, payment.orderId);
         const order = await tx.order.findUnique({
           where: { id: payment.orderId },
           include: {
@@ -704,6 +707,12 @@ export function createOrderProcessingWorker(
                   triggeredBy: 'PAYMENT_WEBHOOK',
                   note: `Refund processed (${processedRefundAmount} paise)`
                 }
+              });
+              await restockOnFullRefund(tx, {
+                orderId: order.id,
+                priorStatus: order.status,
+                actor: { type: 'SYSTEM', label: 'order-processing-worker' },
+                reason: `Restocked after order ${order.id} was refunded in full before it was shipped`
               });
               await releaseCouponUsageForOrder(tx, order.id);
             }

@@ -1031,6 +1031,46 @@ describe('order-processing worker error and retry behavior', () => {
     });
   });
 
+  it.each([
+    ['CONFIRMED', undefined, true],
+    ['PROCESSING', true, true],
+    ['CONFIRMED', false, false],
+    ['DELIVERED', true, false]
+  ])('a full refund of a %s order (deliveryEnabled=%s) restocks: %s', async (status, deliveryEnabled, restocks) => {
+    boot();
+    usePaymentRow({ refundPendingAmountPaise: 100000, refundOwedPaise: 100000 });
+    state.tx.order.findUnique.mockResolvedValue({
+      id: 'order_1',
+      status,
+      paymentMode: 'PREPAID',
+      deliveryEnabled,
+      items: [{ variantId: 'v1', quantity: 2 }],
+      shipment: null,
+      user: { email: null, phone: null }
+    });
+    state.tx.orderStatusHistory.findFirst.mockResolvedValue({ id: 'deducted' });
+    state.tx.orderStatusHistory.create.mockResolvedValue(undefined);
+    state.tx.inventory.updateMany.mockResolvedValue({ count: 1 });
+    state.tx.inventory.findUnique.mockResolvedValue({ quantity: 10, lowStockThreshold: 0, lowStockAlerted: false });
+
+    await state.processor?.({
+      name: 'payment-webhook',
+      data: {
+        providerOrderId: 'order_rzp_1',
+        providerPaymentId: 'pay_1',
+        providerRefundId: 'rfnd_1',
+        refundAmountPaise: 100000,
+        event: 'refund.processed',
+        payload: '{}'
+      }
+    });
+
+    const keys = state.tx.inventoryAdjustment.create.mock.calls.map(
+      ([args]) => (args as { data: { idempotencyKey: string } }).data.idempotencyKey
+    );
+    expect(keys).toEqual(restocks ? ['cancel:order_1:v1'] : []);
+  });
+
   describe('a refund of the OTHER capture on the same Razorpay order', () => {
     const duplicate = {
       providerOrderId: 'order_rzp_1',

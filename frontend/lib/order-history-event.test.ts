@@ -28,6 +28,7 @@ describe("describeHistoryEvent", () => {
       label: "Refund paid by hand",
       note: "Refund paid outside the gateway (₹5) by upi — ref UTR1",
     });
+    expect(row("Stock not returned: the items may already have been handed over.").label).toBe("Stock not returned");
     expect(row("Refund not sent (500 paise). Check the payment in Razorpay.").label).toBe("Refund not sent");
     expect(row("Duplicate payment refund processed (500 paise) — payment pay_2, ref rfnd_2.")).toMatchObject({
       kind: "refund-done",
