@@ -136,6 +136,8 @@ export const ADMIN_ENDPOINT_POLICY_REGISTRY: readonly EndpointPolicy[] = [
   { method: 'GET', path: '/api/v1/ops/overview', permission: 'ops:read', layer: 'C' },
   { method: 'GET', path: '/api/v1/ops/load-shed', permission: 'ops:read', layer: 'C' },
   { method: 'POST', path: '/api/v1/ops/load-shed', permission: 'ops:write', layer: 'C' },
+  { method: 'GET', path: '/api/v1/ops/delivery-mode', permission: 'ops:read', layer: 'C' },
+  { method: 'POST', path: '/api/v1/ops/delivery-mode', permission: 'ops:write', layer: 'C' },
   { method: 'GET', path: '/api/v1/ops/config/overview', permission: 'ops:read', layer: 'C' },
   { method: 'POST', path: '/api/v1/ops/config/validate', permission: 'ops:read', layer: 'C' },
   { method: 'GET', path: '/api/v1/ops/config/stored', permission: 'ops:read', layer: 'C' },

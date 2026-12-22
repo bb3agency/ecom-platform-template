@@ -482,6 +482,7 @@ export const getPublicStoreConfigSchema = {
       type: 'object',
       additionalProperties: false,
       required: [
+        'deliveryEnabled',
         'isCodEnabled',
         'minOrderValuePaise',
         'mobileOtpSignupEnabled',
@@ -494,6 +495,11 @@ export const getPublicStoreConfigSchema = {
         'authChallenge'
       ],
       properties: {
+        deliveryEnabled: {
+          type: 'boolean',
+          description:
+            'Ops delivery switch, for NEW checkouts. While false, isCodEnabled and returnsEnabled are false too. Existing orders follow their own `deliveryEnabled` field.'
+        },
         isCodEnabled: { type: 'boolean' },
         minOrderValuePaise: { type: 'integer', minimum: 0 },
         mobileOtpSignupEnabled: { type: 'boolean' },
