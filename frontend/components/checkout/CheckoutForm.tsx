@@ -21,6 +21,7 @@ import {
   LocalDeliveryBlockedNotice,
   type BlockedLocalDeliveryProduct,
 } from "./LocalDeliveryNotices";
+import { CHECKOUT_DELIVERY_DISABLED_MESSAGE, isDeliveryDisabledError } from "@/lib/delivery-errors";
 import {
   buildCheckoutFingerprint,
   buildDeliveryQuoteFields,
@@ -296,6 +297,14 @@ export function CheckoutForm() {
         // Keep the last known cart. The backend prices the order again on submit.
       });
   }, [accessToken, deliveryEnabled, form, pendingConfirmation, setCart]);
+
+  // The customer usually learns about the change by pressing Place Order, far below the alerts.
+  const deliveryNoticeRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!deliveryChangeNotice) return;
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    deliveryNoticeRef.current?.scrollIntoView({ block: "center", behavior: reduceMotion ? "auto" : "smooth" });
+  }, [deliveryChangeNotice]);
 
   const cartTotalPaise = cart?.total;
   useEffect(() => {
@@ -611,6 +620,8 @@ export function CheckoutForm() {
         "We couldn't confirm whether your order went through. Check your orders before trying again. Retrying here will not place a duplicate.",
         true,
       );
+    } else if (isDeliveryDisabledError(err)) {
+      setError(CHECKOUT_DELIVERY_DISABLED_MESSAGE);
     } else if (err instanceof ApiError && err.code === "VALIDATION_ERROR") {
       setError(getApiErrorMessageWithHint(err));
     } else if (
@@ -856,7 +867,10 @@ export function CheckoutForm() {
         ) : null}
         <div role="status" aria-live="polite" className="contents">
           {deliveryChangeNotice && !pendingConfirmation ? (
-            <div className="flex items-start gap-2 rounded-xl border border-warning-soft bg-warning-soft px-4 py-3 text-sm text-warning">
+            <div
+              ref={deliveryNoticeRef}
+              className="flex items-start gap-2 rounded-xl border border-warning-soft bg-warning-soft px-4 py-3 text-sm text-warning"
+            >
               <Info className="mt-0.5 size-4 shrink-0" aria-hidden />
               {deliveryChangeNotice}
             </div>

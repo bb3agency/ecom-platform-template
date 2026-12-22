@@ -35,9 +35,17 @@ export function canReviewOrder(order: CustomerOrderState): boolean {
   return order.status === (isDeliveryOrder(order) ? "DELIVERED" : "CONFIRMED");
 }
 
-/** Return requests need a delivery we made. `returnsEnabled` is the merchant's own toggle. */
-export function canRequestOrderReturn(order: CustomerOrderState, returnsEnabled: boolean): boolean {
-  return returnsEnabled && isDeliveryOrder(order) && order.status === "DELIVERED";
+/**
+ * Return requests need a delivery we made. While the live switch is off, the settings report
+ * `returnsEnabled: false` for every store, which hides the merchant's real choice; an order we
+ * already delivered stays returnable, so the request is offered and the backend decides.
+ */
+export function canRequestOrderReturn(
+  order: CustomerOrderState,
+  settings: { returnsEnabled: boolean; deliveryEnabled: boolean },
+): boolean {
+  const mayBeAccepted = settings.returnsEnabled || !settings.deliveryEnabled;
+  return mayBeAccepted && isDeliveryOrder(order) && order.status === "DELIVERED";
 }
 
 // ── Copy shared by several screens ───────────────────────────────────────────

@@ -35,10 +35,21 @@ describe("reviews and returns", () => {
   });
 
   it("never offers a return for a delivery-off order", () => {
-    expect(canRequestOrderReturn({ status: "DELIVERED" }, true)).toBe(true);
-    expect(canRequestOrderReturn({ status: "DELIVERED" }, false)).toBe(false);
-    expect(canRequestOrderReturn({ status: "DELIVERED", deliveryEnabled: false }, true)).toBe(false);
-    expect(canRequestOrderReturn({ status: "CONFIRMED", deliveryEnabled: false }, true)).toBe(false);
+    const on = { returnsEnabled: true, deliveryEnabled: true };
+    const switchedOff = { returnsEnabled: false, deliveryEnabled: false };
+    expect(canRequestOrderReturn({ status: "DELIVERED" }, on)).toBe(true);
+    expect(canRequestOrderReturn({ status: "CONFIRMED" }, on)).toBe(false);
+    for (const settings of [on, switchedOff]) {
+      expect(canRequestOrderReturn({ status: "DELIVERED", deliveryEnabled: false }, settings)).toBe(false);
+      expect(canRequestOrderReturn({ status: "CONFIRMED", deliveryEnabled: false }, settings)).toBe(false);
+    }
+  });
+
+  it("keeps returns for orders delivered before the switch, where returnsEnabled always reads false", () => {
+    const order = { status: "DELIVERED", deliveryEnabled: true };
+    expect(canRequestOrderReturn(order, { returnsEnabled: false, deliveryEnabled: false })).toBe(true);
+    // Delivery on: the flag is the merchant's own choice again.
+    expect(canRequestOrderReturn(order, { returnsEnabled: false, deliveryEnabled: true })).toBe(false);
   });
 });
 

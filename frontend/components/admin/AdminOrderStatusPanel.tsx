@@ -11,7 +11,7 @@ import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { ensureArray, type AdminOrderDetailFull, type AdminOrderTimeline } from "@/lib/admin-api";
 import { formatAdminWhen } from "@/lib/admin-format";
 import { notifyAdminDataChanged } from "@/lib/admin-data-refresh";
-import { getApiErrorMessage } from "@/lib/error-messages";
+import { getAdminOrderErrorMessage } from "@/lib/delivery-errors";
 import { createIdempotencyKey } from "@/lib/idempotency";
 import { isDeliveryOrder } from "@/lib/delivery-mode";
 import { buildOrderJourney, type JourneyStage } from "@/lib/order-journey";
@@ -99,7 +99,7 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
       onUpdated?.();
       notifyAdminDataChanged(["orders", "dashboard", "payments", "shipments"]);
     } catch (err) {
-      toast.error(getApiErrorMessage(err));
+      toast.error(getAdminOrderErrorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -118,7 +118,7 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
         notifyAdminDataChanged(["orders", "shipments", "dashboard"]);
       }
     } catch (err) {
-      toast.error(getApiErrorMessage(err));
+      toast.error(getAdminOrderErrorMessage(err));
     } finally {
       setSyncing(false);
     }

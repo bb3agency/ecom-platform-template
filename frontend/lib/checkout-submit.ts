@@ -343,7 +343,11 @@ export interface DeliveryQuoteFields {
   courierCompanyId?: number;
 }
 
-/** Quote fields for the order request; none at all while delivery is off. */
+/**
+ * Quote fields for the order request. While delivery is off the only one is the zero charge the
+ * customer was shown: if the switch is turned on before the order is placed, the backend
+ * compares it with the real charge and answers PRICE_CHANGED instead of charging more.
+ */
 export function buildDeliveryQuoteFields(
   deliveryEnabled: boolean,
   quote: {
@@ -352,7 +356,7 @@ export function buildDeliveryQuoteFields(
     courierCompanyId?: number;
   } | null,
 ): DeliveryQuoteFields {
-  if (!deliveryEnabled) return {};
+  if (!deliveryEnabled) return { shippingChargePaise: 0 };
   return {
     selectedShippingProvider: quote?.selectedShippingProvider,
     shippingChargePaise: quote?.shippingCharge,

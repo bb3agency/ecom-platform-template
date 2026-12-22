@@ -24,6 +24,7 @@ import {
   type OrderLineItem,
 } from "@/lib/orders-api";
 import { canRequestOrderReturn, isDeliveryOrder } from "@/lib/delivery-mode";
+import { getReturnRequestErrorMessage } from "@/lib/delivery-errors";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { formatPrice } from "@/lib/format-price";
 import { formatPaymentModeLabel } from "@/lib/format-payment-mode";
@@ -120,7 +121,7 @@ function OrderItemRow({ item }: { item: OrderLineItem }) {
 export default function AccountOrderDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
-  const { returnsEnabled } = useStoreConfig();
+  const { returnsEnabled, deliveryEnabled } = useStoreConfig();
   const accessToken = useAuthStore((s) => s.accessToken);
   const [order, setOrder] = useState<OrderSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -254,7 +255,7 @@ export default function AccountOrderDetailPage() {
       setReturnItems(refreshed);
       toast.success("Return request submitted");
     } catch (err) {
-      toast.error(getApiErrorMessage(err));
+      toast.error(getReturnRequestErrorMessage(err));
     } finally {
       setBusyAction(null);
     }
@@ -287,7 +288,8 @@ export default function AccountOrderDetailPage() {
     latestReturn !== null && ["REQUESTED", "APPROVED", "PICKED_UP"].includes(latestReturn.status);
   // The order's own flag, not the live store switch: it was fixed when the order was placed.
   const deliveredByStore = isDeliveryOrder(order);
-  const canRequestReturn = canRequestOrderReturn(order, returnsEnabled) && !hasOpenReturn;
+  const canRequestReturn = 
+    canRequestOrderReturn(order, { returnsEnabled, deliveryEnabled }) && !hasOpenReturn;
 
   return (
     <section className="flex flex-col gap-4 sm:gap-5">

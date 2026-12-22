@@ -318,9 +318,9 @@ describe("delivery switched off", () => {
     expect(resolveCheckoutTotalPaise({ deliveryEnabled: true, cartTotalPaise: 50_000, quotedShippingPaise: null })).toBe(50_000);
   });
 
-  it("sends no courier fields with the order", () => {
+  it("sends only the zero charge the customer was shown, so a later charge is refused", () => {
     const quote = { selectedShippingProvider: "DELHIVERY" as const, shippingCharge: 6_000, courierCompanyId: 7 };
-    expect(buildDeliveryQuoteFields(false, quote)).toEqual({});
+    expect(buildDeliveryQuoteFields(false, quote)).toEqual({ shippingChargePaise: 0 });
     expect(buildDeliveryQuoteFields(true, quote)).toEqual({
       selectedShippingProvider: "DELHIVERY",
       shippingChargePaise: 6_000,
@@ -353,9 +353,20 @@ describe("switch flipped while checkout is open", () => {
     expect(shouldRecheckDeliverySwitch(new ApiError("INTERNAL_ERROR", "x", 500))).toBe(false);
   });
 
-  it("shows the backend's own reason for DELIVERY_DISABLED and does not retry it", () => {
-    const refused = new ApiError("DELIVERY_DISABLED", "Cash on Delivery is not available. Please pay online.", 409);
-    expect(getApiErrorMessage(refused)).toBe("Cash on Delivery is not available. Please pay online.");
-    expect(isRetryableCheckoutError(refused)).toBe(false);
+  it("does not retry DELIVERY_DISABLED", () => {
+    expect(isRetryableCheckoutError(new ApiError("DELIVERY_DISABLED", "x", 409))).toBe(false);
+  });
+
+  it("handles PRICE_CHANGED without items: reloads cart and quote, and re-reads the switch", async () => {
+    // Delivery came on after the page loaded: a charge now applies and no line price changed.
+    const err = new ApiError("PRICE_CHANGED", "x", 409);
+    expect(isPriceChangedError(err)).toBe(true);
+    expect(getPriceChangedItems(err)).toEqual([]);
+    expect(shouldRecheckDeliverySwitch(err)).toBe(true);
+    const setCart = vi.fn();
+    const requote = vi.fn();
+    await expect(refreshAfterPriceChange({ loadCart: async () => "cart", setCart, requote })).resolves.toBe(true);
+    expect(setCart).toHaveBeenCalledWith("cart");
+    expect(requote).toHaveBeenCalledTimes(1);
   });
 });
