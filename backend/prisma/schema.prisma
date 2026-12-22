@@ -171,6 +171,8 @@ enum OpsActionType {
   USER_DEACTIVATED
   OPS_USER_LOGGED_IN
   OPS_USER_LOGGED_OUT
+  /// Unused; kept because Postgres cannot drop an enum value.
+  USER_KEY_ROTATED
   QUEUE_MUTATION
   DELIVERY_MODE_CHANGE
 }
@@ -561,6 +563,7 @@ model ProductVariant {
   updatedAt      DateTime    @updatedAt
 
   @@index([productId])
+  @@index([productId, sortOrder])
   @@index([sku])
 }
 
