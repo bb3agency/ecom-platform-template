@@ -307,6 +307,8 @@ describe('cart-cleanup worker — scheduled-process-restart', () => {
   let exitSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
+    // The job opens its own Redis connection; these tests must not depend on one being there.
+    vi.stubEnv('REDIS_URL', '');
     processor = undefined;
     orderCount.mockReset();
     publishMock.mockReset();

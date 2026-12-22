@@ -264,7 +264,7 @@ function getOpsOtpErrorMessage(error: ApiError): string | null {
     return "That code was sent for a different action. Send a new code and try again.";
   }
 
-  if (hintKey === "ops_otp_expired" || (error.code === "TOKEN_EXPIRED" && serverMessage.includes("otp challenge"))) {
+  if (hintKey === "ops_otp_expired") {
     return 'Your verification code has expired. Click "Send OTP to email" to request a new code.';
   }
 
