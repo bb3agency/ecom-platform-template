@@ -828,6 +828,7 @@ export class CartService {
     const taxBreakup = taxProfile
       ? this.buildDeliveryTaxBreakup({
           items: cart.items,
+          couponScope: couponsEnabled ? parseCouponScope(cart.coupon?.applicableTo) : null,
           discountPaise: couponsEnabled ? this.calculateDiscount(subtotal, cart.coupon, cart.items) : 0,
           isInterState: taxProfile.isInterState
         })

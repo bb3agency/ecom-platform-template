@@ -165,7 +165,8 @@ function buildCreditNoteDocument(input: {
       sgstPaise: line.sgstPaise,
       igstPaise: line.igstPaise
     })),
-    shippingPaise: original.shippingPaise
+    // Null on an order placed without delivery: nothing was charged, so nothing to credit.
+    shippingPaise: original.shippingPaise ?? 0
   };
   for (const prior of input.priorNotes) {
     const document = readCreditNoteDocument(prior.documentSnapshot);
