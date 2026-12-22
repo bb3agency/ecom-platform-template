@@ -25,3 +25,5 @@ artifacts/
 
 # Postman (regenerable via scripts/generate-postman-collection.js)
 .postman/
+# Invoices and uploads kept on disk (customer data)
+storage/

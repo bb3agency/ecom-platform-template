@@ -213,15 +213,15 @@ describe('OrdersService webhook idempotency integration', () => {
     });
   });
 
-  it('rejects shipping webhook when occurredAt is outside skew window', async () => {
+  it('rejects shipping webhook when occurredAt is too far in the future', async () => {
     const { service, shippingAdd } = createServiceHarness();
-    const stale = new Date(Date.now() - 400_000).toISOString();
+    const future = new Date(Date.now() + 400_000).toISOString();
     const payload = Buffer.from(
       JSON.stringify({
         awb: 'awb_skew',
         status: 'IN_TRANSIT',
-        description: 'Old timestamp',
-        occurredAt: stale
+        description: 'Future timestamp',
+        occurredAt: future
       })
     );
 

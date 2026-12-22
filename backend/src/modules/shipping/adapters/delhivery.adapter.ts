@@ -21,6 +21,7 @@ import {
   parsePickupSlot,
   payloadIndicatesExistingPickup
 } from '@common/shipping/pickup-detection';
+import { parseCourierTime } from '@common/shipping/courier-time';
 import { normalizeIndianShippingPhone } from '@common/shipping/shiprocket-payload';
 
 type DelhiveryAdapterOptions = {
@@ -329,7 +330,7 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
           const evtOccurredRaw =
             typeof d.StatusDateTime === 'string' ? d.StatusDateTime :
             typeof d.ScanDateTime === 'string' ? d.ScanDateTime : '';
-          const evtOccurredAt = evtOccurredRaw ? this.normalizeEventDateTime(evtOccurredRaw) : undefined;
+          const evtOccurredAt = evtOccurredRaw ? (parseCourierTime(evtOccurredRaw) ?? evtOccurredRaw) : undefined;
 
           events.push({
             status: evtStatus,
@@ -988,14 +989,4 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
 
   // Delhivery scan timestamps are in IST: "2024-06-14 15:30:00" (space-separated, no TZ marker).
   // new Date("2024-06-14 15:30:00") parses as UTC in Node.js, producing timestamps 5h30m too early.
-  private normalizeEventDateTime(raw: string): string {
-    const isoLike = raw.match(/^(\d{4})-(\d{2})-(\d{2})\s(\d{2}):(\d{2}):(\d{2})$/);
-    if (isoLike) {
-      const [, year, month, day, hour, minute, second] = isoLike;
-      const parsed = new Date(`${year}-${month}-${day}T${hour}:${minute}:${second}+05:30`);
-      if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
-    }
-    const fallback = new Date(raw);
-    return Number.isNaN(fallback.getTime()) ? raw : fallback.toISOString();
-  }
 }
