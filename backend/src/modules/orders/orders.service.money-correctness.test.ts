@@ -267,7 +267,7 @@ describe('adminUpdateReturnRequest — refund on REFUNDED (defect 1)', () => {
     expect(data.returnStatusLine).not.toContain('5-7 business days');
   });
 
-  it('records a manual refund owed when the payment has no refundable balance left', async () => {
+  it('asks for no further refund when the whole payment was already refunded', async () => {
     const { service, outbox, history } = buildReturnHarness({
       returnStatus: 'PICKED_UP',
       payment: {
@@ -282,7 +282,8 @@ describe('adminUpdateReturnRequest — refund on REFUNDED (defect 1)', () => {
     await service.adminUpdateReturnRequest('admin_1', 'rr_1', { status: 'REFUNDED' });
 
     expect(refundJobs(outbox)).toHaveLength(0);
-    expect(history.some((h) => h.note.startsWith('Refund still owed'))).toBe(true);
+    expect(history.some((h) => h.note.startsWith('Refund still owed'))).toBe(false);
+    expect(history.some((h) => h.note.startsWith('Return completed'))).toBe(true);
   });
 });
 

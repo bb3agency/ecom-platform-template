@@ -6134,7 +6134,9 @@ export class OrdersService {
     // transition only), so a no-op re-save of an already-REFUNDED return plans nothing.
     type ReturnRefundPlan =
       | { kind: 'PROVIDER'; amountPaise: number }
-      | { kind: 'MANUAL'; amountPaise: number; reason: string };
+      | { kind: 'MANUAL'; amountPaise: number; reason: string }
+      /** All the money is already refunded or already owed: this return adds nothing to pay. */
+      | { kind: 'COVERED'; amountPaise: 0 };
     let refundPlan: ReturnRefundPlan | null = null;
     let pricedItems: PricedReturnItem[] = [];
 
@@ -6243,12 +6245,20 @@ export class OrdersService {
           }
           if (recorded > 0) {
             refundPlan = { ...refundPlan, amountPaise: recorded };
-          } else if (refundPlan.kind === 'PROVIDER') {
-            refundPlan = {
-              kind: 'MANUAL',
-              amountPaise: refundPlan.amountPaise,
-              reason: 'the payment has no refundable balance left'
-            };
+          } else {
+            // Nothing was added. Either the money was never collected, or all of it is already
+            // refunded or owed — then asking for another manual refund would pay it twice.
+            const payment = await tx.payment.findUnique({
+              where: { orderId: returnRequest.orderId },
+              select: { status: true }
+            });
+            if (
+              payment?.status === PaymentStatus.CAPTURED ||
+              payment?.status === PaymentStatus.PARTIALLY_REFUNDED ||
+              payment?.status === PaymentStatus.REFUNDED
+            ) {
+              refundPlan = { kind: 'COVERED', amountPaise: 0 };
+            }
           }
         }
 
@@ -6296,7 +6306,9 @@ export class OrdersService {
               note:
                 refundPlan.kind === 'PROVIDER'
                   ? `Return refund requested for return request ${returnRequestId} (${refundPlan.amountPaise} paise) [admin:${adminUserId}]`
-                  : `${REFUND_NOTE.stillOwed} (${refundPlan.amountPaise} paise) for return request ${returnRequestId} — ${refundPlan.reason}. Refund the customer manually. [admin:${adminUserId}]`
+                  : refundPlan.kind === 'COVERED'
+                    ? `Return completed for return request ${returnRequestId} — nothing more to refund: the whole payment is already refunded or being refunded. [admin:${adminUserId}]`
+                    : `${REFUND_NOTE.stillOwed} (${refundPlan.amountPaise} paise) for return request ${returnRequestId} — ${refundPlan.reason}. Refund the customer manually. [admin:${adminUserId}]`
             }
           });
         }
@@ -6346,7 +6358,7 @@ export class OrdersService {
             'Failed to enqueue return-request refund initiation job'
           );
         }
-      } else if (refundPlan) {
+      } else if (refundPlan?.kind === 'MANUAL') {
         this.fastify.log.warn(
           {
             returnRequestId,
@@ -6402,7 +6414,9 @@ export class OrdersService {
             statusLines[input.status] =
               refundPlan?.kind === 'PROVIDER'
                 ? 'refund approved and sent to your bank — it may take 5-7 business days to reflect'
-                : 'return accepted — our team will contact you shortly to arrange your refund';
+                : refundPlan?.kind === 'COVERED'
+                  ? 'return completed — it is covered by the refund already recorded for this order'
+                  : 'return accepted — our team will contact you shortly to arrange your refund';
           }
           await this.fastify.queues.notifications.add(
             'send-primary',
