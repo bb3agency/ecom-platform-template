@@ -6,7 +6,7 @@ import { AppError } from '@common/errors/app-error';
 import { readReturnRequestIdFromRefundNotes } from '@common/orders/return-refund-reason';
 import { OrdersService } from '@modules/orders/orders.service';
 import { createOrderProcessingWorker } from '@queues/workers/order-processing.worker';
-import { generateCreditNoteForOrder, readCreditNotePdf, type CreditNoteDocument } from './generate-credit-note';
+import { adoptLegacyCreditNotes, generateCreditNoteForOrder, readCreditNotePdf, type CreditNoteDocument } from './generate-credit-note';
 import {
   REISSUED_DOCUMENT_NOTICE,
   generateInvoiceForOrder,
@@ -131,7 +131,14 @@ function buildStore() {
       findFirst: async ({ where }: { where: Row }) =>
         returnRequests.find((row) => row.id === where.id && row.orderId === where.orderId) ?? null
     },
-    orderStatusHistory: { create: async ({ data }: { data: Row }) => insert(history, [], data) },
+    orderStatusHistory: {
+      create: async ({ data }: { data: Row }) => insert(history, [], data),
+      findMany: async ({ where }: { where: { note: { startsWith: string }; orderId?: string } }) =>
+        history
+          .filter((row) => (row.note as string).startsWith(where.note.startsWith))
+          .filter((row) => !where.orderId || row.orderId === where.orderId)
+          .map((row) => ({ ...row, order: { invoice: invoices.find((invoice) => invoice.orderId === row.orderId) ?? null } }))
+    },
     invoice: {
       findUnique: async () => (invoices[0] ? { ...invoices[0] } : null),
       findMany: async () => invoices.map((row) => ({ invoiceNumber: row.invoiceNumber })),
@@ -170,6 +177,16 @@ function buildStore() {
           .filter((note) => !where.issuedAt || (note.issuedAt as Date) < where.issuedAt.lt)
           .map((note) => ({ ...note })),
       create: async ({ data }: { data: Row }) => insert(notes, ['refundKey', 'creditNoteNumber'], data),
+      createMany: async ({ data, skipDuplicates }: { data: Row[]; skipDuplicates: boolean }) => {
+        expect(skipDuplicates).toBe(true);
+        const before = notes.length;
+        for (const row of data) {
+          if (!notes.some((note) => ['id', 'refundKey', 'creditNoteNumber'].some((key) => row[key] && note[key] === row[key]))) {
+            insert(notes, [], row);
+          }
+        }
+        return { count: notes.length - before };
+      },
       update: async ({ where, data }: { where: Row; data: Row }) =>
         Object.assign(notes.find((note) => note.id === where.id)!, structuredClone(data))
     }
@@ -450,6 +467,54 @@ describe('issued invoices and credit notes', () => {
       refundAmountPaise: 20000,
       notice: REISSUED_DOCUMENT_NOTICE
     });
+  });
+
+  /** What the previous release's worker writes when it issues a note after the migration ran. */
+  const issuedByPreviousRelease = (providerRefundId: string) => {
+    const issuedAt = new Date('2026-12-20T10:00:00.000Z');
+    const details = {
+      creditNoteNumber: 'CN-2026-00001',
+      originalInvoiceNumber: store.invoices[0]!.invoiceNumber,
+      reason: 'Refund processed (20000 paise)',
+      providerRefundId
+    };
+    store.history.push({ id: 'hist_1', orderId: 'order_1', note: `CREDIT_NOTE|${JSON.stringify(details)}`, createdAt: issuedAt });
+    return issuedAt;
+  };
+
+  it('copies notes the previous release issued between the migration and its stop, once', async () => {
+    await issueInvoice();
+    const issuedAt = issuedByPreviousRelease('rfnd_A');
+    store.history.push({ id: 'hist_2', orderId: 'order_1', note: 'CREDIT_NOTE|{"creditNoteNumber":"CN-2026-00001-2"}', createdAt: issuedAt });
+
+    expect(await adoptLegacyCreditNotes(store.prisma)).toBe(1);
+    expect(await adoptLegacyCreditNotes(store.prisma)).toBe(0);
+
+    expect(store.notes).toEqual([
+      expect.objectContaining({
+        id: 'hist_1',
+        invoiceId: store.invoices[0]!.id,
+        orderId: 'order_1',
+        creditNoteNumber: 'CN-2026-00001',
+        amountPaise: 20000,
+        pdfUrl: 'store/invoices/order_1/CN-2026-00001.pdf',
+        refundKey: 'rfnd_A',
+        issuedAt
+      })
+    ]);
+  });
+
+  it('does not issue a second note when the previous release already issued it, and counts it as credited', async () => {
+    await issueInvoice();
+    issuedByPreviousRelease('rfnd_A');
+
+    await refund('rfnd_A', 20000); // the same job, redelivered to the new worker
+    expect(store.notes.map((note) => note.creditNoteNumber)).toEqual(['CN-2026-00001']);
+
+    await refund('rfnd_B', 85000);
+    expect(documentOf(store.notes[1]).otherPaise).toBe(0);
+    await refund('rfnd_C', 100);
+    expect(documentOf(store.notes[2]).otherPaise).toBe(100);
   });
 
   it.each([
