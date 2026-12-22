@@ -18,6 +18,7 @@ import {
   type ShippingAddress
 } from '@modules/invoices/generate-invoice';
 import { finalizeCouponUsageForOrder, releaseCouponUsageForOrder } from '@common/coupons/coupon-usage';
+import { lockOrderRow } from '@common/orders/lock-order-row';
 import { releaseReservationsForOrder } from '@common/orders/release-reservations';
 import {
   applyStockMovements,
@@ -844,17 +845,6 @@ async function resolveOrderIdFromWebhookData(
     select: { orderId: true }
   });
   return payment?.orderId ?? null;
-}
-
-/**
- * Take the order's row lock for the rest of the transaction. Prisma has no API for it.
- *
- * Every status change (cancel, ship, refund) updates this row, so whichever transaction
- * comes second waits and then sees what the first one did. NO KEY UPDATE conflicts with
- * those updates but not with inserts of child rows.
- */
-async function lockOrderRow(tx: Prisma.TransactionClient, orderId: string): Promise<void> {
-  await tx.$queryRaw`SELECT "id" FROM "Order" WHERE "id" = ${orderId} FOR NO KEY UPDATE`;
 }
 
 /** Has an earlier run already done the side effects of this born-confirmed order? */

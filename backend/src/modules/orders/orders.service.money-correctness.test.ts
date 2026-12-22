@@ -427,9 +427,10 @@ function buildItemEditHarness(payment: { id: string; status: PaymentStatus; amou
         totalPrice: data.totalPrice
       }))
     },
-    order: { update: orderUpdate },
+    $queryRaw: vi.fn().mockResolvedValue([]),
+    order: { findUnique: vi.fn().mockResolvedValue(order), update: orderUpdate },
     payment: { updateMany: paymentUpdateMany },
-    orderStatusHistory: { create: historyCreate },
+    orderStatusHistory: { create: historyCreate, findFirst: vi.fn().mockResolvedValue({ id: 'hist_deducted' }) },
     inventory: {
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       findUnique: vi.fn().mockResolvedValue({ quantity: 9, lowStockThreshold: 0, lowStockAlerted: false })

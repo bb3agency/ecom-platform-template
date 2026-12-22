@@ -85,6 +85,17 @@ export async function shouldRestoreInventoryOnCancel(
   return !bornConfirmed;
 }
 
+/**
+ * Has this order's stock been deducted yet? The same question a cancel asks. Call it under
+ * the order's row lock (`lockOrderRow`), or the deduction can commit right after a "no".
+ */
+export async function hasOrderStockBeenDeducted(
+  tx: Prisma.TransactionClient,
+  order: { id: string; paymentMode: string | null }
+): Promise<boolean> {
+  return shouldRestoreInventoryOnCancel(tx, { ...order, items: [] });
+}
+
 /** What a cancel actually put back on the shelf. */
 export type CancelInventoryRestoreSummary = {
   /** False when the order never took stock off the shelf, so nothing was restored. */

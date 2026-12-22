@@ -57,7 +57,8 @@ import { recordCheckoutPath, recordWebhookEvent } from '@common/observability/me
 import { isStorefrontCouponsEnabled } from '@common/coupons/coupons-feature';
 import { assertCouponWithinUsageLimits, finalizeCouponUsageForOrder, releaseCouponUsageForOrder, type CouponLimitClient } from '@common/coupons/coupon-usage';
 import { clampStoredCouponPercentage, MAX_COUPON_PERCENTAGE } from '@common/coupons/percentage-cap';
-import { restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
+import { lockOrderRow } from '@common/orders/lock-order-row';
+import { hasOrderStockBeenDeducted, restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
 import {
   applyStockMovements,
   buildStockIdempotencyKey,
@@ -6829,6 +6830,38 @@ export class OrdersService {
     const actorLabel = await this.resolveAdminActorLabel(adminUserId);
 
     const result = await this.fastify.prisma.$transaction(async (tx) => {
+      // Everything above was checked on a read without a lock. From here on neither the
+      // side-effect job, a status change nor another edit can touch the order; if one got in
+      // between, the admin decided on an order that no longer looks like that.
+      await lockOrderRow(tx, orderId);
+      const current = await tx.order.findUnique({
+        where: { id: orderId },
+        select: {
+          status: true,
+          items: { select: { id: true, quantity: true } },
+          payment: { select: { status: true } }
+        }
+      });
+      const currentQuantities = new Map(current?.items.map((item) => [item.id, item.quantity]));
+      if (
+        !current ||
+        current.status !== order.status ||
+        current.payment?.status !== order.payment?.status ||
+        order.items.some((item) => currentQuantities.get(item.id) !== item.quantity)
+      ) {
+        throw new AppError(
+          ERROR_CODES.CONFLICT,
+          'This order changed while you were editing it. Reload it and try again.',
+          409
+        );
+      }
+
+      // A born-confirmed order gives up its stock in a job that may not have run yet. That job
+      // deducts the quantities it finds, so until then an edit must not move stock as well.
+      const stockDeducted =
+        order.status === OrderStatus.CONFIRMED &&
+        (await hasOrderStockBeenDeducted(tx, { id: orderId, paymentMode: order.paymentMode }));
+
       const updatedItems: Array<{
         id: string;
         quantity: number;
@@ -6840,7 +6873,22 @@ export class OrdersService {
         const newQty = updateMap.get(item.id)!;
         const delta = newQty - item.quantity;
 
-        if (order.status === OrderStatus.CONFIRMED && delta !== 0) {
+        if (order.status === OrderStatus.CONFIRMED && !stockDeducted && delta > 0) {
+          // Refuse now what the job could not deduct: it would cancel the whole order.
+          const shelf = await tx.inventory.findUnique({
+            where: { variantId: item.variantId },
+            select: { quantity: true }
+          });
+          if (!shelf || shelf.quantity < newQty) {
+            throw new AppError(
+              ERROR_CODES.INSUFFICIENT_STOCK,
+              `Insufficient stock for variant ${item.variantId}`,
+              422
+            );
+          }
+        }
+
+        if (stockDeducted && delta !== 0) {
           // A larger line takes more stock off the shelf (negative movement) and a smaller
           // line puts it back. Guard semantics are unchanged; the ledger row is the new part.
           try {
