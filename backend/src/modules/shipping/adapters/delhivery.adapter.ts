@@ -12,6 +12,7 @@ import {
 } from '@common/interfaces/shipping-provider.interface';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { resolveDelhiveryStatus } from '@common/shipping/delhivery-status';
 import { resolveShippingHsnCode } from '@common/shipping/resolve-shipping-hsn';
 import { isExistingPickupMessage, payloadIndicatesExistingPickup } from '@common/shipping/pickup-detection';
 
@@ -283,16 +284,14 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
     );
 
     const shipmentData = this.pickUnknown(payload, ['ShipmentData', 0, 'Shipment']);
-    // Prefer the human-readable Status ("Manifested", "In Transit", "Delivered",
-    // "Undelivered", "Cancelled") over StatusType: StatusType is a coarse
-    // journey bucket — "UD" covers everything from Manifested to Dispatched, so
-    // leading with it collapsed every forward state into one (and previously
-    // mismapped fresh AWBs as failed deliveries). StatusType stays as fallback.
+    // Status and StatusType are read together: the text alone cannot tell a forward
+    // "In Transit" from a return-leg one, and "RTO" with type "DL" means the parcel
+    // is already back at the seller. See common/shipping/delhivery-status.ts.
     const status =
-      this.pickString(payload, [
-        ['ShipmentData', 0, 'Shipment', 'Status', 'Status'],
-        ['ShipmentData', 0, 'Shipment', 'Status', 'StatusType']
-      ]) ?? 'UNKNOWN';
+      resolveDelhiveryStatus(
+        this.pickString(payload, [['ShipmentData', 0, 'Shipment', 'Status', 'Status']]),
+        this.pickString(payload, [['ShipmentData', 0, 'Shipment', 'Status', 'StatusType']])
+      ) ?? 'UNKNOWN';
 
     const events: TrackShipmentResult['events'] = [];
 
