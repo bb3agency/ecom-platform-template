@@ -74,9 +74,13 @@ function MockWorker(_name: string, processor: (job: { name: string; data: unknow
 }
 
 function MockPrismaClient() {
+  let lastOrderRead: unknown = null;
   return {
     order: {
-      findUnique: state.tx.order.findUnique,
+      findUnique: async (args: unknown): Promise<unknown> => {
+        lastOrderRead = (await state.tx.order.findUnique(args)) as unknown;
+        return lastOrderRead;
+      },
       // Used outside $transaction to record a terminal booking failure on the order.
       update: state.orderUpdateTopLevel
     },
@@ -97,7 +101,18 @@ function MockPrismaClient() {
     $transaction<T>(fn: (tx: typeof state.tx & { outboxMessage?: { create: typeof state.outboxCreate } }) => Promise<T>) {
       // The transactional outbox is only exposed when a test opts in; without it the
       // worker falls back to the direct notifications-queue add the older tests assert.
-      return fn(state.outboxEnabled ? { ...state.tx, outboxMessage: { create: state.outboxCreate } } : state.tx);
+      const base = state.outboxEnabled ? { ...state.tx, outboxMessage: { create: state.outboxCreate } } : { ...state.tx };
+      // The booking intent is the only transaction that takes the order's row lock. These doubles
+      // hold one unchanged order, so it reads back what the job read, and its shipment writes are
+      // recorded on `state.shipment`. An order that did change: shipping.worker.lifecycle.test.ts.
+      const tx = Object.assign(base, {
+        $queryRaw: async () => {
+          tx.order = { ...tx.order, findUnique: vi.fn(async () => lastOrderRead) };
+          tx.shipment = { ...tx.shipment, updateMany: state.shipment.updateMany, create: state.shipment.create };
+          return [];
+        }
+      });
+      return fn(tx);
     }
   };
 }
@@ -140,6 +155,7 @@ function mockCreateShippingAdapterForProvider(providerKey: 'delhivery' | 'shipro
 }
 
 import { createShippingWorker } from './shipping.worker';
+import { bookingContentKey } from '@common/shipping/booking-intent';
 import { DEFAULT_SHIPPING_HSN_FALLBACK } from '@common/shipping/resolve-shipping-hsn';
 import { featureFlags } from '../../src/config/feature-flags';
 
@@ -1026,7 +1042,7 @@ describe('shipping worker error and retry behavior', () => {
         template: 'OutForDelivery'
       }),
       expect.objectContaining({
-        jobId: expect.stringContaining('shipping-primary-order_1-out-for-delivery')
+        jobId: expect.stringMatching(/^shipping-primary-order_1-.+-out-for-delivery$/)
       })
     );
   });
@@ -1149,7 +1165,7 @@ describe('shipping worker error and retry behavior', () => {
         template: 'OrderDelivered'
       }),
       expect.objectContaining({
-        jobId: expect.stringContaining('shipping-primary-order_1-delivered')
+        jobId: expect.stringMatching(/^shipping-primary-order_1-.+-delivered$/)
       })
     );
   });
@@ -1195,7 +1211,7 @@ describe('shipping worker error and retry behavior', () => {
         template: 'FailedDelivery'
       }),
       expect.objectContaining({
-        jobId: expect.stringContaining('shipping-primary-order_1-failed-delivery')
+        jobId: expect.stringMatching(/^shipping-primary-order_1-.+-failed-delivery$/)
       })
     );
   });
@@ -1412,7 +1428,7 @@ describe('shipping worker error and retry behavior', () => {
         template: 'OrderDelivered'
       }),
       expect.objectContaining({
-        jobId: expect.stringContaining('shipping-primary-order_1-delivered')
+        jobId: expect.stringMatching(/^shipping-primary-order_1-.+-delivered$/)
       })
     );
   });
@@ -1471,7 +1487,7 @@ describe('shipping worker error and retry behavior', () => {
         template: 'OrderCancelled'
       }),
       expect.objectContaining({
-        jobId: expect.stringContaining('shipping-primary-order_1-cancelled-webhook')
+        jobId: expect.stringMatching(/^shipping-primary-order_1-.+-cancelled-webhook$/)
       })
     );
   });
@@ -2154,7 +2170,17 @@ describe('shipping worker error and retry behavior', () => {
         .mockResolvedValueOnce({
           ...shippableOrder,
           selectedShippingProvider: 'SHIPROCKET',
-          shipment: intentShipment({ provider: 'SHIPROCKET' })
+          shipment: intentShipment({
+            provider: 'SHIPROCKET',
+            webhookPayload: {
+              bookingIntent: {
+                clientReference: 'ORD-FLIGHT-001',
+                startedAt: '2026-11-01T00:00:00.000Z',
+                sweepRequeues: 0,
+                contentKey: bookingContentKey(shippableOrder)
+              }
+            }
+          })
         })
         .mockResolvedValueOnce({ id: 'order_flight', status: 'PROCESSING', shipment: null });
       primeVariants();

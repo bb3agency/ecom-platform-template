@@ -68,22 +68,24 @@ function codCollectionCopy(
   if (paymentMode !== "COD") {
     return "Prepaid — captured via Razorpay.";
   }
+  if (paymentStatus === "REFUNDED") return "The cash has been refunded to the customer.";
+  if (orderStatus === "CANCELLED") return "Nothing to collect — the order was cancelled.";
   if (isLocalDelivery) {
     if (paymentStatus === "CAPTURED") {
-      return "COD collected — captured when the order was marked DELIVERED.";
+      return "Cash collected when the order was marked delivered.";
     }
-    return "You collect cash on delivery — payment is captured automatically when you mark the order DELIVERED.";
+    return "You collect the cash. The order shows as paid when you mark it delivered.";
   }
   const providerLabel = shippingProvider
-    ? (shippingProviderLabel(shippingProvider) === "—" ? "the shipping provider" : shippingProviderLabel(shippingProvider))
-    : "the shipping provider";
+    ? (shippingProviderLabel(shippingProvider) === "—" ? "the courier" : shippingProviderLabel(shippingProvider))
+    : "the courier";
   if (paymentStatus === "CAPTURED") {
-    return `COD collected — synced from ${providerLabel} delivery webhook.`;
+    return `Cash collected by ${providerLabel}.`;
   }
   if (orderStatus === "DELIVERED") {
-    return "Delivered — awaiting payment capture from webhook.";
+    return "Delivered. Waiting for the cash to be confirmed.";
   }
-  return `${providerLabel} collects cash on delivery; captured automatically on DELIVERED webhook.`;
+  return `To be collected by ${providerLabel} on delivery.`;
 }
 
 export function AdminOrderFulfillmentPanel({

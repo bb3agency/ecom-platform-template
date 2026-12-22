@@ -12,6 +12,7 @@ export type ShipmentReviewKind =
   | 'RETURN_STARTED'
   | 'PICKUP_PROBLEM'
   | 'CANCELLATION_REQUESTED'
+  | 'CANCELLED_WHILE_OUT'
   | 'DELIVERED_AFTER_CANCEL';
 
 export type ShipmentReview = {
@@ -72,6 +73,13 @@ const REVIEW_TEXT: Record<ShipmentReviewKind, { headline: string; detail: string
       'If the courier confirms it, the order is cancelled automatically.',
     email: false
   },
+  CANCELLED_WHILE_OUT: {
+    headline: 'The courier cancelled a parcel that was out for delivery',
+    detail:
+      'The order still shows "Out for delivery". Nothing was refunded or restocked. ' +
+      'Press "Check courier" to bring the order back to "Shipped", then ship it again, or cancel it to refund and restock.',
+    email: true
+  },
   DELIVERED_AFTER_CANCEL: {
     headline: 'A cancelled order was delivered',
     detail:
@@ -95,6 +103,8 @@ function classify(
   if (['LOST', 'DAMAGED', 'DESTROYED', 'DISPOSED_OFF', 'UNTRACEABLE'].includes(key)) return 'LOST_OR_DAMAGED';
   if (key === 'CANCELLATION_REQUESTED' || key === 'AWB_CANCELLATION_REQUESTED') return 'CANCELLATION_REQUESTED';
   if (['PICKUP_ERROR', 'PICKUP_CANCELLED', 'PICKUP_CANCELED', 'EXP'].includes(key)) return 'PICKUP_PROBLEM';
+  // From OUT_FOR_DELIVERY an order cannot become CANCELLED, so nothing else would happen.
+  if (mappedStatus === 'CANCELLED' && orderStatus === 'OUT_FOR_DELIVERY') return 'CANCELLED_WHILE_OUT';
   if (mappedStatus === 'RTO_DELIVERED') return 'RETURNED_TO_SELLER';
   if (mappedStatus === 'RTO_INITIATED') return 'RETURN_STARTED';
   return null;
@@ -123,6 +133,7 @@ export function resolveShipmentReview(input: {
 export function isParcelOffRoute(review: ShipmentReview | null): boolean {
   return (
     review?.kind === 'LOST_OR_DAMAGED' ||
+    review?.kind === 'CANCELLED_WHILE_OUT' ||
     review?.kind === 'RETURNED_TO_SELLER' ||
     review?.kind === 'RETURN_STARTED'
   );

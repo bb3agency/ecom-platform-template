@@ -77,6 +77,7 @@ import { isStorefrontCouponsEnabled } from '@common/coupons/coupons-feature';
 import { assertCouponWithinUsageLimits, finalizeCouponUsageForOrder, releaseCouponUsageForOrder, type CouponLimitClient } from '@common/coupons/coupon-usage';
 import { couponScopeCoversLine, parseCouponScope } from '@common/coupons/coupon-scope';
 import { clampStoredCouponPercentage, MAX_COUPON_PERCENTAGE } from '@common/coupons/percentage-cap';
+import { BOOKING_INTENT_STALE_MS, isBookingIntent } from '@common/shipping/booking-intent';
 import { lockOrderRow } from '@common/orders/lock-order-row';
 import { hasOrderStockBeenDeducted, restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
 import {
@@ -548,8 +549,13 @@ export class OrdersService {
   }
 
   /**
-   * Optional replay defence: when a shipping provider sends `occurredAt` (ISO-8601), reject stale replays.
-   * Absent/empty `occurredAt` skips the check (backward compatible).
+   * Refuses a courier event dated further in the future than the allowed clock difference.
+   *
+   * An OLD event is accepted: couriers push scans late (offline scanners, queues, redelivery),
+   * and refusing one loses it. Age would not stop a replay either, because the courier's token
+   * is static, so whoever holds it can write any time. Replays are stopped by the inbox, which
+   * keeps every (AWB, status, time) for good, and an old event cannot move a shipment
+   * backwards (`shouldApplyShipmentStatus`).
    */
   private assertShippingWebhookOccurrenceSkew(
     occurredAt: string | undefined,
@@ -586,7 +592,7 @@ export class OrdersService {
     const maxSkewSeconds = Number(maxSkewRaw ?? 300);
     const limitMs =
       (Number.isFinite(maxSkewSeconds) && maxSkewSeconds > 0 ? maxSkewSeconds : 300) * 1000;
-    if (Math.abs(Date.now() - eventMs) > limitMs) {
+    if (eventMs - Date.now() > limitMs) {
       recordWebhookEvent({
         provider: 'shipping',
         event: eventLabel,
@@ -4264,6 +4270,35 @@ export class OrdersService {
   }
 
   /**
+   * A booking the courier cancelled leaves its dead AWB behind; that is the very case "attach
+   * AWB" exists for. A live AWB blocks it, and so does a booking job that may be talking to the
+   * courier right now: it would end in a second parcel. An intent nobody touched for
+   * BOOKING_INTENT_STALE_MS has no job behind it any more.
+   */
+  private assertAwbAttachable(
+    shipment: { status: ShipmentStatus; awbNumber: string | null; updatedAt: Date } | null
+  ): void {
+    if (shipment?.awbNumber && shipment.status !== ShipmentStatus.CANCELLED) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        `This order already has AWB ${shipment.awbNumber}.`,
+        409
+      );
+    }
+    if (
+      shipment &&
+      isBookingIntent(shipment) &&
+      Date.now() - shipment.updatedAt.getTime() < BOOKING_INTENT_STALE_MS
+    ) {
+      throw new AppError(
+        ERROR_CODES.CONFLICT,
+        'A courier booking for this order is still in progress. Wait 15 minutes, reload the order, and attach the AWB only if it still has none.',
+        409
+      );
+    }
+  }
+
+  /**
    * Attach an AWB that already exists at the courier.
    *
    * Recovery path for a parcel booked outside the app. The usual cause: the original
@@ -4306,15 +4341,7 @@ export class OrdersService {
         422
       );
     }
-    // A booking the courier cancelled leaves its dead AWB behind. That is the very case this
-    // action exists for, so only a live AWB blocks it.
-    if (existing.shipment?.awbNumber && existing.shipment.status !== ShipmentStatus.CANCELLED) {
-      throw new AppError(
-        ERROR_CODES.VALIDATION_ERROR,
-        `This order already has AWB ${existing.shipment.awbNumber}.`,
-        409
-      );
-    }
+    this.assertAwbAttachable(existing.shipment);
     const attachableStatuses: ReadonlyArray<OrderStatus> = [
       OrderStatus.CONFIRMED,
       OrderStatus.PROCESSING,
@@ -4368,6 +4395,15 @@ export class OrdersService {
     }
 
     await this.fastify.prisma.$transaction(async (tx) => {
+      // The booking job takes the same lock before it records its intent, so either it sees
+      // this AWB and books nothing, or the check below sees its intent.
+      await lockOrderRow(tx, existing.id);
+      this.assertAwbAttachable(
+        await tx.shipment.findUnique({
+          where: { orderId: existing.id },
+          select: { status: true, awbNumber: true, updatedAt: true }
+        })
+      );
       await tx.shipment.upsert({
         where: { orderId: existing.id },
         create: {
@@ -7123,9 +7159,19 @@ export class OrdersService {
         select: {
           status: true,
           items: { select: { id: true, quantity: true } },
-          payment: { select: { status: true } }
+          payment: { select: { status: true } },
+          shipment: { select: { status: true } }
         }
       });
+      // The courier was already told the items and the cash to collect. The booking job takes the
+      // same row lock before it records its intent, so it cannot start behind this check.
+      if (current?.shipment && current.shipment.status !== ShipmentStatus.CANCELLED) {
+        throw new AppError(
+          ERROR_CODES.CONFLICT,
+          'A courier shipment has already been started for this order, so its items can no longer be changed. Cancel the order and place a corrected one.',
+          409
+        );
+      }
       const currentQuantities = new Map(current?.items.map((item) => [item.id, item.quantity]));
       if (
         !current ||
@@ -7437,9 +7483,11 @@ export class OrdersService {
     // reachable from a webhook, which can arrive out of order.
     // A parcel that is lost or on its way back is not out for delivery either; back at
     // SHIPPED the merchant can cancel and refund it, which OUT_FOR_DELIVERY does not allow.
-    const courierStage: OrderStatus | null =
-      (nextShipmentStatus ? mapShipmentStatusToCourierOrderStage(nextShipmentStatus) : null) ??
-      (isParcelOffRoute(review) ? OrderStatus.SHIPPED : null);
+    const courierStage: OrderStatus | null = isParcelOffRoute(review)
+      ? OrderStatus.SHIPPED
+      : nextShipmentStatus
+        ? mapShipmentStatusToCourierOrderStage(nextShipmentStatus)
+        : null;
     const orderAhead =
       !orderLagging &&
       courierStage != null &&
