@@ -1240,6 +1240,9 @@ model StoreSettings {
   fssaiNumber               String?
   pickupPincode             String
   minOrderValuePaise        Int      @default(0)
+  /// Flat charge per order while the ops delivery switch is off and the merchant delivers by its
+  /// own means. 0 = no charge. Ignored while delivery is on.
+  selfDeliveryChargePaise   Int      @default(0)
   isCodEnabled              Boolean  @default(false)
   couponsEnabled            Boolean  @default(false)
   reviewsEnabled            Boolean  @default(false)

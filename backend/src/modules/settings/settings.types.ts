@@ -1,6 +1,8 @@
 export type UpdateShippingSettingsInput = {
   pickupPincode: string;
   minOrderValuePaise: number;
+  /** Omitted = keep the saved charge. */
+  selfDeliveryChargePaise?: number;
 };
 
 export type ShippingProviderAvailability = {
@@ -12,6 +14,8 @@ export type ShippingProviderAvailability = {
 export type ShippingSettingsResponse = {
   pickupPincode: string;
   minOrderValuePaise: number;
+  /** Flat charge per order while the ops delivery switch is off; 0 = none. */
+  selfDeliveryChargePaise: number;
   source: 'database' | 'environment' | 'default';
   providerAvailability: ShippingProviderAvailability;
 };

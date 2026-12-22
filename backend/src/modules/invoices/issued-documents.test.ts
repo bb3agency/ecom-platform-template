@@ -304,6 +304,25 @@ describe('issued invoices and credit notes', () => {
     expect(store.invoices).toHaveLength(0);
   });
 
+  it("prints the merchant's own delivery charge, untaxed, on an order placed without delivery", async () => {
+    Object.assign(store.order, { deliveryEnabled: false, status: 'CONFIRMED' });
+    await issueInvoice();
+    const invoice = snapshotOf(store.invoices[0]).document;
+    expect(invoice).toMatchObject({ subtotalPaise: 100000, shippingPaise: 5000, totalPaise: 105000 });
+    // The tax is the tax on the goods alone.
+    expect(invoice.lineItems.reduce((sum, line) => sum + line.lineTotalPaise, 0)).toBe(100000);
+
+    // A full refund credits the charge back too.
+    await refund('rfnd_full', 105000);
+    expect(documentOf(store.notes[0])).toMatchObject({ shippingPaise: 5000, refundAmountPaise: 105000, otherPaise: 0 });
+  });
+
+  it('prints no delivery row when nothing was charged on an order placed without delivery', async () => {
+    Object.assign(store.order, { deliveryEnabled: false, status: 'CONFIRMED', shippingCharge: 0, total: 100000 });
+    await issueInvoice();
+    expect(snapshotOf(store.invoices[0]).document.shippingPaise).toBeNull();
+  });
+
   it('taxes only the lines a product coupon discounted', async () => {
     Object.assign(store.order, { discountAmount: 10000, total: 95000, coupons: [{ applicableTo: { productIds: ['p1'] } }] });
     await issueInvoice();

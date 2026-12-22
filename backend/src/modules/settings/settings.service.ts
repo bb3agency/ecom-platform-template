@@ -155,39 +155,49 @@ export class SettingsService {
     const providerAvailability = this.resolveShippingProviderAvailability();
     const settings = await this.fastify.prisma.storeSettings.findUnique({
       where: { singletonKey: SettingsService.singletonKey },
-      select: { pickupPincode: true, minOrderValuePaise: true, defaultLowStockThreshold: true }
+      select: { pickupPincode: true, minOrderValuePaise: true, selfDeliveryChargePaise: true }
     });
 
     if (settings) {
-      return { pickupPincode: settings.pickupPincode, minOrderValuePaise: settings.minOrderValuePaise, source: 'database', providerAvailability };
+      return {
+        pickupPincode: settings.pickupPincode,
+        minOrderValuePaise: settings.minOrderValuePaise,
+        selfDeliveryChargePaise: settings.selfDeliveryChargePaise,
+        source: 'database',
+        providerAvailability
+      };
     }
 
     const resolved = await resolvePickupPincode(this.fastify.prisma, { noopFallback: null });
     if (resolved && resolved.length === 6) {
-      return { pickupPincode: resolved, minOrderValuePaise: 0, source: 'environment', providerAvailability };
+      return { pickupPincode: resolved, minOrderValuePaise: 0, selfDeliveryChargePaise: 0, source: 'environment', providerAvailability };
     }
 
-    return { pickupPincode: SettingsService.defaultPickupPincode, minOrderValuePaise: 0, source: 'default', providerAvailability };
+    return { pickupPincode: SettingsService.defaultPickupPincode, minOrderValuePaise: 0, selfDeliveryChargePaise: 0, source: 'default', providerAvailability };
   }
 
   async updateShippingSettings(input: UpdateShippingSettingsInput): Promise<ShippingSettingsResponse> {
     const pickupPincode = input.pickupPincode.trim();
     const minOrderValuePaise = Math.floor(input.minOrderValuePaise);
+    const selfDeliveryCharge =
+      input.selfDeliveryChargePaise === undefined ? {} : { selfDeliveryChargePaise: input.selfDeliveryChargePaise };
     const updated = await this.fastify.prisma.storeSettings.upsert({
       where: { singletonKey: SettingsService.singletonKey },
-      update: { pickupPincode, minOrderValuePaise },
+      update: { pickupPincode, minOrderValuePaise, ...selfDeliveryCharge },
       create: {
         singletonKey: SettingsService.singletonKey,
         pickupPincode,
         minOrderValuePaise,
+        ...selfDeliveryCharge,
         defaultLowStockThreshold: 5
       },
-      select: { pickupPincode: true, minOrderValuePaise: true }
+      select: { pickupPincode: true, minOrderValuePaise: true, selfDeliveryChargePaise: true }
     });
 
     return {
       pickupPincode: updated.pickupPincode,
       minOrderValuePaise: updated.minOrderValuePaise,
+      selfDeliveryChargePaise: updated.selfDeliveryChargePaise,
       source: 'database',
       providerAvailability: this.resolveShippingProviderAvailability()
     };
@@ -705,6 +715,7 @@ export class SettingsService {
     deliveryEnabled: boolean;
     isCodEnabled: boolean;
     minOrderValuePaise: number;
+    selfDeliveryChargePaise: number;
     mobileOtpSignupEnabled: boolean;
     couponsEnabled: boolean;
     reviewsEnabled: boolean;
@@ -727,6 +738,7 @@ export class SettingsService {
         select: {
           isCodEnabled: true,
           minOrderValuePaise: true,
+          selfDeliveryChargePaise: true,
           mobileOtpSignupEnabled: true,
           // Merchant reviews toggle (Admin → Settings) — drives storefront review UI.
           reviewsEnabled: true,
@@ -756,6 +768,8 @@ export class SettingsService {
       deliveryEnabled,
       isCodEnabled: deliveryEnabled && (settings?.isCodEnabled ?? false),
       minOrderValuePaise: settings?.minOrderValuePaise ?? 0,
+      // Reported only when it applies, so a storefront cannot add it on top of a courier rate.
+      selfDeliveryChargePaise: deliveryEnabled ? 0 : (settings?.selfDeliveryChargePaise ?? 0),
       mobileOtpSignupEnabled: settings?.mobileOtpSignupEnabled ?? false,
       couponsEnabled,
       reviewsEnabled: settings?.reviewsEnabled ?? false,

@@ -168,7 +168,7 @@ export function OpsDeliveryModePanel() {
         description={
           target
             ? "New orders will be delivered by this store again."
-            : "New orders will end at Confirmed, paid online, with no delivery by this store."
+            : "New orders will end at Confirmed, paid online, with no courier. The owner can set one delivery charge in Admin."
         }
         confirmLabel={target ? "Switch on" : "Switch off"}
         tone={target ? "default" : "danger"}

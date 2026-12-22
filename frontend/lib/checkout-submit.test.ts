@@ -7,7 +7,7 @@ import {
   findMatchingSavedAddress,
   getCheckoutSubmitState,
   getPriceChangedItems,
-  hasDeliverySwitchFlipped,
+  haveDeliveryTermsChanged,
   isOutcomeUnknownError,
   isPriceChangedError,
   isRetryableCheckoutError,
@@ -313,16 +313,30 @@ describe("delivery switched off", () => {
     expect(getCheckoutSubmitState({ ...off, pincodeComplete: true, shippingQuoteLoading: true, deliveryEnabled: undefined }).disabled).toBe(true);
   });
 
+  const none = { selfDeliveryChargePaise: 0 };
+
   it("shows the backend cart total and ignores a stale quote", () => {
-    expect(resolveCheckoutTotalPaise({ deliveryEnabled: false, cartTotalPaise: 50_000, quotedShippingPaise: 6_000 })).toBe(50_000);
-    expect(resolveCheckoutTotalPaise({ deliveryEnabled: true, cartTotalPaise: 50_000, quotedShippingPaise: 6_000 })).toBe(56_000);
-    expect(resolveCheckoutTotalPaise({ deliveryEnabled: true, cartTotalPaise: 50_000, quotedShippingPaise: null })).toBe(50_000);
+    expect(resolveCheckoutTotalPaise({ ...none, deliveryEnabled: false, cartTotalPaise: 50_000, quotedShippingPaise: 6_000 })).toBe(50_000);
+    expect(resolveCheckoutTotalPaise({ ...none, deliveryEnabled: true, cartTotalPaise: 50_000, quotedShippingPaise: 6_000 })).toBe(56_000);
+    expect(resolveCheckoutTotalPaise({ ...none, deliveryEnabled: true, cartTotalPaise: 50_000, quotedShippingPaise: null })).toBe(50_000);
+  });
+
+  it("adds the owner's own charge to the total, and only while delivery is off", () => {
+    const base = { cartTotalPaise: 100_000, quotedShippingPaise: 6_000, selfDeliveryChargePaise: 5_000 };
+    expect(resolveCheckoutTotalPaise({ ...base, deliveryEnabled: false })).toBe(105_000);
+    expect(resolveCheckoutTotalPaise({ ...base, deliveryEnabled: true })).toBe(106_000);
+  });
+
+  it("sends the owner's charge the customer was shown", () => {
+    expect(buildDeliveryQuoteFields({ deliveryEnabled: false, selfDeliveryChargePaise: 5_000 }, null)).toEqual({
+      shippingChargePaise: 5_000,
+    });
   });
 
   it("sends only the zero charge the customer was shown, so a later charge is refused", () => {
     const quote = { selectedShippingProvider: "DELHIVERY" as const, shippingCharge: 6_000, courierCompanyId: 7 };
-    expect(buildDeliveryQuoteFields(false, quote)).toEqual({ shippingChargePaise: 0 });
-    expect(buildDeliveryQuoteFields(true, quote)).toEqual({
+    expect(buildDeliveryQuoteFields({ ...none, deliveryEnabled: false }, quote)).toEqual({ shippingChargePaise: 0 });
+    expect(buildDeliveryQuoteFields({ ...none, deliveryEnabled: true }, quote)).toEqual({
       selectedShippingProvider: "DELHIVERY",
       shippingChargePaise: 6_000,
       courierCompanyId: 7,
@@ -331,19 +345,28 @@ describe("delivery switched off", () => {
 });
 
 describe("switch flipped while checkout is open", () => {
-  const reading = (deliveryEnabled: boolean, configAvailable = true) => async () => ({ deliveryEnabled, configAvailable });
+  const terms = (deliveryEnabled: boolean, selfDeliveryChargePaise = 0) => ({ deliveryEnabled, selfDeliveryChargePaise });
+  const reading = (deliveryEnabled: boolean, configAvailable = true, charge = 0) => async () => ({
+    ...terms(deliveryEnabled, charge),
+    configAvailable,
+  });
 
   it("reports a flip in either direction", async () => {
-    await expect(hasDeliverySwitchFlipped(true, reading(false))).resolves.toBe(true);
-    await expect(hasDeliverySwitchFlipped(false, reading(true))).resolves.toBe(true);
-    await expect(hasDeliverySwitchFlipped(true, reading(true))).resolves.toBe(false);
+    await expect(haveDeliveryTermsChanged(terms(true), reading(false))).resolves.toBe(true);
+    await expect(haveDeliveryTermsChanged(terms(false), reading(true))).resolves.toBe(true);
+    await expect(haveDeliveryTermsChanged(terms(true), reading(true))).resolves.toBe(false);
+  });
+
+  it("reports an edited delivery charge", async () => {
+    await expect(haveDeliveryTermsChanged(terms(false, 5_000), reading(false, true, 8_000))).resolves.toBe(true);
+    await expect(haveDeliveryTermsChanged(terms(false, 5_000), reading(false, true, 5_000))).resolves.toBe(false);
   });
 
   it("never blocks the order when settings are unavailable, failing or slow", async () => {
     // Unreachable settings read deliveryEnabled: true, which must not look like "switched on".
-    await expect(hasDeliverySwitchFlipped(false, reading(true, false))).resolves.toBe(false);
-    await expect(hasDeliverySwitchFlipped(true, () => Promise.reject(new Error("down")))).resolves.toBe(false);
-    await expect(hasDeliverySwitchFlipped(true, () => new Promise(() => undefined), 5)).resolves.toBe(false);
+    await expect(haveDeliveryTermsChanged(terms(false), reading(true, false))).resolves.toBe(false);
+    await expect(haveDeliveryTermsChanged(terms(true), () => Promise.reject(new Error("down")))).resolves.toBe(false);
+    await expect(haveDeliveryTermsChanged(terms(true), () => new Promise(() => undefined), 5)).resolves.toBe(false);
   });
 
   it("re-reads the settings after a refusal, not after sign-in or server errors", () => {

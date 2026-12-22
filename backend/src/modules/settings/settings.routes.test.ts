@@ -35,6 +35,7 @@ function createApp() {
     singletonKey: 'default',
     pickupPincode: '522006',
     minOrderValuePaise: 10000,
+    selfDeliveryChargePaise: 5000,
     defaultLowStockThreshold: 7,
     storeName: 'Test Store',
     websiteUrl: null,
@@ -95,6 +96,19 @@ describe('settings routes', () => {
       }
     });
     expect(shippingPatch.statusCode).toBe(200);
+
+    // The owner's delivery charge: saved when sent, bounded, and required to be whole paise.
+    const patchCharge = (selfDeliveryChargePaise: number) =>
+      app.inject({
+        method: 'PATCH',
+        url: '/api/v1/admin/settings/shipping',
+        headers: { authorization: 'Bearer token' },
+        payload: { pickupPincode: '560001', minOrderValuePaise: 0, selfDeliveryChargePaise }
+      });
+    expect((await patchCharge(6000)).statusCode).toBe(200);
+    for (const bad of [-1, 10.5, 10_000_001]) {
+      expect((await patchCharge(bad)).statusCode).toBe(400);
+    }
 
     const inventoryGet = await app.inject({
       method: 'GET',

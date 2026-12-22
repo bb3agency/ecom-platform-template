@@ -248,7 +248,7 @@ function metaLine(label: string, value: string) {
   );
 }
 
-/** The delivery row of the totals box; none when the order was placed without delivery. */
+/** The delivery row of the totals box; none when nothing was charged on an order without delivery. */
 export function deliveryTotalsRows(
   payload: Pick<InvoicePdfPayload, 'shippingPaise'>,
   gstBilling: boolean

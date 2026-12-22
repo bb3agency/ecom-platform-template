@@ -15,6 +15,8 @@ interface PolicySection {
   content: string;
   /** Shown instead of `content` while delivery is switched off. */
   contentNoDelivery?: string;
+  /** Shown instead of both when it is off and the owner delivers for their own charge. */
+  contentOwnDelivery?: string;
 }
 
 const SECTIONS: PolicySection[] = [
@@ -37,6 +39,8 @@ const SECTIONS: PolicySection[] = [
       "All prices are displayed inclusive of applicable GST and are denominated in Indian Rupees (₹). We reserve the right to change prices without prior notice. Payment is processed via Razorpay (prepaid) or collected on delivery (Cash on Delivery, where available). Completed payments are non-reversible except as outlined in our Return Policy.",
     contentNoDelivery:
       "All prices are displayed inclusive of applicable GST and are denominated in Indian Rupees (₹). We reserve the right to change prices without prior notice. Payment is made online through Razorpay when you place your order. No delivery charge is added at checkout. Completed payments are non-reversible except as outlined in our Refund Policy.",
+    contentOwnDelivery:
+      "All prices are displayed inclusive of applicable GST and are denominated in Indian Rupees (₹). We reserve the right to change prices without prior notice. Payment is made online through Razorpay when you place your order. A delivery charge is added to your order and shown at checkout before you pay. Completed payments are non-reversible except as outlined in our Refund Policy.",
   },
   {
     icon: AlertCircle,
@@ -45,6 +49,8 @@ const SECTIONS: PolicySection[] = [
       "Orders may be cancelled before dispatch without charge. Once dispatched, cancellations are not accepted for perishable produce. If we are unable to fulfil your order due to stock unavailability or delivery constraints, we will notify you and issue a full refund within 5–7 business days.",
     contentNoDelivery:
       "You can cancel a confirmed order from your account for a limited time after placing it, and we will refund it in full. After that, contact us and we will tell you whether it can still be cancelled. If we are unable to fulfil your order, we will notify you and issue a full refund. Refunds take 5–7 business days. Delivery is not arranged through this website; contact us about how you will receive your order. Orders placed while we offered delivery here keep the delivery terms they were placed under.",
+    contentOwnDelivery:
+      "You can cancel a confirmed order from your account for a limited time after placing it, and we will refund it in full, including the delivery charge. After that, contact us and we will tell you whether it can still be cancelled. If we are unable to fulfil your order, we will notify you and issue a full refund. Refunds take 5–7 business days. We deliver your order ourselves or through a carrier we choose, and it cannot be tracked on this website; contact us with any question about your delivery. Orders already placed keep the delivery terms they were placed under.",
   },
   {
     icon: Scale,
@@ -67,7 +73,8 @@ const SECTIONS: PolicySection[] = [
 ];
 
 export default async function TermsPage() {
-  const { deliveryEnabled } = await getPublicStoreConfig();
+  const { deliveryEnabled, selfDeliveryChargePaise } = await getPublicStoreConfig();
+  const ownerDelivers = selfDeliveryChargePaise > 0;
   return (
     <div className="flex flex-col bg-[#eff5ee] min-h-screen pb-16">
       {/* ── Page Header Banner ──────────────────────────────────────────── */}
@@ -107,7 +114,7 @@ export default async function TermsPage() {
       <section className="mx-auto w-full max-w-[1440px] px-4 pt-8 sm:pt-12 lg:px-8">
         <div className="rounded-[20px] bg-white p-6 shadow-sm sm:p-8 lg:p-12">
           <div className="grid gap-8">
-            {SECTIONS.map(({ icon: Icon, title, content, contentNoDelivery }) => (
+            {SECTIONS.map(({ icon: Icon, title, content, contentNoDelivery, contentOwnDelivery }) => (
               <div key={title} className="flex gap-4 sm:gap-6">
                 <div className="flex size-10 shrink-0 items-center justify-center rounded-full bg-[#eff5ee] mt-0.5">
                   <Icon className="size-5 text-[#ec6e55]" aria-hidden />
@@ -117,7 +124,9 @@ export default async function TermsPage() {
                     {title}
                   </h2>
                   <p className="text-sm leading-relaxed text-[#767676]">
-                    {deliveryEnabled ? content : (contentNoDelivery ?? content)}
+                    {deliveryEnabled
+                      ? content
+                      : ((ownerDelivers ? contentOwnDelivery : undefined) ?? contentNoDelivery ?? content)}
                   </p>
                 </div>
               </div>

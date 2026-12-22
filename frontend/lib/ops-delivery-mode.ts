@@ -65,7 +65,8 @@ export function deliverySwitchEffects(deliveryEnabled: boolean): string[] {
     ];
   }
   return [
-    "Checkout has no delivery charge, no pincode check and no cash on delivery. Customers pay online.",
+    "Checkout has no courier rates, no pincode check and no cash on delivery. Customers pay online.",
+    "The owner can set one flat delivery charge in Admin > Settings. It starts at the last saved amount, or nothing.",
     "New orders end at Confirmed. The merchant arranges delivery outside this store.",
     "Customers can review a product once the order is confirmed, but cannot request a return. The merchant can still cancel and refund.",
     "The address is still collected, because it decides the GST on the invoice.",

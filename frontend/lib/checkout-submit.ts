@@ -1,4 +1,5 @@
 import { ApiError } from "@/lib/api";
+import { sameDeliveryTerms, type DeliveryTerms } from "@/lib/delivery-mode";
 import { createIdempotencyKey } from "@/lib/idempotency";
 import type { CheckoutPaymentMode } from "@/lib/orders-api";
 
@@ -351,18 +352,23 @@ export interface CheckoutTotalInput {
   cartTotalPaise: number;
   /** Delivery charge of the quote for the current pincode + mode; null when there is none. */
   quotedShippingPaise: number | null;
+  /** The owner's flat charge while delivery is off (GET /store/config); 0 when none. */
+  selfDeliveryChargePaise: number;
 }
 
 /**
- * Total shown at checkout. With delivery off it is the backend's cart total and nothing else,
- * even if a quote from before the flip is still in memory.
+ * Total shown at checkout. With delivery off it is the backend's cart total plus the owner's
+ * flat charge, even if a courier quote from before the flip is still in memory. The amount
+ * actually taken always comes from the backend, which refuses if this differs.
  */
 export function resolveCheckoutTotalPaise({
   deliveryEnabled,
   cartTotalPaise,
   quotedShippingPaise,
+  selfDeliveryChargePaise,
 }: CheckoutTotalInput): number {
-  if (!deliveryEnabled || quotedShippingPaise === null) return cartTotalPaise;
+  if (!deliveryEnabled) return cartTotalPaise + selfDeliveryChargePaise;
+  if (quotedShippingPaise === null) return cartTotalPaise;
   return Math.max(cartTotalPaise + quotedShippingPaise, 0);
 }
 
@@ -373,19 +379,19 @@ export interface DeliveryQuoteFields {
 }
 
 /**
- * Quote fields for the order request. While delivery is off the only one is the zero charge the
- * customer was shown: if the switch is turned on before the order is placed, the backend
- * compares it with the real charge and answers PRICE_CHANGED instead of charging more.
+ * Quote fields for the order request. While delivery is off the only one is the charge the
+ * customer was shown (the owner's flat one, or zero): if the switch or the charge changes before
+ * the order is placed, the backend answers PRICE_CHANGED instead of taking another amount.
  */
 export function buildDeliveryQuoteFields(
-  deliveryEnabled: boolean,
+  { deliveryEnabled, selfDeliveryChargePaise }: DeliveryTerms,
   quote: {
     selectedShippingProvider?: DeliveryQuoteFields["selectedShippingProvider"];
     shippingCharge: number;
     courierCompanyId?: number;
   } | null,
 ): DeliveryQuoteFields {
-  if (!deliveryEnabled) return { shippingChargePaise: 0 };
+  if (!deliveryEnabled) return { shippingChargePaise: selfDeliveryChargePaise };
   return {
     selectedShippingProvider: quote?.selectedShippingProvider,
     shippingChargePaise: quote?.shippingCharge,
@@ -393,8 +399,7 @@ export function buildDeliveryQuoteFields(
   };
 }
 
-interface DeliverySwitchReading {
-  deliveryEnabled: boolean;
+interface DeliveryTermsReading extends DeliveryTerms {
   configAvailable: boolean;
 }
 
@@ -403,13 +408,13 @@ export const DELIVERY_SWITCH_CHECK_TIMEOUT_MS = 3_000;
 
 /**
  * Re-reads the store settings right before an order is placed and reports whether delivery was
- * switched on or off since the page was rendered. The customer must then review the new total
+ * switched on or off, or the owner's charge edited, since the page was rendered. The customer must then review the new total
  * instead of paying one they did not see. If the settings cannot be read in time this answers
  * false: the backend still validates the order, and a slow settings call must not block sales.
  */
-export async function hasDeliverySwitchFlipped(
-  renderedDeliveryEnabled: boolean,
-  refresh: () => Promise<DeliverySwitchReading>,
+export async function haveDeliveryTermsChanged(
+  rendered: DeliveryTerms,
+  refresh: () => Promise<DeliveryTermsReading>,
   timeoutMs: number = DELIVERY_SWITCH_CHECK_TIMEOUT_MS,
 ): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -418,7 +423,7 @@ export async function hasDeliverySwitchFlipped(
   });
   try {
     const fresh = await Promise.race([refresh().catch(() => null), timeout]);
-    return fresh !== null && fresh.configAvailable && fresh.deliveryEnabled !== renderedDeliveryEnabled;
+    return fresh !== null && fresh.configAvailable && !sameDeliveryTerms(fresh, rendered);
   } finally {
     clearTimeout(timer);
   }

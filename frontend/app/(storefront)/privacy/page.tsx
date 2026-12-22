@@ -15,6 +15,8 @@ interface PolicySection {
   content: string;
   /** Shown instead of `content` while delivery is switched off. */
   contentNoDelivery?: string;
+  /** Shown instead of both when it is off and the owner delivers for their own charge. */
+  contentOwnDelivery?: string;
 }
 
 const SECTIONS: PolicySection[] = [
@@ -25,6 +27,8 @@ const SECTIONS: PolicySection[] = [
       "We collect information you provide directly: name, email address, mobile number, and delivery address when you register or place an order. We also automatically collect technical data such as IP address, device type, and browsing behaviour via cookies to improve site performance.",
     contentNoDelivery:
       "We collect information you provide directly: name, email address, mobile number, and billing address when you register or place an order. We also automatically collect technical data such as IP address, device type, and browsing behaviour via cookies to improve site performance.",
+    contentOwnDelivery:
+      "We collect information you provide directly: name, email address, mobile number, and billing and delivery address when you register or place an order. We also automatically collect technical data such as IP address, device type, and browsing behaviour via cookies to improve site performance.",
   },
   {
     icon: Database,
@@ -33,6 +37,8 @@ const SECTIONS: PolicySection[] = [
       "Your information is used to: process and deliver your orders; send order confirmations, shipping updates, and OTP messages; provide customer support; and personalise your shopping experience. We do not use your data for automated profiling or make decisions with legal effect without human review.",
     contentNoDelivery:
       "Your information is used to: process your orders and prepare invoices; contact you about your order; send order confirmations and OTP messages; provide customer support; and personalise your shopping experience. We do not use your data for automated profiling or make decisions with legal effect without human review.",
+    contentOwnDelivery:
+      "Your information is used to: process and deliver your orders; prepare invoices; contact you about your order; send order confirmations and OTP messages; provide customer support; and personalise your shopping experience. We do not use your data for automated profiling or make decisions with legal effect without human review.",
   },
   {
     icon: Share2,
@@ -41,6 +47,8 @@ const SECTIONS: PolicySection[] = [
       "We share your delivery address and contact number with our courier partners (Delhivery, Shiprocket, or equivalent) solely to fulfil your delivery. We share payment details with Razorpay for transaction processing. We do not sell your personal data to third parties, ever.",
     contentNoDelivery:
       "We share payment details with Razorpay for transaction processing. This website does not send your address to courier partners for new orders. If we arrange delivery with you separately, we share your address and contact number only with whoever delivers your order. For orders placed while we offered delivery here, we share these details with our courier partners (Delhivery, Shiprocket, or equivalent) solely to fulfil the delivery. We do not sell your personal data to third parties, ever.",
+    contentOwnDelivery:
+      "We share payment details with Razorpay for transaction processing. This website does not send your address to courier partners for new orders. We share your address and contact number only with whoever delivers your order. For orders placed while we offered delivery here, we share these details with our courier partners (Delhivery, Shiprocket, or equivalent) solely to fulfil the delivery. We do not sell your personal data to third parties, ever.",
   },
   {
     icon: Cookie,
@@ -71,7 +79,8 @@ const SECTIONS: PolicySection[] = [
 ];
 
 export default async function PrivacyPage() {
-  const { deliveryEnabled } = await getPublicStoreConfig();
+  const { deliveryEnabled, selfDeliveryChargePaise } = await getPublicStoreConfig();
+  const ownerDelivers = selfDeliveryChargePaise > 0;
   return (
     <div className="flex flex-col bg-[#eff5ee] min-h-screen pb-16">
       {/* ── Page Header Banner ──────────────────────────────────────────── */}
@@ -111,7 +120,7 @@ export default async function PrivacyPage() {
       <section className="mx-auto w-full max-w-[1440px] px-4 pt-8 sm:pt-12 lg:px-8">
         <div className="rounded-[20px] bg-white p-6 shadow-sm sm:p-8 lg:p-12">
           <div className="grid gap-8">
-            {SECTIONS.map(({ icon: Icon, title, content, contentNoDelivery }) => (
+            {SECTIONS.map(({ icon: Icon, title, content, contentNoDelivery, contentOwnDelivery }) => (
               <div key={title} className="flex gap-4 sm:gap-6">
                 <div className="flex size-10 shrink-0 items-center justify-center rounded-full bg-[#eff5ee] mt-0.5">
                   <Icon className="size-5 text-[#ec6e55]" aria-hidden />
@@ -121,7 +130,9 @@ export default async function PrivacyPage() {
                     {title}
                   </h2>
                   <p className="text-sm leading-relaxed text-[#767676]">
-                    {deliveryEnabled ? content : (contentNoDelivery ?? content)}
+                    {deliveryEnabled
+                      ? content
+                      : ((ownerDelivers ? contentOwnDelivery : undefined) ?? contentNoDelivery ?? content)}
                   </p>
                 </div>
               </div>

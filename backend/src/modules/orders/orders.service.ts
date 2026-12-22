@@ -30,6 +30,7 @@ import {
 import { parseBoxPresets } from '@common/shipping/select-box-preset';
 import { normalizeShippingWebhookPayload, readStrictDelhiveryOccurredAt } from '@common/shipping/normalize-shipping-webhook-payload';
 import { isDeliveryEnabled, orderHasDelivery } from '@common/reliability/delivery-mode';
+import { resolveSelfDeliveryChargePaise } from '@common/shipping/self-delivery';
 import { isFullRefundOutstanding, type RefundProgress } from '@common/payments/full-refund-outstanding';
 import { buildWebhookInboxRedriveSpec, type WebhookInboxRedriveSpec } from '@common/reliability/webhook-inbox-reclaim';
 import type { CheckoutRiskAssessmentPort } from '@common/interfaces/checkout-risk.interface';
@@ -249,12 +250,26 @@ export class OrdersService {
   }
 
   /**
-   * The customer was shown a zero delivery charge and this checkout would now add one. That
-   * happens when the delivery switch is turned back on between the quote and the payment.
-   * Refuse with PRICE_CHANGED so the storefront re-quotes and shows the new total first.
+   * The customer was shown one delivery charge and this checkout would take another. Refuse with
+   * PRICE_CHANGED so the storefront shows the new total first. Two ways to get here:
+   *  - shown zero, now charged: the delivery switch came back on, or a charge was just set;
+   *  - delivery off and any difference: the merchant edited its flat charge. A courier quote is
+   *    compared with its cached copy instead (assertShippingChargeAsShown).
    */
-  private assertDeliveryChargeWasShown(shownPaise: number | undefined, chargedPaise: number): void {
-    if (shownPaise === 0 && chargedPaise > 0) {
+  private assertDeliveryChargeWasShown(
+    shownPaise: number | undefined,
+    chargedPaise: number,
+    deliveryEnabled: boolean
+  ): void {
+    if (shownPaise === undefined || shownPaise === chargedPaise) return;
+    if (!deliveryEnabled) {
+      throw new AppError(
+        ERROR_CODES.PRICE_CHANGED,
+        'The delivery charge for this order has changed. Please review the updated total before paying.',
+        409
+      );
+    }
+    if (shownPaise === 0) {
       throw new AppError(
         ERROR_CODES.PRICE_CHANGED,
         'A delivery charge now applies to this order. Please review the updated total before paying.',
@@ -648,18 +663,20 @@ export class OrdersService {
     selectedShippingProviderHint?: string | undefined;
     courierCompanyIdHint?: number | undefined;
   }): Promise<{ mode: LocalDeliverySplitMode | 'NO_DELIVERY'; group: FulfilmentGroup }> {
-    // Delivery switched off: no provider, no charge, and local-delivery-only products are
-    // sellable to any pincode because nothing is couriered. Client hints are ignored.
+    // Delivery switched off: no provider, only the merchant's own flat charge (0 when none is
+    // set), and local-delivery-only products are sellable to any pincode because nothing is
+    // couriered. Client hints are ignored.
     if (!input.deliveryEnabled) {
+      const shippingCharge = await resolveSelfDeliveryChargePaise(input.db);
       return {
         mode: 'NO_DELIVERY',
         group: {
           channel: 'NONE',
           items: input.cart.items,
           subtotal: input.subtotal,
-          shippingCharge: 0,
+          shippingCharge,
           discountAmount: input.discountAmount,
-          total: Math.max(input.subtotal - input.discountAmount, 0),
+          total: Math.max(input.subtotal + shippingCharge - input.discountAmount, 0),
           selectedShippingProvider: null,
           courierCompanyId: null,
           estimatedDays: null
@@ -1038,7 +1055,7 @@ export class OrdersService {
           ? { courierCompanyIdHint: input.courierCompanyId }
           : {})
       });
-      this.assertDeliveryChargeWasShown(input.shippingChargePaise, group.shippingCharge);
+      this.assertDeliveryChargeWasShown(input.shippingChargePaise, group.shippingCharge, deliveryEnabled);
       await this.assertShippingChargeAsShown(cartService, {
         userId,
         cartId: cart.id,
@@ -1087,7 +1104,7 @@ export class OrdersService {
           },
           subtotal: group.subtotal,
           shippingCharge: group.shippingCharge,
-          // Nothing was quoted when the delivery switch is off, so the column stays null.
+          // No courier quoted anything when the delivery switch is off, so the column stays null.
           ...(deliveryEnabled
             ? ({ shippingChargeQuotedPaise: group.shippingCharge } as Record<string, unknown>)
             : {}),
@@ -2064,7 +2081,7 @@ export class OrdersService {
         : {})
     });
 
-    this.assertDeliveryChargeWasShown(input.shippingChargePaise, group.shippingCharge);
+    this.assertDeliveryChargeWasShown(input.shippingChargePaise, group.shippingCharge, deliveryEnabled);
     const shippingCharge = group.shippingCharge;
     const total = group.total;
     await this.assertShippingChargeAsShown(cartService, {

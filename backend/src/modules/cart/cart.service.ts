@@ -8,6 +8,7 @@ import { redactSensitiveData } from '@common/security/redaction';
 import { ShippingProviderAdapter } from '@common/interfaces/shipping-provider.interface';
 import type { DeliveryRateResult, ServiceabilityOptions, ServiceabilityResult } from '@common/interfaces/shipping-provider.interface';
 import { isDeliveryEnabled } from '@common/reliability/delivery-mode';
+import { resolveSelfDeliveryChargePaise } from '@common/shipping/self-delivery';
 import { resolvePickupPincode } from '@common/shipping/resolve-pickup-pincode';
 import { assertCouponWithinUsageLimits } from '@common/coupons/coupon-usage';
 import { clampStoredCouponPercentage, MAX_COUPON_PERCENTAGE } from '@common/coupons/percentage-cap';
@@ -663,9 +664,9 @@ export class CartService {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'At least one cart item is required to calculate delivery rates', 400);
     }
 
-    // Delivery switched off: nothing to quote, so no provider, local-delivery or split logic
-    // runs and no quote is cached. The response keeps the normal shape (zero charge, GST
-    // breakup) so a client that still asks for rates keeps working.
+    // Delivery switched off: no provider, local-delivery or split logic runs and no quote is
+    // cached. The charge is the merchant's own flat one (0 when none is set). The response keeps
+    // the normal shape so a client that still asks for rates keeps working.
     if (!(await isDeliveryEnabled(this.fastify.prisma, this.fastify.log))) {
       return this.buildDeliveryDisabledRates(cart, pincode);
     }
@@ -835,7 +836,7 @@ export class CartService {
       : null;
     return {
       pincode,
-      shippingCharge: 0,
+      shippingCharge: await resolveSelfDeliveryChargePaise(this.fastify.prisma),
       // Required by the published response schema (minimum 1). It means nothing here; clients
       // must hide it when `deliveryEnabled` is false in GET /store/config.
       estimatedDays: 1,

@@ -37,6 +37,7 @@ describe('SettingsService getPublicStoreConfig', () => {
       return Promise.resolve({
         isCodEnabled: true,
         minOrderValuePaise: 25000,
+        selfDeliveryChargePaise: 5000,
         mobileOtpSignupEnabled: true,
         reviewsEnabled: true,
         returnsEnabled: true,
@@ -63,6 +64,8 @@ describe('SettingsService getPublicStoreConfig', () => {
       deliveryEnabled: true,
       isCodEnabled: true,
       minOrderValuePaise: 25000,
+      // Always 0 while delivery is on, whatever is saved.
+      selfDeliveryChargePaise: 0,
       mobileOtpSignupEnabled: true,
       couponsEnabled: true,
       reviewsEnabled: true,
@@ -114,14 +117,20 @@ describe('SettingsService getPublicStoreConfig', () => {
   });
 
   it.each([
-    ['off', { deliveryEnabled: false }, false],
-    ['on', { deliveryEnabled: true }, true],
-    ['never used', null, true]
-  ])('delivery switch %s: COD and returns follow it, whatever the merchant toggles say', async (_name, row, expected) => {
+    ['off', { deliveryEnabled: false }, false, 5000],
+    ['on', { deliveryEnabled: true }, true, 0],
+    ['never used', null, true, 0]
+  ])('delivery switch %s: COD, returns and the own delivery charge follow it', async (_name, row, expected, charge) => {
     const service = new SettingsService({
       prisma: {
         deliveryModeState: { findUnique: async () => row },
-        storeSettings: { findUnique: async () => ({ isCodEnabled: true, returnsEnabled: true, reviewsEnabled: true }) },
+        storeSettings: { findUnique: async () => ({
+            isCodEnabled: true,
+            returnsEnabled: true,
+            reviewsEnabled: true,
+            selfDeliveryChargePaise: 5000
+          })
+        },
         coupon: { count: vi.fn() }
       }
     } as unknown as FastifyInstance);
@@ -133,6 +142,7 @@ describe('SettingsService getPublicStoreConfig', () => {
     expect(response.statusCode).toBe(200);
     expect(response.json()).toMatchObject({
       deliveryEnabled: expected,
+      selfDeliveryChargePaise: charge,
       isCodEnabled: expected,
       returnsEnabled: expected,
       reviewsEnabled: true

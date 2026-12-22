@@ -1,4 +1,5 @@
 import { standardAdminErrorResponses, standardErrorResponses } from '@common/errors/error-response.schema';
+import { SELF_DELIVERY_CHARGE_MAX_PAISE } from '@common/shipping/self-delivery';
 
 const emptyParamsSchema = {
   type: 'object',
@@ -15,10 +16,11 @@ const emptyQuerystringSchema = {
 const shippingSettingsSchema = {
   type: 'object',
   additionalProperties: false,
-  required: ['pickupPincode', 'minOrderValuePaise', 'source', 'providerAvailability'],
+  required: ['pickupPincode', 'minOrderValuePaise', 'selfDeliveryChargePaise', 'source', 'providerAvailability'],
   properties: {
     pickupPincode: { type: 'string', minLength: 6, maxLength: 6, pattern: '^[0-9]{6}$' },
     minOrderValuePaise: { type: 'integer', minimum: 0, maximum: 1000000000 },
+    selfDeliveryChargePaise: { type: 'integer', minimum: 0 },
     source: { type: 'string', enum: ['database', 'environment', 'default'], maxLength: 20 },
     providerAvailability: {
       type: 'object',
@@ -133,7 +135,13 @@ export const updateShippingSettingsSchema = {
     required: ['pickupPincode', 'minOrderValuePaise'],
     properties: {
       pickupPincode: { type: 'string', minLength: 6, maxLength: 6, pattern: '^[0-9]{6}$' },
-      minOrderValuePaise: { type: 'integer', minimum: 0, maximum: 1000000000 }
+      minOrderValuePaise: { type: 'integer', minimum: 0, maximum: 1000000000 },
+      selfDeliveryChargePaise: {
+        type: 'integer',
+        minimum: 0,
+        maximum: SELF_DELIVERY_CHARGE_MAX_PAISE,
+        description: 'Flat delivery charge per order while the ops delivery switch is off. Omit to keep it.'
+      }
     }
   },
   response: {
@@ -485,6 +493,7 @@ export const getPublicStoreConfigSchema = {
         'deliveryEnabled',
         'isCodEnabled',
         'minOrderValuePaise',
+        'selfDeliveryChargePaise',
         'mobileOtpSignupEnabled',
         'couponsEnabled',
         'reviewsEnabled',
@@ -502,6 +511,12 @@ export const getPublicStoreConfigSchema = {
         },
         isCodEnabled: { type: 'boolean' },
         minOrderValuePaise: { type: 'integer', minimum: 0 },
+        selfDeliveryChargePaise: {
+          type: 'integer',
+          minimum: 0,
+          description:
+            "The merchant's flat delivery charge per order. Only applies while deliveryEnabled is false; always 0 while it is true."
+        },
         mobileOtpSignupEnabled: { type: 'boolean' },
         couponsEnabled: {
           type: 'boolean',

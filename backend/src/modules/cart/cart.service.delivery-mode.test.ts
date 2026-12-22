@@ -6,7 +6,7 @@ import { invalidateStorefrontCouponsCache } from '@common/coupons/coupons-featur
 import { deliveryRatesSchema } from './cart.schemas';
 import { CartService } from './cart.service';
 
-function createFastify(deliveryEnabled: boolean | 'unreadable', gst = false) {
+function createFastify(deliveryEnabled: boolean | 'unreadable', gst = false, selfDeliveryChargePaise = 0) {
   const redisSet = vi.fn().mockResolvedValue('OK');
   const log = { error: vi.fn(), warn: vi.fn() };
   const fastify = {
@@ -22,7 +22,8 @@ function createFastify(deliveryEnabled: boolean | 'unreadable', gst = false) {
           couponsEnabled: true,
           gstInvoicingEnabled: gst,
           gstBillingEnabled: gst,
-          pickupPincode: '500001'
+          pickupPincode: '500001',
+          selfDeliveryChargePaise
         })
       },
       order: { count: async () => 0 },
@@ -101,6 +102,16 @@ describe('CartService with the delivery switch off', () => {
     });
     const rates = await service.getDeliveryRates('user_1', undefined, '999999');
     expect(rates).toEqual({ pincode: '999999', shippingCharge: 0, estimatedDays: 1 });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(redisSet).not.toHaveBeenCalled();
+  });
+
+  it("quotes the merchant's own charge, untaxed, without calling a courier", async () => {
+    const { service, redisSet } = createFastify(false, true, 6000);
+    const rates = await service.getDeliveryRates('user_1', undefined, '500001');
+    expect(rates.shippingCharge).toBe(6000);
+    // The breakup covers the goods only, exactly as without a charge.
+    expect(rates.taxBreakup).toMatchObject({ taxableAmountPaise: 20000, cgstPaise: 500, sgstPaise: 500 });
     expect(fetchMock).not.toHaveBeenCalled();
     expect(redisSet).not.toHaveBeenCalled();
   });
