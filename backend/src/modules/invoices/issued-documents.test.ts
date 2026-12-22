@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
 import { Prisma } from '@prisma/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppError } from '@common/errors/app-error';
+import { readReturnRequestIdFromRefundNotes } from '@common/orders/return-refund-reason';
+import { OrdersService } from '@modules/orders/orders.service';
 import { createOrderProcessingWorker } from '@queues/workers/order-processing.worker';
 import { generateCreditNoteForOrder, readCreditNotePdf, type CreditNoteDocument } from './generate-credit-note';
 import {
@@ -34,7 +37,7 @@ function buildStore() {
     { id: 'p1', gstRate: 5, hsnCode: '2106' },
     { id: 'p2', gstRate: 18, hsnCode: '1704' }
   ];
-  const order: Row & { status: string } = {
+  const order = {
     id: 'order_1',
     orderNumber: 'ORD-1',
     userId: 'user_1',
@@ -50,7 +53,16 @@ function buildStore() {
       state: 'Karnataka',
       pincode: '560037'
     },
-    payment: { amount: 105000 },
+    paymentMode: 'PREPAID',
+    payment: {
+      id: 'pay_row',
+      amount: 105000,
+      status: 'CAPTURED',
+      providerPaymentId: 'pay_1',
+      refundedAmountPaise: 0,
+      refundPendingAmountPaise: 0,
+      refundOwedPaise: 0
+    },
     coupons: [] as Row[]
   };
   const items = [
@@ -61,11 +73,14 @@ function buildStore() {
   const notes: Row[] = [];
   const history: Row[] = [];
   const returnRequests: Row[] = [];
+  const outbox: Row[] = [];
   const files = new Map<string, Buffer>();
   let openTransactions = 0;
 
   const loadOrder = () => ({
     ...order,
+    invoice: invoices[0] ? { ...invoices[0] } : null,
+    returnRequests: returnRequests.filter((row) => row.status === 'REFUNDED').map((row) => ({ ...row })),
     items: items.map((item, index) => ({
       ...item,
       variant: {
@@ -96,7 +111,23 @@ function buildStore() {
   const client = {
     storeSettings: { findUnique: async () => ({ ...settings }) },
     order: { findUnique: async () => loadOrder() },
+    payment: {
+      findUnique: async () => ({ ...order.payment }),
+      updateMany: async ({ data }: { data: { refundOwedPaise: { increment: number } } }) => {
+        order.payment.refundOwedPaise += data.refundOwedPaise.increment;
+        return { count: 1 };
+      }
+    },
+    outboxMessage: { create: async ({ data }: { data: Row }) => insert(outbox, [], data) },
+    user: { findUnique: async () => null },
     returnRequest: {
+      findUnique: async ({ where }: { where: Row }) => returnRequests.find((row) => row.id === where.id) ?? null,
+      findUniqueOrThrow: async ({ where }: { where: Row }) => returnRequests.find((row) => row.id === where.id)!,
+      updateMany: async ({ where, data }: { where: Row; data: Row }) => {
+        const open = returnRequests.filter((row) => row.id === where.id && row.status === where.status);
+        open.forEach((row) => Object.assign(row, structuredClone(data), { updatedAt: new Date() }));
+        return { count: open.length };
+      },
       findFirst: async ({ where }: { where: Row }) =>
         returnRequests.find((row) => row.id === where.id && row.orderId === where.orderId) ?? null
     },
@@ -177,7 +208,7 @@ function buildStore() {
       return file;
     })
   };
-  return { prisma: prisma as never, settings, products, order, invoices, notes, history, returnRequests, files, storage };
+  return { prisma: prisma as never, settings, products, order, items, invoices, notes, history, returnRequests, outbox, files, storage };
 }
 
 const documentOf = (note: Row | undefined) => note!.documentSnapshot as CreditNoteDocument;
@@ -313,6 +344,64 @@ describe('issued invoices and credit notes', () => {
     expect(documentOf(store.notes[0]).lines).toEqual([
       expect.objectContaining({ name: 'Candy', taxRatePercent: 18, creditedPaise: 40000, igstPaise: 6102 })
     ]);
+  });
+
+  /** The admin settles a return; the refund it queued is then paid and credited. */
+  const settleReturn = async (items: Row[]) => {
+    const id = randomUUID();
+    store.returnRequests.push({ id, orderId: 'order_1', status: 'PICKED_UP', items });
+    const service = new OrdersService({
+      prisma: store.prisma,
+      queues: { notifications: { add: vi.fn() } },
+      log: { error: vi.fn(), warn: vi.fn(), info: vi.fn() },
+      redis: null
+    } as unknown as FastifyInstance);
+    vi.spyOn(service as unknown as Record<string, () => unknown>, 'resolveReturnRestockQuantities').mockResolvedValue(new Map());
+    await service.adminUpdateReturnRequest('admin_1', id, { status: 'REFUNDED' });
+    const { reason, refundAmountPaise } = store.outbox.at(-1)!.payload as { reason: string; refundAmountPaise: number };
+    // The refund went through.
+    store.order.payment.refundOwedPaise -= refundAmountPaise;
+    store.order.payment.refundedAmountPaise += refundAmountPaise;
+    await refund(`rfnd_${id}`, refundAmountPaise, { returnRequestId: readReturnRequestIdFromRefundNotes({ reason }) });
+    const lines = documentOf(store.notes.at(-1)).lines.map((line) => [line.name, line.creditedPaise]);
+    return { refundAmountPaise, lines };
+  };
+  const couponOnSweets = { discountAmount: 10000, total: 95000, coupons: [{ applicableTo: { productIds: ['p1'] } }] };
+
+  it.each([true, false])('refunds a return at its invoiced price and credits only that line (invoice issued first: %s)', async (invoiced) => {
+    Object.assign(store.order, couponOnSweets);
+    if (invoiced) await issueInvoice();
+
+    expect(await settleReturn([{ orderItemId: 'item_1', quantity: 2 }])).toEqual({
+      refundAmountPaise: 50000,
+      lines: [['Sweets', 50000]]
+    });
+    expect(await settleReturn([{ orderItemId: 'item_2', quantity: 1 }])).toEqual({
+      refundAmountPaise: 40000,
+      lines: [['Candy', 40000]]
+    });
+  });
+
+  it('follows the invoice when the coupon was edited after the sale', async () => {
+    Object.assign(store.order, couponOnSweets);
+    await issueInvoice();
+    store.order.coupons = [{ applicableTo: { productIds: ['p2'] } }];
+    expect(await settleReturn([{ orderItemId: 'item_1', quantity: 2 }])).toMatchObject({ refundAmountPaise: 50000 });
+  });
+
+  it('several partial returns of one line add up to its invoiced price to the paisa', async () => {
+    Object.assign(store.items[0]!, { quantity: 7 });
+    Object.assign(store.order, couponOnSweets);
+    await issueInvoice();
+
+    const parts: number[] = [];
+    for (const quantity of [2, 1, 3, 1]) {
+      const part = await settleReturn([{ orderItemId: 'item_1', quantity }]);
+      expect(part.lines).toEqual([['Sweets', part.refundAmountPaise]]);
+      parts.push(part.refundAmountPaise);
+    }
+    expect(parts).toEqual([14286, 7143, 21428, 7143]);
+    expect(parts.reduce((total, part) => total + part, 0)).toBe(50000);
   });
 
   it('gives a store that does not bill GST a plain note without tax', async () => {

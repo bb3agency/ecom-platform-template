@@ -119,7 +119,12 @@ function buildReturnHarness(opts: {
             paymentMode: opts.paymentMode ?? 'PREPAID',
             subtotal: 30000,
             discountAmount: 3000,
-            items: orderItems.map((i) => ({ id: i.id, quantity: i.quantity, unitPrice: i.unitPrice })),
+            items: orderItems.map((i) => ({
+              id: i.id,
+              quantity: i.quantity,
+              unitPrice: i.unitPrice,
+              totalPrice: i.unitPrice * i.quantity
+            })),
             payment:
               opts.payment === undefined
                 ? {

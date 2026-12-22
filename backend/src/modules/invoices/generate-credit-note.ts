@@ -13,6 +13,7 @@ import {
   resolveDocumentLogo,
   type InvoiceDocumentSnapshot
 } from '@modules/invoices/generate-invoice';
+import { readReturnRefunds, readReturnedQuantities } from '@modules/invoices/return-pricing';
 import {
   renderCreditNotePdfBuffer,
   type CreditNoteLine,
@@ -80,17 +81,15 @@ export function creditAgainstInvoice(
   balance: InvoiceBalance,
   invoice: InvoiceDocumentSnapshot['document'],
   amountPaise: number,
-  returnedShares?: number[]
+  returnedValues?: number[]
 ): CreditedAmounts {
   const goods = balance.lines.map((line) => line.totalPaise);
   const credited = goods.map(() => 0);
   let left = amountPaise;
   let shippingPaise = 0;
-  if (returnedShares) {
-    const returnedValue = goods.map((total, index) =>
-      Math.min(total, Math.round((invoice.lineItems[index]?.lineTotalPaise ?? 0) * (returnedShares[index] ?? 0)))
-    );
-    for (const limits of [returnedValue, null]) {
+  if (returnedValues) {
+    const returnedGoods = goods.map((total, index) => Math.min(total, returnedValues[index] ?? 0));
+    for (const limits of [returnedGoods, null]) {
       const taken = takeFrom(left, limits ?? goods.map((total, index) => total - (credited[index] ?? 0)));
       taken.forEach((value, index) => (credited[index] = (credited[index] ?? 0) + value));
       left -= sum(taken);
@@ -154,7 +153,7 @@ function buildCreditNoteDocument(input: {
   invoice: InvoiceDocumentSnapshot;
   /** Notes already issued against the same invoice, oldest first. */
   priorNotes: Array<{ amountPaise: number; documentSnapshot: unknown }>;
-  returnedShares?: number[] | undefined;
+  returnedValues?: number[] | undefined;
   reissued?: boolean;
 }): CreditNoteDocument {
   const original = input.invoice.document;
@@ -195,7 +194,7 @@ function buildCreditNoteDocument(input: {
     ...(original.storeDisplayName ? { storeDisplayName: original.storeDisplayName } : {}),
     gstBilling: original.gstBilling !== false,
     isInterState: original.isInterState === true,
-    ...creditAgainstInvoice(balance, original, input.amountPaise, input.returnedShares),
+    ...creditAgainstInvoice(balance, original, input.amountPaise, input.returnedValues),
     ...(input.reissued || input.invoice.reconstructedAt
       ? { notice: input.reissued ? REISSUED_DOCUMENT_NOTICE : RECONSTRUCTED_INVOICE_NOTICE }
       : {})
@@ -221,8 +220,11 @@ async function computeNextCreditNoteNumber(tx: Prisma.TransactionClient, now: Da
   return `${prefix}${String(sequence + 1).padStart(5, '0')}`;
 }
 
-/** Share (0..1) of each invoice line that came back with a return request. */
-async function resolveReturnedShares(
+/**
+ * Paise to credit on each invoice line for a return: what the return was priced at. A return
+ * priced before those amounts were kept is credited by the share of units that came back.
+ */
+async function resolveReturnedValues(
   prisma: PrismaClient,
   refund: CreditNoteRefund,
   invoice: InvoiceDocumentSnapshot
@@ -234,17 +236,17 @@ async function resolveReturnedShares(
     where: { id: refund.returnRequestId, orderId: refund.orderId },
     select: { items: true }
   });
-  const returned = new Map<string, number>();
-  for (const entry of Array.isArray(returnRequest?.items) ? returnRequest.items : []) {
-    const { orderItemId, quantity } = (entry ?? {}) as { orderItemId?: unknown; quantity?: unknown };
-    if (typeof orderItemId === 'string' && typeof quantity === 'number' && quantity > 0) {
-      returned.set(orderItemId, (returned.get(orderItemId) ?? 0) + quantity);
+  const refunds = readReturnRefunds(returnRequest?.items);
+  const returned = readReturnedQuantities(returnRequest?.items);
+  const values = invoice.document.lineItems.map((line, index) => {
+    const orderItemId = invoice.lineOrderItemIds[index] ?? '';
+    if (refunds.size > 0) {
+      return refunds.get(orderItemId) ?? 0;
     }
-  }
-  const shares = invoice.document.lineItems.map((line, index) =>
-    Math.min(1, (returned.get(invoice.lineOrderItemIds[index] ?? '') ?? 0) / Math.max(line.quantity, 1))
-  );
-  return shares.some((share) => share > 0) ? shares : undefined;
+    const share = Math.min(1, (returned.get(orderItemId) ?? 0) / Math.max(line.quantity, 1));
+    return Math.round(line.lineTotalPaise * share);
+  });
+  return values.some((value) => value > 0) ? values : undefined;
 }
 
 const STORED_NOTE_SELECT = {
@@ -308,8 +310,8 @@ async function issueCreditNote(
 
   const { invoiceId, snapshot } = invoice;
   const amountPaise = refund.refundAmountPaise ?? order.payment?.amount ?? order.total;
-  const returnedShares = await resolveReturnedShares(prisma, refund, snapshot);
-  const reason = returnedShares ? 'Goods returned' : refund.reason.replace(/\s*\(\d+ paise\)$/, '');
+  const returnedValues = await resolveReturnedValues(prisma, refund, snapshot);
+  const reason = returnedValues ? 'Goods returned' : refund.reason.replace(/\s*\(\d+ paise\)$/, '');
 
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -330,7 +332,7 @@ async function issueCreditNote(
           amountPaise,
           invoice: snapshot,
           priorNotes,
-          returnedShares
+          returnedValues
         });
         const created = await tx.creditNote.create({
           data: {
