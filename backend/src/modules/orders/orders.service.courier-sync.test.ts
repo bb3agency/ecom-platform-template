@@ -115,7 +115,7 @@ describe('adminSyncShipmentStatus', () => {
       'notifications',
       'send-primary',
       expect.objectContaining({ template: 'OutForDelivery', email: 'c@example.com' }),
-      'shipping:primary:o1:out-for-delivery'
+      'shipping:primary:o1:AWB-1:out-for-delivery'
     );
   });
 

@@ -644,7 +644,8 @@ export function createShippingWorker(
             estimatedDeliveryText,
             ...(booking.estimatedDays != null ? { estimatedDays: booking.estimatedDays } : {})
           }
-        }, `shipping:primary:${order.id}:shipped`);
+          // Per parcel: after a re-ship the customer needs the new AWB.
+        }, `shipping:primary:${order.id}:${booking.awbNumber}:shipped`);
       }
     });
 

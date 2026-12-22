@@ -245,6 +245,24 @@ describe('re-shipping after the courier cancelled the booking', () => {
     expect(adapter.cancelShipment).not.toHaveBeenCalled();
   });
 
+  it('announces the new parcel although the dead one was announced too', async () => {
+    const store = createStore({ order: { status: 'CONFIRMED' }, shipment: { awbNumber: 'AWB-DEAD' } });
+    const run = boot(store);
+    await run('create-shipment', { orderId: 'o1' });
+    await run('update-shipment-status', webhook('In Transit', '2026-12-01T10:00:00Z', 'AWB-DEAD'));
+    Object.assign(store.state().shipment, { status: 'CANCELLED' });
+    adapter.createShipment.mockResolvedValue({ awbNumber: 'AWB-NEW', providerPayload: {} });
+    await run('create-shipment', { orderId: 'o1', rebook: true });
+    await run('update-shipment-status', webhook('In Transit', '2026-12-03T10:00:00Z', 'AWB-NEW'));
+
+    const sent = store.state().outbox.filter((row) => (row.payload as Row).template === 'OrderShipped');
+    // The queue keeps one job per id, so equal ids mean the customer never hears of the new AWB.
+    expect(new Set(sent.map((row) => row.jobId)).size).toBe(4);
+    expect(sent.map((row) => ((row.payload as Row).data as Row).awb)).toEqual([
+      'AWB-DEAD', 'AWB-DEAD', 'AWB-NEW', 'AWB-NEW'
+    ]);
+  });
+
   it('a failed re-ship can be retried: the row stays an intent, never a deleted shipment', async () => {
     const store = cancelled();
     store.state().events.push({ shipmentId: 's1', status: 'Picked up', occurredAt: new Date() });

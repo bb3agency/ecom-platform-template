@@ -1039,7 +1039,7 @@ describe('shipping worker error and retry behavior', () => {
         template: 'OutForDelivery'
       }),
       expect.objectContaining({
-        jobId: expect.stringContaining('shipping-primary-order_1-out-for-delivery')
+        jobId: expect.stringMatching(/^shipping-primary-order_1-.+-out-for-delivery$/)
       })
     );
   });
@@ -1162,7 +1162,7 @@ describe('shipping worker error and retry behavior', () => {
         template: 'OrderDelivered'
       }),
       expect.objectContaining({
-        jobId: expect.stringContaining('shipping-primary-order_1-delivered')
+        jobId: expect.stringMatching(/^shipping-primary-order_1-.+-delivered$/)
       })
     );
   });
@@ -1208,7 +1208,7 @@ describe('shipping worker error and retry behavior', () => {
         template: 'FailedDelivery'
       }),
       expect.objectContaining({
-        jobId: expect.stringContaining('shipping-primary-order_1-failed-delivery')
+        jobId: expect.stringMatching(/^shipping-primary-order_1-.+-failed-delivery$/)
       })
     );
   });
@@ -1425,7 +1425,7 @@ describe('shipping worker error and retry behavior', () => {
         template: 'OrderDelivered'
       }),
       expect.objectContaining({
-        jobId: expect.stringContaining('shipping-primary-order_1-delivered')
+        jobId: expect.stringMatching(/^shipping-primary-order_1-.+-delivered$/)
       })
     );
   });
@@ -1484,7 +1484,7 @@ describe('shipping worker error and retry behavior', () => {
         template: 'OrderCancelled'
       }),
       expect.objectContaining({
-        jobId: expect.stringContaining('shipping-primary-order_1-cancelled-webhook')
+        jobId: expect.stringMatching(/^shipping-primary-order_1-.+-cancelled-webhook$/)
       })
     );
   });
