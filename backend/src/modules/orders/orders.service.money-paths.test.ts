@@ -154,7 +154,8 @@ describe('OrdersService confirmPrepaid money safety', () => {
       data: expect.objectContaining({
         queueName: 'orderProcessing',
         jobName: 'process-order-update',
-        jobId: 'process-order-update-confirmed-order_1',
+        // Distinct from the webhook producer's id, or BullMQ would drop one of the two jobs.
+        jobId: 'process-order-update-prepaid-confirmed-order_1',
         payload: expect.objectContaining({ orderId: 'order_1', triggeredBy: 'PREPAID_CONFIRMED' })
       })
     });
@@ -163,6 +164,26 @@ describe('OrdersService confirmPrepaid money safety', () => {
       expect.objectContaining({ data: expect.objectContaining({ jobName: 'process-order-update' }) })
     );
     expect(h.redisDel).toHaveBeenCalledWith('checkout:session:abc');
+  });
+
+  it('keeps the confirmation lock when something fails after the order committed', async () => {
+    const h = buildConfirmPrepaidHarness({ usesCount: 1, maxUsesTotal: 10, maxUsesPerUser: null });
+    vi.spyOn(h.service as unknown as { enqueueAnalyticsEvent: () => Promise<void> }, 'enqueueAnalyticsEvent')
+      .mockRejectedValue(new Error('post-commit failure'));
+
+    await expect(h.service.confirmPrepaid('user_1', confirmInput)).rejects.toThrow('post-commit failure');
+
+    expect(h.tx.order.create).toHaveBeenCalledTimes(1);
+    expect(h.redisDel).not.toHaveBeenCalledWith(expect.stringContaining('rzp:confirm-prepaid'));
+  });
+
+  it('releases the confirmation lock when the order did not commit, so the customer can retry', async () => {
+    const h = buildConfirmPrepaidHarness({ usesCount: 1, maxUsesTotal: 10, maxUsesPerUser: null });
+    h.tx.order.create.mockRejectedValue(new Error('db down'));
+
+    await expect(h.service.confirmPrepaid('user_1', confirmInput)).rejects.toThrow('db down');
+
+    expect(h.redisDel).toHaveBeenCalledWith(expect.stringContaining('rzp:confirm-prepaid'));
   });
 
   it('does not throw when the coupon cap was reached after capture: cancels and queues a full refund', async () => {

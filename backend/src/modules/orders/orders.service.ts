@@ -989,6 +989,26 @@ export class OrdersService {
         });
       }
 
+      // COD orders are CONFIRMED immediately, so queue the canonical side-effect handler
+      // (stock deduction, OrderConfirmed message, invoice) in the SAME transaction, exactly
+      // as confirmPrepaid does. Inserted after the commit, one failed write left a real
+      // order that nothing ever processed, while the customer saw an error and re-ordered.
+      if (requestedPaymentMode === 'COD') {
+        await tx.outboxMessage.create({
+          data: {
+            queueName: 'orderProcessing',
+            jobName: 'process-order-update',
+            payload: {
+              orderId: order.id,
+              toStatus: OrderStatus.CONFIRMED,
+              triggeredBy: 'COD_ORDER_CREATED',
+              note: 'COD order placed'
+            } as Prisma.InputJsonValue,
+            jobId: `process-order-update-cod-created-${order.id}`
+          }
+        });
+      }
+
       const finalized = await tx.order.findUniqueOrThrow({
         where: { id: order.id },
         include: {
@@ -1025,23 +1045,6 @@ export class OrdersService {
       throw error;
     });
     recordCheckoutPath('/api/v1/orders', 'success');
-
-    // COD orders are CONFIRMED immediately; enqueue the canonical side-effect handler so
-    // inventory is deducted, OrderConfirmed email is sent, and an invoice is generated —
-    // exactly mirroring the PREPAID worker path.
-    if (createdOrder.paymentMode === 'COD') {
-      await this.enqueueOutboxMessage(
-        'orderProcessing',
-        'process-order-update',
-        {
-          orderId: createdOrder.id,
-          toStatus: OrderStatus.CONFIRMED,
-          triggeredBy: 'COD_ORDER_CREATED',
-          note: 'COD order placed'
-        },
-        `process-order-update:confirmed:${createdOrder.id}`
-      );
-    }
 
     return createdOrder;
   }
@@ -1960,6 +1963,7 @@ export class OrdersService {
       throw new AppError(ERROR_CODES.CONFLICT, 'Payment confirmation already in progress for this session', 409);
     }
 
+    let committed = false;
     try {
       const createdOrder = await this.fastify.prisma.$transaction(async (tx) => {
         const effectiveCoupon = session.couponId
@@ -2104,7 +2108,10 @@ export class OrdersService {
                 providerOrderId: input.razorpayOrderId,
                 providerPaymentId: input.razorpayPaymentId
               } as Prisma.InputJsonValue,
-              jobId: `process-order-update-confirmed-${order.id}`
+              // Own id, not the webhook producer's `process-order-update-confirmed-<id>`:
+              // BullMQ drops the second job of a shared id, and a dropped PREPAID_CONFIRMED
+              // means a paid order with no stock deduction, invoice or message.
+              jobId: `process-order-update-prepaid-confirmed-${order.id}`
             }
           });
         }
@@ -2121,6 +2128,8 @@ export class OrdersService {
           }
         });
       });
+
+      committed = true;
 
       // Delete the checkout session only after the order (and its outbox job) committed.
       // Best-effort: the order exists now, and a replay hits the idempotency check above.
@@ -2151,7 +2160,11 @@ export class OrdersService {
       recordCheckoutPath('/api/v1/payments/confirm-prepaid', 'success');
       return this.serializeOrder(createdOrder, { exposeProviderReferences: false, exposeInternalReferences: false });
     } catch (err) {
-      await this.fastify.redis.del(captureKey);
+      // Once the order exists the lock must stay: releasing it would let a second
+      // confirmation that already passed the "existing order" read create another order.
+      if (!committed) {
+        await this.fastify.redis.del(captureKey);
+      }
       throw err;
     }
   }
