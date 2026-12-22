@@ -36,6 +36,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { AdminRowActionsMenu } from "@/components/admin/AdminRowActionsMenu";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
+import { useAdminDelivery } from "@/contexts/admin-delivery-context";
+import { isProductWeightRequired } from "@/lib/delivery-mode";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import {
   buildAdminQuery,
@@ -180,6 +182,10 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
   const router = useRouter();
   const api = useAuthenticatedApi();
   const { adminUser, accessToken } = useAdminAuth();
+  // With delivery off, box sizes and delivery options are hidden. Their stored values stay in
+  // state and are saved back unchanged, so nothing is lost if delivery is switched on again.
+  const { deliveryEnabled } = useAdminDelivery();
+  const weightRequired = isProductWeightRequired({ isCreate, deliveryEnabled });
   const canWrite = hasAdminPermission(
     adminUser,
     ADMIN_PERMISSIONS.productsWrite,
@@ -515,9 +521,11 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
           label: "Price",
           isEmpty: () => !createVariants[0]?.pricePaise.trim(),
         },
-        {
-          // Required, not optional: weight drives BOTH the shipping AWB (the worker
-          // rejects a variant without one) and the quantity printed on the invoice —
+      );
+      if (weightRequired) {
+        requiredChecks.push({
+          // Required while the store delivers: weight drives BOTH the shipping AWB (the
+          // worker rejects a variant without one) and the quantity printed on the invoice —
           // a weight-based product with no weight silently falls back to a piece
           // count on a tax document.
           field: "weightGrams",
@@ -526,8 +534,8 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
             const value = createVariants[0]?.weightGrams.trim() ?? "";
             return !value || !Number.isFinite(Number(value)) || Number(value) <= 0;
           },
-        },
-      );
+        });
+      }
     } else {
       requiredChecks.push({
         field: "price",
@@ -1974,7 +1982,9 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                   Pricing & Inventory
                 </h3>
                 <p className="text-xs text-muted-foreground">
-                  Price, stock and shipping dimensions for the primary variant.
+                  {deliveryEnabled
+                    ? "Price, stock and shipping dimensions for the primary variant."
+                    : "Price, stock and weight for the primary variant."}
                 </p>
               </div>
               {getFieldError("variants") ? (
@@ -2065,8 +2075,14 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
               <div className="grid grid-cols-1 items-center gap-4 sm:grid-cols-2 xl:grid-cols-3">
                 <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground">
                   <span className="flex items-center gap-1">
-                    Weight (g) {isCreate ? <span className="text-destructive">*</span> : null}
-                    <span title="Net weight of one unit in grams. Used for shipping rates AND for the quantity printed on the invoice — a 500 g pack bills as 0.5 kg.">
+                    Weight (g) {weightRequired ? <span className="text-destructive">*</span> : null}
+                    <span
+                      title={
+                        deliveryEnabled
+                          ? "Net weight of one unit in grams. Used for shipping rates AND for the quantity printed on the invoice — a 500 g pack bills as 0.5 kg."
+                          : "Optional. Net weight of one unit in grams, used for the quantity printed on the invoice — a 500 g pack bills as 0.5 kg."
+                      }
+                    >
                       <HelpCircle className="h-3.5 w-3.5 text-muted-foreground/60 cursor-help" />
                     </span>
                   </span>
@@ -2092,6 +2108,8 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                     disabled={!canWrite}
                   />
                 </label>
+                {deliveryEnabled ? (
+                <>
                 <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground">
                   Box Length (cm)
                   <input
@@ -2178,6 +2196,8 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                   />
                   Keep upright (fragile / this-side-up)
                 </label>
+                </>
+                ) : null}
                 {isCreate ? (
                   <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground">
                     Opening Stock
@@ -2503,7 +2523,12 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                   </p>
                 ) : null}
                 <AdminTableScroll className="rounded-lg border border-border">
-                  <table className="w-full min-w-[1220px] text-left text-sm">
+                  <table
+                    className={cn(
+                      "w-full text-left text-sm",
+                      deliveryEnabled ? "min-w-[1220px]" : "min-w-4xl",
+                    )}
+                  >
                     <thead className="sticky top-0 z-10 border-b border-border bg-card text-xs font-semibold text-muted-foreground uppercase tracking-wide">
                       <tr>
                         <th className="w-8 px-2 py-3" aria-label="Reorder" />
@@ -2512,10 +2537,14 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                         <th className="px-3 py-3 text-right">Price (₹)</th>
                         <th className="px-3 py-3 text-right">Cmp. At (₹)</th>
                         <th className="px-3 py-3 text-right">Weight (g)</th>
+                        {deliveryEnabled ? (
+                          <>
                         <th className="px-3 py-3 text-right">L (cm)</th>
                         <th className="px-3 py-3 text-right">W (cm)</th>
                         <th className="px-3 py-3 text-right">H (cm)</th>
                         <th className="px-3 py-3">Upright</th>
+                          </>
+                        ) : null}
                         <th className="px-3 py-3">Active</th>
                         <th className="px-3 py-3 text-right">Actions</th>
                       </tr>
@@ -2523,6 +2552,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                     <tbody className="divide-y divide-border/40">
                       {product.variants.map((variant) => (
                         <VariantEditRow
+                          showDeliveryFields={deliveryEnabled}
                           key={variant.id}
                           variant={variant}
                           canWrite={canWrite}
@@ -2607,6 +2637,8 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                         })
                       }
                     />
+                    {deliveryEnabled ? (
+                    <>
                     <input
                       className={`${inputClass} `}
                       type="number"
@@ -2646,6 +2678,8 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                         })
                       }
                     />
+                    </>
+                    ) : null}
                     {/* Opening stock. Without this the variant was created with
                         quantity 0 and the merchant had to go to Inventory and
                         stock it in a second step; the create endpoint has always
@@ -2667,6 +2701,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                         })
                       }
                     />
+                    {deliveryEnabled ? (
                     <label className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
                       <input
                         type="checkbox"
@@ -2681,6 +2716,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                       />
                       Keep upright (fragile / this-side-up)
                     </label>
+                    ) : null}
                     <Button
                       size="lg"
                       disabled={saving}
@@ -2747,6 +2783,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
 
                 {/* Local delivery only. Restricts the product to the store's whitelisted
                     pincodes and keeps it away from Delhivery/Shiprocket entirely. */}
+                {deliveryEnabled ? (
                 <div className="flex flex-col gap-2">
                   <div className="flex items-center justify-between">
                     <span className="text-sm font-medium text-foreground">
@@ -2779,6 +2816,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                     </p>
                   )}
                 </div>
+                ) : null}
 
                 {/* Status helper banner */}
                 <div
@@ -2887,12 +2925,14 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                   </Badge>
                 </div>
 
+                {deliveryEnabled ? (
                 <div className="flex items-center justify-between border-b border-border/10 pb-1.5">
                   <span>Delivery</span>
                   <Badge variant={isLocalDeliveryOnly ? "info" : "default"}>
                     {isLocalDeliveryOnly ? "Local only" : "Courier"}
                   </Badge>
                 </div>
+                ) : null}
 
                 <div className="flex items-center justify-between border-b border-border/10 pb-1.5">
                   <span>Tags</span>
@@ -2934,9 +2974,12 @@ function VariantEditRow({
   onSave,
   onDelete,
   canDelete,
+  showDeliveryFields,
   onReorder,
 }: {
   variant: AdminProductVariant;
+  /** Box size and "keep upright" columns; hidden while the store does not deliver. */
+  showDeliveryFields: boolean;
   canWrite: boolean;
   saving: boolean;
   onSave: (draft: VariantDraft) => void;
@@ -3086,6 +3129,8 @@ function VariantEditRow({
           disabled={!canWrite}
         />
       </td>
+      {showDeliveryFields ? (
+      <>
       <td className="px-3 py-2">
         <input
           className={`${inputClass} h-8 min-w-[68px] text-right`}
@@ -3136,6 +3181,8 @@ function VariantEditRow({
           disabled={!canWrite}
         />
       </td>
+      </>
+      ) : null}
       <td className="px-3 py-2">
         <input
           type="checkbox"

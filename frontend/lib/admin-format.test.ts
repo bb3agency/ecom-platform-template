@@ -58,6 +58,12 @@ describe("console status display", () => {
     expect(orderStatusDisplay("PENDING_PAYMENT")).toEqual({ label: "Awaiting payment", tone: "warning" });
     expect(orderStatusDisplay("CONFIRMED")).toEqual({ label: "To fulfil", tone: "brand" });
     expect(orderStatusDisplay("delivered").tone).toBe("success");
+  });
+
+  it("does not ask to fulfil an order placed while delivery was off", () => {
+    expect(orderStatusDisplay("CONFIRMED", { deliveryEnabled: false })).toEqual({ label: "Confirmed", tone: "success" });
+    expect(orderStatusDisplay("CONFIRMED", {}).label).toBe("To fulfil");
+    expect(orderStatusDisplay("CANCELLED", { deliveryEnabled: false }).label).toBe("Cancelled");
     expect(paymentStatusDisplay("CAPTURED")).toEqual({ label: "Paid", tone: "success" });
   });
 

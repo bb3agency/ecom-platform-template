@@ -115,4 +115,27 @@ describe("buildOrderJourney", () => {
     ]);
   });
 
+  it("ends at a completed Confirmed stage for an order placed while delivery was off", () => {
+    const j = buildOrderJourney({ status: "CONFIRMED", createdAt: created, history: [], deliveryEnabled: false });
+    // "current" would read as waiting for a next step that never comes.
+    expect(states(j)).toEqual(["CONFIRMED:done"]);
+    expect(j.stages[0].at).toBe(created);
+    expect(j.offTrack).toBeNull();
+  });
+
+  it("shows a cancelled delivery-off order as cancelled, without shipping stages", () => {
+    const j = buildOrderJourney({
+      status: "CANCELLED",
+      createdAt: created,
+      history: [{ fromStatus: "CONFIRMED", toStatus: "CANCELLED", createdAt: "2026-10-21T10:00:00.000Z", triggeredBy: "ADMIN" }],
+      deliveryEnabled: false,
+    });
+    expect(j.stages.map((s) => s.status)).toEqual(["CONFIRMED"]);
+    expect(j.offTrack?.status).toBe("CANCELLED");
+  });
+
+  it("keeps all stages when the field is missing", () => {
+    const j = buildOrderJourney({ status: "CONFIRMED", createdAt: created, history: [] });
+    expect(j.stages).toHaveLength(5);
+  });
 });

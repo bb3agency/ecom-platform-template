@@ -1,12 +1,17 @@
 import Link from "next/link";
 import { ChevronRight, RotateCcw, Clock, CreditCard, Camera, CheckCircle, XCircle } from "lucide-react";
 import { APP_NAME } from "@/lib/constants";
+import { getPublicStoreConfig } from "@/lib/storefront-settings";
 
-export const metadata = {
-  title: `Return Policy — ${APP_NAME}`,
-  description:
-    "How to raise a return request, what qualifies for a return, and how we process refunds for chemical-free produce orders.",
-};
+export async function generateMetadata() {
+  const { deliveryEnabled } = await getPublicStoreConfig();
+  return {
+    title: `${deliveryEnabled ? "Return" : "Refund"} Policy — ${APP_NAME}`,
+    description: deliveryEnabled
+      ? "How to raise a return request, what qualifies for a return, and how we process refunds for chemical-free produce orders."
+      : "How to report a problem with an order and how refunds are paid.",
+  };
+}
 
 const SECTIONS = [
   {
@@ -47,7 +52,26 @@ const SECTIONS = [
   },
 ];
 
-export default function ReturnPolicyPage() {
+/** Shown while delivery is switched off: there is no return request flow for these orders. */
+const DELIVERY_OFF_SECTIONS = [
+  {
+    icon: Camera,
+    title: "1. Reporting a Problem",
+    content:
+      "If something is damaged, spoiled or not what you ordered, contact us within 24 hours of receiving it and include a photo. Return requests are not raised through this website.",
+  },
+  {
+    icon: CreditCard,
+    title: "2. Refund Method",
+    content:
+      "Refunds go back to the payment method you used, within 5–7 business days. Refund processing times may vary by payment provider.",
+  },
+];
+
+export default async function ReturnPolicyPage() {
+  const { deliveryEnabled } = await getPublicStoreConfig();
+  const sections = deliveryEnabled ? SECTIONS : DELIVERY_OFF_SECTIONS;
+  const pageTitle = deliveryEnabled ? "Return Policy" : "Refund Policy";
   return (
     <div className="flex flex-col bg-[#eff5ee] min-h-screen pb-16">
       {/* ── Page Header Banner ──────────────────────────────────────────── */}
@@ -57,7 +81,7 @@ export default function ReturnPolicyPage() {
             Policies
           </p>
           <h1 className="mb-3 font-heading text-3xl font-bold text-[#23403d] sm:mb-4 sm:text-4xl md:text-5xl">
-            Return Policy
+            {pageTitle}
           </h1>
           <nav
             className="flex items-center gap-1.5 text-xs font-bold text-[#767676] sm:gap-2 sm:text-sm"
@@ -67,7 +91,7 @@ export default function ReturnPolicyPage() {
               Home
             </Link>
             <ChevronRight className="size-3" />
-            <span className="text-[#ec6e55]">Return Policy</span>
+            <span className="text-[#ec6e55]">{pageTitle}</span>
           </nav>
           <p className="mt-3 text-xs font-medium text-[#23403d]/60">
             Last updated: June 2026
@@ -110,7 +134,7 @@ export default function ReturnPolicyPage() {
 
           <div className="rounded-[20px] bg-white p-6 shadow-sm sm:p-8 lg:p-12">
             <div className="grid gap-8">
-              {SECTIONS.map(({ icon: Icon, title, content }) => (
+              {sections.map(({ icon: Icon, title, content }) => (
                 <div key={title} className="flex gap-4 sm:gap-6">
                   <div className="flex size-10 shrink-0 items-center justify-center rounded-full bg-[#eff5ee] mt-0.5">
                     <Icon className="size-5 text-[#ec6e55]" aria-hidden />
@@ -127,15 +151,23 @@ export default function ReturnPolicyPage() {
 
             <div className="mt-10 rounded-[16px] border border-[#e3ebe1] bg-[#faf9f7] p-5 sm:p-6">
               <p className="text-sm font-medium text-[#767676]">
-                <strong className="text-[#23403d]">Need to raise a return?</strong>{" "}
-                Go to{" "}
-                <Link
-                  href="/orders"
-                  className="font-bold text-[#ec6e55] hover:underline"
-                >
-                  My Orders
-                </Link>{" "}
-                in your account, or contact us at{" "}
+                <strong className="text-[#23403d]">
+                  {deliveryEnabled ? "Need to raise a return?" : "A problem with your order?"}
+                </strong>{" "}
+                {deliveryEnabled ? (
+                  <>
+                    Go to{" "}
+                    <Link
+                      href="/orders"
+                      className="font-bold text-[#ec6e55] hover:underline"
+                    >
+                      My Orders
+                    </Link>{" "}
+                    in your account, or contact us at{" "}
+                  </>
+                ) : (
+                  "Contact us at "
+                )}
                 <a
                   href="mailto:hello@raghavaorganics.com"
                   className="font-bold text-[#ec6e55] hover:underline"

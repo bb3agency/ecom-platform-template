@@ -47,7 +47,9 @@ export function describeHistoryEvent(row: {
     const rule = REFUND_RULES.find((r) => r.test.test(raw));
     if (rule) return { kind: rule.kind, label: rule.label, note };
   }
-  return { kind: "status", label: orderStatusDisplay(row.toStatus).label, note };
+  // History says what happened, not what to do next ("To fulfil" is the list label).
+  const label = row.toStatus === "CONFIRMED" ? "Confirmed" : orderStatusDisplay(row.toStatus).label;
+  return { kind: "status", label, note };
 }
 
 /**

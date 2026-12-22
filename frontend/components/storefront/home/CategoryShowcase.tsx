@@ -6,9 +6,11 @@ import { SectionHeading } from "./SectionHeading";
 
 interface CategoryShowcaseProps {
   categories: CategoryWithMeta[];
+  /** Live delivery switch; off, the card copy makes no delivery promise. */
+  deliveryEnabled?: boolean;
 }
 
-export function CategoryShowcase({ categories }: CategoryShowcaseProps) {
+export function CategoryShowcase({ categories, deliveryEnabled = true }: CategoryShowcaseProps) {
   if (!categories?.length) return null;
 
   const featured = categories.slice(0, 3);
@@ -66,7 +68,9 @@ export function CategoryShowcase({ categories }: CategoryShowcaseProps) {
                   {cat.name}
                 </h3>
                 <p className="max-w-xs text-sm text-white/85">
-                  Hand-picked, lab-tested, and delivered within 48 hours of harvest.
+                  {deliveryEnabled
+                    ? "Hand-picked, lab-tested, and delivered within 48 hours of harvest."
+                    : "Hand-picked, lab-tested, and fresh from harvest."}
                 </p>
                 <div className="mt-2 flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#ffd0c2]">
                   Explore aisle

@@ -14,6 +14,13 @@
 import { getServerApiBaseUrl } from "@/lib/api-base";
 
 export interface PublicStoreConfig {
+  /**
+   * Platform delivery switch, set from the ops console. While false the store takes payment
+   * and confirms the order, and delivery happens outside this site: no delivery charge, no
+   * pincode check, no COD, no return requests. Applies to NEW orders only; an existing order
+   * carries its own `deliveryEnabled` (see lib/delivery-mode.ts).
+   */
+  deliveryEnabled: boolean;
   isCodEnabled: boolean;
   /** Minimum cart subtotal in paise. 0 means no minimum. */
   minOrderValuePaise: number;
@@ -67,6 +74,9 @@ export interface AuthChallengeConfig {
 
 /** Fail closed — do not enable COD or signup when config fetch fails. */
 const FAIL_CLOSED_CONFIG: PublicStoreConfig = {
+  // Fail OPEN: an unreachable config (or a backend that predates the switch) must never turn
+  // delivery off. That would drop delivery charges and the pincode check on a network hiccup.
+  deliveryEnabled: true,
   isCodEnabled: false,
   minOrderValuePaise: 0,
   mobileOtpSignupEnabled: false,
@@ -121,6 +131,10 @@ export function parsePublicStoreConfig(body: unknown): PublicStoreConfig {
 
   const record = data as Record<string, unknown>;
   return {
+    deliveryEnabled:
+      typeof record.deliveryEnabled === "boolean"
+        ? record.deliveryEnabled
+        : FAIL_CLOSED_CONFIG.deliveryEnabled,
     isCodEnabled:
       typeof record.isCodEnabled === "boolean"
         ? record.isCodEnabled

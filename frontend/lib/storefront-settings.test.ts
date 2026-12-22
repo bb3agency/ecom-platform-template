@@ -23,6 +23,7 @@ const FAIL_CLOSED_EXPECTED = {
   reviewsEnabled: false,
   galleryEnabled: false,
   returnsEnabled: false,
+  deliveryEnabled: true, // the one flag that fails OPEN
   wishlistEnabled: false,
   gstInvoicingEnabled: false,
   ...STORE_FIELDS,
@@ -80,6 +81,7 @@ describe("storefront-settings", () => {
       reviewsEnabled: false,
       galleryEnabled: false,
       returnsEnabled: false,
+      deliveryEnabled: true, // not sent by an older backend
       wishlistEnabled: true,
       gstInvoicingEnabled: true,
       ...STORE_FIELDS,
@@ -118,6 +120,7 @@ describe("storefront-settings", () => {
       reviewsEnabled: true,
       galleryEnabled: false,
       returnsEnabled: false,
+      deliveryEnabled: true, // not sent by an older backend
       wishlistEnabled: false,
       gstInvoicingEnabled: false,
       ...STORE_FIELDS,
@@ -152,6 +155,7 @@ describe("storefront-settings", () => {
       reviewsEnabled: false,
       galleryEnabled: false,
       returnsEnabled: false,
+      deliveryEnabled: true, // not sent by an older backend
       wishlistEnabled: false,
       gstInvoicingEnabled: false,
       ...STORE_FIELDS,
@@ -162,5 +166,26 @@ describe("storefront-settings", () => {
       "http://localhost:3101/api/v1/store/config",
       { cache: "no-store" },
     );
+  });
+
+  describe("deliveryEnabled", () => {
+    it("is off only when the backend says false", () => {
+      expect(parsePublicStoreConfig({ deliveryEnabled: false }).deliveryEnabled).toBe(false);
+      expect(parsePublicStoreConfig({ deliveryEnabled: true }).deliveryEnabled).toBe(true);
+    });
+
+    it("stays on for a missing, null or malformed value", () => {
+      expect(parsePublicStoreConfig({}).deliveryEnabled).toBe(true);
+      expect(parsePublicStoreConfig({ deliveryEnabled: null }).deliveryEnabled).toBe(true);
+      expect(parsePublicStoreConfig({ deliveryEnabled: "false" }).deliveryEnabled).toBe(true);
+    });
+
+    it("stays on when the settings cannot be reached", async () => {
+      global.fetch = vi.fn().mockRejectedValue(new Error("network down")) as typeof fetch;
+      await expect(fetchPublicStoreConfigClient()).resolves.toMatchObject({
+        deliveryEnabled: true,
+        configAvailable: false,
+      });
+    });
   });
 });

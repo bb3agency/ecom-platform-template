@@ -7,11 +7,12 @@
  * produce shop run the same components with different copy. Each client edits this
  * file; core never hardcodes marketing copy. (Configuration-driven content — guide §1.1.)
  *
- * Keep this NEUTRAL in the template. Each client overrides with their own voice.
+ * Keep this NEUTRAL in the template, and free of delivery promises: this text is static, so it
+ * also shows on a store whose delivery is switched off. Each client overrides with their own voice.
  */
 export const STORE_TAGLINE =
-  "Quality products you can trust, delivered to your door.";
-export const STORE_TAGLINE_SHORT = "Quality products, delivered";
+  "Quality products you can trust, chosen with care.";
+export const STORE_TAGLINE_SHORT = "Quality products you can trust";
 export const HEADER_PROMO = "Shop our latest products today!";
 export const CART_EMPTY_BLURB =
   "Add some products to your cart and come back here to complete your order.";
@@ -22,4 +23,4 @@ export const PRODUCT_CERTIFICATION_DEFAULT = "Quality assured";
 
 /** Homepage SEO description. */
 export const HOME_META_DESCRIPTION =
-  "Quality products you can trust, delivered to your door.";
+  "Quality products you can trust, chosen with care.";

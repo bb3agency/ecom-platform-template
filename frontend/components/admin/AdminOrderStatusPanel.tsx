@@ -11,8 +11,9 @@ import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { ensureArray, type AdminOrderDetailFull, type AdminOrderTimeline } from "@/lib/admin-api";
 import { formatAdminWhen } from "@/lib/admin-format";
 import { notifyAdminDataChanged } from "@/lib/admin-data-refresh";
-import { getApiErrorMessage } from "@/lib/error-messages";
+import { getAdminOrderErrorMessage } from "@/lib/delivery-errors";
 import { createIdempotencyKey } from "@/lib/idempotency";
+import { isDeliveryOrder } from "@/lib/delivery-mode";
 import { buildOrderJourney, type JourneyStage } from "@/lib/order-journey";
 import type { OrderStatusValue } from "@/lib/order-state-machine";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
@@ -36,6 +37,7 @@ const MOVE_VERB: Partial<Record<OrderStatusValue, string>> = {
 
 /**
  * Order progress: every stage of the delivery journey in order.
+ * - An order placed while delivery was off has one stage, Confirmed, shown as done.
  * - Stages advance by themselves from courier webhooks and the "check courier" pull
  *   (backend: processShippingWebhook / adminSyncShipmentStatus); this panel refreshes
  *   whenever the order changes.
@@ -55,7 +57,9 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
-  const isLocal = Boolean(order.isLocalDelivery);
+  // The order's own flag, never the live switch: it was fixed when the order was placed.
+  const deliveryOff = !isDeliveryOrder(order);
+  const isLocal = !deliveryOff && Boolean(order.isLocalDelivery);
   const shipment = order.shipment;
 
   // Re-read history whenever the order's status changes (manual move, webhook, sync).
@@ -75,6 +79,7 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
   const journey = buildOrderJourney({
     status: order.status,
     isLocalDelivery: isLocal,
+    deliveryEnabled: !deliveryOff,
     createdAt: order.createdAt,
     history,
     canRefund,
@@ -94,7 +99,7 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
       onUpdated?.();
       notifyAdminDataChanged(["orders", "dashboard", "payments", "shipments"]);
     } catch (err) {
-      toast.error(getApiErrorMessage(err));
+      toast.error(getAdminOrderErrorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -113,20 +118,22 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
         notifyAdminDataChanged(["orders", "shipments", "dashboard"]);
       }
     } catch (err) {
-      toast.error(getApiErrorMessage(err));
+      toast.error(getAdminOrderErrorMessage(err));
     } finally {
       setSyncing(false);
     }
   }
 
   const canSync =
-    !isLocal && Boolean(shipment?.id && shipment.awb) && !["DELIVERED", "CANCELLED", "REFUNDED"].includes(order.status);
+    !isLocal && !deliveryOff && Boolean(shipment?.id && shipment.awb) && !["DELIVERED", "CANCELLED", "REFUNDED"].includes(order.status);
 
   return (
     <Panel
       title="Order progress"
       description={
-        isLocal
+        deliveryOff
+          ? "This order is complete once it is confirmed. Delivery is handled outside this store."
+          : isLocal
           ? "Your team delivers this order — move it along here as you go."
           : shipment
             ? `Updates automatically from ${shippingProviderLabel(shipment.provider)}.`
@@ -151,7 +158,7 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
         </Notice>
       ) : null}
 
-      {!isLocal && !journey.offTrack ? (
+      {!isLocal && !deliveryOff && !journey.offTrack ? (
         <Notice tone={shipment?.awb ? "info" : "warning"} className="mb-4">
           {!shipment?.awb && order.status === "SHIPPED"
             ? "This order was marked shipped by hand, so no courier booking exists — there is no AWB and no label. Book it with “Ship order” in Fulfilment; the status stays Shipped and the customer gets tracking."

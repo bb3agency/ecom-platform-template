@@ -23,6 +23,7 @@ import {
   type OrderBoardColumnKey,
 } from "@/lib/admin-api";
 import { formatAdminDate, formatPaise } from "@/lib/admin-format";
+import { DELIVERY_OFF_ORDER_SHORT, isDeliveryOrder } from "@/lib/delivery-mode";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { Badge } from "@/components/ui/badge";
@@ -116,7 +117,12 @@ function OrderCard({ order }: { order: AdminBoardOrderItem }) {
       </p>
 
       {/* Ship status / action */}
-      {order.isLocalDelivery ? (
+      {!isDeliveryOrder(order) ? (
+        <div className="flex items-center gap-1.5 rounded-lg bg-muted px-2 py-1">
+          <CheckCircle2 className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden />
+          <span className="text-xs font-medium text-muted-foreground">{DELIVERY_OFF_ORDER_SHORT}</span>
+        </div>
+      ) : order.isLocalDelivery ? (
         <div className="flex items-center gap-1.5 rounded-lg bg-success/10 px-2 py-1">
           <Truck className="h-3 w-3 shrink-0 text-success " />
           <span className="text-xs font-medium text-success ">
@@ -213,7 +219,7 @@ function BoardColumn({
 }) {
   const meta = COLUMN_META[columnKey];
   const Icon = meta.icon;
-  const actionNeeded = orders.filter((o) => o.canShipNow).length;
+  const actionNeeded = orders.filter((o) => o.canShipNow && isDeliveryOrder(o)).length;
 
   return (
     <div className="flex w-[17rem] shrink-0 flex-col rounded-2xl border border-border bg-muted/30">

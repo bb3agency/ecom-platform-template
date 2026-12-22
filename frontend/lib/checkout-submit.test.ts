@@ -2,16 +2,20 @@ import { describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/api";
 import {
   buildCheckoutFingerprint,
+  buildDeliveryQuoteFields,
   confirmWithRetry,
   findMatchingSavedAddress,
   getCheckoutSubmitState,
   getPriceChangedItems,
+  hasDeliverySwitchFlipped,
   isOutcomeUnknownError,
   isPriceChangedError,
   isRetryableCheckoutError,
   refreshAfterPriceChange,
+  resolveCheckoutTotalPaise,
   resolveSubmitAttemptKeys,
   settleSubmitAttemptKeys,
+  shouldRecheckDeliverySwitch,
   shouldRedirectPaymentToLogin,
   type CheckoutSubmitStateInput,
 } from "@/lib/checkout-submit";
@@ -270,5 +274,99 @@ describe("PRICE_CHANGED handling", () => {
     ).resolves.toBe(false);
     expect(setCart).not.toHaveBeenCalled();
     expect(requote).toHaveBeenCalledOnce();
+  });
+});
+
+describe("delivery switched off", () => {
+  const off: CheckoutSubmitStateInput = {
+    submitting: false,
+    configAvailable: true,
+    belowMinOrder: false,
+    blockedLocalDelivery: false,
+    pendingConfirmation: false,
+    pincodeComplete: false,
+    shippingQuoteLoading: false,
+    hasShippingQuote: false,
+    paymentMode: "PREPAID",
+    deliveryEnabled: false,
+  };
+
+  it("never waits for a delivery quote", () => {
+    expect(getCheckoutSubmitState(off)).toMatchObject({ disabled: false, label: "Place Order — Pay Online" });
+    // A quote request still in flight when the switch flipped must not leave the button stuck.
+    expect(
+      getCheckoutSubmitState({ ...off, shippingQuoteLoading: true, blockedLocalDelivery: true, paymentMode: "COD" })
+        .disabled,
+    ).toBe(false);
+  });
+
+  it("still blocks on submit, settings, minimum order and a captured payment", () => {
+    expect(getCheckoutSubmitState({ ...off, submitting: true }).disabled).toBe(true);
+    expect(getCheckoutSubmitState({ ...off, configAvailable: false }).disabled).toBe(true);
+    expect(getCheckoutSubmitState({ ...off, belowMinOrder: true }).disabled).toBe(true);
+    expect(getCheckoutSubmitState({ ...off, pendingConfirmation: true }).disabled).toBe(true);
+  });
+
+  it("waits for the quote again when the field is missing or true", () => {
+    expect(getCheckoutSubmitState({ ...off, pincodeComplete: true, shippingQuoteLoading: true, deliveryEnabled: true }).disabled).toBe(true);
+    expect(getCheckoutSubmitState({ ...off, pincodeComplete: true, shippingQuoteLoading: true, deliveryEnabled: undefined }).disabled).toBe(true);
+  });
+
+  it("shows the backend cart total and ignores a stale quote", () => {
+    expect(resolveCheckoutTotalPaise({ deliveryEnabled: false, cartTotalPaise: 50_000, quotedShippingPaise: 6_000 })).toBe(50_000);
+    expect(resolveCheckoutTotalPaise({ deliveryEnabled: true, cartTotalPaise: 50_000, quotedShippingPaise: 6_000 })).toBe(56_000);
+    expect(resolveCheckoutTotalPaise({ deliveryEnabled: true, cartTotalPaise: 50_000, quotedShippingPaise: null })).toBe(50_000);
+  });
+
+  it("sends only the zero charge the customer was shown, so a later charge is refused", () => {
+    const quote = { selectedShippingProvider: "DELHIVERY" as const, shippingCharge: 6_000, courierCompanyId: 7 };
+    expect(buildDeliveryQuoteFields(false, quote)).toEqual({ shippingChargePaise: 0 });
+    expect(buildDeliveryQuoteFields(true, quote)).toEqual({
+      selectedShippingProvider: "DELHIVERY",
+      shippingChargePaise: 6_000,
+      courierCompanyId: 7,
+    });
+  });
+});
+
+describe("switch flipped while checkout is open", () => {
+  const reading = (deliveryEnabled: boolean, configAvailable = true) => async () => ({ deliveryEnabled, configAvailable });
+
+  it("reports a flip in either direction", async () => {
+    await expect(hasDeliverySwitchFlipped(true, reading(false))).resolves.toBe(true);
+    await expect(hasDeliverySwitchFlipped(false, reading(true))).resolves.toBe(true);
+    await expect(hasDeliverySwitchFlipped(true, reading(true))).resolves.toBe(false);
+  });
+
+  it("never blocks the order when settings are unavailable, failing or slow", async () => {
+    // Unreachable settings read deliveryEnabled: true, which must not look like "switched on".
+    await expect(hasDeliverySwitchFlipped(false, reading(true, false))).resolves.toBe(false);
+    await expect(hasDeliverySwitchFlipped(true, () => Promise.reject(new Error("down")))).resolves.toBe(false);
+    await expect(hasDeliverySwitchFlipped(true, () => new Promise(() => undefined), 5)).resolves.toBe(false);
+  });
+
+  it("re-reads the settings after a refusal, not after sign-in or server errors", () => {
+    expect(shouldRecheckDeliverySwitch(new ApiError("DELIVERY_DISABLED", "x", 409))).toBe(true);
+    expect(shouldRecheckDeliverySwitch(validation())).toBe(true);
+    expect(shouldRecheckDeliverySwitch(new ApiError("UNAUTHORISED", "x", 401))).toBe(false);
+    expect(shouldRecheckDeliverySwitch(timeout())).toBe(false);
+    expect(shouldRecheckDeliverySwitch(new ApiError("INTERNAL_ERROR", "x", 500))).toBe(false);
+  });
+
+  it("does not retry DELIVERY_DISABLED", () => {
+    expect(isRetryableCheckoutError(new ApiError("DELIVERY_DISABLED", "x", 409))).toBe(false);
+  });
+
+  it("handles PRICE_CHANGED without items: reloads cart and quote, and re-reads the switch", async () => {
+    // Delivery came on after the page loaded: a charge now applies and no line price changed.
+    const err = new ApiError("PRICE_CHANGED", "x", 409);
+    expect(isPriceChangedError(err)).toBe(true);
+    expect(getPriceChangedItems(err)).toEqual([]);
+    expect(shouldRecheckDeliverySwitch(err)).toBe(true);
+    const setCart = vi.fn();
+    const requote = vi.fn();
+    await expect(refreshAfterPriceChange({ loadCart: async () => "cart", setCart, requote })).resolves.toBe(true);
+    expect(setCart).toHaveBeenCalledWith("cart");
+    expect(requote).toHaveBeenCalledTimes(1);
   });
 });
