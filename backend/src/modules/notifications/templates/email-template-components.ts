@@ -753,7 +753,7 @@ export function NotificationDeliveryFailureEmail(args: {
     el('p', {
       style: { fontSize: '13px', color: B.textMuted, margin: 0, lineHeight: '1.6' }
     }, isTerminal
-      ? 'This is a terminal failure. The job has been moved to the dead-letter queue. Review and retry via the Bull Board UI in the Ops Console.'
+      ? 'This is a terminal failure. The job has been moved to the dead-letter queue. Review and replay it in the Ops console, under Queues.'
       : 'This failure may self-resolve on retry. If it persists, check the Ops Console for job details and logs.'
     )
   );
