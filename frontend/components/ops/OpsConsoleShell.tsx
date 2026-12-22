@@ -225,7 +225,7 @@ export function OpsConsoleShell({ children }: OpsConsoleShellProps) {
 
           <main
             id="ops-main"
-            className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 py-5 sm:px-6 sm:py-6 lg:px-8 lg:py-8"
+            className="relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 py-5 sm:px-6 sm:py-6 lg:px-8 lg:py-8"
           >
             {children}
           </main>

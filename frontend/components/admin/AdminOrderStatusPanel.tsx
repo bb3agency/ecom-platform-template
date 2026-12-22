@@ -86,6 +86,8 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
     history,
     canRefund,
   });
+  // The server takes one refund at a time; the notice at the top of the page settles this one.
+  const canMarkRefunded = journey.canMarkRefunded && !order.refundOwed;
 
   async function move(status: OrderStatusValue) {
     setSaving(true);
@@ -200,14 +202,14 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
         ))}
       </ol>
 
-      {canWrite && (journey.canMarkRefunded || journey.canMarkPaymentFailed) && !pending ? (
+      {canWrite && (canMarkRefunded || journey.canMarkPaymentFailed) && !pending ? (
         <div className="mt-4 flex flex-wrap gap-2 border-t border-border pt-4">
           {journey.canMarkPaymentFailed ? (
             <Button type="button" variant="outline" size="sm" onClick={() => setPending("PAYMENT_FAILED")}>
               Mark payment failed
             </Button>
           ) : null}
-          {journey.canMarkRefunded ? (
+          {canMarkRefunded ? (
             <Button type="button" variant="outline" size="sm" onClick={() => setPending("REFUNDED")}>
               Mark as refunded
             </Button>
@@ -233,7 +235,11 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
             rows={2}
             maxLength={500}
             aria-label="Note (optional, internal)"
-            placeholder="Note (optional, internal) — e.g. handed to Ravi for evening delivery"
+            placeholder={
+              pending === "REFUNDED"
+                ? "Note (optional, internal) — e.g. box arrived damaged"
+                : "Note (optional, internal) — e.g. handed over for evening delivery"
+            }
             disabled={saving}
           />
           <div className="flex justify-end gap-2">
