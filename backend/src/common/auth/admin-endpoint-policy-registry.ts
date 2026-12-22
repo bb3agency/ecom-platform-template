@@ -52,6 +52,7 @@ export const ADMIN_ENDPOINT_POLICY_REGISTRY: readonly EndpointPolicy[] = [
   { method: 'GET', path: '/api/v1/admin/orders/export', permission: 'orders:export', layer: 'A' },
   { method: 'GET', path: '/api/v1/admin/orders/:id', permission: 'orders:read', layer: 'A' },
   { method: 'GET', path: '/api/v1/admin/orders/:id/invoice.pdf', permission: 'orders:read', layer: 'A' },
+  { method: 'GET', path: '/api/v1/admin/orders/:id/credit-notes/:creditNoteNumber/pdf', permission: 'orders:read', layer: 'A' },
   { method: 'PATCH', path: '/api/v1/admin/orders/:id/status', permission: 'orders:write', layer: 'A' },
   { method: 'PATCH', path: '/api/v1/admin/orders/:id/items', permission: 'orders:write', layer: 'A' },
   { method: 'GET', path: '/api/v1/admin/orders/:id/timeline', permission: 'orders:read', layer: 'A' },

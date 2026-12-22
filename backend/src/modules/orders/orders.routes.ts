@@ -15,6 +15,7 @@ import {
   adminRetryRefundSchema,
   adminExportOrdersCsvSchema,
   adminGetInvoicePdfSchema,
+  adminGetCreditNotePdfSchema,
   adminGetOrderByIdSchema,
   adminListOrdersSchema,
   adminOrderBoardSchema,
@@ -39,6 +40,7 @@ import {
   cancelMyOrderSchema,
   createOrderSchema,
   getMyInvoicePdfSchema,
+  getMyCreditNotePdfSchema,
   getMyOrderByIdSchema,
   initiatePaymentSchema,
   paymentWebhookSchema,
@@ -202,6 +204,23 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
       reply.header('content-disposition', `attachment; filename="${invoice.invoiceNumber}.pdf"`);
       reply.header('cache-control', 'private, no-store');
       return reply.send(invoice.content);
+    }
+  );
+
+  fastify.get(
+    '/api/v1/orders/:id/credit-notes/:creditNoteNumber/pdf',
+    {
+      schema: getMyCreditNotePdfSchema,
+      preHandler: customerGuard
+    },
+    async (request, reply) => {
+      const user = getCurrentUser(request);
+      const params = request.params as { id: string; creditNoteNumber: string };
+      const content = await ordersService.getMyCreditNotePdf(user.sub, params.id, params.creditNoteNumber);
+      reply.header('content-type', 'application/pdf');
+      reply.header('content-disposition', `attachment; filename="${params.creditNoteNumber}.pdf"`);
+      reply.header('cache-control', 'private, no-store');
+      return reply.send(content);
     }
   );
 
@@ -420,6 +439,25 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
       reply.header('content-disposition', `attachment; filename="${invoice.invoiceNumber}.pdf"`);
       reply.header('cache-control', 'private, no-store');
       return reply.send(invoice.content);
+    }
+  );
+
+  fastify.get(
+    '/api/v1/admin/orders/:id/credit-notes/:creditNoteNumber/pdf',
+    {
+      schema: adminGetCreditNotePdfSchema,
+      preHandler: [...adminGuard, adminPermissionGuard('orders:read')],
+      config: {
+        rateLimit: routeRateLimitProfiles.adminRead
+      }
+    },
+    async (request, reply) => {
+      const params = request.params as { id: string; creditNoteNumber: string };
+      const content = await ordersService.adminGetCreditNotePdf(params.id, params.creditNoteNumber);
+      reply.header('content-type', 'application/pdf');
+      reply.header('content-disposition', `attachment; filename="${params.creditNoteNumber}.pdf"`);
+      reply.header('cache-control', 'private, no-store');
+      return reply.send(content);
     }
   );
 

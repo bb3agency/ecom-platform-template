@@ -61,23 +61,45 @@ export type InvoicePdfPayload = {
    * When omitted, inferred from whether any IGST amount is present (legacy callers).
    */
   isInterState?: boolean;
+  /** Printed under the totals, e.g. on a reissued copy. */
+  notice?: string;
+};
+
+export type CreditNoteLine = {
+  /** Position of the credited line on the original invoice. */
+  invoiceLineIndex: number;
+  name: string;
+  hsnCode: string;
+  taxRatePercent: number;
+  /** Amount credited on this line, tax included. */
+  creditedPaise: number;
+  cgstPaise: number;
+  sgstPaise: number;
+  igstPaise: number;
 };
 
 export type CreditNotePdfPayload = {
   creditNoteNumber: string;
   originalInvoiceNumber: string;
+  originalInvoiceIssuedAtIso: string;
   orderNumber: string;
   issuedAtIso: string;
   reason: string;
   refundAmountPaise: number;
-  seller: {
-    legalName: string;
-    gstin: string;
-    fssai: string;
-  };
-  buyer: {
-    fullName: string;
-  };
+  amountInWords: string;
+  seller: InvoicePdfPayload['seller'];
+  buyer: InvoicePdfPayload['buyer'];
+  /** State name and GST state code. */
+  placeOfSupply: string;
+  /** Follows the original invoice: false prints a plain note without tax columns. */
+  gstBilling: boolean;
+  isInterState: boolean;
+  lines: CreditNoteLine[];
+  /** Untaxed delivery charge credited. */
+  shippingPaise: number;
+  /** Refunded beyond the value of the invoice. */
+  otherPaise: number;
+  notice?: string;
   /** Customer-facing store/brand name shown in the header (falls back to seller legal name). */
   storeDisplayName?: string;
   /** Pre-fetched store logo bytes (PNG/JPG only). Optional — header renders text-only without it. */
@@ -168,6 +190,17 @@ const styles = StyleSheet.create({
   geTaxable: { width: '12%', textAlign: 'right' },
   geIgst: { width: '11%', textAlign: 'right' },
   geTotal: { width: '10%', textAlign: 'right' },
+
+  // Credit note, GST layout. Plain notes reuse colName/colHsn/colTotal.
+  cnName: { width: '30%' },
+  cnNameWide: { width: '41%' },
+  cnHsn: { width: '11%' },
+  cnRate: { width: '9%', textAlign: 'right' },
+  cnTaxable: { width: '15%', textAlign: 'right' },
+  cnTax: { width: '11%', textAlign: 'right' },
+  cnTotal: { width: '13%', textAlign: 'right' },
+  cnPlainName: { width: '60%' },
+  cnPlainTotal: { width: '28%', textAlign: 'right' },
 
   // ── Totals ──────────────────────────────────────────────────────────────
   totalsWrap: { flexDirection: 'row', justifyContent: 'flex-end', marginTop: 14 },
@@ -441,6 +474,7 @@ export async function renderInvoicePdfBuffer(payload: InvoicePdfPayload): Promis
       ),
 
       createElement(Text, { style: styles.amountWords }, `Amount in words: ${payload.amountInWords}`),
+      ...(payload.notice ? [createElement(Text, { style: styles.amountWords }, payload.notice)] : []),
 
       // Footer.
       createElement(
@@ -468,6 +502,11 @@ export async function renderInvoicePdfBuffer(payload: InvoicePdfPayload): Promis
 
 export async function renderCreditNotePdfBuffer(payload: CreditNotePdfPayload): Promise<Buffer> {
   const creditStoreName = (payload.storeDisplayName ?? '').trim() || payload.seller.legalName;
+  const { gstBilling, isInterState } = payload;
+  const taxPaise = (line: CreditNoteLine) => line.cgstPaise + line.sgstPaise + line.igstPaise;
+  const total = (pick: (line: CreditNoteLine) => number) =>
+    payload.lines.reduce((sum, line) => sum + pick(line), 0);
+  const nameColumn = isInterState ? styles.cnNameWide : styles.cnName;
   const doc = createElement(
     Document,
     null,
@@ -489,6 +528,8 @@ export async function renderCreditNotePdfBuffer(payload: CreditNotePdfPayload): 
             { style: styles.brandText },
             createElement(Text, { style: styles.storeName }, creditStoreName),
             createElement(Text, { style: styles.sellerMeta }, payload.seller.legalName),
+            createElement(Text, { style: styles.sellerMeta }, payload.seller.addressLine),
+            createElement(Text, { style: styles.sellerMeta }, `State: ${payload.seller.state}`),
             ...(formatRegistrationLine(payload.seller)
               ? [createElement(Text, { style: styles.sellerMeta }, formatRegistrationLine(payload.seller))]
               : [])
@@ -499,9 +540,10 @@ export async function renderCreditNotePdfBuffer(payload: CreditNotePdfPayload): 
           { style: { width: '40%' } },
           createElement(Text, { style: styles.docTitle }, 'CREDIT NOTE'),
           metaLine('Credit Note No.', payload.creditNoteNumber),
-          metaLine('Invoice No.', payload.originalInvoiceNumber),
-          metaLine('Order No.', payload.orderNumber),
-          metaLine('Date', formatIssuedDate(payload.issuedAtIso))
+          metaLine('Date', formatIssuedDate(payload.issuedAtIso)),
+          metaLine('Original Invoice No.', payload.originalInvoiceNumber),
+          metaLine('Original Invoice Date', formatIssuedDate(payload.originalInvoiceIssuedAtIso)),
+          metaLine('Order No.', payload.orderNumber)
         )
       ),
       createElement(View, { style: styles.headerRule }),
@@ -512,13 +554,63 @@ export async function renderCreditNotePdfBuffer(payload: CreditNotePdfPayload): 
           View,
           { style: styles.partyCol },
           createElement(Text, { style: styles.partyLabel }, 'Issued To'),
-          createElement(Text, { style: styles.partyName }, payload.buyer.fullName)
+          createElement(Text, { style: styles.partyName }, payload.buyer.fullName),
+          createElement(Text, { style: styles.partyDetail }, payload.buyer.addressLine),
+          createElement(Text, { style: styles.partyDetail }, `${payload.buyer.state} — ${payload.buyer.pincode}`)
         ),
         createElement(
           View,
           { style: styles.partyCol },
           createElement(Text, { style: styles.partyLabel }, 'Reason'),
-          createElement(Text, { style: styles.partyDetail }, payload.reason)
+          createElement(Text, { style: styles.partyDetail }, payload.reason),
+          createElement(Text, { style: styles.partyLabel }, 'Place of Supply'),
+          createElement(Text, { style: styles.partyDetail }, payload.placeOfSupply)
+        )
+      ),
+      createElement(
+        View,
+        { style: styles.tableHeader },
+        ...(gstBilling
+          ? [
+              createElement(Text, { style: [styles.th, nameColumn] }, 'Item'),
+              createElement(Text, { style: [styles.th, styles.cnHsn] }, 'HSN'),
+              createElement(Text, { style: [styles.th, styles.cnRate] }, 'GST %'),
+              createElement(Text, { style: [styles.th, styles.cnTaxable] }, 'Taxable'),
+              ...(isInterState ? ['IGST'] : ['CGST', 'SGST']).map((label) =>
+                createElement(Text, { style: [styles.th, styles.cnTax], key: label }, label)
+              ),
+              createElement(Text, { style: [styles.th, styles.cnTotal] }, 'Credited')
+            ]
+          : [
+              createElement(Text, { style: [styles.th, styles.cnPlainName] }, 'Item'),
+              createElement(Text, { style: [styles.th, styles.colHsn] }, 'HSN'),
+              createElement(Text, { style: [styles.th, styles.cnPlainTotal] }, 'Credited')
+            ])
+      ),
+      ...payload.lines.map((line) =>
+        createElement(
+          View,
+          { style: styles.tableRow, key: String(line.invoiceLineIndex) },
+          ...(gstBilling
+            ? [
+                createElement(Text, { style: [styles.td, nameColumn] }, line.name),
+                createElement(Text, { style: [styles.tdMuted, styles.cnHsn] }, line.hsnCode),
+                createElement(Text, { style: [styles.tdMuted, styles.cnRate] }, `${line.taxRatePercent}%`),
+                createElement(
+                  Text,
+                  { style: [styles.td, styles.cnTaxable] },
+                  formatPaise(line.creditedPaise - taxPaise(line))
+                ),
+                ...(isInterState ? [line.igstPaise] : [line.cgstPaise, line.sgstPaise]).map((amount, index) =>
+                  createElement(Text, { style: [styles.tdMuted, styles.cnTax], key: String(index) }, formatPaise(amount))
+                ),
+                createElement(Text, { style: [styles.td, styles.cnTotal] }, formatPaise(line.creditedPaise))
+              ]
+            : [
+                createElement(Text, { style: [styles.td, styles.cnPlainName] }, line.name),
+                createElement(Text, { style: [styles.tdMuted, styles.colHsn] }, line.hsnCode),
+                createElement(Text, { style: [styles.td, styles.cnPlainTotal] }, formatPaise(line.creditedPaise))
+              ])
         )
       ),
       createElement(
@@ -527,6 +619,21 @@ export async function renderCreditNotePdfBuffer(payload: CreditNotePdfPayload): 
         createElement(
           View,
           { style: styles.totalsBox },
+          ...(gstBilling
+            ? [
+                totalsRow('Taxable Value', formatPaise(total((line) => line.creditedPaise - taxPaise(line)))),
+                ...(isInterState
+                  ? [totalsRow('IGST', formatPaise(total((line) => line.igstPaise)))]
+                  : [
+                      totalsRow('CGST', formatPaise(total((line) => line.cgstPaise))),
+                      totalsRow('SGST', formatPaise(total((line) => line.sgstPaise)))
+                    ])
+              ]
+            : [totalsRow('Items', formatPaise(total((line) => line.creditedPaise)))]),
+          ...(payload.shippingPaise > 0
+            ? [totalsRow(gstBilling ? 'Delivery / Shipping (untaxed)' : 'Delivery / Shipping', formatPaise(payload.shippingPaise))]
+            : []),
+          ...(payload.otherPaise > 0 ? [totalsRow('Other refund', formatPaise(payload.otherPaise))] : []),
           createElement(
             View,
             { style: [styles.totalsRow, styles.grandRule] },
@@ -535,6 +642,8 @@ export async function renderCreditNotePdfBuffer(payload: CreditNotePdfPayload): 
           )
         )
       ),
+      createElement(Text, { style: styles.amountWords }, `Amount in words: ${payload.amountInWords}`),
+      ...(payload.notice ? [createElement(Text, { style: styles.amountWords }, payload.notice)] : []),
       createElement(
         View,
         { style: styles.footer, fixed: true },

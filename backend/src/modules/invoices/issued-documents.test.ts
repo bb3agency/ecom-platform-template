@@ -1,0 +1,390 @@
+import { randomUUID } from 'node:crypto';
+import { Prisma } from '@prisma/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AppError } from '@common/errors/app-error';
+import { createOrderProcessingWorker } from '@queues/workers/order-processing.worker';
+import { generateCreditNoteForOrder, readCreditNotePdf, type CreditNoteDocument } from './generate-credit-note';
+import {
+  REISSUED_DOCUMENT_NOTICE,
+  generateInvoiceForOrder,
+  regenerateInvoicePdfForOrder,
+  type InvoiceDocumentSnapshot
+} from './generate-invoice';
+import * as renderer from './invoice-pdf';
+
+type Row = Record<string, unknown>;
+
+/**
+ * A store in memory, reached through the real delegates' calls. Unique columns are enforced the
+ * way Postgres does (P2002), and a transaction is one at a time per invoice row lock.
+ */
+function buildStore() {
+  const settings: Row = {
+    storeName: 'Test Store',
+    sellerLegalName: 'Test Store Pvt Ltd',
+    sellerAddress: 'Street 1, Hyderabad',
+    sellerState: 'Telangana',
+    pickupPincode: '500001',
+    gstin: '36ABCDE1234F1Z5',
+    fssaiNumber: null,
+    gstBillingEnabled: true,
+    gstInvoicingEnabled: true
+  };
+  const products = [
+    { id: 'p1', gstRate: 5, hsnCode: '2106' },
+    { id: 'p2', gstRate: 18, hsnCode: '1704' }
+  ];
+  const order: Row & { status: string } = {
+    id: 'order_1',
+    orderNumber: 'ORD-1',
+    userId: 'user_1',
+    status: 'DELIVERED',
+    subtotal: 100000,
+    discountAmount: 0,
+    shippingCharge: 5000,
+    total: 105000,
+    shippingAddress: {
+      fullName: 'A Customer',
+      line1: 'Street 2',
+      city: 'Bengaluru',
+      state: 'Karnataka',
+      pincode: '560037'
+    },
+    payment: { amount: 105000 },
+    coupons: [] as Row[]
+  };
+  const items = [
+    { id: 'item_1', productName: 'Sweets', quantity: 2, unitPrice: 30000, totalPrice: 60000, weightGrams: 500 },
+    { id: 'item_2', productName: 'Candy', quantity: 1, unitPrice: 40000, totalPrice: 40000, weightGrams: null }
+  ];
+  const invoices: Row[] = [];
+  const notes: Row[] = [];
+  const history: Row[] = [];
+  const returnRequests: Row[] = [];
+  const files = new Map<string, Buffer>();
+  let openTransactions = 0;
+
+  const loadOrder = () => ({
+    ...order,
+    items: items.map((item, index) => ({
+      ...item,
+      variant: {
+        hsnCode: products[index]!.hsnCode,
+        gstRatePercent: products[index]!.gstRate,
+        weight: 500,
+        productId: products[index]!.id,
+        product: {
+          attributes: { gstRate: products[index]!.gstRate, hsnCode: products[index]!.hsnCode },
+          categoryId: 'c1'
+        }
+      }
+    }))
+  });
+  const insert = (rows: Row[], uniques: string[], data: Row) => {
+    for (const column of uniques) {
+      if (data[column] != null && rows.some((row) => row[column] === data[column])) {
+        throw Object.assign(new Error(`unique ${column}`), { code: 'P2002' });
+      }
+    }
+    // Stored as JSON, exactly like a JSONB column.
+    const row = { id: randomUUID(), pdfUrl: null, ...structuredClone(data) };
+    rows.push(row);
+    return { ...row };
+  };
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+  const client = {
+    storeSettings: { findUnique: async () => ({ ...settings }) },
+    order: { findUnique: async () => loadOrder() },
+    returnRequest: {
+      findFirst: async ({ where }: { where: Row }) =>
+        returnRequests.find((row) => row.id === where.id && row.orderId === where.orderId) ?? null
+    },
+    orderStatusHistory: { create: async ({ data }: { data: Row }) => insert(history, [], data) },
+    invoice: {
+      findUnique: async () => (invoices[0] ? { ...invoices[0] } : null),
+      findMany: async () => invoices.map((row) => ({ invoiceNumber: row.invoiceNumber })),
+      create: async ({ data }: { data: Row }) => insert(invoices, ['orderId', 'invoiceNumber'], data),
+      update: async ({ data }: { data: Row }) => Object.assign(invoices[0]!, data),
+      updateMany: async ({ where, data }: { where: Row; data: Row }) => {
+        expect(where.documentSnapshot).toEqual({ equals: Prisma.DbNull });
+        const open = invoices.filter((row) => row.id === where.id && row.documentSnapshot == null);
+        open.forEach((row) => Object.assign(row, structuredClone(data)));
+        return { count: open.length };
+      }
+    },
+    creditNote: {
+      findUnique: async ({ where }: { where: Row }) => {
+        const row = notes.find((note) => note.refundKey === where.refundKey);
+        return row ? { ...row } : null;
+      },
+      findFirst: async ({ where }: { where: Row & { order?: Row } }) => {
+        const number = where.creditNoteNumber;
+        if (typeof number === 'object' && number !== null) {
+          const prefix = (number as { startsWith: string }).startsWith;
+          const latest = notes
+            .map((note) => note.creditNoteNumber as string)
+            .filter((value) => value.startsWith(prefix))
+            .sort()
+            .pop();
+          await tick();
+          return latest ? { creditNoteNumber: latest } : null;
+        }
+        const row = notes.find((note) => note.orderId === where.orderId && note.creditNoteNumber === number);
+        return row && (!where.order || where.order.userId === order.userId) ? { ...row } : null;
+      },
+      findMany: async ({ where }: { where: Row & { issuedAt?: { lt: Date } } }) =>
+        notes
+          .filter((note) => note.invoiceId === where.invoiceId)
+          .filter((note) => !where.issuedAt || (note.issuedAt as Date) < where.issuedAt.lt)
+          .map((note) => ({ ...note })),
+      create: async ({ data }: { data: Row }) => insert(notes, ['refundKey', 'creditNoteNumber'], data),
+      update: async ({ where, data }: { where: Row; data: Row }) =>
+        Object.assign(notes.find((note) => note.id === where.id)!, structuredClone(data))
+    }
+  };
+  let queue: Promise<unknown> = Promise.resolve();
+  const prisma = {
+    ...client,
+    $transaction: async (fn: (tx: unknown) => Promise<unknown>) => {
+      // SELECT ... FOR UPDATE on the invoice: the second transaction waits for the first.
+      let release: () => void = () => undefined;
+      const lock = () => {
+        const previous = queue;
+        queue = new Promise<void>((resolve) => (release = resolve));
+        return previous;
+      };
+      openTransactions += 1;
+      try {
+        return await fn({ ...client, $queryRaw: lock });
+      } finally {
+        openTransactions -= 1;
+        release();
+      }
+    }
+  };
+  const storage = {
+    openTransactionsAtUpload: [] as number[],
+    uploadInvoicePdf: vi.fn(async (input: { orderId: string; invoiceNumber: string; content: Buffer }) => {
+      storage.openTransactionsAtUpload.push(openTransactions);
+      const storageReference = `store/invoices/${input.orderId}/${input.invoiceNumber}.pdf`;
+      files.set(storageReference, input.content);
+      return { storageReference, providerPayload: {} };
+    }),
+    readInvoicePdf: vi.fn(async (reference: string) => {
+      const file = files.get(reference);
+      if (!file) throw new AppError('NOT_FOUND', 'Invoice file not found', 404);
+      return file;
+    })
+  };
+  return { prisma: prisma as never, settings, products, order, invoices, notes, history, returnRequests, files, storage };
+}
+
+const documentOf = (note: Row | undefined) => note!.documentSnapshot as CreditNoteDocument;
+const snapshotOf = (invoice: Row | undefined) => invoice!.documentSnapshot as InvoiceDocumentSnapshot;
+
+describe('issued invoices and credit notes', () => {
+  let store: ReturnType<typeof buildStore>;
+
+  beforeEach(() => {
+    store = buildStore();
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const refund = (id: string, refundAmountPaise: number, extra: Row = {}) =>
+    generateCreditNoteForOrder(
+      store.prisma,
+      { orderId: 'order_1', reason: `Refund processed (${refundAmountPaise} paise)`, refundAmountPaise, providerRefundId: id, ...extra },
+      store.storage
+    );
+  const issueInvoice = () => generateInvoiceForOrder(store.prisma, 'order_1', store.storage);
+
+  it('re-renders an issued invoice exactly as issued after rates, HSN, seller and GST mode changed', async () => {
+    const render = vi.spyOn(renderer, 'renderInvoicePdfBuffer');
+    await issueInvoice();
+    const issued = structuredClone(snapshotOf(store.invoices[0]).document);
+    store.invoices[0]!.issuedAt = new Date('2026-03-31T10:00:00.000Z');
+
+    Object.assign(store.products[0]!, { gstRate: 18, hsnCode: '9999' });
+    Object.assign(store.settings, { gstin: '29ZZZZZ9999Z1Z1', sellerState: 'Karnataka', pickupPincode: '560001', gstBillingEnabled: false });
+    store.files.clear();
+    await regenerateInvoicePdfForOrder(store.prisma, 'order_1', store.storage);
+
+    expect(issued.lineItems[0]).toMatchObject({ taxRatePercent: 5, hsnCode: '2106', igstPaise: 2857 });
+    expect(render).toHaveBeenLastCalledWith({ ...issued, logo: null });
+    expect(store.files.size).toBe(1);
+  });
+
+  it('prints the stored issue date and a reissue notice on an invoice that predates snapshots', async () => {
+    const issuedAt = new Date('2026-04-02T09:00:00.000Z');
+    store.invoices.push({ id: 'inv_1', orderId: 'order_1', invoiceNumber: 'INV-2026-00007', pdfUrl: 'x.pdf', issuedAt });
+
+    await regenerateInvoicePdfForOrder(store.prisma, 'order_1', store.storage);
+    const first = structuredClone(snapshotOf(store.invoices[0]));
+    expect(first.document).toMatchObject({
+      invoiceNumber: 'INV-2026-00007',
+      issuedAtIso: issuedAt.toISOString(),
+      notice: REISSUED_DOCUMENT_NOTICE
+    });
+    expect(first.reconstructedAt).toBeDefined();
+
+    // Rebuilt once only: the next copy cannot drift with the catalogue.
+    store.products[0]!.gstRate = 18;
+    await regenerateInvoicePdfForOrder(store.prisma, 'order_1', store.storage);
+    expect(snapshotOf(store.invoices[0])).toEqual(first);
+  });
+
+  it('does not invoice an order that was cancelled before the invoice job ran', async () => {
+    store.order.status = 'CANCELLED';
+    await issueInvoice();
+    expect(store.invoices).toHaveLength(0);
+  });
+
+  it('taxes only the lines a product coupon discounted', async () => {
+    Object.assign(store.order, { discountAmount: 10000, total: 95000, coupons: [{ applicableTo: { productIds: ['p1'] } }] });
+    await issueInvoice();
+    expect(snapshotOf(store.invoices[0]).document.lineItems.map((line) => line.lineTotalPaise)).toEqual([50000, 40000]);
+  });
+
+  it('issues one numbered credit note per refund that together reverse the invoice to the paisa', async () => {
+    await issueInvoice();
+    store.products[0]!.gstRate = 18; // must not reach the notes
+
+    await refund('rfnd_A', 33333);
+    await refund('rfnd_B', 33333);
+    await refund('rfnd_C', 105000 - 66666);
+
+    const year = new Date().getFullYear();
+    expect(store.notes.map((note) => note.creditNoteNumber)).toEqual([1, 2, 3].map((n) => `CRN-${year}-0000${n}`));
+    const invoice = snapshotOf(store.invoices[0]).document;
+    const documents = store.notes.map(documentOf);
+    for (const [index, line] of invoice.lineItems.entries()) {
+      const credited = documents.flatMap((note) => note.lines.filter((entry) => entry.invoiceLineIndex === index));
+      expect(credited.every((entry) => entry.taxRatePercent === line.taxRatePercent)).toBe(true);
+      expect(credited.reduce((sum, entry) => sum + entry.creditedPaise, 0)).toBe(line.lineTotalPaise);
+      expect(credited.reduce((sum, entry) => sum + entry.igstPaise, 0)).toBe(line.igstPaise);
+    }
+    expect(documents.reduce((sum, note) => sum + note.shippingPaise, 0)).toBe(invoice.shippingPaise);
+    for (const note of documents) {
+      expect(note).toMatchObject({
+        originalInvoiceNumber: invoice.invoiceNumber,
+        originalInvoiceIssuedAtIso: invoice.issuedAtIso,
+        placeOfSupply: 'Karnataka (29)',
+        gstBilling: true,
+        otherPaise: 0
+      });
+      const lines = note.lines.reduce((sum, entry) => sum + entry.creditedPaise, 0);
+      expect(lines + note.shippingPaise).toBe(note.refundAmountPaise);
+    }
+  });
+
+  it('never issues a second note for a redelivered or concurrent refund', async () => {
+    await issueInvoice();
+    await Promise.all([refund('rfnd_A', 20000), refund('rfnd_A', 20000), refund('rfnd_B', 20000)]);
+    await refund('rfnd_A', 20000);
+
+    expect(store.notes.map((note) => note.refundKey).sort()).toEqual(['rfnd_A', 'rfnd_B']);
+    expect(new Set(store.notes.map((note) => note.creditNoteNumber)).size).toBe(2);
+    expect(store.history).toHaveLength(2);
+  });
+
+  it('stores the PDF outside the transaction and finishes it on retry under the same number', async () => {
+    await issueInvoice();
+    store.storage.openTransactionsAtUpload.length = 0;
+    store.storage.uploadInvoicePdf.mockRejectedValueOnce(new Error('disk full'));
+
+    await expect(refund('rfnd_A', 20000)).rejects.toThrow('disk full');
+    await refund('rfnd_A', 20000);
+
+    expect(store.notes).toHaveLength(1);
+    expect(store.files.has(store.notes[0]!.pdfUrl as string)).toBe(true);
+    expect(store.storage.openTransactionsAtUpload).toEqual([0]);
+  });
+
+  it('credits the returned goods, at their own rate, when the refund pays for a return', async () => {
+    await issueInvoice();
+    store.returnRequests.push({ id: 'ret_1', orderId: 'order_1', items: [{ orderItemId: 'item_2', quantity: 1 }] });
+
+    await refund('rfnd_A', 40000, { returnRequestId: 'ret_1' });
+
+    expect(documentOf(store.notes[0])).toMatchObject({ reason: 'Goods returned', shippingPaise: 0 });
+    expect(documentOf(store.notes[0]).lines).toEqual([
+      expect.objectContaining({ name: 'Candy', taxRatePercent: 18, creditedPaise: 40000, igstPaise: 6102 })
+    ]);
+  });
+
+  it('gives a store that does not bill GST a plain note without tax', async () => {
+    store.settings.gstBillingEnabled = false;
+    await issueInvoice();
+    store.settings.gstBillingEnabled = true; // the note follows the invoice, not today's setting
+    await refund('rfnd_A', 105000);
+
+    const note = documentOf(store.notes[0]);
+    expect(note.gstBilling).toBe(false);
+    expect(note.lines.every((line) => line.cgstPaise + line.sgstPaise + line.igstPaise === 0)).toBe(true);
+  });
+
+  it('issues the missing invoice first when an order is refunded before it was invoiced', async () => {
+    await refund('rfnd_A', 20000);
+    expect(store.invoices).toHaveLength(1);
+    expect(store.notes[0]).toMatchObject({ invoiceId: store.invoices[0]!.id });
+  });
+
+  it('lets only the owner read a note, and renders it again when the file is gone', async () => {
+    await issueInvoice();
+    await refund('rfnd_A', 20000);
+    const key = { orderId: 'order_1', creditNoteNumber: store.notes[0]!.creditNoteNumber as string };
+    store.files.clear();
+
+    expect(await readCreditNotePdf(store.prisma, store.storage, { ...key, userId: 'someone_else' })).toBeNull();
+    const pdf = await readCreditNotePdf(store.prisma, store.storage, { ...key, userId: 'user_1' });
+    expect(pdf?.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(store.notes).toHaveLength(1);
+  });
+
+  it('reissues a note from before snapshots under its own number and date', async () => {
+    await issueInvoice();
+    const issuedAt = new Date('2026-05-05T00:00:00.000Z');
+    store.notes.push({
+      id: 'note_1', invoiceId: store.invoices[0]!.id, orderId: 'order_1', creditNoteNumber: 'CN-2026-00042',
+      amountPaise: 20000, reason: 'Refund processed', pdfUrl: 'store/invoices/order_1/CN-2026-00042.pdf',
+      issuedAt, refundKey: 'rfnd_old', documentSnapshot: null
+    });
+
+    await readCreditNotePdf(store.prisma, store.storage, { orderId: 'order_1', creditNoteNumber: 'CN-2026-00042' });
+
+    expect(documentOf(store.notes[0])).toMatchObject({
+      creditNoteNumber: 'CN-2026-00042',
+      issuedAtIso: issuedAt.toISOString(),
+      refundAmountPaise: 20000,
+      notice: REISSUED_DOCUMENT_NOTICE
+    });
+  });
+
+  it('runs from the generate-credit-note job, using the job id when the refund has no id', async () => {
+    await issueInvoice();
+    let process: ((job: Row) => Promise<void>) | undefined;
+    function FakeWorker(_name: string, processor: (job: Row) => Promise<void>) {
+      process = processor;
+      return { on: vi.fn() };
+    }
+    const queue = { add: vi.fn() } as never;
+    createOrderProcessingWorker({} as never, queue, queue, store.storage, queue, queue, {
+      Worker: FakeWorker as never,
+      prisma: store.prisma
+    } as never);
+    const job = {
+      id: 'generate-credit-note-order_1-20000-20000',
+      name: 'generate-credit-note',
+      data: { orderId: 'order_1', reason: 'Refund processed (20000 paise)', refundAmountPaise: 20000 }
+    };
+
+    await process!(job);
+    await process!(job);
+
+    expect(store.notes).toHaveLength(1);
+    expect(store.notes[0]).toMatchObject({ refundKey: job.id, amountPaise: 20000, reason: 'Refund processed' });
+  });
+});

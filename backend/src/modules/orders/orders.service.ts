@@ -46,6 +46,8 @@ import {
   isInvoiceEligibleOrderStatus,
   regenerateInvoicePdfForOrder
 } from '@modules/invoices/generate-invoice';
+import { readCreditNotePdf } from '@modules/invoices/generate-credit-note';
+import { buildReturnRefundReason, readReturnRequestIdFromRefundNotes } from '@common/orders/return-refund-reason';
 import {
   sendNotificationFailureAlert,
   sendTechnicalFailureAlert,
@@ -56,6 +58,7 @@ import { SettingsService } from '@modules/settings/settings.service';
 import { recordCheckoutPath, recordWebhookEvent } from '@common/observability/metrics';
 import { isStorefrontCouponsEnabled } from '@common/coupons/coupons-feature';
 import { assertCouponWithinUsageLimits, finalizeCouponUsageForOrder, releaseCouponUsageForOrder, type CouponLimitClient } from '@common/coupons/coupon-usage';
+import { couponScopeCoversLine, parseCouponScope } from '@common/coupons/coupon-scope';
 import { clampStoredCouponPercentage, MAX_COUPON_PERCENTAGE } from '@common/coupons/percentage-cap';
 import { restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
 import {
@@ -83,10 +86,17 @@ import {
   ConfirmPrepaidInput
 } from './orders.types';
 
-type CouponScope = {
-  productIds?: string[];
-  categoryIds?: string[];
-};
+/** Credit notes as the order responses list them, oldest first. */
+const ORDER_CREDIT_NOTES = {
+  select: {
+    creditNoteNumber: true,
+    amountPaise: true,
+    reason: true,
+    issuedAt: true,
+    invoice: { select: { invoiceNumber: true } }
+  },
+  orderBy: { issuedAt: 'asc' }
+} as const;
 
 /**
  * The cart-line shape both checkout paths load. `variant` is loaded with `include`, so all its
@@ -156,7 +166,8 @@ type FulfilmentGroup = {
 };
 
 export class OrdersService {
-  private static readonly creditNoteAuditPrefix = 'CREDIT_NOTE|';
+  /** History rows that recorded credit notes before the CreditNote table was used. */
+  private static readonly legacyCreditNotePrefix = 'CREDIT_NOTE|';
   private readonly settingsService: SettingsService;
   private readonly checkoutRisk: CheckoutRiskAssessmentPort;
   private readonly invoiceStorage = createInvoiceStorageProvider();
@@ -1062,6 +1073,7 @@ export class OrdersService {
               }
             }
           },
+          creditNotes: ORDER_CREDIT_NOTES,
           statusHistory: {
             orderBy: { createdAt: 'desc' }
           }
@@ -1153,6 +1165,7 @@ export class OrdersService {
             }
           }
         },
+        creditNotes: ORDER_CREDIT_NOTES,
         statusHistory: {
           orderBy: { createdAt: 'desc' }
         }
@@ -1221,6 +1234,36 @@ export class OrdersService {
 
     const content = await this.readInvoicePdfSelfHealing(order.id, invoice, 'customer');
     return { invoiceNumber: invoice.invoiceNumber, content };
+  }
+
+  /** PDF of a credit note on one of the customer's own orders. */
+  async getMyCreditNotePdf(userId: string, orderId: string, creditNoteNumber: string): Promise<Buffer> {
+    return this.loadCreditNotePdf({ orderId, creditNoteNumber, userId }, 'customer');
+  }
+
+  /** PDF of a credit note on any order. */
+  async adminGetCreditNotePdf(orderId: string, creditNoteNumber: string): Promise<Buffer> {
+    return this.loadCreditNotePdf({ orderId, creditNoteNumber }, 'admin');
+  }
+
+  /** Same audience rule as invoices: only an admin sees a store configuration problem. */
+  private async loadCreditNotePdf(
+    key: { orderId: string; creditNoteNumber: string; userId?: string },
+    audience: 'admin' | 'customer'
+  ): Promise<Buffer> {
+    const content = await readCreditNotePdf(this.fastify.prisma, this.invoiceStorage, key).catch(
+      (error: unknown) => {
+        if (audience === 'customer' && error instanceof AppError && error.statusCode < 500) {
+          this.fastify.log?.warn({ err: error, orderId: key.orderId }, 'credit note PDF could not be produced');
+          return null;
+        }
+        throw error;
+      }
+    );
+    if (!content) {
+      throw new AppError(ERROR_CODES.NOT_FOUND, 'Credit note not found', 404);
+    }
+    return content;
   }
 
   /**
@@ -1379,6 +1422,7 @@ export class OrdersService {
               }
             }
           },
+          creditNotes: ORDER_CREDIT_NOTES,
           statusHistory: {
             orderBy: { createdAt: 'desc' }
           }
@@ -1492,6 +1536,7 @@ export class OrdersService {
               }
             }
           },
+          creditNotes: ORDER_CREDIT_NOTES,
           statusHistory: {
             orderBy: { createdAt: 'desc' }
           }
@@ -2029,7 +2074,7 @@ export class OrdersService {
     // Idempotency: if order already confirmed for this Razorpay order, return it.
     const existing = await this.fastify.prisma.payment.findFirst({
       where: { providerOrderId: input.razorpayOrderId },
-      include: { order: { include: { items: true, payment: true, invoice: { select: { invoiceNumber: true, pdfUrl: true, issuedAt: true } }, shipment: { include: { events: { orderBy: { occurredAt: 'desc' } } } }, statusHistory: { orderBy: { createdAt: 'desc' } }, couponUsages: { include: { coupon: { select: { code: true } } } } } } }
+      include: { order: { include: { items: true, payment: true, invoice: { select: { invoiceNumber: true, pdfUrl: true, issuedAt: true } }, shipment: { include: { events: { orderBy: { occurredAt: 'desc' } } } }, creditNotes: ORDER_CREDIT_NOTES, statusHistory: { orderBy: { createdAt: 'desc' } }, couponUsages: { include: { coupon: { select: { code: true } } } } } } }
     });
     if (existing?.order) {
       // Any order already materialised for this Razorpay order (CONFIRMED, or auto-cancelled
@@ -2217,7 +2262,7 @@ export class OrdersService {
             payment: true,
             invoice: { select: { invoiceNumber: true, pdfUrl: true, issuedAt: true } },
             shipment: { include: { events: { orderBy: { occurredAt: 'desc' } } } },
-            statusHistory: { orderBy: { createdAt: 'desc' } },
+            creditNotes: ORDER_CREDIT_NOTES, statusHistory: { orderBy: { createdAt: 'desc' } },
             couponUsages: { include: { coupon: { select: { code: true } } } }
           }
         });
@@ -2308,6 +2353,7 @@ export class OrdersService {
           entity?: {
             id?: string;
             amount?: number;
+            notes?: unknown;
           };
         };
       };
@@ -2359,6 +2405,8 @@ export class OrdersService {
       typeof refundEntity?.amount === 'number' && Number.isInteger(refundEntity.amount) && refundEntity.amount > 0
         ? refundEntity.amount
         : null;
+    // Lets the credit note credit the goods that came back. Absent for any other refund.
+    const returnRequestId = readReturnRequestIdFromRefundNotes(refundEntity?.notes);
     const markerEvent = providerRefundId ? `${normalizedEvent}#${providerRefundId}` : normalizedEvent;
     const normalizedEventId = eventIdHeader?.trim();
     let eventIdKey: string | null = null;
@@ -2398,6 +2446,7 @@ export class OrdersService {
         providerPaymentId,
         ...(providerRefundId ? { providerRefundId } : {}),
         ...(refundAmountPaise !== null ? { refundAmountPaise } : {}),
+        ...(returnRequestId ? { returnRequestId } : {}),
         payloadMetadata: {
           source: 'razorpay-webhook',
           payloadHash,
@@ -3353,6 +3402,7 @@ export class OrdersService {
             }
           }
         },
+        creditNotes: ORDER_CREDIT_NOTES,
         statusHistory: {
           orderBy: { createdAt: 'desc' }
         }
@@ -3506,6 +3556,7 @@ export class OrdersService {
             }
           },
           shipment: true,
+          creditNotes: ORDER_CREDIT_NOTES,
           statusHistory: {
             orderBy: { createdAt: 'desc' }
           }
@@ -3627,6 +3678,7 @@ export class OrdersService {
                 }
               }
             },
+            creditNotes: ORDER_CREDIT_NOTES,
             statusHistory: {
               orderBy: { createdAt: 'desc' }
             }
@@ -3749,6 +3801,7 @@ export class OrdersService {
               }
             }
           },
+          creditNotes: ORDER_CREDIT_NOTES,
           statusHistory: {
             orderBy: { createdAt: 'desc' }
           }
@@ -3865,6 +3918,7 @@ export class OrdersService {
         },
         shipment: true,
         items: true,
+        creditNotes: ORDER_CREDIT_NOTES,
         statusHistory: {
           orderBy: { createdAt: 'desc' }
         },
@@ -4423,6 +4477,7 @@ export class OrdersService {
         include: {
           payment: true,
           shipment: true,
+          creditNotes: ORDER_CREDIT_NOTES,
           statusHistory: {
             orderBy: { createdAt: 'desc' }
           },
@@ -4558,6 +4613,7 @@ export class OrdersService {
               }
             }
           },
+          creditNotes: ORDER_CREDIT_NOTES,
           statusHistory: {
             orderBy: { createdAt: 'desc' }
           }
@@ -4922,52 +4978,18 @@ export class OrdersService {
       variant: { productId: string; product: { categoryId: string } };
     }>
   ) {
-    const scope = this.parseCouponScope(coupon.applicableTo);
-    if (!scope) {
-      return items.reduce((sum, item) => sum + item.priceSnapshot * item.quantity, 0);
-    }
-
-    const scopedProductIds = new Set(scope.productIds ?? []);
-    const scopedCategoryIds = new Set(scope.categoryIds ?? []);
+    const scope = parseCouponScope(coupon.applicableTo);
     return items.reduce((sum, item) => {
-      const isProductMatch = scopedProductIds.has(item.variant.productId);
-      const isCategoryMatch = scopedCategoryIds.has(item.variant.product.categoryId);
-      if (isProductMatch || isCategoryMatch) {
-        return sum + item.priceSnapshot * item.quantity;
-      }
-      return sum;
+      const covered = couponScopeCoversLine(scope, {
+        productId: item.variant.productId,
+        categoryId: item.variant.product.categoryId
+      });
+      return covered ? sum + item.priceSnapshot * item.quantity : sum;
     }, 0);
   }
 
-  private parseCouponScope(value: Prisma.JsonValue | null): CouponScope | null {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      return null;
-    }
-
-    const record = value as Record<string, unknown>;
-    const productIds = Array.isArray(record.productIds)
-      ? record.productIds.filter(
-          (item): item is string => typeof item === 'string' && item.length > 0
-        )
-      : undefined;
-    const categoryIds = Array.isArray(record.categoryIds)
-      ? record.categoryIds.filter(
-          (item): item is string => typeof item === 'string' && item.length > 0
-        )
-      : undefined;
-
-    if ((productIds?.length ?? 0) === 0 && (categoryIds?.length ?? 0) === 0) {
-      return null;
-    }
-
-    return {
-      ...(productIds && productIds.length > 0 ? { productIds } : {}),
-      ...(categoryIds && categoryIds.length > 0 ? { categoryIds } : {})
-    };
-  }
-
   private hasCouponScope(coupon: Coupon) {
-    return this.parseCouponScope(coupon.applicableTo) !== null;
+    return parseCouponScope(coupon.applicableTo) !== null;
   }
 
   private async enqueueAnalyticsEvent(
@@ -5841,7 +5863,7 @@ export class OrdersService {
             'initiate-razorpay-refund',
             {
               orderId: returnRequest.orderId,
-              reason: `Refund for approved return request ${returnRequestId}`,
+              reason: buildReturnRefundReason(returnRequestId),
               refundAmountPaise: refundPlan.amountPaise,
               initiatedBy: 'ADMIN'
             },
@@ -6064,6 +6086,13 @@ export class OrdersService {
         pdfUrl: string | null;
         issuedAt: Date;
       } | null;
+      creditNotes: Array<{
+        creditNoteNumber: string;
+        amountPaise: number;
+        reason: string;
+        issuedAt: Date;
+        invoice: { invoiceNumber: string };
+      }>;
       shipment: {
         id: string;
         provider: string;
@@ -6193,7 +6222,12 @@ export class OrdersService {
         };
       }),
       statusHistory: order.statusHistory
-        .filter((history) => exposeInternalReferences || !isMerchantOnlyRefundNote(history.note))
+        .filter(
+          (history) =>
+            exposeInternalReferences ||
+            (!isMerchantOnlyRefundNote(history.note) &&
+              !history.note?.startsWith(OrdersService.legacyCreditNotePrefix))
+        )
         .map((history) => ({
         ...history,
         note: exposeInternalReferences
@@ -6201,14 +6235,13 @@ export class OrdersService {
           : this.sanitizeCustomerVisibleNote(history.note),
         createdAt: history.createdAt.toISOString()
       })),
-      creditNotes: order.statusHistory
-        .map((history) => this.parseCreditNoteAudit(history.note))
-        .filter(
-          (
-            entry
-          ): entry is { creditNoteNumber: string; originalInvoiceNumber: string; reason: string } =>
-            entry !== null
-        ),
+      creditNotes: (order.creditNotes ?? []).map((note) => ({
+        creditNoteNumber: note.creditNoteNumber,
+        originalInvoiceNumber: note.invoice.invoiceNumber,
+        reason: note.reason,
+        amountPaise: note.amountPaise,
+        issuedAt: note.issuedAt.toISOString()
+      })),
       payment: order.payment
         ? {
             ...(exposeInternalReferences ? { id: order.payment.id } : {}),
@@ -6278,36 +6311,6 @@ export class OrdersService {
             phone: null
           }
     };
-  }
-
-  private parseCreditNoteAudit(
-    note: string | null
-  ): { creditNoteNumber: string; originalInvoiceNumber: string; reason: string } | null {
-    if (!note || !note.startsWith(OrdersService.creditNoteAuditPrefix)) {
-      return null;
-    }
-    const payloadText = note.slice(OrdersService.creditNoteAuditPrefix.length);
-    try {
-      const payload = JSON.parse(payloadText) as {
-        creditNoteNumber?: string;
-        originalInvoiceNumber?: string;
-        reason?: string;
-      };
-      if (!payload.creditNoteNumber || !payload.originalInvoiceNumber || !payload.reason) {
-        return null;
-      }
-      return {
-        creditNoteNumber: payload.creditNoteNumber,
-        originalInvoiceNumber: payload.originalInvoiceNumber,
-        reason: payload.reason
-      };
-    } catch (err) {
-      this.fastify.log.warn(
-        { err, context: 'parseCreditNoteInfo' },
-        'Malformed credit note payload in DB — credit note details will be omitted from invoice'
-      );
-      return null;
-    }
   }
 
   private async resolvePickupPincode(): Promise<string | null> {
@@ -6617,9 +6620,8 @@ export class OrdersService {
     // anywhere. Editing lines is therefore refused once money has been captured.
     //
     // Why refuse rather than auto-refund the difference: an invoice has already been issued
-    // for the captured figure and this codebase has no credit notes, so an automatic partial
-    // refund would leave a legal record that disagrees with the money — trading a silent
-    // money bug for a silent invoice bug. Refusing produces no wrong refund at all, and the
+    // for the captured figure and it is never rewritten, so an edited order would disagree
+    // with its own legal record. Refusing produces no wrong refund at all, and the
     // correct operation already exists and is well tested: cancel + refund (full or partial)
     // and re-place. An increase has no top-up mechanism in the codebase at all.
     //

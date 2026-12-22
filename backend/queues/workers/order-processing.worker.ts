@@ -10,13 +10,8 @@ import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { type InvoiceStorageAdapter } from '@common/interfaces/invoice-storage.interface';
 import { createInvoiceStorageProvider } from '@modules/invoices/invoice-storage-provider';
-import { renderCreditNotePdfBuffer } from '@modules/invoices/invoice-renderer';
-import {
-  resolveInvoiceLogo,
-  generateInvoiceForOrder,
-  resolveSellerProfileOrThrow,
-  type ShippingAddress
-} from '@modules/invoices/generate-invoice';
+import { generateCreditNoteForOrder, type CreditNoteRefund } from '@modules/invoices/generate-credit-note';
+import { generateInvoiceForOrder } from '@modules/invoices/generate-invoice';
 import { finalizeCouponUsageForOrder, releaseCouponUsageForOrder } from '@common/coupons/coupon-usage';
 import { releaseReservationsForOrder } from '@common/orders/release-reservations';
 import {
@@ -91,20 +86,14 @@ type PaymentWebhookJobData = {
   /** refund.* events only: the refund entity's id and amount (paise). */
   providerRefundId?: string;
   refundAmountPaise?: number;
+  /** refund.* events only: the return request this refund pays for, when it was one. */
+  returnRequestId?: string;
   payload?: string;
   payloadMetadata?: Record<string, unknown>;
 };
 
 type GenerateInvoiceJobData = {
   orderId: string;
-};
-
-type GenerateCreditNoteJobData = {
-  orderId: string;
-  reason: string;
-  refundAmountPaise?: number;
-  /** Provider refund the note documents — dedupes redelivered jobs. */
-  providerRefundId?: string;
 };
 
 type ProcessOrderUpdateJobData = {
@@ -126,8 +115,6 @@ type CaptureRecoveryData = {
 };
 
 const workerLog = pino({ name: 'order-processing-worker' });
-
-const CREDIT_NOTE_AUDIT_PREFIX = 'CREDIT_NOTE|';
 
 /**
  * Delayed re-check for a payment.captured that matched no local Payment row.
@@ -364,8 +351,12 @@ export function createOrderProcessingWorker(
     'order-processing',
     async (job) => {
       if (job.name === 'generate-credit-note') {
-        const creditNoteData = job.data as GenerateCreditNoteJobData;
-        await generateCreditNoteForOrder(prisma, creditNoteData, invoiceStorageAdapter);
+        // The job id identifies the refund for jobs queued before the payload carried refundKey.
+        await generateCreditNoteForOrder(
+          prisma,
+          { ...(job.id ? { refundKey: job.id } : {}), ...(job.data as CreditNoteRefund) },
+          invoiceStorageAdapter
+        );
         return;
       }
 
@@ -665,9 +656,11 @@ export function createOrderProcessingWorker(
           // an amount key collapsed two equal partial refunds into a single document.
           const creditNotePayload = {
             orderId: order.id,
+            refundKey: `${order.id}-${processedRefundAmount}-${nextRefundedAmount}`,
             reason: `Refund processed (${processedRefundAmount} paise)`,
             refundAmountPaise: processedRefundAmount,
-            ...(data.providerRefundId ? { providerRefundId: data.providerRefundId } : {})
+            ...(data.providerRefundId ? { providerRefundId: data.providerRefundId } : {}),
+            ...(data.returnRequestId ? { returnRequestId: data.returnRequestId } : {})
           };
           const creditNoteJobId = `generate-credit-note-${order.id}-${data.providerRefundId ?? `${processedRefundAmount}-${nextRefundedAmount}`}`;
           const outboxDelegate = (tx as unknown as { outboxMessage?: Prisma.TransactionClient['outboxMessage'] }).outboxMessage;
@@ -1364,121 +1357,3 @@ async function handlePostCaptureRecovery(
     `auto-refund:${data.providerPaymentId ?? data.orderId ?? 'unknown'}`
   );
 }
-
-/**
- * Credit-note serial. The first note keeps the historical `CN-<year>-<seq>` (the invoice
- * number minus its `INV-` prefix — `CN-INV-…` breached CGST Rule 53's 16-char serial
- * limit). Each further note on the same order gets its own suffix (`CN-2026-00042-2`), so a
- * second partial refund never reuses — or overwrites the stored PDF of — the first one.
- */
-export function buildCreditNoteNumber(invoiceNumber: string, sequence: number): string {
-  const base = `CN-${invoiceNumber.replace(/^INV-/, '')}`;
-  return sequence <= 1 ? base : `${base}-${sequence}`;
-}
-
-function parseCreditNoteAudit(note: string | null): { providerRefundId?: string } | null {
-  if (!note || !note.startsWith(CREDIT_NOTE_AUDIT_PREFIX)) {
-    return null;
-  }
-  try {
-    const parsed: unknown = JSON.parse(note.slice(CREDIT_NOTE_AUDIT_PREFIX.length));
-    if (parsed && typeof parsed === 'object') {
-      const refundId = (parsed as Record<string, unknown>)['providerRefundId'];
-      return typeof refundId === 'string' ? { providerRefundId: refundId } : {};
-    }
-  } catch {
-    // Malformed legacy audit row — still counts toward the sequence.
-  }
-  return {};
-}
-
-async function generateCreditNoteForOrder(
-  prisma: RealPrismaClient,
-  data: GenerateCreditNoteJobData,
-  invoiceStorageAdapter: InvoiceStorageAdapter
-): Promise<void> {
-  // Credit notes follow the invoice: not gated on the GST flag, since the underlying
-  // invoice always exists. GST columns follow SellerProfile.gstBillingEnabled.
-  const sellerProfile = await resolveSellerProfileOrThrow(prisma);
-  // Fetched OUTSIDE the transaction — a slow logo host must never hold a DB tx open.
-  const creditNoteLogo = await resolveInvoiceLogo(sellerProfile);
-
-  await prisma.$transaction(async (tx) => {
-    const originalInvoice = await tx.invoice.findUnique({
-      where: { orderId: data.orderId }
-    });
-    if (!originalInvoice) {
-      return;
-    }
-
-    const order = await tx.order.findUnique({
-      where: { id: data.orderId },
-      include: {
-        payment: true
-      }
-    });
-    if (!order) {
-      return;
-    }
-
-    const shippingAddress = (order.shippingAddress ?? {}) as ShippingAddress;
-
-    // Every credit note already issued for this order is recorded as a CREDIT_NOTE| audit row.
-    const priorCreditNotes = await tx.orderStatusHistory.findMany({
-      where: { orderId: order.id, note: { startsWith: CREDIT_NOTE_AUDIT_PREFIX } },
-      select: { note: true }
-    });
-    if (
-      data.providerRefundId &&
-      priorCreditNotes.some((row) => parseCreditNoteAudit(row.note)?.providerRefundId === data.providerRefundId)
-    ) {
-      // Redelivered job for a refund that already has its document.
-      return;
-    }
-
-    const creditNoteNumber = buildCreditNoteNumber(originalInvoice.invoiceNumber, priorCreditNotes.length + 1);
-    const content = await renderCreditNotePdfBuffer({
-      creditNoteNumber,
-      originalInvoiceNumber: originalInvoice.invoiceNumber,
-      orderNumber: order.orderNumber,
-      issuedAtIso: new Date().toISOString(),
-      reason: data.reason,
-      refundAmountPaise: data.refundAmountPaise ?? order.payment?.amount ?? order.total,
-      seller: {
-        legalName: sellerProfile.legalName,
-        gstin: sellerProfile.gstin,
-        fssai: sellerProfile.fssai
-      },
-      buyer: {
-        fullName: shippingAddress.fullName ?? 'Customer'
-      },
-      storeDisplayName: sellerProfile.storeName,
-      logo: creditNoteLogo
-    });
-
-    await invoiceStorageAdapter.uploadInvoicePdf({
-      orderId: order.id,
-      invoiceNumber: creditNoteNumber,
-      content
-    });
-
-    const auditPayload = JSON.stringify({
-      creditNoteNumber,
-      originalInvoiceNumber: originalInvoice.invoiceNumber,
-      reason: data.reason,
-      ...(data.providerRefundId ? { providerRefundId: data.providerRefundId } : {})
-    });
-
-    await tx.orderStatusHistory.create({
-      data: {
-        orderId: order.id,
-        fromStatus: order.status,
-        toStatus: order.status as OrderStatus,
-        triggeredBy: 'SYSTEM',
-        note: `${CREDIT_NOTE_AUDIT_PREFIX}${auditPayload}`
-      }
-    });
-  });
-}
-
-

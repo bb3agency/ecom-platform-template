@@ -103,6 +103,14 @@ describe('orders routes', () => {
     expect(adminInvoice).toBeDefined();
     expect(adminInvoice?.preHandler).toBeDefined();
 
+    for (const url of [
+      '/api/v1/orders/:id/credit-notes/:creditNoteNumber/pdf',
+      '/api/v1/admin/orders/:id/credit-notes/:creditNoteNumber/pdf'
+    ]) {
+      const creditNotePdf = routes.find((route) => route.url === url && route.method === 'GET');
+      expect(creditNotePdf?.preHandler).toBeDefined();
+    }
+
     const adminShip = routes.find((route) => route.url === '/api/v1/admin/orders/:id/ship' && route.method === 'POST');
     expect(adminShip).toBeDefined();
     expect(adminShip?.preHandler).toBeDefined();

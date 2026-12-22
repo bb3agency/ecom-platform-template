@@ -185,8 +185,16 @@ describe('brand logo in the header', () => {
       issuedAtIso: '2026-08-09T00:00:00.000Z',
       reason: 'Order cancelled',
       refundAmountPaise: 95000,
-      seller: { legalName: 'Test Store Pvt Ltd', gstin: '', fssai: '' },
-      buyer: { fullName: 'A Customer' },
+      seller: { legalName: 'Test Store Pvt Ltd', addressLine: 'Street 1', state: 'Telangana', gstin: '', fssai: '' },
+      buyer: { fullName: 'A Customer', addressLine: 'Street 2', state: 'Telangana', pincode: '500001' },
+      originalInvoiceIssuedAtIso: '2026-08-01T00:00:00.000Z',
+      amountInWords: 'Nine Hundred Fifty Rupees Only',
+      placeOfSupply: 'Telangana (36)',
+      gstBilling: false,
+      isInterState: false,
+      lines: [],
+      shippingPaise: 95000,
+      otherPaise: 0,
       storeDisplayName: 'Test Store',
       logo: { data: TINY_PNG, format: 'png' }
     });
@@ -204,8 +212,16 @@ describe('renderCreditNotePdfBuffer with optional registrations', () => {
       issuedAtIso: '2026-08-08T00:00:00.000Z',
       reason: 'Order cancelled',
       refundAmountPaise: 95000,
-      seller: { legalName: 'Test Store Pvt Ltd', gstin: '', fssai: '' },
-      buyer: { fullName: 'A Customer' }
+      seller: { legalName: 'Test Store Pvt Ltd', addressLine: 'Street 1', state: 'Telangana', gstin: '', fssai: '' },
+      buyer: { fullName: 'A Customer', addressLine: 'Street 2', state: 'Telangana', pincode: '500001' },
+      originalInvoiceIssuedAtIso: '2026-08-01T00:00:00.000Z',
+      amountInWords: 'Nine Hundred Fifty Rupees Only',
+      placeOfSupply: 'Telangana (36)',
+      gstBilling: false,
+      isInterState: false,
+      lines: [],
+      shippingPaise: 95000,
+      otherPaise: 0
     });
     expect(buffer.subarray(0, 5).toString()).toBe('%PDF-');
   });
