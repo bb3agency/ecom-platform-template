@@ -252,13 +252,78 @@ body:has(.console-theme.ops-console) {
 }
 
 /*
- * `next/image` emits `style="color:transparent"` on every <img> so the alt text
- * stays invisible until the bitmap paints. `style-src 'self'` refuses that
- * attribute — but only its DECLARATIONS; the attribute itself is still in the
- * DOM, so an attribute selector can restate exactly what Next intended. Without
- * this, alt text flashes in body colour on every image load and stays visible on
- * broken images.
+ * Styles that third-party code emits inline, restated as real CSS.
+ *
+ * `style-src` in production has no `'unsafe-inline'` (lib/csp.ts), so a `style="…"`
+ * attribute in server HTML is parsed but its declarations are refused, and React
+ * hydration sees a matching attribute and never re-applies them. Only `next dev`
+ * hides this. Each rule below keys on something the library always emits, and is
+ * unlayered so it outranks Tailwind utilities exactly as the inline style would.
+ * Guarded by `lib/csp-guard.test.ts`.
  */
-img[style="color:transparent"] {
+
+/* `next/image fill`: without this every server-rendered fill image is
+   `position: static` and sizes itself from the bitmap instead of its frame. */
+img[data-nimg="fill"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+/* `next/image` hides alt text until the bitmap paints. The attribute text is still
+   in the DOM, so matching it restates Next's intent for `fill` and sized images
+   alike, and stops matching once Next drops the declaration on a load error (which
+   is what makes the alt text appear). */
+img[data-nimg][style*="color:transparent"] {
   color: transparent;
+}
+
+/* framer-motion serialises `initial={{ opacity: 0 }}` into the server HTML. Refused, the
+   element paints visible, snaps to hidden on hydration and only then fades in. These
+   match the server's spelling (`opacity:0`); once framer-motion takes over, the browser
+   re-serialises the attribute as `opacity: 0` and the inline value is in charge. */
+[style="opacity:0"],
+[style^="opacity:0;"],
+[style*=";opacity:0;"],
+[style$=";opacity:0"] {
+  opacity: 0;
+}
+
+/* Base UI's visually hidden form inputs (Select, Checkbox, Switch, Radio): refused, a
+   server-rendered control shows a second, raw <input> beside itself. */
+[style*="clip-path:inset(50%)"] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+[style*="clip-path:inset(50%)"][style*="position:fixed"] {
+  position: fixed;
+  top: 0;
+  left: 0;
+}
+
+/* Base UI hides the select list's scrollbar with an injected <style>. */
+.base-ui-disable-scrollbar {
+  scrollbar-width: none;
+}
+.base-ui-disable-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Razorpay checkout.js injects these two rules in a <style>; the rest of its
+   overlay is styled through CSSOM and is unaffected. */
+@keyframes rzp-rot {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.razorpay-container > iframe {
+  min-height: 100% !important;
 }
