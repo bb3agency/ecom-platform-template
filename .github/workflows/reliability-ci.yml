@@ -176,6 +176,9 @@ jobs:
       - name: Route discipline contract check
         run: npm run route:discipline-check
 
+      - name: Admin and ops route guards (same check as at start)
+        run: npm run check:route-guards
+
       - name: Serializer exposure contract check
         run: npm run serializer:exposure-check
 

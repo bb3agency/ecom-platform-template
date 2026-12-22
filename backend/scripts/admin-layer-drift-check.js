@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const logger = require('./lib/logger');
 const { parseFastifyRouteConfigsFromAst } = require('./route-ast-utils.js');
+const { readClientRoutePolicy } = require('./client-route-policy.js');
 
 const EXEMPT_ENDPOINTS = new Set(['GET /api/v1/ops/metrics']);
 const EXEMPT_ADMIN_LAYER_C_ENDPOINTS = new Set([]);
@@ -89,6 +90,7 @@ function runAdminLayerDriftCheck(workspaceRoot = process.cwd()) {
   if (registryEntries.length === 0) {
     errors.push('No endpoint policy entries parsed from admin-endpoint-policy-registry.ts');
   }
+  registryEntries.push(...readClientRoutePolicy(workspaceRoot).endpoints);
 
   const ownerRoleMatches = permissionsSource.match(/ownerRole:\s*'([^']+)'/g) ?? [];
   for (const entry of ownerRoleMatches) {

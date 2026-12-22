@@ -1,5 +1,5 @@
 import { ADMIN_CONTROL_POLICY_REGISTRY, isAdminPermission } from './admin-permissions';
-import { ADMIN_ENDPOINT_POLICY_REGISTRY } from './admin-endpoint-policy-registry';
+import { ADMIN_ENDPOINT_POLICY_REGISTRY, type EndpointPolicy } from './admin-endpoint-policy-registry';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -112,10 +112,12 @@ function parseGuardedRoutesFromWorkspace(workspaceRoot: string): GuardedRouteRec
   return records;
 }
 
-export function assertAdminPolicyRegistryIntegrity(): void {
+/** @param clientEndpoints - The client repo's own entries (client-route-policy.ts). */
+export function assertAdminPolicyRegistryIntegrity(clientEndpoints: readonly EndpointPolicy[] = []): void {
+  const registry = [...ADMIN_ENDPOINT_POLICY_REGISTRY, ...clientEndpoints];
   const seen = new Set<string>();
-  const registryIndex = new Map<string, (typeof ADMIN_ENDPOINT_POLICY_REGISTRY)[number]>();
-  for (const entry of ADMIN_ENDPOINT_POLICY_REGISTRY) {
+  const registryIndex = new Map<string, EndpointPolicy>();
+  for (const entry of registry) {
     const key = `${entry.method} ${entry.path}`;
     if (seen.has(key)) {
       throw new Error(`Duplicate admin endpoint policy mapping: ${key}`);
@@ -147,6 +149,8 @@ export function assertAdminPolicyRegistryIntegrity(): void {
     }
   }
 
+  // Core entries only: this parser misses routes with a nested inline schema, and core lists those by
+  // hand above. Client entries are matched to their routes in CI (admin-layer-drift-check.js).
   for (const entry of ADMIN_ENDPOINT_POLICY_REGISTRY) {
     const key = `${entry.method} ${entry.path}`;
     const hasRoute = guardedRoutes.some((route) => `${route.method} ${route.path}` === key);

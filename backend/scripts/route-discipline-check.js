@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const logger = require('./lib/logger');
 const { parseFastifyRouteConfigsFromAst } = require('./route-ast-utils.js');
+const { readClientRoutePolicy } = require('./client-route-policy.js');
 
 const ROUTE_DIR = path.join(process.cwd(), 'src', 'modules');
 const AUTH_ADMIN_EXEMPT_ROUTES = new Set([
@@ -40,7 +41,7 @@ function shouldRequireCustomerPreHandler(method, routePath) {
   return false;
 }
 
-function inspectRouteConfig(filePath, method, routePath, configSource) {
+function inspectRouteConfig(filePath, method, routePath, configSource, clientExemptions = new Set()) {
   const issues = [];
 
   if (!routePath.startsWith('/api/v1/')) {
@@ -56,7 +57,7 @@ function inspectRouteConfig(filePath, method, routePath, configSource) {
   const isAuthAdminRoute = routePath.startsWith('/api/v1/auth/admin/');
   if (isAdminRoute || isOpsRoute || isAuthAdminRoute) {
     const routeKey = `${method.toUpperCase()} ${routePath}`;
-    if (AUTH_ADMIN_EXEMPT_ROUTES.has(routeKey)) {
+    if (AUTH_ADMIN_EXEMPT_ROUTES.has(routeKey) || clientExemptions.has(routeKey)) {
       return issues;
     }
     if (!hasPreHandler) {
@@ -84,14 +85,14 @@ function inspectRouteConfig(filePath, method, routePath, configSource) {
   return issues;
 }
 
-function inspectRouteFile(filePath, source) {
+function inspectRouteFile(filePath, source, clientExemptions) {
   const issues = [];
   const routes = parseFastifyRouteConfigsFromAst(source);
   for (const route of routes) {
     const method = route.method;
     const routePath = route.path;
     const configSource = route.configSource;
-    issues.push(...inspectRouteConfig(filePath, method, routePath, configSource));
+    issues.push(...inspectRouteConfig(filePath, method, routePath, configSource, clientExemptions));
   }
   return issues;
 }
@@ -114,10 +115,11 @@ function listRouteFiles(targetDir) {
 
 function runRouteDisciplineCheck() {
   const routeFiles = listRouteFiles(ROUTE_DIR);
+  const { withoutPermissionGuard } = readClientRoutePolicy();
   const issues = [];
   for (const filePath of routeFiles) {
     const source = fs.readFileSync(filePath, 'utf8');
-    issues.push(...inspectRouteFile(filePath, source));
+    issues.push(...inspectRouteFile(filePath, source, withoutPermissionGuard));
   }
   return issues;
 }
