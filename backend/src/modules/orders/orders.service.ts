@@ -69,6 +69,7 @@ import { isStorefrontCouponsEnabled } from '@common/coupons/coupons-feature';
 import { assertCouponWithinUsageLimits, finalizeCouponUsageForOrder, releaseCouponUsageForOrder, type CouponLimitClient } from '@common/coupons/coupon-usage';
 import { couponScopeCoversLine, parseCouponScope } from '@common/coupons/coupon-scope';
 import { clampStoredCouponPercentage, MAX_COUPON_PERCENTAGE } from '@common/coupons/percentage-cap';
+import { BOOKING_INTENT_STALE_MS, isBookingIntent } from '@common/shipping/booking-intent';
 import { lockOrderRow } from '@common/orders/lock-order-row';
 import { hasOrderStockBeenDeducted, restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
 import {
@@ -4261,6 +4262,35 @@ export class OrdersService {
   }
 
   /**
+   * A booking the courier cancelled leaves its dead AWB behind; that is the very case "attach
+   * AWB" exists for. A live AWB blocks it, and so does a booking job that may be talking to the
+   * courier right now: it would end in a second parcel. An intent nobody touched for
+   * BOOKING_INTENT_STALE_MS has no job behind it any more.
+   */
+  private assertAwbAttachable(
+    shipment: { status: ShipmentStatus; awbNumber: string | null; updatedAt: Date } | null
+  ): void {
+    if (shipment?.awbNumber && shipment.status !== ShipmentStatus.CANCELLED) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        `This order already has AWB ${shipment.awbNumber}.`,
+        409
+      );
+    }
+    if (
+      shipment &&
+      isBookingIntent(shipment) &&
+      Date.now() - shipment.updatedAt.getTime() < BOOKING_INTENT_STALE_MS
+    ) {
+      throw new AppError(
+        ERROR_CODES.CONFLICT,
+        'A courier booking for this order is still in progress. Wait 15 minutes, reload the order, and attach the AWB only if it still has none.',
+        409
+      );
+    }
+  }
+
+  /**
    * Attach an AWB that already exists at the courier.
    *
    * Recovery path for a parcel booked outside the app. The usual cause: the original
@@ -4303,15 +4333,7 @@ export class OrdersService {
         422
       );
     }
-    // A booking the courier cancelled leaves its dead AWB behind. That is the very case this
-    // action exists for, so only a live AWB blocks it.
-    if (existing.shipment?.awbNumber && existing.shipment.status !== ShipmentStatus.CANCELLED) {
-      throw new AppError(
-        ERROR_CODES.VALIDATION_ERROR,
-        `This order already has AWB ${existing.shipment.awbNumber}.`,
-        409
-      );
-    }
+    this.assertAwbAttachable(existing.shipment);
     const attachableStatuses: ReadonlyArray<OrderStatus> = [
       OrderStatus.CONFIRMED,
       OrderStatus.PROCESSING,
@@ -4365,6 +4387,15 @@ export class OrdersService {
     }
 
     await this.fastify.prisma.$transaction(async (tx) => {
+      // The booking job takes the same lock before it records its intent, so either it sees
+      // this AWB and books nothing, or the check below sees its intent.
+      await lockOrderRow(tx, existing.id);
+      this.assertAwbAttachable(
+        await tx.shipment.findUnique({
+          where: { orderId: existing.id },
+          select: { status: true, awbNumber: true, updatedAt: true }
+        })
+      );
       await tx.shipment.upsert({
         where: { orderId: existing.id },
         create: {
