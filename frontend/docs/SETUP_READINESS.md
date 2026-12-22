@@ -107,7 +107,7 @@ NEXT_PUBLIC_AUTH_DEV_OTP=000000
 
 Restart backend + `npm run dev`. After step 1, use OTP `000000` only when that banner appears.
 
-If you skip dev bypass, ensure `RESEND_API_KEY` + `NOTIFY_EMAIL_ENABLED=true` in `backend/.env`, or rely on the dev email-channel fallback (OTP stored in Redis under `auth:admin:login-otp:ci-plaintext:*` when `NODE_ENV` is not production).
+If you skip dev bypass, ensure `RESEND_API_KEY` + `NOTIFY_EMAIL_ENABLED=true` in `backend/.env`, or rely on the dev email-channel fallback (OTP stored in Redis under `auth:admin:login-otp:ci-plaintext:*` when `NODE_ENV` is explicitly `development` or `test`).
 
 **Production safety:** With `NODE_ENV=production`, dev bypass is **always off** (even if `AUTH_DEV_BYPASS=true` is set). The API never returns `devOtp`, notifications still enqueue, and the server **refuses to start** if bypass is enabled in a production-like profile. Production builds must not set `NEXT_PUBLIC_AUTH_DEV_BYPASS`.
 

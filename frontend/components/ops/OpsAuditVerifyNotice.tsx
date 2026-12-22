@@ -48,18 +48,21 @@ export function OpsAuditVerifyNotice({ result }: OpsAuditVerifyNoticeProps) {
       <p>Checked {scope}.</p>
       {result.legacyEntries > 0 ? (
         <p>
-          {plural(result.legacyEntries, "older entry uses", "older entries use")} a format that doesn&apos;t protect the operator, action or IP
-          address.
+          {`${plural(result.legacyEntries, "older entry uses", "older entries use")} a format that doesn't protect the operator, action or IP address.`}
           {result.unverifiableEntries > 0
             ? ` For ${result.unverifiableEntries} of them only the order could be checked, not the content.`
             : ""}
         </p>
       ) : null}
       {result.latestHash ? (
-        <p>
-          Latest hash: <span className="break-all font-mono text-xs">{result.latestHash}</span>. Keep a copy elsewhere: a later check that no
-          longer contains it means the newest entries were removed.
-        </p>
+        <>
+          <p>
+            Latest hash: <span className="break-all font-mono text-xs">{result.latestHash}</span>
+          </p>
+          <p>
+            {"This check can't see that the newest entries were deleted. Note the entry count: a lower count later means some were."}
+          </p>
+        </>
       ) : null}
     </Notice>
   );

@@ -120,7 +120,7 @@ This checklist validates both:
 - [ ] Cross-domain invite email boundaries are verified: ops invite fails `409 CONFLICT` when email exists in `User` (except explicit deactivated-merchant-admin message); admin invite fails `409 CONFLICT` when email exists in `OpsUser`; admin invite allows **deactivated** merchant admin emails and reactivates the same `User` on consume.
 - [ ] Invite setup link expires within 10 minutes; expired unconsumed invite records are cleaned and auditable.
 - [ ] Ops write actions require email OTP challenge verification (`ops:write`) before committing.
-- [ ] Ops write actions persist tamper-evident audit-chain records (`OpsAuditLog` chain hash continuity).
+- [ ] Ops write actions persist tamper-evident audit-chain records (`OpsAuditLog` chain hash continuity); `GET /api/v1/ops/audit/verify` returns `valid: true`.
 - [ ] Ops setup, endpoint usage, and frontend integration follow `docs/OPS_CONTROL_PLANE_GUIDE.md`.
 - [ ] Invite lifecycle boundaries are verified and documented: `GET /api/v1/admin/invites` (ops:read), `POST /api/v1/admin/invites` (ops:write), `POST /api/v1/admin/invites/:inviteId/revoke` (ops:write, OTP-gated), and `POST /api/v1/admin/invites/cleanup-expired` (ops:write) are all ops-authenticated Layer C controls; `POST /api/v1/admin/invites/consume` and `POST /api/v1/ops/invites/consume` are public, rate-limited, one-time token bootstrap endpoints only; neither consume endpoint creates an invite or grants permissions without a valid unexpired token.
 - [ ] Coupon soft delete and audit trail (`CouponAuditLog`) are operational: deleted coupons have `deletedAt` and `deletedBy` populated, are excluded from active coupon lists, and can be restored via `POST /api/v1/admin/coupons/:id/restore` (**no request body**). `DELETE /api/v1/admin/coupons/:id` is **bodyless**. All mutations create corresponding audit log entries.
@@ -164,7 +164,7 @@ This checklist validates both:
 - [ ] Prisma client generation succeeds.
 - [ ] Migration history is consistent and no drift is detected.
 - [ ] Prisma delegate drift cleanup is complete: native Prisma delegates are used directly (`prisma.returnRequest`, `prisma.storeSettings`), and no drift workaround file/script remains in the repository.
-- [ ] `OpsUser.mfaSecretEncrypted` nullable migration is applied in target DB and guard behavior is validated (`mfaEnabled=true` with missing secret fails closed, requires reprovision).
+- [ ] `GET /api/v1/ops/session` shows your real public address in `clientIp` (if not, fix `TRUSTED_PROXY_ALLOWLIST_CIDR`). Required before `OPS_IP_ALLOWLIST_ENFORCED=true`.
 - [ ] Backup/restore readiness is confirmed before cutover.
 
 ## 4) Webhook, Idempotency, and Reliability Controls

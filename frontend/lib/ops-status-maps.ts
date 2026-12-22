@@ -87,7 +87,7 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   OPS_USER_LOGGED_OUT: "Signed out",
   QUEUE_MUTATION: "Queue changed",
   ADMIN_PERMISSIONS_UPDATED: "Admin permissions changed",
-  IP_ALLOWLIST_VIOLATION: "Request from a network not on the allowlist",
+  IP_ALLOWLIST_VIOLATION: "Outside the IP allowlist",
 };
 
 export function auditActionLabel(actionType: string | undefined | null): string {

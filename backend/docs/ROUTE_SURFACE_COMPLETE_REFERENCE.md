@@ -792,7 +792,7 @@ Body: `{ email, otp }`. Verifies the 6-digit OTP against the pending challenge. 
 ### Ops session
 
 ### `GET /api/v1/ops/session`
-**`ops:read`** — Returns the current ops user's profile: id, email, name, permissions, mfaEnabled, ipAllowlist, lastLoginAt.
+**`ops:read`** — Returns the current ops user's profile: id, email, name, permissions, ipAllowlist, lastLoginAt, plus `clientIp` (the address the server sees), `ipAllowlistStatus` (`unrestricted` / `allowed` / `not_allowed`) and `ipAllowlistEnforced`.
 
 ### `GET /api/v1/ops/overview`
 **`ops:read`** — One read for the ops console landing screen (replaces separate load-shed, DLQ summary, pending-OTP and audit calls). Read-only and **not audited**: it returns key names and counts only, never config values. No params or query. Returns:
@@ -862,7 +862,7 @@ All values are encrypted with `AES-256-GCM` before storage using `OPS_DB_ENCRYPT
 ### Ops OTP challenge flow
 
 Required before any critical ops mutation. The flow is:
-1. Call `otp/request` with `{ action }` → get `challengeId`
+1. Call `otp/request` with `{ action, targetId? }` → get `challengeId`
 2. Check email for OTP code
 3. Call `otp/verify` with the code (optional standalone — critical endpoints also verify inline on commit)
 4. Pass `challengeId` + `otpCode` in the mutation body
@@ -870,7 +870,7 @@ Required before any critical ops mutation. The flow is:
 #### `POST /api/v1/ops/otp/request`
 **`ops:write`** — Sends an OTP to the ops user's registered email.
 
-**Body:** `{ action }` — must be one of: `config-save`, `load-shed-change`, `user-deactivate`, `admin-user-deactivate`, `system-restart`, `invite-revoke`. Any other value → `400 VALIDATION_ERROR`.
+**Body:** `{ action, targetId? }`. `action` must be one of: `config-save`, `load-shed-change`, `user-deactivate`, `admin-user-deactivate`, `admin-permissions-update`, `system-restart`, `invite-revoke`. Any other value → `400 VALIDATION_ERROR`. Send `targetId` (the user or invite ID) for actions that change one record; the code then works for that record only (`403`, `ops_otp_target_mismatch`). Each code authorises one request; an identical retry of that request is accepted where the work cannot be rolled back (`OPS_CONTROL_PLANE_GUIDE.md` 2.2).
 
 Returns `{ challengeId, expiresAt }`. Challenge TTL: 10 minutes; max 3 verify attempts.
 
@@ -888,7 +888,7 @@ Returns `{ challengeId, expiresAt }`. Challenge TTL: 10 minutes; max 3 verify at
 **`ops:read`** — Paginated list of all ops user invites. Query: `status` (CREATED/EMAIL_SENT/CONSUMED/EXPIRED_CLEANED), `page`, `limit`. Returns invite metadata (id, email, name, status, permissions, ipAllowlist, expiresAt, createdAt, createdByOpsUserId). **Does not return invite tokens.**
 
 #### `POST /api/v1/ops/invites`
-**`ops:write`** — Create an invite for a new ops user. Body: `{ email, name, setupBaseUrl, ipAllowlist[]?, permissions[]? }`. `permissions[]` is optional/backward-compatible; backend enforces mandatory ops permissions and persists both `OPS_READ` + `OPS_WRITE`. `ipAllowlist` is optional (defaults to `[]`); stored for audit trail but not enforced. Returns `{ inviteId, expiresAt, setupUrl }`. Backend composes setup URL as `${setupBaseUrl}/ops/setup?token=...`. Invite expires in 10 minutes.
+**`ops:write`** — Create an invite for a new ops user. Body: `{ email, name, setupBaseUrl, ipAllowlist[]?, permissions[]? }`. `permissions[]` is optional/backward-compatible; backend enforces mandatory ops permissions and persists both `OPS_READ` + `OPS_WRITE`. `ipAllowlist` is optional (defaults to `[]`, no restriction): IP addresses or CIDR ranges, enforced only when `OPS_IP_ALLOWLIST_ENFORCED=true` (`OPS_CONTROL_PLANE_GUIDE.md` 2.5.1). Returns `{ inviteId, expiresAt, setupUrl }`. Backend composes setup URL as `${setupBaseUrl}/ops/setup?token=...`. Invite expires in 10 minutes.
 
 #### `POST /api/v1/ops/invites/:inviteId/revoke`
 **`ops:write`** — Revoke a pending (CREATED/EMAIL_SENT) invite before it is consumed. **OTP required:** Body must include `{ challengeId, otpCode }` from verified `invite-revoke` OTP challenge. Uses concurrency-safe `updateMany` guard — if the invite was concurrently consumed, returns `409 CONFLICT`. Audit logged with `INVITE_REVOKED` action type. Returns `{ inviteId, revoked: true }`.
@@ -909,7 +909,7 @@ Body: `{ token, otp }`. Creates the ops user account and returns `{ opsUserId, e
 ### Ops user management
 
 #### `GET /api/v1/ops/users`
-**`ops:read`** — Paginated list of all ops users. Query: `isActive` (true/false), `page`, `limit`. Returns id, email, name, permissions, mfaEnabled, isActive, ipAllowlist, lastLoginAt, createdAt per user. Does **not** return credential fields (`apiKeyHash`, `apiKeyId`, `mfaSecretEncrypted`) — columns are nullable and no longer populated; select exclusion remains as defense-in-depth.
+**`ops:read`** — Paginated list of all ops users. Query: `isActive` (true/false), `page`, `limit`. Returns id, email, name, permissions, isActive, ipAllowlist, lastLoginAt, createdAt per user. Does **not** return credential fields (`apiKeyHash`, `apiKeyId`, `mfaSecretEncrypted`) — columns are nullable and no longer populated; select exclusion remains as defense-in-depth.
 
 #### `GET /api/v1/ops/users/:opsUserId`
 **`ops:read`** — Full profile of a single ops user by ID. Same fields as the list response plus `phone`. Returns `404` if user does not exist.
@@ -929,6 +929,9 @@ Sets `isActive = false` on the `OpsUser` record and appends a `USER_DEACTIVATED`
 
 #### `POST /api/v1/ops/admin-users/:adminUserId/deactivate`
 **`ops:write`** — Deactivate a merchant admin. Body: `{ reason, challengeId, otpCode }` — reason min 10 chars, OTP action `admin-user-deactivate`. Sets `isBanned`, `bannedAt`, `bannedReason` (prefixed `[ops:deactivate]`), revokes all active refresh tokens. Already-deactivated returns `409 CONFLICT`. Re-onboard via merchant admin invite (reactivates same `userId`). Audit log `USER_DEACTIVATED` with `summary.targetType: 'merchant_admin'`. Merchant admins cannot be banned via `/admin/users/:id/ban`; this is the ops-only path.
+
+#### `POST /api/v1/ops/admin-users/:adminUserId/permissions`
+**`ops:write`** — Replace a merchant admin's permission set. Body: `{ permissions[], reason, challengeId, otpCode }`, OTP action `admin-permissions-update`, reason 10 to 500 characters. Only merchant admin permissions are accepted (`ops:*` and `developer:*` → `400`). Takes effect at the admin's next token refresh (within 15 minutes) or sign-in. Audited as `ADMIN_PERMISSIONS_UPDATED` in the same transaction. Returns `{ adminUserId, permissions }`.
 
 ---
 
@@ -963,7 +966,10 @@ Used by the storefront banner (`MaintenanceBanner`) and by Nginx as the `auth_re
 #### `GET /api/v1/ops/audit/logs`
 **`ops:read`** — Paginated tamper-evident audit chain. Every ops action (config save, OTP request, invite create/revoke, user deactivate, load-shed change) creates a chained audit entry with a hash linking to the previous entry. Query: `actionStatus`, `actionType` (filter by action type — must be one of the `OpsActionType` enum values below; anything else is a 400 validation error, previously a 500), `opsUserId` (filter by actor), `page`, `limit`. Returns `{ id, requestId, actionType, actionStatus, requestPath, method, summary, createdAt, actor }` per entry, where `actor` is `{ id, name, email }` of the operator who performed the action (or `null`).
 
-Audit action types recorded: `INVITE_CREATED`, `INVITE_CONSUMED`, `INVITE_EXPIRED_CLEANED`, `INVITE_REVOKED`, `OTP_CHALLENGE_REQUESTED`, `OTP_CHALLENGE_VERIFIED`, `OTP_CHALLENGE_FAILED`, `USER_DEACTIVATED`, `OPS_USER_LOGGED_IN`, `OPS_USER_LOGGED_OUT`, `ENV_READ`, `ENV_UPDATE`, `LOAD_SHED_CHANGE`, `CONTAINER_RESTART`.
+Audit action types recorded: `INVITE_CREATED`, `INVITE_CONSUMED`, `INVITE_EXPIRED_CLEANED`, `INVITE_REVOKED`, `OTP_CHALLENGE_REQUESTED`, `OTP_CHALLENGE_VERIFIED`, `OTP_CHALLENGE_FAILED`, `USER_DEACTIVATED`, `OPS_USER_LOGGED_IN`, `OPS_USER_LOGGED_OUT`, `ENV_READ`, `ENV_UPDATE`, `LOAD_SHED_CHANGE`, `CONTAINER_RESTART`, `QUEUE_MUTATION`, `ADMIN_PERMISSIONS_UPDATED`, `IP_ALLOWLIST_VIOLATION`.
+
+#### `GET /api/v1/ops/audit/verify`
+**`ops:read`** — Recomputes the audit hash chain and reports problems. Read-only. Query: `limit` (1 to 10000 newest entries). Returns `{ valid, complete, checkedAt, checkedEntries, totalEntries, legacyEntries, unverifiableEntries, latestHash, issueCount, issues[] }`. What it can and cannot detect: `OPS_CONTROL_PLANE_GUIDE.md` 2.5.
 
 ---
 

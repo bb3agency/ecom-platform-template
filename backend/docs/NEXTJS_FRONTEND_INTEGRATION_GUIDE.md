@@ -385,7 +385,11 @@ All privileged ops mutations require a second-factor OTP challenge:
 | `POST /ops/load-shed` | load-shed-change | ✅ Yes |
 | `POST /ops/system/restart` | system-restart | ✅ Yes |
 | `POST /ops/users/:id/deactivate` | user-deactivate | ✅ Yes |
-| `POST /ops/invites/:id/revoke` | invite-revoke | ✅ Yes |
+| `POST /ops/admin-users/:id/deactivate` | admin-user-deactivate | ✅ Yes |
+| `POST /ops/admin-users/:id/permissions` | admin-permissions-update | ✅ Yes |
+| `POST /ops/invites/:id/revoke`, `POST /ops/admin-invites/:id/revoke` | invite-revoke | ✅ Yes |
+
+For actions on one user or invite, send its ID as `targetId` in `POST /ops/otp/request`: the code then works for that record only. A code authorises one request. Retry the **same** request with the same code on `503` with `details.hintKey: ops_audit_chain_lock_timeout` (`error.code` is `INTERNAL_ERROR`; use `isOpsAuditLockTimeout` in `frontend/lib/error-messages.ts`); ask for a new code after a `409` or a target/action mismatch.
 
 **OTP Challenge Pattern for Critical Operations:**
 ```typescript
@@ -424,9 +428,9 @@ await api.post('/ops/config/save', {
 - Store `ops_session` cookie is automatic (httpOnly) — no manual handling needed
 - For critical operations, always implement the 2-step OTP flow
 - Show loading states during OTP email delivery (can take 2-5 seconds)
-- Handle OTP expiration (300s) with countdown timer in UI
-- On OTP failure (401), show remaining attempts (max 5)
-- After 5 failed attempts, challenge is locked — user must request new OTP
+- Handle OTP expiration (600s, use the returned `expiresAt`) with countdown timer in UI
+- On OTP failure (401), show remaining attempts (max 3)
+- After 3 failed attempts, challenge is locked — user must request new OTP
 
 #### 4.2.2 Ops Endpoint Reference
 
@@ -443,7 +447,7 @@ Use the following backend routes when building a dedicated ops frontend (or ops 
 - Protected routes: all other `/ops/*` pages. Layout must call `GET /ops/session` with `credentials: 'include'`; on `401`, redirect to `/ops/login`.
 - Console chrome (nav links + sign out) appears only when `GET /ops/session` succeeds. Reference implementation: `OpsRootLayout` + `OpsConsoleShell` in the client frontend.
 
-- `GET /ops/session` — bootstrap operator profile + permissions + MFA/IP posture
+- `GET /ops/session` — bootstrap operator profile + permissions + IP allowlist status (`clientIp`, `ipAllowlistStatus`, `ipAllowlistEnforced`)
 - `GET /ops/config/overview` — per-key metadata (present, placeholder, mutableViaOps, runtimeSource)
 - `GET /ops/config/stored` — DB-backed config rows. Items shape: `{ domain, key, maskedValue, plaintextValue, keyVersion, requiresRestart, updatedAt }`. `plaintextValue` is **required** and returned for **every** active row, including real cryptographic secrets (`_SECRET`, `_TOKEN`, `_PASSWORD`, `_API_KEY`, `_AUTH_KEY`, `_APP_SECRET`). This is a deliberate operator-UX policy for the Ops console (gated by ops login + email OTP for writes, fail-closed `ops:read`/`ops:write`, audit chain logging) so operators can see and edit saved values without needing an external vault. Use `plaintextValue` to prefill every form input. The still-exported `isOpsConfigSecretKey()` predicate (in `ops-config-contract.ts`, mirrored by frontend `isSecretKey()`) is used by the editor only to pick `<input type="password">` rendering with an eye toggle for secret-classified keys — the rendered DOM stays bullet-masked until the operator opts to peek. `maskedValue` is still returned alongside for summary/list views.
 - `POST /ops/config/validate` — dry-run draft values before save
@@ -1040,6 +1044,7 @@ This pattern applies to **all** authenticated client-component fetches: addresse
 | `POST /ops/system/restart` | Before scheduling restart | `system-restart` |
 | `POST /ops/users/:id/deactivate` | Before deactivating ops user | `user-deactivate` |
 | `POST /ops/admin-users/:id/deactivate` | Before deactivating merchant admin | `admin-user-deactivate` |
+| `POST /ops/admin-users/:id/permissions` | Before changing a merchant admin's permissions | `admin-permissions-update` |
 | `POST /ops/invites/:id/revoke` | Before revoking invite | `invite-revoke` |
 
 **OTP Request Pattern:**
@@ -1064,7 +1069,8 @@ await api.post('/ops/system/restart', {
 - `401 UNAUTHORISED` → Invalid OTP, show remaining attempts
 - After 3 failures → Challenge locked, request new OTP
 - `429 RATE_LIMIT_EXCEEDED` → Backoff and retry
-- `503 ops_audit_chain_lock_timeout` → Retry after 1-2 seconds
+- `503` with `hintKey: ops_audit_chain_lock_timeout` → Retry the same request with the same code after 1-2 seconds
+- `403` with `hintKey: ops_ip_not_allowed` → The network is not on the operator's allowlist
 
 ### 10.4 Security headers — backend-enforced AND frontend `next.config.ts`
 

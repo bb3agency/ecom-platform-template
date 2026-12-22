@@ -568,7 +568,7 @@ bash docs/clients/<client-id>/scripts/phase7.5-nginx-tls-preflight.sh
    - **TLS hardening**: `ssl_ciphers` ECDHE-only AEAD suite, `ssl_session_cache shared:SSL:10m`, `ssl_session_timeout 1d`, `ssl_session_tickets off`, `ssl_stapling on`, `ssl_stapling_verify on`
    - **Rate-limit zones**: copy **`nginx/rate-zones.conf.template`** to `/etc/nginx/snippets/rate-zones.conf` and add `include /etc/nginx/snippets/rate-zones.conf;` inside the `http {}` block of your top-level `nginx.conf`. The template defines `limit_req_zone` for all route classes (auth, checkout, admin, catalog, cart, webhook, health, default). Per-route `limit_req` directives stay in dedicated `location` blocks inside `client.conf.template` — never inside `if` blocks.
    - **`client_max_body_size 20M`**
-   - **`proxy_set_header`** `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto` — required because Fastify uses **`trustProxy: true`** (`src/main.ts`) for correct client IP behind Nginx.
+   - **`proxy_set_header`** `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto` — required for the correct client IP behind Nginx. Fastify trusts these headers only from proxies listed in **`TRUSTED_PROXY_ALLOWLIST_CIDR`** (`src/main.ts`); when it is empty, every visitor appears as the proxy.
    - **Maintenance page**: the template configures `error_page 502 503 /maintenance.html` — deploy the static page before enabling the site:
      ```bash
      sudo mkdir -p /etc/nginx/maintenance
