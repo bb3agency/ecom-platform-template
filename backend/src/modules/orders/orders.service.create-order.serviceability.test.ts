@@ -109,7 +109,7 @@ describe('OrdersService createOrder serviceability enforcement', () => {
 
     // Should call serviceability check
     await expect(service.createOrder('user_1', { addressId: 'address_1' })).rejects.toThrow('transaction-failed');
-    expect(checkServiceabilitySpy).toHaveBeenCalledWith('500001');
+    expect(checkServiceabilitySpy).toHaveBeenCalledWith('500001', { paymentMode: 'PREPAID' });
     // Should proceed to transaction after serviceability passes
     expect(transactionSpy).toHaveBeenCalledTimes(1);
   });

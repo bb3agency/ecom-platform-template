@@ -6,7 +6,7 @@ import { ERROR_CODES } from '@common/errors/error-codes';
 import { recordFlashSaleAdmission, recordFlashSaleShardContention } from '@common/observability/metrics';
 import { redactSensitiveData } from '@common/security/redaction';
 import { ShippingProviderAdapter } from '@common/interfaces/shipping-provider.interface';
-import type { DeliveryRateResult, ServiceabilityResult } from '@common/interfaces/shipping-provider.interface';
+import type { DeliveryRateResult, ServiceabilityOptions, ServiceabilityResult } from '@common/interfaces/shipping-provider.interface';
 import { resolvePickupPincode } from '@common/shipping/resolve-pickup-pincode';
 import { assertCouponWithinUsageLimits } from '@common/coupons/coupon-usage';
 import { clampStoredCouponPercentage, MAX_COUPON_PERCENTAGE } from '@common/coupons/percentage-cap';
@@ -571,7 +571,12 @@ export class CartService {
     return this.isNoopMode();
   }
 
-  async checkPincodeServiceability(pincode: string) {
+  /**
+   * Whether any configured courier, or the merchant's own local delivery, reaches a pincode.
+   * With no options this is the plain "do you deliver here?" question. Checkout also names the
+   * payment mode, because a courier can reach a pincode and still not collect cash there.
+   */
+  async checkPincodeServiceability(pincode: string, options: ServiceabilityOptions = {}) {
     // Merchant-fulfilled local delivery: a whitelisted pincode is always serviceable and
     // the courier providers are never consulted (no serviceability calls at all).
     const localSettings = await resolveLocalDeliverySettings(this.fastify.prisma);
@@ -600,7 +605,7 @@ export class CartService {
     );
     try {
       const results = await Promise.allSettled(
-        adapters.map((a) => a.checkServiceability(pincode, originPincode))
+        adapters.map((a) => a.checkServiceability(pincode, originPincode, options))
       );
       const responded = results.filter(
         (r): r is PromiseFulfilledResult<ServiceabilityResult> => r.status === 'fulfilled'
@@ -898,7 +903,14 @@ export class CartService {
     if (input.shiprocketAdapter) activeAdapters.push({ key: 'SHIPROCKET', adapter: input.shiprocketAdapter });
 
     const serviceabilityResults = await Promise.allSettled(
-      activeAdapters.map(({ adapter }) => adapter.checkServiceability(input.pincode, input.pickupPincode))
+      // Asked for this parcel and payment mode: a courier that reaches the pincode may still
+      // refuse the weight, or not collect cash there.
+      activeAdapters.map(({ adapter }) =>
+        adapter.checkServiceability(input.pincode, input.pickupPincode, {
+          paymentMode: input.paymentMode,
+          totalWeightGrams
+        })
+      )
     );
 
     // Quote from every provider that either explicitly reported serviceable, OR failed

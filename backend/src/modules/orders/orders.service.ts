@@ -791,7 +791,10 @@ export class OrdersService {
     }
 
     const cartService = new CartService(this.fastify);
-    const serviceability = await cartService.checkPincodeServiceability(shippingAddress.pincode);
+    const serviceability = await cartService.checkPincodeServiceability(shippingAddress.pincode, {
+      // The parcel's weight is checked with the delivery quote below, once the cart is loaded.
+      paymentMode: input.paymentMode === 'COD' ? 'COD' : 'PREPAID'
+    });
     if (!serviceability.serviceable) {
       throw new AppError(
         ERROR_CODES.PINCODE_NOT_SERVICEABLE,
@@ -1823,7 +1826,9 @@ export class OrdersService {
     }
 
     const cartService = new CartService(this.fastify);
-    const serviceability = await cartService.checkPincodeServiceability(shippingAddress.pincode);
+    const serviceability = await cartService.checkPincodeServiceability(shippingAddress.pincode, {
+      paymentMode: 'PREPAID'
+    });
     if (!serviceability.serviceable) {
       throw new AppError(ERROR_CODES.PINCODE_NOT_SERVICEABLE, 'Delivery is unavailable for this pincode', 422);
     }
