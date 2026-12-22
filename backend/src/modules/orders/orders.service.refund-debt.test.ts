@@ -87,6 +87,7 @@ function build(
   const view = () => ({ ...order, payment: { ...payment } });
 
   const db = {
+    $queryRaw: vi.fn(async () => []),
     order: {
       findUnique: vi.fn(async () => view()),
       findUniqueOrThrow: vi.fn(async () => view())

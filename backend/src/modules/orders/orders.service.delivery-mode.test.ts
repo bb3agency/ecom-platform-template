@@ -305,6 +305,7 @@ describe('an existing order follows its own stamp', () => {
     const prisma: Record<string, unknown> = {
       deliveryModeState: { findUnique: async () => ({ deliveryEnabled: liveSwitch }) },
       storeSettings: { findUnique: async () => ({ pickupPincode: '500001', returnsEnabled: true }) },
+      $queryRaw: async () => [],
       order: { findUnique: async () => row, findFirst: async () => row },
       shipment: {
         findFirst: async () => null,

@@ -58,6 +58,7 @@ function buildReturnHarness(opts: {
   };
 
   const tx = {
+    $queryRaw: vi.fn().mockResolvedValue([]),
     returnRequest: {
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       findUniqueOrThrow: vi.fn().mockResolvedValue(refundedRow)
@@ -314,6 +315,7 @@ function buildCancelHarness() {
   };
 
   const tx = {
+    $queryRaw: vi.fn().mockResolvedValue([]),
     order: {
       findFirst: vi.fn().mockResolvedValue(order),
       update: vi.fn().mockResolvedValue({ id: 'order_1' }),

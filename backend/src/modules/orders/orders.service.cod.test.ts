@@ -822,6 +822,7 @@ describe('OrdersService cancelMyOrder — cancellation window', () => {
 
   function buildCancelFastify(createdAt: Date, windowHours: number) {
     const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
       order: {
         findFirst: vi.fn().mockResolvedValue({
           id: 'order_1',

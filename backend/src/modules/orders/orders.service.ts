@@ -1503,6 +1503,8 @@ export class OrdersService {
     let queuedRefund = false;
     let refundReason = '';
     const updatedOrder = await this.fastify.prisma.$transaction(async (tx) => {
+      // Lock first: an item edit committing in between would make this return the old quantity.
+      await lockOrderRow(tx, orderId);
       const existing = await tx.order.findFirst({
         where: { id: orderId, userId },
         include: {
@@ -3715,6 +3717,9 @@ export class OrdersService {
     // shipping worker would otherwise send.
     let localStatusNotificationTemplate: string | null = null;
     const updatedOrder = await this.fastify.prisma.$transaction(async (tx) => {
+      // Lock first: a cancel must return the quantity on the order now, not the one before an
+      // item edit, and a refund request must see a shipment that was booked meanwhile.
+      await lockOrderRow(tx, orderId);
       const existing = await tx.order.findUnique({
         where: { id: orderId },
         include: {
@@ -4903,6 +4908,8 @@ export class OrdersService {
     let queuedRefund = false;
     let refundReason = '';
     const updatedOrder = await this.fastify.prisma.$transaction(async (tx) => {
+      // Lock first: an item edit committing in between would make this return the old quantity.
+      await lockOrderRow(tx, orderId);
       const existing = await tx.order.findUnique({
         where: { id: orderId },
         include: {

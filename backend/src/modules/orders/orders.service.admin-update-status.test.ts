@@ -35,6 +35,7 @@ describe('OrdersService adminUpdateOrderStatus', () => {
     };
 
     const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
       order: {
         findUnique: vi.fn().mockResolvedValue(existingOrder),
         update: vi.fn(),
@@ -99,6 +100,7 @@ describe('OrdersService adminUpdateOrderStatus', () => {
 
   function buildHarness(existingOrder: Record<string, unknown>) {
     const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
       order: {
         findUnique: vi.fn().mockResolvedValue(existingOrder),
         update: vi.fn().mockResolvedValue({ ...existingOrder, status: OrderStatus.SHIPPED }),
