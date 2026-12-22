@@ -540,8 +540,13 @@ export class OrdersService {
   }
 
   /**
-   * Optional replay defence: when a shipping provider sends `occurredAt` (ISO-8601), reject stale replays.
-   * Absent/empty `occurredAt` skips the check (backward compatible).
+   * Refuses a courier event dated further in the future than the allowed clock difference.
+   *
+   * An OLD event is accepted: couriers push scans late (offline scanners, queues, redelivery),
+   * and refusing one loses it. Age would not stop a replay either, because the courier's token
+   * is static, so whoever holds it can write any time. Replays are stopped by the inbox, which
+   * keeps every (AWB, status, time) for good, and an old event cannot move a shipment
+   * backwards (`shouldApplyShipmentStatus`).
    */
   private assertShippingWebhookOccurrenceSkew(
     occurredAt: string | undefined,
@@ -578,7 +583,7 @@ export class OrdersService {
     const maxSkewSeconds = Number(maxSkewRaw ?? 300);
     const limitMs =
       (Number.isFinite(maxSkewSeconds) && maxSkewSeconds > 0 ? maxSkewSeconds : 300) * 1000;
-    if (Math.abs(Date.now() - eventMs) > limitMs) {
+    if (eventMs - Date.now() > limitMs) {
       recordWebhookEvent({
         provider: 'shipping',
         event: eventLabel,

@@ -2052,14 +2052,14 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | `DELHIVERY_PICKUP_PINCODE` | No | `522006` | Bootstrap default for shipping rate calc. Admin can override via settings API. |
 | `DELHIVERY_WEBHOOK_TOKEN` | **Prod** (when Delhivery active) | `webhook-token` | Token for webhook verification. |
 | `DELHIVERY_WEBHOOK_ALLOWLIST_CIDR` | No | `13.234.0.0/16` | Comma-separated CIDRs. |
-| `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS` | No | `300` | Reject webhooks with stale timestamps. Default: `300`. |
+| `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS` | No | `300` | Reject events dated further in the future than this. Old events are accepted (couriers push late); duplicates are dropped by the webhook inbox. Default: `300`. |
 | `SHIPROCKET_EMAIL` | To activate Shiprocket | `api-user@domain.com` | Presence (with PASSWORD) activates Shiprocket. Dedicated API user email. |
 | `SHIPROCKET_PASSWORD` | To activate Shiprocket | `password` | Shiprocket API user password. |
 | `SHIPROCKET_BASE_URL` | No | `https://apiv2.shiprocket.in/v1/external` | API base URL. Has sensible default. |
 | `SHIPROCKET_PICKUP_PINCODE` | No | `522006` | Bootstrap default for shipping rate calc. Admin can override via settings API. |
 | `SHIPROCKET_WEBHOOK_TOKEN` | **Prod** (when Shiprocket active) | `webhook-token` | Token for webhook verification. |
 | `SHIPROCKET_WEBHOOK_ALLOWLIST_CIDR` | No | `—` | Comma-separated CIDRs. |
-| `SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS` | No | `300` | Reject webhooks with stale timestamps. Default: `300`. |
+| `SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS` | No | `300` | Not applied: Shiprocket events are only deduplicated by the webhook inbox. |
 | `SHIPPING_WEBHOOK_ALLOWLIST_CIDR` | No | `—` | Provider-agnostic alias for shipping webhook allowlist. Falls back to `DELHIVERY_WEBHOOK_ALLOWLIST_CIDR` for backward compatibility. |
 | `TRUSTED_PROXY_ALLOWLIST_CIDR` | No | `10.0.0.0/8` | CIDRs trusted as reverse proxies (for `X-Forwarded-For`). |
 
