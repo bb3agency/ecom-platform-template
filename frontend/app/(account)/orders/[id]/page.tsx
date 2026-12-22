@@ -33,6 +33,7 @@ import {
   orderStatusChipClass,
   orderStatusLabel,
 } from "@/lib/order-status-ui";
+import { createRetryableAction } from "@/lib/retryable-action";
 import { toast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
 import { OrderReviewPrompt } from "@/components/product/OrderReviewPrompt";
@@ -125,6 +126,9 @@ export default function AccountOrderDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [downloadingInvoice, setDownloadingInvoice] = useState(false);
+  // Pressing the button again after a timeout must replay the request, not repeat it.
+  const [cancelAction] = useState(createRetryableAction);
+  const [returnAction] = useState(createRetryableAction);
 
   // Return request states
   const [showReturnForm, setShowReturnForm] = useState(false);
@@ -171,7 +175,9 @@ export default function AccountOrderDetailPage() {
     if (!confirm("Are you sure you want to cancel this order?")) return;
     setBusyAction("cancel");
     try {
-      await cancelMyOrder(order.id, accessToken, "Cancelled by customer");
+      await cancelAction.run(order.id, (key) =>
+        cancelMyOrder(order.id, accessToken, "Cancelled by customer", key),
+      );
       const result = await getMyOrder(order.id, accessToken);
       setOrder(result);
       toast.success("Order cancelled");
@@ -232,13 +238,9 @@ export default function AccountOrderDetailPage() {
 
     setBusyAction("return");
     try {
-      await createReturnRequest(
-        order.id,
-        {
-          items: selectedItems,
-          reason: returnReason,
-        },
-        accessToken,
+      const input = { items: selectedItems, reason: returnReason };
+      await returnAction.run({ orderId: order.id, input }, (key) =>
+        createReturnRequest(order.id, input, accessToken, key),
       );
       setShowReturnForm(false);
       setReturnReason("");

@@ -234,11 +234,12 @@ export async function cancelMyOrder(
   id: string,
   accessToken: string,
   reason?: string,
+  idempotencyKey = createIdempotencyKey(),
 ): Promise<{ message: string }> {
   return storefrontApiClient<{ message: string }>(`/orders/${id}/cancel`, {
     method: "POST",
     accessToken,
-    idempotencyKey: createIdempotencyKey(),
+    idempotencyKey,
     body: JSON.stringify({ reason }),
   });
 }
@@ -258,11 +259,12 @@ export async function createReturnRequest(
   orderId: string,
   input: CreateReturnRequestInput,
   accessToken: string,
+  idempotencyKey = createIdempotencyKey(),
 ): Promise<{ id: string; status: string }> {
   return storefrontApiClient<{ id: string; status: string }>(`/orders/${orderId}/return-requests`, {
     method: "POST",
     accessToken,
-    idempotencyKey: createIdempotencyKey(),
+    idempotencyKey,
     body: JSON.stringify(input),
   });
 }
