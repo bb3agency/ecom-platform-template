@@ -30,16 +30,7 @@ export async function parseApiErrorFromResponse(
   } catch {
     body = null;
   }
-  if (typeof body === "object" && body !== null && "error" in body) {
-    const err = (body as { error?: ApiErrorBody }).error;
-    return new ApiError(
-      err?.code ?? "UNKNOWN_ERROR",
-      err?.message ?? fallbackMessage,
-      response.status,
-      err?.details,
-    );
-  }
-  return new ApiError("UNKNOWN_ERROR", fallbackMessage, response.status);
+  return parseApiError(body, response.status, fallbackMessage);
 }
 
 export interface ApiClientOptions extends RequestInit {
@@ -66,20 +57,29 @@ function isEnvelope<T>(body: unknown): body is ApiEnvelope<T> {
   );
 }
 
-function parseApiError(body: unknown, status: number): ApiError {
+/** ApiError from an already-read error body (code + crafted message + details). */
+export function parseApiError(
+  body: unknown,
+  status: number,
+  fallbackMessage = "Request failed",
+): ApiError {
   if (typeof body === "object" && body !== null && "error" in body) {
     const err = (body as { error?: ApiErrorBody }).error;
     return new ApiError(
       err?.code ?? "UNKNOWN_ERROR",
-      err?.message ?? "Request failed",
+      err?.message ?? fallbackMessage,
       status,
       err?.details,
     );
   }
-  return new ApiError("UNKNOWN_ERROR", "Request failed", status);
+  return new ApiError("UNKNOWN_ERROR", fallbackMessage, status);
 }
 
-function requestTimeoutMs(path: string): number {
+/** Photos over a phone connection: the 30 s of a JSON call would cut a healthy upload off. */
+const UPLOAD_TIMEOUT_MS = 300_000;
+
+function requestTimeoutMs(path: string, isUpload: boolean): number {
+  if (isUpload) return UPLOAD_TIMEOUT_MS;
   if (path.startsWith("/auth/")) {
     return 12_000;
   }
@@ -146,7 +146,7 @@ export async function apiClient<T>(
         ...headers,
       },
     },
-    requestTimeoutMs(path),
+    requestTimeoutMs(path, isFormData),
   );
 
   const body: unknown = await response.json().catch(() => ({}));

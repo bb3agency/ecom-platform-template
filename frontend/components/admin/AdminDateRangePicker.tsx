@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Calendar } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { toIsoDateRange } from "@/lib/admin-api";
+import { localDay, localDaysBack } from "@/lib/local-day";
 import { cn } from "@/lib/utils";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -39,10 +40,7 @@ const QUICK = [
 
 function buildRange(days: number): DateRange {
   if (days < 0) return allTimeRange();
-  const to   = new Date();
-  const from = new Date();
-  from.setDate(from.getDate() - days);
-  return { from: from.toISOString().slice(0, 10), to: to.toISOString().slice(0, 10) };
+  return localDaysBack(days);
 }
 
 function fmtDate(iso: string) {
@@ -52,16 +50,11 @@ function fmtDate(iso: string) {
 
 /** Everything up to today — used by "needs attention" links so counts match the list. */
 export function allTimeRange(): DateRange {
-  return { from: ALL_TIME_FROM, to: localISODate(new Date()) };
+  return { from: ALL_TIME_FROM, to: localDay() };
 }
 
 export function isAllTimeRange(from: string): boolean {
   return from === ALL_TIME_FROM;
-}
-
-function localISODate(d: Date): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 /** Human label for the current range, e.g. "29 May 2026 – 4 Jun 2026" */
@@ -99,8 +92,8 @@ export function prevRange(from: string, to: string): { from: string; to: string 
   // The previous window covers whole local days, ending at the last millisecond
   // of the day before `from` (it used to stop at that day's midnight, dropping it).
   return {
-    from: toIsoDateRange(localISODate(prevFrom)),
-    to:   toIsoDateRange(localISODate(prevTo), true),
+    from: toIsoDateRange(localDay(prevFrom)),
+    to:   toIsoDateRange(localDay(prevTo), true),
   };
 }
 
@@ -251,7 +244,7 @@ export function AdminDateRangePicker({
                     type="date"
                     value={draftTo}
                     min={draftFrom}
-                    max={new Date().toISOString().slice(0, 10)}
+                    max={localDay()}
                     onChange={(e) => setDraftTo(e.target.value)}
                     className="h-9 w-full min-w-0 rounded-md border border-input bg-card px-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
                   />

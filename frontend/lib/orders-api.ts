@@ -1,7 +1,5 @@
-import { parseApiErrorFromResponse } from "@/lib/api";
-import { storefrontApiClient } from "@/lib/storefront-api-client";
-import { getBrowserApiBaseUrl } from "@/lib/api-base";
-import { resolveDownloadFilename } from "@/lib/download-filename";
+import { saveFile } from "@/lib/authenticated-download";
+import { storefrontApiClient, storefrontFiles } from "@/lib/storefront-api-client";
 import { createIdempotencyKey } from "@/lib/idempotency";
 
 export type CheckoutPaymentMode = "PREPAID" | "COD";
@@ -91,6 +89,8 @@ export interface OrderSummary {
     updatedAt: string;
   }>;
   invoice?: { hasPdf: boolean; invoiceNumber: string; issuedAt: string } | null;
+  /** One per refund against the invoice, oldest first. */
+  creditNotes?: Array<{ creditNoteNumber: string; amountPaise: number; issuedAt: string }>;
   /** Present on order detail / confirm responses; null for orders with no payment row. */
   payment?: OrderPaymentSummary | null;
   shipment?: {
@@ -236,11 +236,12 @@ export async function cancelMyOrder(
   id: string,
   accessToken: string,
   reason?: string,
+  idempotencyKey = createIdempotencyKey(),
 ): Promise<{ message: string }> {
   return storefrontApiClient<{ message: string }>(`/orders/${id}/cancel`, {
     method: "POST",
     accessToken,
-    idempotencyKey: createIdempotencyKey(),
+    idempotencyKey,
     body: JSON.stringify({ reason }),
   });
 }
@@ -260,11 +261,12 @@ export async function createReturnRequest(
   orderId: string,
   input: CreateReturnRequestInput,
   accessToken: string,
+  idempotencyKey = createIdempotencyKey(),
 ): Promise<{ id: string; status: string }> {
   return storefrontApiClient<{ id: string; status: string }>(`/orders/${orderId}/return-requests`, {
     method: "POST",
     accessToken,
-    idempotencyKey: createIdempotencyKey(),
+    idempotencyKey,
     body: JSON.stringify(input),
   });
 }
@@ -275,22 +277,31 @@ export async function downloadCustomerInvoicePdf(
   accessToken: string,
   filename: string,
 ): Promise<void> {
-  const url = `${getBrowserApiBaseUrl()}/orders/${orderId}/invoice.pdf`;
-  const response = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-    credentials: "include",
-  });
-  if (!response.ok) {
-    throw await parseApiErrorFromResponse(response, "Unable to download invoice.");
-  }
-  const blob = await response.blob();
-  const objectUrl = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = objectUrl;
-  // The server names the file after the invoice number it just rendered; the
-  // caller's `filename` is only a fallback (see resolveDownloadFilename).
-  anchor.download = resolveDownloadFilename(response, filename);
-  anchor.click();
-  // Deferred: revoking synchronously can abort the save in Firefox/Safari.
-  setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+  await downloadPdf(`/orders/${orderId}/invoice.pdf`, accessToken, filename, "Unable to download invoice.");
+}
+
+/** Customer credit-note PDF, same authentication as the invoice. */
+export async function downloadCustomerCreditNotePdf(
+  orderId: string,
+  creditNoteNumber: string,
+  accessToken: string,
+): Promise<void> {
+  await downloadPdf(
+    `/orders/${orderId}/credit-notes/${encodeURIComponent(creditNoteNumber)}/pdf`,
+    accessToken,
+    `${creditNoteNumber}.pdf`,
+    "Unable to download credit note.",
+  );
+}
+
+async function downloadPdf(
+  path: string,
+  accessToken: string,
+  filename: string,
+  failureMessage: string,
+): Promise<void> {
+  const response = await storefrontFiles.fetch(path, failureMessage, accessToken);
+  // The server names the file after the document number it just rendered; the
+  // caller's `filename` is only a fallback.
+  await saveFile(response, { fallback: filename });
 }

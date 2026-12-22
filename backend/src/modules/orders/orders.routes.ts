@@ -12,9 +12,11 @@ import { loadShedGuard } from '@common/reliability/load-shed.guard';
 import { hasAdminPermission } from '@common/auth/admin-permissions';
 import {
   adminCancelOrderSchema,
+  adminRecordManualRefundSchema,
   adminRetryRefundSchema,
   adminExportOrdersCsvSchema,
   adminGetInvoicePdfSchema,
+  adminGetCreditNotePdfSchema,
   adminGetOrderByIdSchema,
   adminListOrdersSchema,
   adminOrderBoardSchema,
@@ -39,6 +41,7 @@ import {
   cancelMyOrderSchema,
   createOrderSchema,
   getMyInvoicePdfSchema,
+  getMyCreditNotePdfSchema,
   getMyOrderByIdSchema,
   initiatePaymentSchema,
   paymentWebhookSchema,
@@ -50,7 +53,7 @@ import {
 } from './orders.schemas';
 import { CheckoutRiskService } from './checkout-risk.service';
 import { OrdersService } from './orders.service';
-import { CancelOrderInput, ReturnRequestStatus } from './orders.types';
+import { CancelOrderInput, RecordManualRefundInput, ReturnRequestStatus } from './orders.types';
 import {
   isIpAllowlisted,
   isProductionWithoutAllowlist,
@@ -202,6 +205,23 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
       reply.header('content-disposition', `attachment; filename="${invoice.invoiceNumber}.pdf"`);
       reply.header('cache-control', 'private, no-store');
       return reply.send(invoice.content);
+    }
+  );
+
+  fastify.get(
+    '/api/v1/orders/:id/credit-notes/:creditNoteNumber/pdf',
+    {
+      schema: getMyCreditNotePdfSchema,
+      preHandler: customerGuard
+    },
+    async (request, reply) => {
+      const user = getCurrentUser(request);
+      const params = request.params as { id: string; creditNoteNumber: string };
+      const content = await ordersService.getMyCreditNotePdf(user.sub, params.id, params.creditNoteNumber);
+      reply.header('content-type', 'application/pdf');
+      reply.header('content-disposition', `attachment; filename="${params.creditNoteNumber}.pdf"`);
+      reply.header('cache-control', 'private, no-store');
+      return reply.send(content);
     }
   );
 
@@ -423,6 +443,25 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
     }
   );
 
+  fastify.get(
+    '/api/v1/admin/orders/:id/credit-notes/:creditNoteNumber/pdf',
+    {
+      schema: adminGetCreditNotePdfSchema,
+      preHandler: [...adminGuard, adminPermissionGuard('orders:read')],
+      config: {
+        rateLimit: routeRateLimitProfiles.adminRead
+      }
+    },
+    async (request, reply) => {
+      const params = request.params as { id: string; creditNoteNumber: string };
+      const content = await ordersService.adminGetCreditNotePdf(params.id, params.creditNoteNumber);
+      reply.header('content-type', 'application/pdf');
+      reply.header('content-disposition', `attachment; filename="${params.creditNoteNumber}.pdf"`);
+      reply.header('cache-control', 'private, no-store');
+      return reply.send(content);
+    }
+  );
+
   fastify.patch(
     '/api/v1/admin/orders/:id/status',
     {
@@ -503,6 +542,33 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
       const adminUser = getCurrentUser(request);
       const params = request.params as { id: string };
       return ordersService.adminRetryRefund(params.id, adminUser.sub);
+    }
+  );
+
+  fastify.post(
+    '/api/v1/admin/orders/:id/refund/manual',
+    {
+      schema: adminRecordManualRefundSchema,
+      preHandler: [...adminGuard, adminPermissionGuard('orders:refund'), loadShedGuard, idempotencyPreHandler],
+      config: {
+        rateLimit: routeRateLimitProfiles.adminWrite
+      }
+    },
+    async (request) => {
+      const adminUser = getCurrentUser(request);
+      const params = request.params as { id: string };
+      // Optional on other admin writes; here a repeat without one would record money twice.
+      const header = request.headers['idempotency-key'];
+      const requestKey = (Array.isArray(header) ? header[0] : header)?.trim();
+      if (!requestKey) {
+        throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Idempotency-Key header is required', 400);
+      }
+      return ordersService.adminRecordManualRefund(
+        params.id,
+        adminUser.sub,
+        request.body as RecordManualRefundInput,
+        requestKey
+      );
     }
   );
 

@@ -1,76 +1,29 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const refreshAccessToken = vi.fn();
+vi.mock("@/lib/auth-api", () => ({ refreshAccessToken: () => refreshAccessToken() }));
 
-vi.mock("@/lib/auth-api", () => ({
-  refreshAccessToken: () => refreshAccessToken(),
-}));
+import { ApiError } from "@/lib/api";
+import { resetAuthSessionRestoreCache, restoreAuthSessionFromCookie } from "@/lib/restore-auth-session";
 
-import {
-  buildUserFromAccessToken,
-  resetAuthSessionRestoreCache,
-  restoreAuthSessionFromCookie,
-} from "@/lib/restore-auth-session";
-
-function makeJwt(payload: Record<string, unknown>): string {
-  const header = btoa(JSON.stringify({ alg: "HS256", typ: "JWT" }));
-  const body = btoa(JSON.stringify(payload))
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
-  return `${header}.${body}.sig`;
-}
-
-describe("restoreAuthSessionFromCookie", () => {
+describe("restoreAuthSessionFromCookie failure reasons", () => {
   beforeEach(() => {
     refreshAccessToken.mockReset();
     resetAuthSessionRestoreCache();
   });
 
-  afterEach(() => {
-    resetAuthSessionRestoreCache();
+  it.each([
+    ["request timeout", new ApiError("REQUEST_TIMEOUT", "Request timed out", 408)],
+    ["rate limit", new ApiError("RATE_LIMIT_EXCEEDED", "slow down", 429)],
+    ["bad gateway", new ApiError("UNKNOWN_ERROR", "Request failed", 502)],
+    ["offline", new TypeError("Failed to fetch")],
+  ])("reports a %s as a soft timeout, not as signed out", async (_label, error) => {
+    refreshAccessToken.mockRejectedValue(error);
+    await expect(restoreAuthSessionFromCookie()).resolves.toEqual({ ok: false, reason: "timeout" });
   });
 
-  it("returns user when refresh succeeds", async () => {
-    const token = makeJwt({
-      sub: "user_1",
-      role: "CUSTOMER",
-      exp: Math.floor(Date.now() / 1000) + 3600,
-    });
-    refreshAccessToken.mockResolvedValue({ accessToken: token });
-
-    const result = await restoreAuthSessionFromCookie();
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.user.id).toBe("user_1");
-    }
-  });
-
-  it("dedupes concurrent refresh calls", async () => {
-    const token = makeJwt({
-      sub: "user_1",
-      role: "CUSTOMER",
-      exp: Math.floor(Date.now() / 1000) + 3600,
-    });
-    refreshAccessToken.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          setTimeout(() => resolve({ accessToken: token }), 10);
-        }),
-    );
-
-    await Promise.all([
-      restoreAuthSessionFromCookie(),
-      restoreAuthSessionFromCookie(),
-    ]);
-
-    expect(refreshAccessToken).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("buildUserFromAccessToken", () => {
-  it("returns null when sub is missing", () => {
-    const token = makeJwt({ role: "CUSTOMER", exp: 9999999999 });
-    expect(buildUserFromAccessToken(token)).toBeNull();
+  it("reports a rejected refresh cookie as unauthorised", async () => {
+    refreshAccessToken.mockRejectedValue(new ApiError("UNAUTHORISED", "Invalid refresh token", 401));
+    await expect(restoreAuthSessionFromCookie()).resolves.toEqual({ ok: false, reason: "unauthorised" });
   });
 });

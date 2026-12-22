@@ -29,7 +29,7 @@ All POST/PATCH/DELETE routes that mutate state support the `Idempotency-Key` hea
 **How it works:**
 1. Client generates a unique key (e.g., `crypto.randomUUID()`) for each distinct user intent
 2. Client sends `Idempotency-Key: <key>` header with the mutation request
-3. Backend records the key with request payload hash — retries with same key + same payload return cached response
+3. Backend records the key with request payload hash — retries with same key + same payload return cached response (see *What is stored*)
 4. Retries with **different payload** return `409 CONFLICT` — prevents accidental parameter changes on retry
 
 **Key lifetime:** 24 hours (cached responses expire after this)
@@ -41,7 +41,17 @@ All POST/PATCH/DELETE routes that mutate state support the `Idempotency-Key` hea
 
 **Response header on replay:** `Idempotent-Replayed: true`
 
-**Reuse vs new key (frontend rule, since 0.5.0):** a retry of the *same* request (timeout, network drop, 5xx/503, 401 refresh-and-retry, 409 "already processing") must send the **same** key, so the backend replays the first result instead of executing twice. Generate a new key only for a new user action or a changed payload. A 4xx answer (`VALIDATION_ERROR`, `PRICE_CHANGED`, …) is final for its key; the corrected next submit needs a new key. Storefront implementation: `frontend/lib/checkout-submit.ts` (`resolveSubmitAttemptKeys` / `settleSubmitAttemptKeys`, keyed by `buildCheckoutFingerprint`) and `frontend/lib/storefront-api-client.ts`.
+**What is stored:** a success and a final refusal (`VALIDATION_ERROR`, `PRICE_CHANGED`, `INSUFFICIENT_STOCK`, …) are replayed for 24 hours, and a replay never runs the action again. A 5xx, a `409 CONFLICT` refusal ("another refund is not finished yet", "changed concurrently, please retry") and a `429` raised by the action are **not** final: the same key with the same payload runs the action again.
+
+**Telling the two 409 `CONFLICT` answers apart:** read `error.details.hintKey`, never the message.
+
+| `hintKey` | Meaning | Key for the next try |
+|---|---|---|
+| `request_in_progress` (`retryable: true`, `retryAfterSeconds: 2`) | The same request is still running, its result is unknown | the **same** key |
+| `state_conflict`, or any other specific hint | Refused, nothing happened | a **new** key |
+| `request_failed` or missing | Backend from before this rule: cannot be told apart | the **same** key (safe) |
+
+**Reuse vs new key (frontend rule):** a retry of the *same* request (timeout, network drop, 5xx/503, 401 refresh-and-retry, 409 `request_in_progress`) must send the **same** key, so the backend replays the first result instead of executing twice. After such an unknown outcome, a `429` or `401` does not release the key either: both are answered before the key is looked up. Generate a new key only for a new user action, a changed payload, or after a refusal. Storefront implementation: `isRetryableCheckoutError` / `keepsIdempotencyKey` in `frontend/lib/checkout-submit.ts`, used by `settleSubmitAttemptKeys` and by `createRetryableAction` (`frontend/lib/retryable-action.ts`); 401 refresh in `frontend/lib/storefront-api-client.ts` and `frontend/lib/authenticated-api.ts`.
 
 **Usage examples:**
 - Creating an order: `POST /api/v1/orders` — prevents duplicate orders on network retry
@@ -324,8 +334,10 @@ All require **customer JWT**. Rate-limited by `checkoutMutation`. All write rout
 
 **`409 PRICE_CHANGED` (backend-core 0.5.0):** checkout re-prices every cart line against the live variant price. If a line's add-time `priceSnapshot` is stale, the cart is re-priced (outside the rejected transaction, so the update sticks) and the call fails with `error.details.items = [{ variantId, previousPricePaise, currentPricePaise }]`. The frontend reloads cart + delivery quote, shows the new total, and the next submit uses a new idempotency key.
 
+The same `409` answers every other way the reviewed total can move, with an **empty** `details.items`: the cart's coupon can no longer be used (expired, paused, used up, below its minimum), in which case it has been taken off the cart; or the delivery charge differs from the quote last shown for that pincode and payment mode, in which case the old quote is dropped so the same change is reported once only. Not detectable: a quote that already left the cache (30 minutes). Stock problems stay `422 INSUFFICIENT_STOCK`.
+
 ### `POST /api/v1/payments/prepare-checkout`
-**PREPAID only (new flow)** — prepare a checkout session without creating a DB order yet. Body: `{ addressId?, shippingAddress?, notes? }` (same address shape as `/orders`). Returns `{ checkoutSessionId, razorpayOrderId, amount, currency }`. Stores a Redis-backed checkout session with 30-minute TTL. **No order created** — this is stateless until payment is confirmed. Idempotent via `idempotency-key` header. Stock checks subtract other carts' live reservations (same as `POST /orders`). Fails with **`409 PRICE_CHANGED`** on stale cart prices (same shape as `POST /orders` above).
+**PREPAID only (new flow)** — prepare a checkout session without creating a DB order yet. Body: `{ addressId?, shippingAddress?, notes? }` (same address shape as `/orders`). Returns `{ checkoutSessionId, razorpayOrderId, amount, currency }`. Stores a Redis-backed checkout session with 30-minute TTL. **No order created** — this is stateless until payment is confirmed. Idempotent via `idempotency-key` header. Stock checks subtract other carts' live reservations (same as `POST /orders`). Fails with **`409 PRICE_CHANGED`** when the total moved (same rules and shape as `POST /orders` above). On success the cart's stock is held for the same 30 minutes the session stays payable.
 
 ### `POST /api/v1/payments/confirm-prepaid`
 **PREPAID only (new flow)** — confirm a payment and create the order atomically. Body: `{ checkoutSessionId, razorpayOrderId, razorpayPaymentId, razorpaySignature }`. Verifies Razorpay signature, validates session is not expired, and creates order in `CONFIRMED` state. Returns the created order. **Idempotent** — if an order already exists for this `razorpayOrderId`, it is returned whatever its status (never a second order for one payment). In the order transaction it finalizes the coupon, clears the cart and writes the `process-order-update` outbox row (inventory deduction, notifications, invoice).
@@ -334,6 +346,9 @@ All require **customer JWT**. Rate-limited by `checkoutMutation`. All write rout
 
 ### `GET /api/v1/orders/:id`
 Customer view of a specific order. Owner-only (cannot view another customer's order). **Filters out `PENDING_PAYMENT` and `PAYMENT_FAILED` orders** — these are not visible on customer orders page (they never progressed to a real order). Returns order with `paymentMode` field and `invoice.hasPdf` for download eligibility.
+
+### `GET /api/v1/orders/:id/credit-notes/:creditNoteNumber/pdf`
+Customer credit-note PDF, owner only (404 for anyone else's order). Numbers come from `creditNotes[]` on the order response. One credit note exists per refund against an invoice; see `REFUND_LIFECYCLE.md`.
 
 ### `GET /api/v1/orders/:id/invoice.pdf`
 Download invoice PDF for a specific order. Owner-only. Returns PDF binary with `Content-Type: application/pdf`. **Generates the invoice on demand** when the order is invoice-eligible (`CONFIRMED`/`PROCESSING`/`SHIPPED`/`OUT_FOR_DELIVERY`/`DELIVERED`) but the async `generate-invoice` job has not produced a PDF yet (or dead-lettered) — the primary path remains async pre-generation at order confirmation. `404` for pre-payment/failed/cancelled orders without an invoice. The GST invoicing/billing toggles never block generation (since backend-core 0.1.92) — they only switch the PDF between "TAX INVOICE" (GST rows) and plain "INVOICE".
@@ -345,13 +360,13 @@ Customer self-service cancel. **Allowed only from `CONFIRMED` or `PROCESSING`** 
 **PREPAID only (old flow)** — returns Razorpay order params `{ orderId, provider, providerOrderId, amount, currency }` for an existing `PENDING_PAYMENT` order. Customer auth + `idempotency-key`. Since backend-core 0.5.0 it **reuses the Razorpay order already issued** for this order while that payment is `CREATED` or `FAILED` and the amount still equals `order.total` (a `FAILED` row is reset to `CREATED`). A new Razorpay order is created only when there is none or the amount changed. Minting a new one each time orphaned the previous `order_id`, so a customer paying from a still-open modal or a second tab was charged but could not be matched.
 
 ### `POST /api/v1/payments/retry`
-**PREPAID only (old flow)** — retry payment for an order stuck in `PAYMENT_FAILED` state. This is for legacy orders created before the new `confirm-prepaid` flow. Restores checkout cart reservations server-side, then returns Razorpay order params via `initiate` (same reuse rule: the existing Razorpay order is returned while the amount is unchanged). Returns `400 VALIDATION_ERROR` for COD orders. **Do not use for new `confirm-prepaid` flow** — new flow creates no order on payment failure, so retry is not needed.
+**PREPAID only (old flow)** — retry payment for an order stuck in `PAYMENT_FAILED` state. This is for legacy orders created before the new `confirm-prepaid` flow. Restores checkout cart reservations server-side, and refuses before any payment when that is no longer possible: `422 INSUFFICIENT_STOCK` when an item has sold out, `409 COUPON_USAGE_EXCEEDED` when the order's coupon has reached its limit. Then returns Razorpay order params via `initiate` (same reuse rule: the existing Razorpay order is returned while the amount is unchanged). Returns `400 VALIDATION_ERROR` for COD orders. **Do not use for new `confirm-prepaid` flow** — new flow creates no order on payment failure, so retry is not needed.
 
 ### `GET /api/v1/shipping/track/:awb`
 Track a shipment by AWB number. Public, no auth required. Returns courier status, tracking URL, estimated delivery date, and timeline events. Shows data from the linked order's shipment record.
 
 ### `POST /api/v1/orders/:id/return-requests`
-Create a return request for a delivered order. Body: `{ items: [{ orderItemId, quantity, reason? }], reason }`. Returns request with status `REQUESTED`. Guards: 400 when the merchant has disabled returns (`StoreSettings.returnsEnabled`, Admin → Settings); 409 `CONFLICT` while an earlier request for the same order is still open (`REQUESTED`/`APPROVED`/`PICKED_UP`).
+Create a return request for a delivered order. Body: `{ items: [{ orderItemId, quantity, reason? }], reason }`. Returns request with status `REQUESTED`. Guards: 400 when the merchant has disabled returns (`StoreSettings.returnsEnabled`, Admin → Settings); 409 `CONFLICT` while an earlier request for the same order is still open (`REQUESTED`/`APPROVED`/`PICKED_UP`). 400 when an item is requested for more units than were bought minus the units already returned and refunded.
 
 `409 DELIVERY_DISABLED` for an order placed without delivery (`order.deliveryEnabled === false`).
 
@@ -377,7 +392,7 @@ Shipping provider (Delhivery/Shiprocket) webhook. Verifies auth token and proces
   2. `x-shiprocket-token: <SHIPROCKET_WEBHOOK_TOKEN>` — alternate
   3. `Authorization: Bearer <SHIPROCKET_WEBHOOK_TOKEN>` — backward compat
 
-**Security:** IP allowlist via `SHIPPING_WEBHOOK_ALLOWLIST_CIDR`. Timestamp skew check (configurable via `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS` / `SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS`). Idempotent — duplicate AWB+status events are discarded via `WebhookInboxEvent`.
+**Security:** IP allowlist via `SHIPPING_WEBHOOK_ALLOWLIST_CIDR`. A Delhivery event dated more than `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS` in the future is refused; late events are accepted. Times without a zone are read as Indian time. Idempotent — duplicate AWB+status+time events are discarded via `WebhookInboxEvent`.
 
 **Notification context:**
 - `OrderShipped` email includes: order ID, AWB tracking number, tracking URL (linked), estimated delivery days, and a prominent "Track Your Order" button.
@@ -406,7 +421,7 @@ Time-series revenue data for the sales chart. Query: `from`, `to`, `granularity`
 Top-selling products by revenue or quantity. Query: `from`, `to`, `limit`.
 
 ### `GET /api/v1/admin/dashboard/action-queue`
-**`dashboard:read`.** What needs the merchant now — the dashboard leads with it. No query. Returns `ordersToFulfil` (CONFIRMED, delivery orders only), `ordersProcessing` (PROCESSING, delivery orders only), `ordersAwaitingPayment` (PENDING_PAYMENT), `refundsOwed` (cancelled orders whose refund never completed; equals `GET /admin/orders?refund=owed`), `returnsToReview` (REQUESTED), `reviewsToModerate` (unapproved), `lowStockVariants` / `outOfStockVariants` (available = on hand − live cart reservations; same rule as `GET /admin/inventory/low-stock`, so the two counts sum to that list's length), `generatedAt`. Every count is a single filter so it equals the list it links to. Read-only; touches Order, ReturnRequest, Review, Inventory, CartReservation.
+**`dashboard:read`.** What needs the merchant now — the dashboard leads with it. No query. Returns `ordersToFulfil` (CONFIRMED, delivery orders only), `ordersProcessing` (PROCESSING, delivery orders only), `ordersAwaitingPayment` (PENDING_PAYMENT), `refundsOwed` (orders whose refund has not reached the customer, COD included; equals `GET /admin/orders?refund=owed`), `returnsToReview` (REQUESTED), `reviewsToModerate` (unapproved), `lowStockVariants` / `outOfStockVariants` (available = on hand − live cart reservations; same rule as `GET /admin/inventory/low-stock`, so the two counts sum to that list's length), `generatedAt`. Every count is a single filter so it equals the list it links to. Read-only; touches Order, ReturnRequest, Review, Inventory, CartReservation.
 
 ### `GET /api/v1/admin/dashboard/order-status-counts`
 **`orders:read`.** Query (required): `from`, `to` (ISO date-time). Order counts per status for the window **and** the equal-length window immediately before it, in one call: `{ from, to, previousFrom, previousTo, current: { total, byStatus }, previous: { total, byStatus } }`. `byStatus` always carries all nine `OrderStatus` keys (zero-filled). Powers the orders overview strip (replaced eight list calls). **400** when `from > to`.
@@ -485,10 +500,11 @@ Manual stock adjustment for a variant. Body: `{ quantity, note? }`. Creates an a
 
 | Route | What it does |
 |---|---|
-| `GET /api/v1/admin/orders` | Paginated, filterable order table. Query: `status`, `from`, `to`, `search`, `paymentMode`, `deliveryEnabled`, `sort`, `refund=owed` (cancelled provider-paid orders whose refund never completed — same predicate as the dashboard `refundsOwed` count), `page`, `limit`. |
+| `GET /api/v1/admin/orders` | Paginated, filterable order table. Query: `status`, `from`, `to`, `search`, `paymentMode`, `deliveryEnabled`, `sort`, `refund=owed` (orders whose refund has not reached the customer: cancelled prepaid orders, approved returns, admin refunds, COD — same predicate as the dashboard `refundsOwed` count), `page`, `limit`. |
 | `GET /api/v1/admin/orders/board` | Kanban-style board with counts by status column. |
 | `GET /api/v1/admin/orders/export` | CSV export of orders matching current filters. Returns file download. Passes through `loadShedGuard`. Requires `orders:export` permission. |
 | `GET /api/v1/admin/orders/:id` | Full order detail: items, pricing, payment status, shipping info, timeline. |
+| `GET /api/v1/admin/orders/:id/credit-notes/:creditNoteNumber/pdf` | **`orders:read`** — credit-note PDF for any order. Numbers come from `creditNotes[]` on the order response. |
 | `GET /api/v1/admin/orders/:id/invoice.pdf` | Admin download of invoice PDF for any order. Generates on demand for invoice-eligible orders when the PDF is missing (same semantics as the customer endpoint). |
 
 ### Write routes — `orders:write` permission
@@ -496,7 +512,7 @@ Manual stock adjustment for a variant. Body: `{ quantity, note? }`. Creates an a
 | Route | What it does |
 |---|---|
 | `PATCH /api/v1/admin/orders/:id/status` | Update order status. Body: `{ status, note? }`. Note is tagged with admin ID. Setting status to `REFUNDED` additionally requires `orders:refund` permission. |
-| `POST /api/v1/admin/orders/:id/ship` | Manually trigger shipment booking with the active courier provider. Uses the provider stored on the order's `selectedShippingProvider` field (chosen at checkout based on cheapest rate across all configured providers). Creates shipment, fetches AWB and estimated delivery days, updates order status to SHIPPED, and **immediately sends `OrderShipped` notification to customer** (email + SMS) with tracking URL and estimated delivery days. The `Shipment.provider` DB field records which provider (DELHIVERY or SHIPROCKET) fulfilled this specific order. Idempotent — if AWB already exists, skips external call and re-sends notification. |
+| `POST /api/v1/admin/orders/:id/ship` | Manually trigger shipment booking with the active courier provider. Uses the provider stored on the order's `selectedShippingProvider` field (chosen at checkout based on cheapest rate across all configured providers). Creates shipment, fetches AWB and estimated delivery days, updates order status to SHIPPED, and **immediately sends `OrderShipped` notification to customer** (email + SMS) with tracking URL and estimated delivery days. The `Shipment.provider` DB field records which provider (DELHIVERY or SHIPROCKET) fulfilled this specific order. Idempotent — if AWB already exists, skips external call and re-sends notification. **422** while the whole payment is being refunded or is owed back. |
 | `POST /api/v1/admin/orders/:id/schedule-pickup` | Schedule a courier pickup for a booked shipment. Idempotent. Pickup is warehouse-level: one courier visit collects every ready AWB, so a "pickup already arranged" response from the provider is treated as success. `pickupScheduledDate` is persisted whenever the provider confirms coverage — including the already-in-queue case where no slot time is returned (falls back to the request timestamp). Shiprocket nests the slot date under `response.pickup_scheduled_date` and reports success via top-level `pickup_status`; Delhivery returns the slot date directly. |
 | `POST /api/v1/admin/orders/:id/notifications/retrigger` | Resend notification for this order. Body: `{ template?, channels? }` — `template` is OPTIONAL: when omitted the backend derives it from the order's CURRENT status (SHIPPED → OrderShipped, DELIVERED → OrderDelivered, CANCELLED/REFUNDED → OrderCancelled, etc.), so the admin "Resend notification" button always reflects the live state. Requires `orders:notify` permission. Idempotent. |
 
@@ -518,7 +534,8 @@ Manual stock adjustment for a variant. Body: `{ quantity, note? }`. Creates an a
 | Route | What it does |
 |---|---|
 | `POST /api/v1/admin/orders/:id/cancel` | Admin-side order cancellation. Triggers refund if payment was captured. Body: `{ reason? }`. Reason is tagged with admin ID. |
-| `POST /api/v1/admin/orders/:id/refund/retry` | **`orders:refund`**, idempotency key required. Re-queues the refund for a cancelled order whose refund is still owed (`refundOwed` on the admin order detail: nothing refunded, nothing with the provider). Refunds the remaining amount; the refunds worker's CAS gate makes a double refund impossible even if an automatic retry runs at the same moment. **409** when nothing is owed. A failure restarts the automatic retry schedule. Writes a `Refund retry requested` history row. Returns the admin order detail. |
+| `POST /api/v1/admin/orders/:id/refund/retry` | **`orders:refund`**, idempotency key required. Re-queues a refund that is still owed (`refundOwed` on the admin order detail, `channel: GATEWAY`). Refunds exactly the owed amount; the refunds worker's CAS gate makes a double refund impossible even if an automatic retry runs at the same moment. **409** when nothing is owed or the order is COD. A failure restarts the automatic retry schedule. Writes a `Refund retry requested` history row. Returns the admin order detail. |
+| `POST /api/v1/admin/orders/:id/refund/manual` | **`orders:refund`**, idempotency key required (400 without). Records a refund the merchant already paid outside the gateway on a **COD** order. Body: `amountPaise`, `method` (`CASH`/`UPI`/`BANK_TRANSFER`/`OTHER`), `reference`. Moves no money. **409** when the amount is more than is owed, the order was paid online, or the key was used with other details. Writes `ManualRefund`, `Payment`, a history row and a credit-note job; marks the order `REFUNDED` only when the whole payment has been returned. Returns the admin order detail. |
 
 **Orders placed without delivery** (`order.deliveryEnabled === false`): ship, manual AWB, schedule pickup, print label, courier check, shipping-message resend, and every manual status except `CANCELLED`/`REFUNDED` answer `409 DELIVERY_DISABLED`. This follows the order, not the current switch.
 

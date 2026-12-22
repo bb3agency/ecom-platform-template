@@ -16,7 +16,7 @@ import {
   StatusDot,
   type DataColumn,
 } from "@/components/ui/console";
-import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
+import { useAuthenticatedApi, useFileDownloader } from "@/hooks/use-authenticated-api";
 import { useAdminDataRefreshEffect } from "@/hooks/use-admin-data-refresh-effect";
 import { useAdminList } from "@/hooks/use-admin-list";
 import {
@@ -36,14 +36,13 @@ import {
   type AdminDotTone,
 } from "@/lib/admin-format";
 import type { AdminListFilterSpecs, AdminListQuery } from "@/lib/admin-list";
-import { getBrowserApiBaseUrl, resolveApiBaseUrl } from "@/lib/api-base";
-import { resolveDownloadFilename } from "@/lib/download-filename";
-import { parseApiErrorFromResponse } from "@/lib/api";
+import { saveFile } from "@/lib/authenticated-download";
 import { DELIVERY_OFF_ORDER_SHORT, isDeliveryOrder } from "@/lib/delivery-mode";
 import { getApiErrorMessage } from "@/lib/error-messages";
+import { localDaysBack } from "@/lib/local-day";
 import { isInvoiceEligibleOrderStatus } from "@/lib/order-status-ui";
+import { createRequestSequence, runLatest } from "@/lib/request-sequence";
 import { toast } from "@/lib/toast";
-import { useAuthStore } from "@/stores/auth";
 import { useAdminShell } from "@/contexts/admin-shell-context";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
 import { useAdminDelivery } from "@/contexts/admin-delivery-context";
@@ -67,7 +66,7 @@ const STATUS_TABS: { value: "" | AdminOrderStatusKey; label: string }[] = [
 ];
 
 const PAYMENT_FILTERS = ["", "PREPAID", "COD"] as const;
-/** "owed" = cancelled orders whose refund never went through (dashboard "Refunds to retry"). */
+/** "owed" = orders whose refund has not reached the customer (dashboard "Refunds to retry"). */
 const REFUND_FILTERS = ["", "owed"] as const;
 /** Same values as the API filter: "false" = placed while delivery was off. */
 const DELIVERY_FILTERS = ["", "true", "false"] as const;
@@ -92,10 +91,7 @@ const ORDER_LIST_FILTERS: AdminListFilterSpecs<OrderListFilters> = {
 };
 
 function defaultExportDates() {
-  const to = new Date();
-  const from = new Date();
-  from.setDate(from.getDate() - 30);
-  return { from: from.toISOString().slice(0, 10), to: to.toISOString().slice(0, 10) };
+  return localDaysBack(30);
 }
 
 function paymentDisplay(order: AdminOrderListItem): { label: string; tone: AdminDotTone } {
@@ -149,7 +145,7 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
   const { deliveryEnabled } = useAdminDelivery();
   const { adminUser } = useAdminAuth();
   const canExport = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.ordersExport);
-  const accessToken = useAuthStore((s) => s.accessToken);
+  const files = useFileDownloader();
 
   const fromDate = from ?? "";
   const toDate = to ?? "";
@@ -200,24 +196,28 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
   }, [searchInput, search, setFilter]);
 
   const [counts, setCounts] = useState<AdminOrderStatusCounts | null>(null);
+  const [countsSequence] = useState(createRequestSequence);
   const [invoiceBusyId, setInvoiceBusyId] = useState<string | null>(null);
 
   // Tab counts: one call for every status in the same window as the list.
   const loadCounts = useCallback(async () => {
     if (!fromISO || !toISO) {
+      countsSequence.begin(); // Drop an answer that is still on its way for the old range.
       setCounts(null);
       return;
     }
-    try {
-      setCounts(
-        await api<AdminOrderStatusCounts>(
+    await runLatest(
+      countsSequence,
+      () =>
+        api<AdminOrderStatusCounts>(
           `/admin/dashboard/order-status-counts${buildAdminQuery({ from: fromISO, to: toISO })}`,
         ),
-      );
-    } catch {
-      setCounts(null); // Counts are a convenience — the list still works without them.
-    }
-  }, [api, fromISO, toISO]);
+      {
+        success: setCounts,
+        error: () => setCounts(null), // Counts are a convenience — the list still works without them.
+      },
+    );
+  }, [api, countsSequence, fromISO, toISO]);
 
   useEffect(() => {
     void loadCounts();
@@ -225,25 +225,12 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
   useAdminDataRefreshEffect(loadCounts, ["orders", "dashboard"]);
 
   async function downloadRowInvoice(order: AdminOrderListItem) {
-    if (!accessToken || invoiceBusyId) return;
+    if (invoiceBusyId) return;
     setInvoiceBusyId(order.id);
     try {
       // Generated on demand by the backend when the PDF does not exist yet.
-      const response = await fetch(`${getBrowserApiBaseUrl()}/admin/orders/${order.id}/invoice.pdf`, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-        credentials: "include",
-      });
-      if (!response.ok) {
-        throw await parseApiErrorFromResponse(response, "Unable to download invoice.");
-      }
-      const blob = await response.blob();
-      const objectUrl = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = objectUrl;
-      anchor.download = resolveDownloadFilename(response, `${order.orderNumber}-invoice.pdf`);
-      anchor.click();
-      // Deferred: revoking synchronously can abort the save in Firefox/Safari.
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+      const response = await files.fetch(`/admin/orders/${order.id}/invoice.pdf`, "Unable to download invoice.");
+      await saveFile(response, { fallback: `${order.orderNumber}-invoice.pdf` });
     } catch (err) {
       toast.error(getApiErrorMessage(err));
     } finally {
@@ -254,29 +241,21 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
   async function exportCsv() {
     if (!canExport) return;
     try {
-      const base = resolveApiBaseUrl();
-      if (!base) throw new Error("API base URL not configured");
       const query = buildOrdersExportQuery({
         from: exportFrom,
         to: exportTo,
         status: status || undefined,
         search: search.trim() || undefined,
         paymentMode: paymentFilter || undefined,
+        refund: refundFilter || undefined,
+        deliveryEnabled:
+          deliveryFilter === "ours" ? "true" : deliveryFilter === "outside" ? "false" : undefined,
       });
-      const response = await fetch(`${base}/admin/orders/export${query}`, {
-        headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
-        credentials: "include",
-      });
-      if (!response.ok) throw new Error("Export failed");
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = `orders-${exportFrom}-to-${exportTo}.csv`;
-      anchor.click();
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      const filename = `orders-${exportFrom}-to-${exportTo}.csv`;
+      const response = await files.fetch(`/admin/orders/export${query}`, "Export failed.");
+      await saveFile(response, { fallback: filename, filename });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Export failed");
+      toast.error(getApiErrorMessage(err));
     }
   }
 
@@ -285,7 +264,7 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
     if (!canExport) return;
     return registerExportHandler(() => void exportCsv());
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [registerExportHandler, exportFrom, exportTo, status, search, paymentFilter, accessToken, canExport]);
+  }, [registerExportHandler, exportFrom, exportTo, status, search, paymentFilter, refundFilter, deliveryFilter, files, canExport]);
 
   const filtersActive = Boolean(search || paymentFilter || refundFilter || deliveryFilter || filters.sort !== "newest");
 
@@ -483,8 +462,8 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
 
       {refundFilter === "owed" && !error ? (
         <div className="border-b border-border p-3 sm:px-5">
-          <Notice tone="warning" title="Cancelled orders whose refund hasn't gone through">
-            A failed refund is retried automatically for up to 3 days. Open an order to see why it failed, or retry it now.
+          <Notice tone="warning" title="Orders whose refund hasn't reached the customer">
+            A failed online refund is retried automatically for up to 3 days. Cash on delivery refunds are paid by you: open the order to record them.
           </Notice>
         </div>
       ) : null}
@@ -544,7 +523,7 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
                 }
                 description={
                   refundFilter === "owed"
-                    ? "Every cancelled prepaid order has been refunded or is with Razorpay."
+                    ? "Every refund has reached the customer or is with Razorpay."
                     : search || paymentFilter || deliveryFilter || status
                     ? "Try another status tab, clear the search, or widen the date range."
                     : "Orders appear here as soon as customers check out."

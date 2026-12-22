@@ -30,7 +30,8 @@ describe("isRetryableCheckoutError", () => {
     expect(isRetryableCheckoutError(new TypeError("Failed to fetch"))).toBe(true);
     expect(isRetryableCheckoutError(new ApiError("INTERNAL_ERROR", "x", 500))).toBe(true);
     expect(isRetryableCheckoutError(new ApiError("SERVICE_UNAVAILABLE", "x", 503))).toBe(true);
-    expect(isRetryableCheckoutError(new ApiError("CONFLICT", "processing", 409))).toBe(true);
+    const running = { hintKey: "request_in_progress" };
+    expect(isRetryableCheckoutError(new ApiError("CONFLICT", "processing", 409, running))).toBe(true);
   });
 
   it("treats 4xx answers as final", () => {

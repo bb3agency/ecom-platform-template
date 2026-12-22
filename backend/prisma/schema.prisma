@@ -135,6 +135,13 @@ enum IdempotencyStatus {
   FAILED
 }
 
+enum ManualRefundMethod {
+  CASH
+  UPI
+  BANK_TRANSFER
+  OTHER
+}
+
 enum OutboxStatus {
   PENDING
   PUBLISHED
@@ -699,11 +706,13 @@ model Order {
   shipment           Shipment?
   statusHistory      OrderStatusHistory[]
   invoice            Invoice?
+  cancelledInvoices CancelledInvoice[]
   coupons            Coupon[]
   couponUsages       CouponUsage[]
   returnRequests     ReturnRequest[]
   reviews            Review[]
   creditNotes        CreditNote[]
+  manualRefunds      ManualRefund[]
   createdAt          DateTime             @default(now())
   updatedAt          DateTime             @updatedAt
 
@@ -766,11 +775,33 @@ model Payment {
   capturedAt        DateTime?
   refundPendingAmountPaise Int      @default(0)
   refundedAmountPaise Int           @default(0)
+  /// Money recorded as owed back on an order that was NOT cancelled (approved return,
+  /// admin partial refund) and not paid back yet. A cancelled order owes everything
+  /// captured, so its debt is derived instead (src/modules/orders/refund-owed.ts).
+  refundOwedPaise   Int             @default(0)
+  refundOwedSince   DateTime?
   createdAt         DateTime        @default(now())
   updatedAt         DateTime        @updatedAt
 
   @@index([providerOrderId])
   @@index([providerPaymentId])
+}
+
+/// A refund the merchant paid outside the payment gateway (cash, UPI, bank transfer).
+/// Append-only evidence: one row per payout, never updated.
+model ManualRefund {
+  id             String             @id @default(uuid())
+  orderId        String
+  order          Order              @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  amountPaise    Int
+  method         ManualRefundMethod
+  /// UPI/UTR number, receipt number, or who handed over the cash.
+  reference      String
+  adminUserId    String
+  idempotencyKey String             @unique
+  createdAt      DateTime           @default(now())
+
+  @@index([orderId])
 }
 
 model Shipment {
@@ -948,8 +979,28 @@ model Invoice {
   gstBreakdown      Json?
   irnNumber         String?
   einvoiceQrUrl     String?
+  /// Everything the invoice printed when it was issued (InvoiceDocumentSnapshot). Re-rendering
+  /// uses this, never the live catalogue or settings. Null: issued before snapshots existed.
+  documentSnapshot  Json?
   issuedAt          DateTime    @default(now())
   creditNotes       CreditNote[]
+}
+
+/// An invoice replaced by a new one because the order changed before dispatch. Its number stays
+/// used (CGST Rule 46(b)) and is reported as cancelled.
+model CancelledInvoice {
+  id                      String   @id @default(uuid())
+  orderId                 String
+  order                   Order    @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  invoiceNumber           String   @unique
+  replacedByInvoiceNumber String
+  pdfUrl                  String
+  /// What the cancelled invoice printed. Null when it was issued before snapshots existed.
+  documentSnapshot        Json?
+  issuedAt                DateTime
+  cancelledAt             DateTime @default(now())
+
+  @@index([orderId])
 }
 
 model CreditNote {
@@ -962,6 +1013,10 @@ model CreditNote {
   amountPaise           Int
   reason                String
   pdfUrl                String?
+  /// The refund this note documents. Unique, so one refund can never get two notes.
+  refundKey             String?  @unique
+  /// Everything the note printed when it was issued (CreditNoteDocument).
+  documentSnapshot      Json?
   issuedAt              DateTime @default(now())
 
   @@index([orderId])
@@ -1027,6 +1082,9 @@ model OutboxMessage {
   attemptCount Int         @default(0)
   publishedAt DateTime?
   lastError   String?
+  /// Dispatch lease. A PENDING row is claimed by setting this into the future; if the
+  /// worker dies the lease expires and the next sweep picks the row up again.
+  lockedUntil DateTime?
   createdAt   DateTime     @default(now())
   updatedAt   DateTime     @updatedAt
 

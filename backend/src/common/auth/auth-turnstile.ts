@@ -25,7 +25,7 @@ export function isTurnstileVerificationEnabled(): boolean {
  * `NEXT_PUBLIC_TURNSTILE_SITE_KEY`, a deploy missing that variable rendered no
  * widget, sent no token, and every login/register/OTP/forgot-password request was
  * rejected with "Challenge token is required" — a total auth outage that neither
- * side could detect (raghava-organics, found 2026-08-15).
+ * side could detect (found on a live store, 2026-08-15).
  *
  * Returns null when unset; the storefront then falls back to its own env var, so
  * deployments configured the old way keep working.

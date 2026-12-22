@@ -5,7 +5,11 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 import { RefreshCw } from "lucide-react";
-import { getApiErrorMessage } from "@/lib/error-messages";
+import {
+  getApiErrorMessage,
+  getCustomerOtpErrorMessage,
+  getRetryAfterSeconds,
+} from "@/lib/error-messages";
 import { sendOtp, verifyOtpAndSignup } from "@/lib/auth-api";
 import { signupPhoneInputSchema } from "@/lib/validators";
 import { AuthErrorBanner } from "@/components/auth/AuthErrorBanner";
@@ -108,10 +112,9 @@ export function SignupPhoneForm({ onSuccess }: SignupPhoneFormProps) {
       setResendCooldown(OTP_RESEND_COOLDOWN);
       form.resetField("otp");
     } catch (err) {
-      const raw = getApiErrorMessage(err);
-      const match = /retry after (\d+)/i.exec(raw);
-      if (match) setResendCooldown(Number(match[1]));
-      setError(raw);
+      const retryAfter = getRetryAfterSeconds(err);
+      if (retryAfter !== null) setResendCooldown(retryAfter);
+      setError(getApiErrorMessage(err));
     } finally {
       setResending(false);
     }
@@ -129,12 +132,7 @@ export function SignupPhoneForm({ onSuccess }: SignupPhoneFormProps) {
       });
       await onSuccess(session);
     } catch (err) {
-      const raw = getApiErrorMessage(err);
-      if (raw.toLowerCase().includes("email or password")) {
-        setError("Invalid or expired OTP. Please check the code and try again.");
-      } else {
-        setError(raw);
-      }
+      setError(getCustomerOtpErrorMessage(err));
     }
   });
 

@@ -23,6 +23,7 @@ import {
   paymentStatusTone,
 } from "@/lib/admin-format";
 import { getApiErrorMessage } from "@/lib/error-messages";
+import { localDay } from "@/lib/local-day";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { useAdminList } from "@/hooks/use-admin-list";
 import {
@@ -176,7 +177,7 @@ export function AdminPaymentsList({ from, to }: AdminPaymentsListProps = {}) {
                   className="h-9 rounded-md border border-border/50 bg-muted/20 px-3 text-sm text-foreground focus:border-primary focus:outline-none"
                   value={toDate}
                   min={fromDate || undefined}
-                  max={new Date().toISOString().slice(0, 10)}
+                  max={localDay()}
                   onChange={(e) => setFilter("to", e.target.value)}
                 />
               </label>

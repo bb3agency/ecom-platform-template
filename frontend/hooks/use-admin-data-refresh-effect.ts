@@ -12,7 +12,11 @@ export function useAdminDataRefreshEffect(
   scope: AdminDataScope | AdminDataScope[],
 ): void {
   const reloadRef = useRef(reload);
-  reloadRef.current = reload;
+  // Written after commit, never during render: a render React discards must not leave
+  // its closure behind as the one that runs.
+  useEffect(() => {
+    reloadRef.current = reload;
+  }, [reload]);
 
   const scopeKey = Array.isArray(scope) ? scope.join("|") : scope;
 

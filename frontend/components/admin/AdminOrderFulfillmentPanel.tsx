@@ -16,11 +16,11 @@ import {
   Bike,
   MapPin,
 } from "lucide-react";
-import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
-import { getBrowserApiBaseUrl } from "@/lib/api-base";
+import { useAuthenticatedApi, useFileDownloader } from "@/hooks/use-authenticated-api";
+import { saveFile } from "@/lib/authenticated-download";
 import { resolveDownloadFilename } from "@/lib/download-filename";
-import { parseApiErrorFromResponse } from "@/lib/api";
-import { createIdempotencyKey } from "@/lib/idempotency";
+import { createRequestSequence, runLatest } from "@/lib/request-sequence";
+import { createRetryableAction } from "@/lib/retryable-action";
 import { notifyAdminDataChanged } from "@/lib/admin-data-refresh";
 import { getAdminOrderErrorMessage } from "@/lib/delivery-errors";
 import { getOpsErrorDetail } from "@/lib/error-messages";
@@ -68,22 +68,24 @@ function codCollectionCopy(
   if (paymentMode !== "COD") {
     return "Prepaid — captured via Razorpay.";
   }
+  if (paymentStatus === "REFUNDED") return "The cash has been refunded to the customer.";
+  if (orderStatus === "CANCELLED") return "Nothing to collect — the order was cancelled.";
   if (isLocalDelivery) {
     if (paymentStatus === "CAPTURED") {
-      return "COD collected — captured when the order was marked DELIVERED.";
+      return "Cash collected when the order was marked delivered.";
     }
-    return "You collect cash on delivery — payment is captured automatically when you mark the order DELIVERED.";
+    return "You collect the cash. The order shows as paid when you mark it delivered.";
   }
   const providerLabel = shippingProvider
-    ? (shippingProviderLabel(shippingProvider) === "—" ? "the shipping provider" : shippingProviderLabel(shippingProvider))
-    : "the shipping provider";
+    ? (shippingProviderLabel(shippingProvider) === "—" ? "the courier" : shippingProviderLabel(shippingProvider))
+    : "the courier";
   if (paymentStatus === "CAPTURED") {
-    return `COD collected — synced from ${providerLabel} delivery webhook.`;
+    return `Cash collected by ${providerLabel}.`;
   }
   if (orderStatus === "DELIVERED") {
-    return "Delivered — awaiting payment capture from webhook.";
+    return "Delivered. Waiting for the cash to be confirmed.";
   }
-  return `${providerLabel} collects cash on delivery; captured automatically on DELIVERED webhook.`;
+  return `To be collected by ${providerLabel} on delivery.`;
 }
 
 export function AdminOrderFulfillmentPanel({
@@ -91,7 +93,7 @@ export function AdminOrderFulfillmentPanel({
   hideOrderPicker = false,
 }: AdminOrderFulfillmentPanelProps) {
   const api = useAuthenticatedApi();
-  const accessToken = useAuthStore((s) => s.accessToken);
+  const files = useFileDownloader();
   const user = useAuthStore((s) => s.user);
   const canWrite = hasAdminPermission(user, ADMIN_PERMISSIONS.ordersWrite);
   const canNotify = hasAdminPermission(user, ADMIN_PERMISSIONS.ordersNotify);
@@ -125,6 +127,12 @@ export function AdminOrderFulfillmentPanel({
   const [cancelNote, setCancelNote] = useState("");
   const [pickupWasScheduled, setPickupWasScheduled] = useState(false);
   const pollCancelRef = useRef<(() => void) | null>(null);
+  // A retry after a timeout replays the same action (booking, pickup, cancel) instead of
+  // requesting it twice, and a double click sends one request.
+  const [orderAction] = useState(createRetryableAction);
+  const [detailSequence] = useState(createRequestSequence);
+  // Leaving the page or switching order ends the AWB poll.
+  useEffect(() => () => pollCancelRef.current?.(), [selectedOrderId]);
 
   const loadOrders = useCallback(async () => {
     try {
@@ -140,17 +148,16 @@ export function AdminOrderFulfillmentPanel({
       if (!orderId) { setDetail(null); return; }
       setLoadingDetail(true);
       setError(null);
-      try {
-        const data = await api<AdminOrderDetail>(`/admin/orders/${orderId}`);
-        setDetail(data);
-      } catch (err) {
-        setDetail(null);
-        setError(getAdminOrderErrorMessage(err));
-      } finally {
-        setLoadingDetail(false);
-      }
+      await runLatest(detailSequence, () => api<AdminOrderDetail>(`/admin/orders/${orderId}`), {
+        success: setDetail,
+        error: (err) => {
+          setDetail(null);
+          setError(getAdminOrderErrorMessage(err));
+        },
+        settled: () => setLoadingDetail(false),
+      });
     },
-    [api],
+    [api, detailSequence],
   );
 
   useEffect(() => {
@@ -294,11 +301,11 @@ export function AdminOrderFulfillmentPanel({
     let accepted = false;
     try {
       const method = options.method ?? "POST";
-      await api(endpoint.replace(":id", selectedOrderId), {
-        method,
-        idempotencyKey: createIdempotencyKey(),
-        body: JSON.stringify(options.body ?? {}),
-      });
+      const url = endpoint.replace(":id", selectedOrderId);
+      const body = options.body ?? {};
+      await orderAction.run({ method, url, body }, (idempotencyKey) =>
+        api(url, { method, idempotencyKey, body: JSON.stringify(body) }),
+      );
       accepted = true;
       if (actionKey === "ship") {
         setSuccess("Shipment booking queued — polling for AWB (up to 60s)…");
@@ -327,16 +334,17 @@ export function AdminOrderFulfillmentPanel({
     setError(null);
     setSuccess(null);
     try {
-      const result = await api<{ awbNumber: string; customerNotified: boolean }>(
-        `/admin/orders/${selectedOrderId}/attach-awb`,
-        {
+      const url = `/admin/orders/${selectedOrderId}/attach-awb`;
+      const body = {
+        awbNumber: awb,
+        ...(attachShipmentId.trim() ? { shiprocketShipmentId: attachShipmentId.trim() } : {}),
+      };
+      const result = await orderAction.run({ url, body }, (idempotencyKey) =>
+        api<{ awbNumber: string; customerNotified: boolean }>(url, {
           method: "POST",
-          idempotencyKey: createIdempotencyKey(),
-          body: JSON.stringify({
-            awbNumber: awb,
-            ...(attachShipmentId.trim() ? { shiprocketShipmentId: attachShipmentId.trim() } : {}),
-          }),
-        },
+          idempotencyKey,
+          body: JSON.stringify(body),
+        }),
       );
       setAttachAwbValue("");
       setAttachShipmentId("");
@@ -362,9 +370,9 @@ export function AdminOrderFulfillmentPanel({
     setError(null);
     setSuccess(null);
     try {
-      const result = await api<AdminPrintLabelResponse>(
-        `/admin/orders/${selectedOrderId}/print-label`,
-        { method: "POST", idempotencyKey: createIdempotencyKey(), body: JSON.stringify({}) },
+      const url = `/admin/orders/${selectedOrderId}/print-label`;
+      const result = await orderAction.run({ url }, (idempotencyKey) =>
+        api<AdminPrintLabelResponse>(url, { method: "POST", idempotencyKey, body: JSON.stringify({}) }),
       );
       if (result.labelUrl) {
         window.open(result.labelUrl, "_blank", "noopener,noreferrer");
@@ -406,9 +414,9 @@ export function AdminOrderFulfillmentPanel({
     setError(null);
     setSuccess(null);
     try {
-      const result = await api<AdminSchedulePickupResponse>(
-        `/admin/orders/${selectedOrderId}/schedule-pickup`,
-        { method: "POST", idempotencyKey: createIdempotencyKey(), body: JSON.stringify({}) },
+      const url = `/admin/orders/${selectedOrderId}/schedule-pickup`;
+      const result = await orderAction.run({ url }, (idempotencyKey) =>
+        api<AdminSchedulePickupResponse>(url, { method: "POST", idempotencyKey, body: JSON.stringify({}) }),
       );
       setPickupWasScheduled(true);
       const isDelhivery = shipment?.provider === "DELHIVERY";
@@ -449,31 +457,19 @@ export function AdminOrderFulfillmentPanel({
   };
 
   const downloadInvoice = async () => {
-    if (!selectedOrderId || !detail || !accessToken) return;
-    const url = `${getBrowserApiBaseUrl()}/admin/orders/${selectedOrderId}/invoice.pdf`;
+    if (!selectedOrderId || !detail) return;
     setBusyAction("invoice");
     setError(null);
     try {
-      const response = await fetch(url, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-        credentials: "include",
-      });
-      if (!response.ok) {
-        throw await parseApiErrorFromResponse(response, "Unable to download invoice.");
-      }
-      const blob = await response.blob();
-      const objectUrl = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = objectUrl;
-      anchor.download = resolveDownloadFilename(
-        response,
-        detail.invoice?.invoiceNumber
+      const response = await files.fetch(
+        `/admin/orders/${selectedOrderId}/invoice.pdf`,
+        "Unable to download invoice.",
+      );
+      await saveFile(response, {
+        fallback: detail.invoice?.invoiceNumber
           ? `${detail.invoice.invoiceNumber}.pdf`
           : `${detail.orderNumber}-invoice.pdf`,
-      );
-      anchor.click();
-      // Deferred: revoking synchronously can abort the save in Firefox/Safari.
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+      });
       // First download may have generated the invoice on demand — refresh so the
       // invoice number shows in the panel.
       if (!detail.invoice?.hasPdf) {
@@ -495,18 +491,14 @@ export function AdminOrderFulfillmentPanel({
   // bill packed with the order. Falls back to a download when the popup is blocked
   // (common on mobile).
   const printInvoice = async () => {
-    if (!selectedOrderId || !detail || !accessToken) return;
-    const url = `${getBrowserApiBaseUrl()}/admin/orders/${selectedOrderId}/invoice.pdf`;
+    if (!selectedOrderId || !detail) return;
     setBusyAction("print-invoice");
     setError(null);
     try {
-      const response = await fetch(url, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-        credentials: "include",
-      });
-      if (!response.ok) {
-        throw await parseApiErrorFromResponse(response, "Unable to load invoice for printing.");
-      }
+      const response = await files.fetch(
+        `/admin/orders/${selectedOrderId}/invoice.pdf`,
+        "Unable to load invoice for printing.",
+      );
       const blob = await response.blob();
       const objectUrl = URL.createObjectURL(new Blob([blob], { type: "application/pdf" }));
       const win = window.open(objectUrl, "_blank");
@@ -575,8 +567,10 @@ export function AdminOrderFulfillmentPanel({
         `/admin/shipments/${shipment.id}/sync`,
         { method: "POST" },
       );
-      setSuccess(result.message);
-      if (result.synced) {
+      if (!result.synced) {
+        toast.info(result.message); // Nothing changed: already up to date, or a status we don't map.
+      } else {
+        setSuccess(result.message);
         notifyAdminDataChanged(["orders", "shipments", "dashboard"]);
         await loadDetail(selectedOrderId!);
       }

@@ -3,13 +3,33 @@ import { describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { OrdersService } from './orders.service';
 
-function makeFastify(order: Record<string, unknown> | null) {
+/**
+ * `stockDeducted`: the side-effect job of this order has run (its history marker exists).
+ * `lockedOrder`: what the order looks like once the edit holds its row lock.
+ */
+function makeFastify(
+  order: Record<string, unknown> | null,
+  {
+    stockDeducted = true,
+    lockedOrder = order,
+    shelf = 9
+  }: { stockDeducted?: boolean; lockedOrder?: Record<string, unknown> | null; shelf?: number } = {}
+) {
+  const lock = vi.fn().mockResolvedValue([]);
+  const lockedFindUnique = vi.fn().mockResolvedValue(lockedOrder);
+  const historyFindFirst = vi.fn(async (args: { where: { triggeredBy?: string } }) =>
+    args.where.triggeredBy === 'COD_ORDER_CREATED' || args.where.triggeredBy === 'PREPAID_CONFIRMED'
+      ? stockDeducted
+        ? { id: 'hist_deducted' }
+        : null
+      : { id: 'hist_born_confirmed' }
+  );
   const inventoryUpdateMany = vi.fn().mockResolvedValue({ count: 1 });
   // Stock now moves through the movement ledger, so the double needs the read-back and the
   // ledger insert as well as the guarded updateMany.
   const inventoryFindUnique = vi
     .fn()
-    .mockResolvedValue({ quantity: 9, lowStockThreshold: 0, lowStockAlerted: false });
+    .mockResolvedValue({ quantity: shelf, lowStockThreshold: 0, lowStockAlerted: false });
   const ledgerKeys = new Set<string>();
   const inventoryAdjustmentCreate = vi.fn(async (args: { data: { idempotencyKey: string } }) => {
     if (ledgerKeys.has(args.data.idempotencyKey)) {
@@ -33,8 +53,12 @@ function makeFastify(order: Record<string, unknown> | null) {
     );
   const orderUpdate = vi.fn().mockResolvedValue(order);
   const historyCreate = vi.fn().mockResolvedValue({});
+  const outboxCreate = vi.fn().mockResolvedValue({});
 
   return {
+    lock,
+    lockedFindUnique,
+    outboxCreate,
     prisma: {
       order: {
         findUnique: vi.fn().mockResolvedValue(order),
@@ -56,16 +80,23 @@ function makeFastify(order: Record<string, unknown> | null) {
         fn({
           inventory: { updateMany: inventoryUpdateMany, findUnique: inventoryFindUnique },
           inventoryAdjustment: { create: inventoryAdjustmentCreate },
+          $queryRaw: lock,
           orderItem: { update: orderItemUpdate },
-          order: { update: orderUpdate },
-          orderStatusHistory: { create: historyCreate }
+          order: { findUnique: lockedFindUnique, update: orderUpdate },
+          orderStatusHistory: { create: historyCreate, findFirst: historyFindFirst },
+          // Only reachable through the transaction: the invoice job commits with the edit.
+          outboxMessage: { create: outboxCreate }
         })
       )
     },
     config: {},
     log: { error: vi.fn(), warn: vi.fn(), info: vi.fn() }
   } as unknown as FastifyInstance & {
+    lock: typeof lock;
+    lockedFindUnique: typeof lockedFindUnique;
+    outboxCreate: typeof outboxCreate;
     prisma: {
+      order: { update: typeof orderUpdate };
       inventory: { updateMany: typeof inventoryUpdateMany };
       inventoryAdjustment: { create: typeof inventoryAdjustmentCreate };
     };
@@ -229,6 +260,93 @@ describe('OrdersService adminUpdateOrderItems', () => {
     expect(new Set(keys).size).toBe(2);
   });
 
+  describe('before the side-effect job has deducted the stock', () => {
+    const codOrder = (quantity: number) => ({
+      id: 'order_1',
+      status: 'CONFIRMED',
+      paymentMode: 'COD',
+      subtotal: 10000 * quantity,
+      shippingCharge: 0,
+      discountAmount: 0,
+      payment: { id: 'pay_1', status: 'CREATED', amount: 10000 * quantity },
+      items: [
+        { id: 'item_1', variantId: 'variant_1', quantity, unitPrice: 10000, totalPrice: 10000 * quantity }
+      ]
+    });
+
+    // The job deducts the quantities it finds. Moving stock here as well counted the change twice.
+    it.each([
+      [2, 1],
+      [1, 2]
+    ])('changes %i to %i without moving stock', async (from, to) => {
+      const fastify = makeFastify(codOrder(from), { stockDeducted: false });
+      const result = await new OrdersService(fastify).adminUpdateOrderItems('admin_1', 'order_1', [
+        { orderItemId: 'item_1', quantity: to }
+      ]);
+      expect(result.total).toBe(10000 * to);
+      expect(fastify.prisma.inventory.updateMany).not.toHaveBeenCalled();
+      expect(fastify.prisma.inventoryAdjustment.create).not.toHaveBeenCalled();
+    });
+
+    it('refuses an increase the job could not deduct', async () => {
+      const fastify = makeFastify(codOrder(1), { stockDeducted: false, shelf: 1 });
+      await expect(
+        new OrdersService(fastify).adminUpdateOrderItems('admin_1', 'order_1', [
+          { orderItemId: 'item_1', quantity: 2 }
+        ])
+      ).rejects.toMatchObject({ code: 'INSUFFICIENT_STOCK', statusCode: 422 });
+      expect(fastify.prisma.order.update).not.toHaveBeenCalled();
+    });
+
+    it('locks the order before it reads the state it decides on', async () => {
+      const fastify = makeFastify(codOrder(2));
+      await new OrdersService(fastify).adminUpdateOrderItems('admin_1', 'order_1', [
+        { orderItemId: 'item_1', quantity: 1 }
+      ]);
+      expect((fastify.lock.mock.calls[0] as [string[]])[0].join('?')).toContain('FOR NO KEY UPDATE');
+      expect(fastify.lock.mock.invocationCallOrder[0]).toBeLessThan(
+        fastify.lockedFindUnique.mock.invocationCallOrder[0] as number
+      );
+    });
+
+    it.each([
+      ['another edit changed a quantity', { ...codOrder(3) }],
+      ['the order was cancelled', { ...codOrder(2), status: 'CANCELLED' }],
+      ['the payment was captured', { ...codOrder(2), payment: { id: 'pay_1', status: 'CAPTURED', amount: 20000 } }]
+    ])('refuses the edit when %s in the meantime', async (_label, lockedOrder) => {
+      const fastify = makeFastify(codOrder(2), { lockedOrder });
+      await expect(
+        new OrdersService(fastify).adminUpdateOrderItems('admin_1', 'order_1', [
+          { orderItemId: 'item_1', quantity: 1 }
+        ])
+      ).rejects.toMatchObject({ code: 'CONFLICT', statusCode: 409 });
+      expect(fastify.prisma.inventory.updateMany).not.toHaveBeenCalled();
+      expect(fastify.prisma.order.update).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([
+    ['CONFIRMED', 1, true],
+    ['CONFIRMED', 2, false], // nothing changed
+    ['PENDING_PAYMENT', 1, false] // not invoiced yet
+  ])('queues the invoice replacement with the edit (%s, 2 to %i: %s)', async (status, quantity, queued) => {
+    const fastify = makeFastify({
+      id: 'order_1',
+      status,
+      subtotal: 20000,
+      shippingCharge: 0,
+      discountAmount: 0,
+      items: [{ id: 'item_1', variantId: 'variant_1', quantity: 2, unitPrice: 10000, totalPrice: 20000 }]
+    });
+    await new OrdersService(fastify).adminUpdateOrderItems('admin_1', 'order_1', [{ orderItemId: 'item_1', quantity }]);
+
+    expect(fastify.outboxCreate.mock.calls).toEqual(
+      queued
+        ? [[{ data: { queueName: 'orderProcessing', jobName: 'generate-invoice', payload: { orderId: 'order_1', orderEdited: true } } }]]
+        : []
+    );
+  });
+
   it('works with PENDING_PAYMENT status without inventory changes', async () => {
     const order = {
       id: 'order_2',
@@ -245,5 +363,40 @@ describe('OrdersService adminUpdateOrderItems', () => {
     expect(result.subtotal).toBe(15000);
     expect(result.total).toBe(15000);
     expect(fastify.prisma.inventory.updateMany).not.toHaveBeenCalled();
+  });
+
+  describe('once a courier shipment exists', () => {
+    const cod = {
+      id: 'order_1',
+      status: 'CONFIRMED',
+      paymentMode: 'COD',
+      total: 10000,
+      subtotal: 10000,
+      shippingCharge: 0,
+      discountAmount: 0,
+      items: [{ id: 'item_1', variantId: 'variant_1', quantity: 1, unitPrice: 10000, totalPrice: 10000 }],
+      payment: { id: 'pay_1', status: 'CREATED', amount: 10000 }
+    };
+    const edit = (shipment: { status: string } | null) => {
+      // The booking is seen under the row lock only: it was recorded after the first read.
+      const fastify = makeFastify(cod, { lockedOrder: { ...cod, shipment } });
+      const result = new OrdersService(fastify).adminUpdateOrderItems('admin_1', 'order_1', [
+        { orderItemId: 'item_1', quantity: 2 }
+      ]);
+      return { fastify, result };
+    };
+
+    it.each(['PENDING', 'BOOKED'])('refuses the edit while the shipment is %s', async (status) => {
+      const { fastify, result } = edit({ status });
+      await expect(result).rejects.toMatchObject({
+        statusCode: 409,
+        message: expect.stringContaining('courier shipment has already been started')
+      });
+      expect(fastify.prisma.order.update).not.toHaveBeenCalled();
+    });
+
+    it.each([null, { status: 'CANCELLED' }])('allows it when nothing is booked (%o)', async (shipment) => {
+      await expect(edit(shipment).result).resolves.toMatchObject({ total: 20000 });
+    });
   });
 });

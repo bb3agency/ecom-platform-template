@@ -23,6 +23,18 @@ describe("describeHistoryEvent", () => {
     expect(row("Refund failed (500 paise): Low balance. Retrying automatically for up to 3 days.").kind).toBe("refund-failed");
     expect(row("Refund failed at provider (500 paise) — ref rfnd_1. Retrying automatically.").kind).toBe("refund-failed");
     expect(row("Refund still owed (500 paise) — automatic retries stopped").kind).toBe("refund-owed");
+    expect(row("Refund paid outside the gateway (500 paise) by upi — ref UTR1 [admin:abc-123]")).toEqual({
+      kind: "refund-done",
+      label: "Refund paid by hand",
+      note: "Refund paid outside the gateway (₹5) by UPI — ref UTR1",
+    });
+    expect(row("Stock not returned: the items may already have been handed over.").label).toBe("Stock not returned");
+    expect(row("Refund not sent (500 paise). Check the payment in Razorpay.").label).toBe("Refund not sent");
+    expect(row("Duplicate payment refund processed (500 paise) — payment pay_2, ref rfnd_2.")).toMatchObject({
+      kind: "refund-done",
+      label: "Duplicate payment refunded",
+    });
+    expect(row("Duplicate payment refund failed at provider (500 paise)").kind).toBe("refund-failed");
     expect(row("Refund retry requested (500 paise) [admin:abc-123]")).toMatchObject({
       kind: "refund-retry",
       note: "Refund retry requested (₹5)",

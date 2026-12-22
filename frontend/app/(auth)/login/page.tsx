@@ -18,7 +18,11 @@ import {
   getOtpChannelConfig,
   type OtpChannelConfigResponse,
 } from "@/lib/auth-api";
-import { getApiErrorMessage } from "@/lib/error-messages";
+import {
+  getApiErrorMessage,
+  getCustomerOtpErrorMessage,
+  getRetryAfterSeconds,
+} from "@/lib/error-messages";
 import { AuthErrorBanner } from "@/components/auth/AuthErrorBanner";
 import { TurnstileChallenge } from "@/components/auth/TurnstileChallenge";
 import {
@@ -185,13 +189,7 @@ function LoginPageContent() {
       const session = await verifyOtp({ phone: step.phone, otp: values.otp });
       await handleSuccess(session);
     } catch (err) {
-      const raw = getApiErrorMessage(err);
-      setError(
-        raw.toLowerCase().includes("invalid credentials") ||
-          raw.toLowerCase().includes("email or password")
-          ? "Invalid or expired OTP. Please try again."
-          : raw,
-      );
+      setError(getCustomerOtpErrorMessage(err));
     }
   });
 
@@ -209,10 +207,9 @@ function LoginPageContent() {
       setResendCooldown(OTP_RESEND_COOLDOWN);
       otpForm.resetField("otp");
     } catch (err) {
-      const raw = getApiErrorMessage(err);
-      const match = /retry after (\d+)/i.exec(raw);
-      if (match) setResendCooldown(Number(match[1]));
-      setError(raw);
+      const retryAfter = getRetryAfterSeconds(err);
+      if (retryAfter !== null) setResendCooldown(retryAfter);
+      setError(getApiErrorMessage(err));
     } finally {
       setResending(false);
     }

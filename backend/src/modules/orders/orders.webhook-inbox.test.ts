@@ -105,6 +105,27 @@ describe('OrdersService Razorpay webhook inbox reliability (be-rel-05)', () => {
     process.env.RAZORPAY_WEBHOOK_SECRET = 'rzp-secret';
   });
 
+  it('passes the captured amount, currency and fee from the Razorpay payload to the worker', async () => {
+    const { service, outboxCreate } = createService();
+    const body = Buffer.from(
+      JSON.stringify({
+        event: 'payment.captured',
+        payload: {
+          payment: { entity: { id: 'pay_amt', order_id: 'order_amt', amount: 9000, currency: 'INR', fee: 212 } }
+        }
+      })
+    );
+    const sig = createHmac('sha256', 'rzp-secret').update(body).digest('hex');
+
+    await service.processPaymentWebhook(sig, body, 'evt_amt');
+
+    expect(outboxCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        payload: expect.objectContaining({ capturedAmountPaise: 9000, capturedCurrency: 'INR', capturedFeePaise: 212 })
+      })
+    });
+  });
+
   it('releases the event-id lock when the inbox claim throws, so the provider retry is processed', async () => {
     const { service, redis, inbox, outboxCreate } = createService();
     inbox.create.mockRejectedValueOnce(new Error("Can't reach database server"));
@@ -151,6 +172,57 @@ describe('OrdersService Razorpay webhook inbox reliability (be-rel-05)', () => {
 
     const row = [...inbox.rows.values()][0];
     expect(row?.status).toBe('ENQUEUED');
+  });
+
+  it('passes on which return a refund paid for, so the credit note can credit those goods', async () => {
+    const { service, outboxCreate } = createService();
+    const returnRequestId = '0b9f2f0e-5a0c-4c0e-9a55-3f1d1f6f8f11';
+    const refundPayload = Buffer.from(
+      JSON.stringify({
+        event: 'refund.processed',
+        payload: {
+          payment: { entity: { id: 'pay_1', order_id: 'order_1' } },
+          refund: {
+            entity: {
+              id: 'rfnd_1',
+              amount: 20000,
+              notes: { reason: `Refund for approved return request ${returnRequestId}` }
+            }
+          }
+        }
+      })
+    );
+    const refundSignature = createHmac('sha256', 'rzp-secret').update(refundPayload).digest('hex');
+
+    await service.processPaymentWebhook(refundSignature, refundPayload, 'evt_refund');
+
+    expect(outboxCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        payload: expect.objectContaining({ providerRefundId: 'rfnd_1', refundAmountPaise: 20000, returnRequestId })
+      })
+    });
+  });
+
+  it.each([
+    [500000, 500000, true],
+    [500000, 190000, undefined],
+    [undefined, undefined, undefined]
+  ])('says whether a payment of %s with %s refunded is fully refunded', async (amount, amountRefunded, expected) => {
+    const { service, outboxCreate } = createService();
+    const refundPayload = Buffer.from(
+      JSON.stringify({
+        event: 'refund.processed',
+        payload: {
+          payment: { entity: { id: 'pay_1', order_id: 'order_1', amount, amount_refunded: amountRefunded } },
+          refund: { entity: { id: 'rfnd_1', amount: 190000 } }
+        }
+      })
+    );
+    const refundSignature = createHmac('sha256', 'rzp-secret').update(refundPayload).digest('hex');
+    await service.processPaymentWebhook(refundSignature, refundPayload, 'evt_refund_full');
+
+    const [args] = outboxCreate.mock.calls[0] as unknown as [{ data: { payload: { paymentFullyRefunded?: boolean } } }];
+    expect(args.data.payload.paymentFullyRefunded).toBe(expected);
   });
 
   it('still acknowledges true duplicates without re-enqueueing', async () => {

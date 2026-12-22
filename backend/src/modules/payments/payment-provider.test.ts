@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { isPaymentProviderRejection } from '@common/errors/payment-provider-error';
 import { createPaymentProvider, resolvePaymentProviderRuntime } from './payment-provider';
 
 describe('payment provider runtime', () => {
@@ -55,12 +56,10 @@ describe('payment provider runtime', () => {
     ).rejects.toThrow('Payment provider config missing');
   });
 
-  it('supports noop provider selection for fallback drills', () => {
+  it('supports noop provider selection for local simulation', () => {
     vi.stubEnv('PAYMENT_PROVIDER', 'noop');
-    vi.stubEnv('PAYMENT_PROVIDER_FAILOVER_ENABLED', 'true');
     const runtime = resolvePaymentProviderRuntime();
     expect(runtime.provider).toBe('noop');
-    expect(runtime.failoverEnabled).toBe(true);
     expect(runtime.capabilities.supportsWebhookVerification).toBe(false);
   });
 
@@ -78,21 +77,37 @@ describe('payment provider runtime', () => {
     vi.stubEnv('PAYMENT_PROVIDER', 'cod');
     const runtime = resolvePaymentProviderRuntime();
     expect(runtime.provider).toBe('cod');
-    expect(runtime.capabilities.supportsOrderCreation).toBe(true);
+    expect(runtime.capabilities.supportsOrderCreation).toBe(false);
     expect(runtime.capabilities.supportsWebhookVerification).toBe(false);
     expect(runtime.capabilities.supportsRefunds).toBe(false);
   });
+});
 
-  it('COD adapter createOrder returns cod_pending status', async () => {
-    vi.stubEnv('PAYMENT_PROVIDER', 'cod');
-    const runtime = resolvePaymentProviderRuntime();
-    const result = await runtime.adapter.createOrder({
-      amount: 50000,
-      currency: 'INR',
-      receipt: 'ORD-2026-00099'
-    });
-    expect(result.status).toBe('cod_pending');
-    expect(result.providerOrderId).toBe('COD-ORD-2026-00099');
+describe('capability flags gate behaviour', () => {
+  const order = { amount: 100, currency: 'INR', receipt: 'x' };
+  const refund = { providerPaymentId: 'pay_1', amount: 100 };
+
+  it('cod: refuses online orders and refunds as rejections, however often they are tried', async () => {
+    const provider = createPaymentProvider({
+      PAYMENT_PROVIDER: 'cod',
+      PAYMENT_CB_FAILURE_THRESHOLD: '1'
+    } as NodeJS.ProcessEnv);
+    for (let i = 0; i < 3; i += 1) {
+      // Still a rejection on the third try: the breaker never opened (that would be a 503).
+      expect(isPaymentProviderRejection(await provider.createOrder(order).catch((e: unknown) => e))).toBe(true);
+      expect(isPaymentProviderRejection(await provider.initiateRefund(refund).catch((e: unknown) => e))).toBe(true);
+    }
+  });
+
+  it('noop: simulates an order but refuses the refund because supportsRefunds is false', async () => {
+    const provider = createPaymentProvider({ PAYMENT_PROVIDER: 'noop' } as NodeJS.ProcessEnv);
+    await expect(provider.createOrder(order)).resolves.toMatchObject({ amount: 100 });
+    expect(isPaymentProviderRejection(await provider.initiateRefund(refund).catch((e: unknown) => e))).toBe(true);
+  });
+
+  it('unconfigured: keeps its own "configure it in Ops" error, which is retryable', async () => {
+    const provider = createPaymentProvider({ NODE_ENV: 'production' } as NodeJS.ProcessEnv);
+    await expect(provider.initiateRefund(refund)).rejects.toMatchObject({ statusCode: 503 });
   });
 });
 

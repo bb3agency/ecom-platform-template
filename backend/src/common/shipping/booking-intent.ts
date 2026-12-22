@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 /**
  * In-flight courier booking recovery (be-rel-02 follow-up).
  *
@@ -27,7 +29,27 @@ export type BookingIntentMeta = {
   clientReference: string;
   startedAt: string;
   sweepRequeues: number;
+  /** What was sent to the courier (`bookingContentKey`). Absent on intents written before core 0.7. */
+  contentKey?: string;
 };
+
+/**
+ * Fingerprint of everything the courier is told about money and goods. A courier order made for
+ * another total collects the wrong cash, so it may be resumed only when this still matches.
+ */
+export function bookingContentKey(order: {
+  total: number;
+  paymentMode?: string | null;
+  items: ReadonlyArray<{ variantId: string; quantity: number; totalPrice?: number | null }>;
+}): string {
+  const items = order.items
+    .map((item) => `${item.variantId}:${item.quantity}:${item.totalPrice ?? ''}`)
+    .sort();
+  return createHash('sha256')
+    .update(JSON.stringify([order.total, order.paymentMode ?? null, items]))
+    .digest('hex')
+    .slice(0, 32);
+}
 
 type ShipmentLike = {
   status?: string | null;
@@ -56,7 +78,8 @@ export function readBookingIntentMeta(webhookPayload: unknown): BookingIntentMet
     clientReference: raw.clientReference,
     startedAt: typeof raw.startedAt === 'string' ? raw.startedAt : new Date(0).toISOString(),
     sweepRequeues:
-      typeof raw.sweepRequeues === 'number' && Number.isFinite(raw.sweepRequeues) ? raw.sweepRequeues : 0
+      typeof raw.sweepRequeues === 'number' && Number.isFinite(raw.sweepRequeues) ? raw.sweepRequeues : 0,
+    ...(typeof raw.contentKey === 'string' ? { contentKey: raw.contentKey } : {})
   };
 }
 
@@ -68,14 +91,16 @@ export function readBookingIntentMeta(webhookPayload: unknown): BookingIntentMet
 export function buildBookingIntentPayload(
   clientReference: string,
   previous: BookingIntentMeta | null,
-  now: Date = new Date()
+  now: Date = new Date(),
+  contentKey?: string
 ): { bookingIntent: BookingIntentMeta } {
   const carried = previous?.clientReference === clientReference ? previous : null;
   return {
     bookingIntent: {
       clientReference,
       startedAt: carried?.startedAt ?? now.toISOString(),
-      sweepRequeues: carried?.sweepRequeues ?? 0
+      sweepRequeues: carried?.sweepRequeues ?? 0,
+      ...(contentKey ? { contentKey } : {})
     }
   };
 }

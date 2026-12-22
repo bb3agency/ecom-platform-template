@@ -402,7 +402,7 @@ export function CheckoutForm() {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, deliveryEnabled, pincode, paymentMode, cart?.coupon?.id, quoteRetryNonce]);
+  }, [accessToken, deliveryEnabled, pincode, paymentMode, cart?.coupon?.id, cart?.subtotal, quoteRetryNonce]);
 
   const clearSavedAddressOnManualEdit = () => {
     if (selectedAddressId) setSelectedAddressId(null);

@@ -53,6 +53,19 @@ describe("buildOrdersExportQuery", () => {
     expect(query.get("from")).toBe(new Date(2026, 10, 1, 0, 0, 0, 0).toISOString());
     expect(query.get("to")).toBe(new Date(2026, 10, 7, 23, 59, 59, 999).toISOString());
   });
+
+  it("exports what the refund and delivery filters show", () => {
+    const query = new URLSearchParams(
+      buildOrdersExportQuery({
+        from: "2026-11-01",
+        to: "2026-11-07",
+        refund: "owed",
+        deliveryEnabled: "false",
+      }).slice(1),
+    );
+    expect(query.get("refund")).toBe("owed");
+    expect(query.get("deliveryEnabled")).toBe("false");
+  });
 });
 
 describe("normalizePagination", () => {

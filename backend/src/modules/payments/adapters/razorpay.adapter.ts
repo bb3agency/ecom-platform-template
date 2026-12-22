@@ -36,6 +36,7 @@ type RazorpayPaymentEntity = {
   status?: unknown;
   amount?: unknown;
   currency?: unknown;
+  fee?: unknown;
   created_at?: unknown;
 };
 
@@ -183,6 +184,7 @@ export class RazorpayAdapter implements PaymentProviderAdapter {
             typeof payment.order_id === 'string' && payment.order_id.length > 0 ? payment.order_id : null,
           amount: typeof payment.amount === 'number' ? payment.amount : 0,
           currency: typeof payment.currency === 'string' ? payment.currency : 'INR',
+          ...(typeof payment.fee === 'number' ? { fee: payment.fee } : {}),
           createdAt: new Date((typeof payment.created_at === 'number' ? payment.created_at : 0) * 1000)
         }
       ];

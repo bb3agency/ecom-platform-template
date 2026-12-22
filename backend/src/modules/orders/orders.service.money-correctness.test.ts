@@ -58,6 +58,7 @@ function buildReturnHarness(opts: {
   };
 
   const tx = {
+    $queryRaw: vi.fn().mockResolvedValue([]),
     returnRequest: {
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       findUniqueOrThrow: vi.fn().mockResolvedValue(refundedRow)
@@ -78,7 +79,26 @@ function buildReturnHarness(opts: {
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       findUnique: vi.fn().mockResolvedValue({ quantity: 5, lowStockThreshold: 0, lowStockAlerted: false })
     },
-    inventoryAdjustment: { create: vi.fn().mockResolvedValue({ id: 'adj_1' }) }
+    inventoryAdjustment: { create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
+    // The debt is recorded from a fresh read of the payment inside the transaction.
+    payment: {
+      findUnique: vi.fn(async () =>
+        opts.payment === null
+          ? null
+          : {
+              id: 'pay_row',
+              refundOwedPaise: 0,
+              ...(opts.payment ?? {
+                status: PaymentStatus.CAPTURED,
+                providerPaymentId: 'pay_1',
+                amount: 32000,
+                refundedAmountPaise: 0,
+                refundPendingAmountPaise: 0
+              })
+            }
+      ),
+      updateMany: vi.fn().mockResolvedValue({ count: 1 })
+    }
   };
 
   const fastify = {
@@ -100,7 +120,12 @@ function buildReturnHarness(opts: {
             paymentMode: opts.paymentMode ?? 'PREPAID',
             subtotal: 30000,
             discountAmount: 3000,
-            items: orderItems.map((i) => ({ id: i.id, quantity: i.quantity, unitPrice: i.unitPrice })),
+            items: orderItems.map((i) => ({
+              id: i.id,
+              quantity: i.quantity,
+              unitPrice: i.unitPrice,
+              totalPrice: i.unitPrice * i.quantity
+            })),
             payment:
               opts.payment === undefined
                 ? {
@@ -242,7 +267,7 @@ describe('adminUpdateReturnRequest — refund on REFUNDED (defect 1)', () => {
     expect(data.returnStatusLine).not.toContain('5-7 business days');
   });
 
-  it('records a manual refund owed when the payment has no refundable balance left', async () => {
+  it('asks for no further refund when the whole payment was already refunded', async () => {
     const { service, outbox, history } = buildReturnHarness({
       returnStatus: 'PICKED_UP',
       payment: {
@@ -257,7 +282,8 @@ describe('adminUpdateReturnRequest — refund on REFUNDED (defect 1)', () => {
     await service.adminUpdateReturnRequest('admin_1', 'rr_1', { status: 'REFUNDED' });
 
     expect(refundJobs(outbox)).toHaveLength(0);
-    expect(history.some((h) => h.note.startsWith('Refund still owed'))).toBe(true);
+    expect(history.some((h) => h.note.startsWith('Refund still owed'))).toBe(false);
+    expect(history.some((h) => h.note.startsWith('Return completed'))).toBe(true);
   });
 });
 
@@ -295,6 +321,7 @@ function buildCancelHarness() {
   };
 
   const tx = {
+    $queryRaw: vi.fn().mockResolvedValue([]),
     order: {
       findFirst: vi.fn().mockResolvedValue(order),
       update: vi.fn().mockResolvedValue({ id: 'order_1' }),
@@ -408,9 +435,11 @@ function buildItemEditHarness(payment: { id: string; status: PaymentStatus; amou
         totalPrice: data.totalPrice
       }))
     },
-    order: { update: orderUpdate },
+    $queryRaw: vi.fn().mockResolvedValue([]),
+    order: { findUnique: vi.fn().mockResolvedValue(order), update: orderUpdate },
     payment: { updateMany: paymentUpdateMany },
-    orderStatusHistory: { create: historyCreate },
+    orderStatusHistory: { create: historyCreate, findFirst: vi.fn().mockResolvedValue({ id: 'hist_deducted' }) },
+    outboxMessage: { create: vi.fn().mockResolvedValue({}) },
     inventory: {
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       findUnique: vi.fn().mockResolvedValue({ quantity: 9, lowStockThreshold: 0, lowStockAlerted: false })

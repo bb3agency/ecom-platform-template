@@ -13,7 +13,19 @@ import { formatPrice } from "@/lib/format-price";
 import { APP_NAME } from "@/lib/constants";
 import { Button } from "@/components/ui/button";
 import { createIdempotencyKey } from "@/lib/idempotency";
-import { confirmWithRetry, shouldRedirectPaymentToLogin } from "@/lib/checkout-submit";
+import { buildCheckoutOutcomeUrl } from "@/lib/checkout-outcome";
+import { shouldRedirectPaymentToLogin } from "@/lib/checkout-submit";
+import { createMutationGate } from "@/lib/mutation-gate";
+import {
+  clearPendingPayment,
+  confirmPendingPayment,
+  isAwaitingPayment,
+  loadPendingPayment,
+  resolvePaymentPageView,
+  savePendingPayment,
+  type PendingPayment,
+} from "@/lib/pending-payment";
+import { createRetryableAction } from "@/lib/retryable-action";
 
 function PaymentContent() {
   const searchParams = useSearchParams();
@@ -28,6 +40,10 @@ function PaymentContent() {
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /** A payment was made that the order does not show yet: "Pay Now" stays hidden. */
+  const [pendingPayment, setPendingPayment] = useState<PendingPayment | null>(null);
+  const [retryAction] = useState(createRetryableAction);
+  const [payGate] = useState(() => createMutationGate());
 
   // Only signed-out customers go to sign-in — and only after the cookie
   // restore has finished, so a returning customer is not bounced (or looped).
@@ -45,6 +61,11 @@ function PaymentContent() {
       try {
         const data = await getMyOrder(orderId, accessToken);
         if (!cancelled) {
+          if (isAwaitingPayment(data.status)) {
+            setPendingPayment(loadPendingPayment(data.id));
+          } else {
+            clearPendingPayment(data.id);
+          }
           setOrder(data);
         }
       } catch (err) {
@@ -59,15 +80,37 @@ function PaymentContent() {
     };
   }, [accessToken, orderId]);
 
-  const handlePay = async () => {
+  /** Safe to call any number of times: it always sends the same verify request and key. */
+  const confirmPayment = async (payment: PendingPayment) => {
+    setBusy(true);
+    const currentToken = () => useAuthStore.getState().accessToken ?? accessToken ?? "";
+    const result = await confirmPendingPayment(payment, {
+      verify: ({ orderId: paidOrderId, razorpayPaymentId, razorpaySignature, verifyKey }) =>
+        verifyPayment({ orderId: paidOrderId, razorpayPaymentId, razorpaySignature }, currentToken(), verifyKey),
+      loadOrder: (paidOrderId) => getMyOrder(paidOrderId, currentToken()),
+    });
+    setBusy(false);
+    if (result.kind === "unconfirmed") return;
+    // The stored record stays until the order itself shows the payment, so coming back
+    // here while it is still processing does not offer to pay again.
+    clearPendingMerge();
+    clearCart();
+    if (result.kind === "settled") {
+      clearPendingPayment(payment.orderId);
+      push(buildCheckoutOutcomeUrl(result.order));
+      return;
+    }
+    push(`/checkout/success?orderId=${payment.orderId}`);
+  };
+
+  const startPayment = async () => {
     if (!accessToken || !order) return;
     setBusy(true);
     setError(null);
     setStatusMessage(null);
 
     try {
-      const paymentInitKey = createIdempotencyKey();
-      const payment = await retryPayment(order.id, accessToken, paymentInitKey);
+      const payment = await retryAction.run(order.id, (key) => retryPayment(order.id, accessToken, key));
       const razorpayKey = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
 
       if (!razorpayKey) {
@@ -99,28 +142,16 @@ function PaymentContent() {
           razorpay_payment_id: string;
           razorpay_signature: string;
         }) => {
-          try {
-            // Money is already captured: retry the SAME verify (same key) on
-            // timeouts/5xx instead of surfacing a one-shot failure.
-            await confirmWithRetry(() =>
-              verifyPayment(
-                {
-                  orderId: order.id,
-                  razorpayPaymentId: response.razorpay_payment_id,
-                  razorpaySignature: response.razorpay_signature,
-                },
-                useAuthStore.getState().accessToken ?? accessToken,
-                verifyKey,
-              ),
-            );
-            clearPendingMerge();
-            clearCart();
-            push(`/checkout/success?orderId=${order.id}`);
-          } catch (verifyError) {
-            setError(getApiErrorMessage(verifyError));
-          } finally {
-            setBusy(false);
-          }
+          // From here on the money may be captured. Record that before anything can fail.
+          const paid: PendingPayment = {
+            orderId: order.id,
+            razorpayPaymentId: response.razorpay_payment_id,
+            razorpaySignature: response.razorpay_signature,
+            verifyKey,
+          };
+          savePendingPayment(paid);
+          setPendingPayment(paid);
+          await confirmPayment(paid);
         },
         modal: {
           ondismiss: () => {
@@ -134,8 +165,17 @@ function PaymentContent() {
     } catch (err) {
       setError(getApiErrorMessage(err));
       setBusy(false);
+      // Refused because the order was paid or cancelled elsewhere: show its real state.
+      try {
+        setOrder(await getMyOrder(order.id, useAuthStore.getState().accessToken ?? accessToken));
+      } catch {
+        // Keep the order already on screen; the error above still explains the failure.
+      }
     }
   };
+
+  // The gate also stops a double click from opening two Razorpay windows.
+  const handlePay = () => void payGate.run("pay", startPayment);
 
   if (!orderId) {
     return <p className="text-sm text-destructive">Missing order ID parameters.</p>;
@@ -157,11 +197,9 @@ function PaymentContent() {
     return <p className="text-sm text-muted-foreground">Loading order details...</p>;
   }
 
-  const canRetry =
-    order.paymentMode !== "COD" &&
-    (order.status === "PENDING_PAYMENT" || order.status === "PAYMENT_FAILED");
+  const view = resolvePaymentPageView(order, pendingPayment);
 
-  if (order.paymentMode === "COD") {
+  if (view === "cod") {
     return (
       <p className="text-sm text-muted-foreground">
         This order uses Cash on Delivery.{" "}
@@ -172,7 +210,37 @@ function PaymentContent() {
     );
   }
 
-  if (!canRetry) {
+  if (view === "confirming" && pendingPayment) {
+    return (
+      <div className="mx-auto max-w-md rounded-2xl border border-border bg-card p-6 shadow-sm">
+        <h1 className="mb-4 font-heading text-2xl font-bold text-primary">Confirming your payment</h1>
+        <div className="mb-6 grid gap-3 text-sm text-muted-foreground" role="status">
+          <p>
+            Razorpay has accepted your payment for order{" "}
+            <span className="font-mono font-bold text-primary">{order.orderNumber}</span>, and we are
+            still confirming it.
+          </p>
+          <p className="font-medium text-foreground">Please don&apos;t pay again.</p>
+          <p>
+            If this doesn&apos;t clear in a few minutes, contact us with payment ID{" "}
+            <span className="break-all font-mono text-foreground">{pendingPayment.razorpayPaymentId}</span>.
+          </p>
+        </div>
+        <Button
+          onClick={() => void confirmPayment(pendingPayment)}
+          disabled={busy}
+          className="h-12 w-full rounded-full bg-primary font-bold text-white transition-colors hover:bg-accent"
+        >
+          {busy ? "Checking..." : "Check again"}
+        </Button>
+        <a href={`/orders/${order.id}`} className="mt-4 inline-block text-sm underline text-primary">
+          View order details
+        </a>
+      </div>
+    );
+  }
+
+  if (view === "closed") {
     return (
       <div className="mx-auto max-w-md rounded-2xl border border-border bg-card p-6 shadow-sm">
         <h1 className="mb-4 font-heading text-2xl font-bold text-primary">Payment unavailable</h1>

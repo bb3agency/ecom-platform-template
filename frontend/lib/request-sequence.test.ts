@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { createRequestSequence } from "@/lib/request-sequence";
+import { describe, expect, it, vi } from "vitest";
+import { createRequestSequence, runLatest } from "@/lib/request-sequence";
 
 describe("createRequestSequence", () => {
   it("treats only the most recent ticket as current", () => {
@@ -30,5 +30,60 @@ describe("createRequestSequence", () => {
     b.begin();
     b.begin();
     expect(a.isLatest(ticketA)).toBe(true);
+  });
+});
+
+describe("runLatest", () => {
+  const after = <T>(ms: number, value: T) =>
+    new Promise<T>((resolve) => setTimeout(() => resolve(value), ms));
+  const failAfter = (ms: number) =>
+    new Promise<string>((_, reject) => setTimeout(() => reject(new Error("late")), ms));
+
+  function screen() {
+    const state = { rows: "", error: false, loading: true };
+    return {
+      state,
+      handlers: {
+        success: (value: string) => {
+          state.rows = value;
+          state.error = false;
+        },
+        error: () => {
+          state.error = true;
+        },
+        settled: () => {
+          state.loading = false;
+        },
+      },
+    };
+  }
+
+  it("shows the newest filter's rows when the older response lands last", async () => {
+    const seq = createRequestSequence();
+    const { state, handlers } = screen();
+    await Promise.all([
+      runLatest(seq, () => after(30, "old filter"), handlers),
+      runLatest(seq, () => after(5, "new filter"), handlers),
+    ]);
+    expect(state).toEqual({ rows: "new filter", error: false, loading: false });
+  });
+
+  it("ignores an older failure, and keeps loading until the newest request ends", async () => {
+    const seq = createRequestSequence();
+    const { state, handlers } = screen();
+    const older = runLatest(seq, () => failAfter(5), handlers);
+    const newer = runLatest(seq, () => after(30, "rows"), handlers);
+    await older;
+    expect(state).toEqual({ rows: "", error: false, loading: true });
+    await newer;
+    expect(state).toEqual({ rows: "rows", error: false, loading: false });
+  });
+
+  it("reports the latest request's own failure", async () => {
+    const error = vi.fn();
+    const settled = vi.fn();
+    await runLatest(createRequestSequence(), () => failAfter(1), { success: vi.fn(), error, settled });
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(settled).toHaveBeenCalledTimes(1);
   });
 });

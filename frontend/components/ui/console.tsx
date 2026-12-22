@@ -261,7 +261,8 @@ export function Notice({
       className={cn("console-notice flex min-w-0 flex-wrap items-start gap-3 rounded-lg px-4 py-3 text-sm", className)}
     >
       {Icon ? <Icon className="mt-0.5 size-4 shrink-0" aria-hidden /> : null}
-      <div className="min-w-0 flex-1">
+      {/* The basis makes the action drop below the text on phones instead of squeezing it. */}
+      <div className={cn("min-w-0 flex-1", action ? "basis-52" : "")}>
         {title ? <p className="font-medium">{title}</p> : null}
         {children ? <div className={cn("text-muted-foreground", title ? "mt-0.5" : "")}>{children}</div> : null}
       </div>

@@ -21,3 +21,33 @@ export function createRequestSequence(): RequestSequence {
     isLatest: (ticket) => ticket === current,
   };
 }
+
+export interface LatestRequestHandlers<T> {
+  success: (value: T) => void;
+  error: (error: unknown) => void;
+  /** After either handler. Clear loading flags here. */
+  settled?: () => void;
+}
+
+/**
+ * Run a request whose handlers fire only while it is still the latest one of
+ * `sequence`, so an older response, failure or "finished loading" is dropped.
+ * Never rejects.
+ */
+export async function runLatest<T>(
+  sequence: RequestSequence,
+  request: () => Promise<T>,
+  handlers: LatestRequestHandlers<T>,
+): Promise<void> {
+  const ticket = sequence.begin();
+  let apply: () => void;
+  try {
+    const value = await request();
+    apply = () => handlers.success(value);
+  } catch (error) {
+    apply = () => handlers.error(error);
+  }
+  if (!sequence.isLatest(ticket)) return;
+  apply();
+  handlers.settled?.();
+}

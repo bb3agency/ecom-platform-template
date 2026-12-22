@@ -1,11 +1,48 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  allTimeRange,
   defaultDateRange,
   prevRange,
   rangeToISO,
   spanDays,
   trendPeriodLabel,
 } from "@/components/admin/AdminDateRangePicker";
+import { localDay, localDaysBack } from "@/lib/local-day";
+
+describe("quick ranges shortly after midnight in India", () => {
+  const originalTz = process.env.TZ;
+
+  beforeEach(() => {
+    process.env.TZ = "Asia/Kolkata";
+    vi.useFakeTimers();
+    // 15 Nov 2026, 02:00 IST — still 14 Nov in UTC.
+    vi.setSystemTime(new Date("2026-11-14T20:30:00.000Z"));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    if (originalTz === undefined) delete process.env.TZ;
+    else process.env.TZ = originalTz;
+  });
+
+  it("ends the default range today, not yesterday", () => {
+    expect(defaultDateRange()).toEqual({ from: "2026-11-09", to: "2026-11-15" });
+    const { fromISO, toISO } = rangeToISO("2026-11-15", "2026-11-15");
+    const now = Date.now();
+    expect(Date.parse(fromISO)).toBeLessThan(now);
+    expect(Date.parse(toISO)).toBeGreaterThan(now);
+  });
+
+  it("agrees with the all-time range about what today is", () => {
+    expect(allTimeRange().to).toBe(defaultDateRange().to);
+  });
+
+  it("gives the local day for pickers, exports and file names", () => {
+    expect(localDay()).toBe("2026-11-15");
+    expect(localDaysBack(0)).toEqual({ from: "2026-11-15", to: "2026-11-15" });
+    expect(localDaysBack(30)).toEqual({ from: "2026-10-16", to: "2026-11-15" });
+  });
+});
 
 describe("AdminDateRangePicker helpers", () => {
   it("defaultDateRange returns a 7-day inclusive window ending today", () => {

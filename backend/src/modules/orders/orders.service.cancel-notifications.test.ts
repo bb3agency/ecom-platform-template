@@ -42,6 +42,7 @@ describe('OrdersService cancellation notification enqueue', () => {
     const notificationsAdd = vi.fn().mockResolvedValue(undefined);
     const orderProcessingAdd = vi.fn().mockResolvedValue(undefined);
     const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
       order: {
         findFirst: vi.fn().mockResolvedValue(
           buildSerializedOrderSource({
@@ -110,6 +111,7 @@ describe('OrdersService cancellation notification enqueue', () => {
   it('does not restore inventory when cancelling COD order before worker side effects complete', async () => {
     const notificationsAdd = vi.fn().mockResolvedValue(undefined);
     const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
       order: {
         findFirst: vi.fn().mockResolvedValue(
           buildSerializedOrderSource({
@@ -162,6 +164,7 @@ describe('OrdersService cancellation notification enqueue', () => {
     const orderProcessingAdd = vi.fn().mockResolvedValue(undefined);
     const refundsAdd = vi.fn().mockResolvedValue(undefined);
     const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
       order: {
         findUnique: vi.fn().mockResolvedValue(
           buildSerializedOrderSource({
@@ -282,6 +285,7 @@ describe('OrdersService cancellation notification enqueue', () => {
 
   it('rejects admin cancellation when order is pending payment', async () => {
     const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
       order: {
         findUnique: vi.fn().mockResolvedValue(
           buildSerializedOrderSource({

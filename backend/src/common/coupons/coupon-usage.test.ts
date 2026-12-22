@@ -1,4 +1,4 @@
-import { OrderStatus } from '@prisma/client';
+import { OrderStatus, type Prisma } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
 import {
   assertCouponWithinUsageLimits,
@@ -10,11 +10,9 @@ import {
 } from './coupon-usage';
 
 describe('coupon usage helpers', () => {
-  it('reserves coupons for pending payment and payment failed orders', () => {
-    expect(COUPON_RESERVED_ORDER_STATUSES).toEqual([
-      OrderStatus.PENDING_PAYMENT,
-      OrderStatus.PAYMENT_FAILED
-    ]);
+  it('reserves coupons for orders awaiting payment, never for a failed payment', () => {
+    expect(COUPON_RESERVED_ORDER_STATUSES).toEqual([OrderStatus.PENDING_PAYMENT]);
+    expect(COUPON_RESERVED_ORDER_STATUSES).not.toContain(OrderStatus.PAYMENT_FAILED);
     expect(COUPON_RESERVED_ORDER_STATUSES).not.toContain(OrderStatus.CONFIRMED);
     expect(COUPON_RESERVED_ORDER_STATUSES).not.toContain(OrderStatus.REFUNDED);
     expect(COUPON_RESERVED_ORDER_STATUSES).not.toContain(OrderStatus.CANCELLED);
@@ -33,14 +31,16 @@ describe('coupon usage helpers', () => {
     expect(count).toHaveBeenNthCalledWith(1, {
       where: {
         coupons: { some: { id: 'coupon_1' } },
-        status: { in: COUPON_RESERVED_ORDER_STATUSES }
+        status: { in: COUPON_RESERVED_ORDER_STATUSES },
+        updatedAt: { gte: expect.any(Date) }
       }
     });
     expect(count).toHaveBeenNthCalledWith(2, {
       where: {
         userId: 'user_1',
         coupons: { some: { id: 'coupon_1' } },
-        status: { in: COUPON_RESERVED_ORDER_STATUSES }
+        status: { in: COUPON_RESERVED_ORDER_STATUSES },
+        updatedAt: { gte: expect.any(Date) }
       }
     });
   });
@@ -94,6 +94,43 @@ describe('coupon usage helpers', () => {
     ).resolves.toBeUndefined();
   });
 
+  it('gives a once-per-customer coupon back after a failed or abandoned payment', async () => {
+    const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60 * 1000);
+    const orders = [
+      { id: 'failed', status: OrderStatus.PAYMENT_FAILED, updatedAt: minutesAgo(1) },
+      { id: 'abandoned', status: OrderStatus.PENDING_PAYMENT, updatedAt: minutesAgo(45) }
+    ];
+    const count = vi.fn(async ({ where }: Prisma.OrderCountArgs) => {
+      const filter = where as {
+        status: { in: OrderStatus[] };
+        updatedAt?: { gte: Date };
+        id?: { not: string };
+      };
+      return orders.filter(
+        (order) =>
+          filter.status.in.includes(order.status) &&
+          (!filter.updatedAt || order.updatedAt >= filter.updatedAt.gte) &&
+          order.id !== filter.id?.not
+      ).length;
+    });
+    const client = {
+      order: { count },
+      couponUsage: { count: vi.fn().mockResolvedValue(0), findMany: vi.fn(), delete: vi.fn() }
+    };
+    const coupon = { id: 'coupon_1', usesCount: 0, maxUsesTotal: 1, maxUsesPerUser: 1 };
+
+    await expect(assertCouponWithinUsageLimits(client, coupon, 'user_1')).resolves.toBeUndefined();
+
+    // A checkout that is still in progress keeps its slot, except against itself.
+    orders.push({ id: 'live', status: OrderStatus.PENDING_PAYMENT, updatedAt: minutesAgo(2) });
+    await expect(assertCouponWithinUsageLimits(client, coupon, 'user_1')).rejects.toMatchObject({
+      code: 'COUPON_USAGE_EXCEEDED'
+    });
+    await expect(
+      assertCouponWithinUsageLimits(client, coupon, 'user_1', 'live')
+    ).resolves.toBeUndefined();
+  });
+
   it('allows reuse after refund when only usesCount reflects finalized orders', async () => {
     const client = {
       order: {
@@ -119,11 +156,12 @@ describe('coupon usage helpers', () => {
     const tx = {
       couponUsage: {
         findUnique: vi.fn().mockResolvedValue(null),
-        create: vi.fn().mockResolvedValue(undefined)
+        create: vi.fn().mockResolvedValue(undefined),
+        count: vi.fn().mockResolvedValue(0)
       },
       coupon: {
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-        update: vi.fn().mockResolvedValue(undefined)
+        findUnique: vi.fn().mockResolvedValue({ usesCount: 2, maxUsesTotal: null, maxUsesPerUser: null }),
+        updateMany: vi.fn().mockResolvedValue({ count: 1 })
       }
     };
 
@@ -134,7 +172,7 @@ describe('coupon usage helpers', () => {
       coupons: [{ id: 'coupon_1', usesCount: 2 }]
     });
 
-    expect(tx.coupon.update).toHaveBeenCalledOnce();
+    expect(tx.coupon.updateMany).toHaveBeenCalledOnce();
     expect(tx.couponUsage.create).toHaveBeenCalledWith({
       data: {
         couponId: 'coupon_1',
@@ -152,7 +190,7 @@ describe('coupon usage helpers', () => {
       coupons: [{ id: 'coupon_1', usesCount: 3 }]
     });
 
-    expect(tx.coupon.update).toHaveBeenCalledOnce();
+    expect(tx.coupon.updateMany).toHaveBeenCalledOnce();
     expect(tx.couponUsage.create).toHaveBeenCalledOnce();
   });
 
@@ -194,9 +232,9 @@ describe('coupon usage helpers', () => {
       return {
         coupon: {
           findUnique,
-          updateMany: vi.fn(),
-          // Plain function: the atomic path is taken only when update is not a vi mock.
-          update: async () => undefined
+          // A vi mock like every other delegate: the caps must hold whatever the client looks like.
+          update: vi.fn(),
+          updateMany: vi.fn()
         },
         couponUsage: {
           findUnique: vi.fn().mockResolvedValue(null),

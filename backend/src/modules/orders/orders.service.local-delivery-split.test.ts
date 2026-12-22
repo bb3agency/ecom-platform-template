@@ -89,6 +89,7 @@ function buildTx(items: ReturnType<typeof cartItem>[]) {
       })
     },
     orderItem: { create: vi.fn().mockResolvedValue(undefined) },
+    outboxMessage: { create: vi.fn().mockResolvedValue(undefined) },
     orderStatusHistory: { create: vi.fn().mockResolvedValue(undefined) },
     cartItem: { deleteMany: vi.fn().mockResolvedValue(undefined) },
     payment: { create: vi.fn().mockResolvedValue({ id: 'pay_1' }) }

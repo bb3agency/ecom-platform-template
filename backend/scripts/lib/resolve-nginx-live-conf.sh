@@ -9,7 +9,7 @@
 # considered filenames ending in `.conf`, both in its candidate list and in its
 # `server_name` fallback greps. Debian/Ubuntu's nginx convention — which both live
 # client VPSes use — has NO extension:
-#     /etc/nginx/sites-available/raghavaorganics.com
+#     /etc/nginx/sites-available/example.com
 # So resolution always fell through to the "first deploy" default
 # (`<domain>.conf`, a path that does not exist), which meant:
 #   * drift detection silently never fired — every deploy logged "first deploy?",

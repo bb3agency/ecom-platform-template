@@ -53,6 +53,8 @@ export type ProviderCapturedPayment = {
   providerOrderId: string | null;
   amount: number;
   currency: string;
+  /** Provider fee including tax (paise), when the provider reports one. */
+  fee?: number;
   createdAt: Date;
 };
 

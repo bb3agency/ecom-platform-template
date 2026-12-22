@@ -476,6 +476,90 @@ describe('CartService dual-provider delivery rates', () => {
     expect(mismatched).toBeNull();
   });
 
+  describe('asks couriers about the actual payment mode and parcel', () => {
+    // Shiprocket answers per query: no COD courier at this pincode, nobody carries over 20 kg.
+    const stubShiprocketOnly = () => {
+      vi.stubEnv('DELHIVERY_API_KEY', '');
+      vi.stubEnv('SHIPROCKET_EMAIL', 'sr@example.com');
+      vi.stubEnv('SHIPROCKET_PASSWORD', 'srpass');
+      const queries: URLSearchParams[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          if (url.includes('auth')) {
+            return { ok: true, status: 200, text: async () => JSON.stringify({ token: 'sr-token' }) };
+          }
+          const query = new URL(url).searchParams;
+          queries.push(query);
+          const carried = query.get('cod') === '0' && Number(query.get('weight')) <= 20;
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                status: 200,
+                data: {
+                  available_courier_companies: carried
+                    ? [{ courier_company_id: 51, courier_name: 'Blue Dart', rate: 80, estimated_delivery_days: 2 }]
+                    : []
+                }
+              })
+          };
+        })
+      );
+      return queries;
+    };
+    const service = () =>
+      new CartService({
+        log: { warn: vi.fn(), info: vi.fn() },
+        prisma: {
+          deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
+          storeSettings: {
+            findUnique: vi.fn(async ({ select }: { select?: Record<string, boolean> }) =>
+              select?.pickupPincode ? { pickupPincode: '110001' } : null
+            )
+          }
+        }
+      } as unknown as FastifyInstance);
+    const quote = (paymentMode: 'COD' | 'PREPAID', weight: number) =>
+      service().getCheapestProviderQuoteForCart({
+        cart: { coupon: null, items: [{ quantity: 1, variant: { id: 'v1', weight } }] },
+        destinationPincode: '500001',
+        pickupPincode: '110001',
+        paymentMode
+      });
+
+    it.each([
+      ['cash on delivery where no courier collects cash', 'COD', 500],
+      ['a parcel heavier than any courier carries', 'PREPAID', 30_000]
+    ] as const)('refuses %s at the serviceability check', async (_name, paymentMode, weight) => {
+      const queries = stubShiprocketOnly();
+
+      await expect(quote(paymentMode, weight)).rejects.toMatchObject({
+        code: 'PINCODE_NOT_SERVICEABLE',
+        statusCode: 422
+      });
+      // Refused by the first question, so no rate was asked for.
+      expect(queries).toHaveLength(1);
+      expect(queries[0]?.get('cod')).toBe(paymentMode === 'COD' ? '1' : '0');
+      expect(Number(queries[0]?.get('weight'))).toBeGreaterThanOrEqual(weight / 1000);
+    });
+
+    it('still quotes a prepaid parcel of normal weight to the same pincode', async () => {
+      stubShiprocketOnly();
+      await expect(quote('PREPAID', 500)).resolves.toMatchObject({ provider: 'SHIPROCKET', courierCompanyId: 51 });
+    });
+
+    it('answers the pincode check for the payment mode it is given', async () => {
+      stubShiprocketOnly();
+      const check = (paymentMode?: 'COD') =>
+        service().checkPincodeServiceability('500001', paymentMode ? { paymentMode } : {});
+
+      await expect(check('COD')).resolves.toMatchObject({ serviceable: false });
+      await expect(check()).resolves.toMatchObject({ serviceable: true });
+    });
+  });
+
   it('getCheapestProviderQuoteForCart picks the cheaper provider (Delhivery) over a pricier Shiprocket', async () => {
     vi.stubEnv('DELHIVERY_API_KEY', 'delhivery_key');
     vi.stubEnv('DELHIVERY_BASE_URL', DELHIVERY_TEST_BASE_URL);

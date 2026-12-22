@@ -194,6 +194,62 @@ describe('AuthService refresh hardening + logout', () => {
     );
   });
 
+  describe('browser updates', () => {
+    const chrome = (version: string, platform = 'Windows NT 10.0; Win64; x64') =>
+      `Mozilla/5.0 (${platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Safari/537.36`;
+
+    async function refreshAs(storedHash: string | null, loginAgent: string, agentNow: string) {
+      const { fastify, mocks } = createFastifyMock();
+      const refreshToken = jwt.sign(
+        { sub: 'c-1', role: Role.CUSTOMER, jti: 'jti-1', sid: 'session-1' },
+        process.env.JWT_REFRESH_SECRET as string,
+        { algorithm: 'HS256', expiresIn: '1h' }
+      );
+      const user = { id: 'c-1', email: 'c@example.com', phone: null, firstName: 'C', lastName: 'U', role: Role.CUSTOMER, isVerified: true };
+      mocks.userFindUnique.mockResolvedValue(user);
+      const service = new AuthService(fastify);
+      const hashFor = (userAgent: string) =>
+        (service as unknown as { deriveDeviceKeyHash(c: object): string }).deriveDeviceKeyHash({ risk: { userAgent } });
+      mocks.refreshFindUnique.mockResolvedValue({
+        id: 'rt-1',
+        userId: 'c-1',
+        jti: 'jti-1',
+        sessionId: 'session-1',
+        tokenHash: bcrypt.hashSync(refreshToken, 10),
+        deviceKeyHash: storedHash ?? hashFor(loginAgent),
+        consumedAt: null,
+        revokedAt: null,
+        expiresAt: new Date(Date.now() + 60_000)
+      });
+      const result = service.refresh(refreshToken, { risk: { userAgent: agentNow } });
+      return { result, mocks, hashNow: hashFor(agentNow) };
+    }
+
+    it('keeps the session when the browser updates itself', async () => {
+      const { result } = await refreshAs(null, chrome('143.0.0.0'), chrome('144.0.0.0'));
+      await expect(result).resolves.toMatchObject({ accessToken: 'access-token' });
+    });
+
+    it('accepts a session from before the change and moves it to the new form', async () => {
+      const agent = chrome('143.0.0.0');
+      const exact = crypto.createHash('sha256').update(`ua|${agent}`).digest('hex');
+      const { result, mocks, hashNow } = await refreshAs(exact, agent, agent);
+      await expect(result).resolves.toMatchObject({ accessToken: 'access-token' });
+      expect(hashNow).not.toBe(exact);
+      expect(mocks.refreshCreate).toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ deviceKeyHash: hashNow }) })
+      );
+    });
+
+    it('still ends the session when it moves to another kind of browser', async () => {
+      const { result, mocks } = await refreshAs(null, chrome('143.0.0.0'), chrome('143.0.0.0', 'Linux; Android 10; K'));
+      await expect(result).rejects.toMatchObject({ statusCode: 401 });
+      expect(mocks.refreshUpdateMany).toHaveBeenCalledWith(
+        expect.objectContaining({ data: { revokedAt: expect.any(Date) } })
+      );
+    });
+  });
+
   it('keeps the session alive when the client IP changes but the User-Agent is unchanged', async () => {
     // Session-persistence regression: mobile carriers rotate the egress IP between
     // login and refresh. IP must NOT be part of the device binding, so this refresh

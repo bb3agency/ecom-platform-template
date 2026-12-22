@@ -326,11 +326,13 @@ export interface AdminOrderDetailFull {
     refundedAmountPaise: number;
   } | null;
   /**
-   * Cancelled order whose refund has not gone back to the customer (nothing
-   * refunded, nothing with the provider). Null when no refund is owed.
+   * Money that must go back to the customer and has not: a cancelled order, an
+   * approved return or an admin refund. Null when no refund is owed.
    */
   refundOwed?: {
     amountPaise: number;
+    /** MANUAL = cash on delivery: the merchant pays, then records it. Absent on older backends. */
+    channel?: "GATEWAY" | "MANUAL";
     /** Still on the automatic retry schedule (up to 3 days after the first failure). */
     autoRetrying: boolean;
     lastError: string | null;
@@ -358,6 +360,8 @@ export interface AdminOrderDetailFull {
     hasPdf: boolean;
     issuedAt: string;
   } | null;
+  /** One per refund against the invoice, oldest first. */
+  creditNotes?: Array<{ creditNoteNumber: string; amountPaise: number; issuedAt: string }>;
   packingBox?: {
     lengthCm: number;
     widthCm: number;
@@ -1131,6 +1135,8 @@ export function buildOrdersExportQuery(params: {
   status?: string;
   search?: string;
   paymentMode?: string;
+  refund?: string;
+  deliveryEnabled?: string;
 }): string {
   return buildAdminQuery({
     from: toIsoDateRange(params.from, false),
@@ -1138,6 +1144,8 @@ export function buildOrdersExportQuery(params: {
     status: params.status,
     search: params.search,
     paymentMode: params.paymentMode,
+    refund: params.refund,
+    deliveryEnabled: params.deliveryEnabled,
   });
 }
 

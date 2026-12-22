@@ -19,6 +19,7 @@ import {
   getMyOrder,
   cancelMyOrder,
   createReturnRequest,
+  downloadCustomerCreditNotePdf,
   downloadCustomerInvoicePdf,
   type OrderSummary,
   type OrderLineItem,
@@ -35,6 +36,7 @@ import {
   orderStatusChipClass,
   orderStatusLabel,
 } from "@/lib/order-status-ui";
+import { createRetryableAction } from "@/lib/retryable-action";
 import { toast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
 import { OrderReviewPrompt } from "@/components/product/OrderReviewPrompt";
@@ -127,6 +129,9 @@ export default function AccountOrderDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [downloadingInvoice, setDownloadingInvoice] = useState(false);
+  // Pressing the button again after a timeout must replay the request, not repeat it.
+  const [cancelAction] = useState(createRetryableAction);
+  const [returnAction] = useState(createRetryableAction);
 
   // Return request states
   const [showReturnForm, setShowReturnForm] = useState(false);
@@ -173,7 +178,9 @@ export default function AccountOrderDetailPage() {
     if (!confirm("Are you sure you want to cancel this order?")) return;
     setBusyAction("cancel");
     try {
-      await cancelMyOrder(order.id, accessToken, "Cancelled by customer");
+      await cancelAction.run(order.id, (key) =>
+        cancelMyOrder(order.id, accessToken, "Cancelled by customer", key),
+      );
       const result = await getMyOrder(order.id, accessToken);
       setOrder(result);
       toast.success("Order cancelled");
@@ -210,6 +217,18 @@ export default function AccountOrderDetailPage() {
     }
   };
 
+  const handleDownloadCreditNote = async (creditNoteNumber: string) => {
+    if (!accessToken || !order) return;
+    setDownloadingInvoice(true);
+    try {
+      await downloadCustomerCreditNotePdf(order.id, creditNoteNumber, accessToken);
+    } catch (err) {
+      toast.error(getApiErrorMessage(err));
+    } finally {
+      setDownloadingInvoice(false);
+    }
+  };
+
   const handleReturnSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!accessToken || !order) return;
@@ -234,13 +253,9 @@ export default function AccountOrderDetailPage() {
 
     setBusyAction("return");
     try {
-      await createReturnRequest(
-        order.id,
-        {
-          items: selectedItems,
-          reason: returnReason,
-        },
-        accessToken,
+      const input = { items: selectedItems, reason: returnReason };
+      await returnAction.run({ orderId: order.id, input }, (key) =>
+        createReturnRequest(order.id, input, accessToken, key),
       );
       setShowReturnForm(false);
       setReturnReason("");
@@ -485,6 +500,30 @@ export default function AccountOrderDetailPage() {
             </span>
           </div>
         </div>
+
+        {(order.creditNotes ?? []).map((note) => (
+          <div
+            key={note.creditNoteNumber}
+            className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#efe8e4] pt-3 text-xs text-[#767676]"
+          >
+            <span>
+              Credit note{" "}
+              <span className="font-mono font-bold text-[#23403d]">{note.creditNoteNumber}</span>
+              {" · "}
+              {formatPrice(note.amountPaise)} refunded{" · "}issued {formatOrderDate(note.issuedAt)}
+            </span>
+            <button
+              type="button"
+              className="inline-flex h-10 sm:h-8 items-center gap-1.5 rounded-lg border border-[#efe8e4] px-3 text-xs font-bold text-[#23403d] transition-colors hover:bg-[#faf3ef] disabled:opacity-50"
+              disabled={downloadingInvoice}
+              aria-label={`Download credit note ${note.creditNoteNumber}`}
+              onClick={() => void handleDownloadCreditNote(note.creditNoteNumber)}
+            >
+              <FileDown className="size-3.5" aria-hidden />
+              Download PDF
+            </button>
+          </div>
+        ))}
       </DetailCard>
 
       {/* ── Shipping address ───────────────────────────────────────────── */}

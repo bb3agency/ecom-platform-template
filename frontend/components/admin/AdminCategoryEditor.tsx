@@ -24,7 +24,6 @@ import { AdminFormField } from "@/components/admin/AdminFormField";
 import { useAdminFormValidation } from "@/hooks/use-admin-form-validation";
 import { resolveProductImageUrl } from "@/lib/media-url";
 import { uploadAdminCategoryImage } from "@/lib/admin-product-media";
-import { useAuthStore } from "@/stores/auth";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -89,7 +88,6 @@ export function AdminCategoryEditor({ categoryId }: AdminCategoryEditorProps) {
   const [pendingImageFile, setPendingImageFile] = useState<File | null>(null);
   const [pendingPreviewUrl, setPendingPreviewUrl] = useState<string | null>(null);
   const [uploadingImage, setUploadingImage] = useState(false);
-  const accessToken = useAuthStore((s) => s.accessToken);
 
   async function handleImageFileSelected(file: File | null) {
     if (!file) return;
@@ -101,19 +99,15 @@ export function AdminCategoryEditor({ categoryId }: AdminCategoryEditorProps) {
       });
       return;
     }
-    if (!accessToken) {
-      setError("Session expired — sign in again to upload images.");
-      return;
-    }
     setUploadingImage(true);
     setError(null);
     try {
-      const uploadedUrl = await uploadAdminCategoryImage(accessToken, categoryId, file);
+      const uploadedUrl = await uploadAdminCategoryImage(api, categoryId, file);
       setImageUrl(uploadedUrl);
       setSuccess("Category image uploaded.");
       notifyAdminDataChanged(["categories", "products", "dashboard"]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Image upload failed");
+      setError(getApiErrorMessage(err));
     } finally {
       setUploadingImage(false);
     }
@@ -223,14 +217,12 @@ export function AdminCategoryEditor({ categoryId }: AdminCategoryEditorProps) {
         });
         // Upload the held image file now that the category has an id. A failed
         // upload must not roll back the created category — surface it instead.
-        if (pendingImageFile && created?.id && accessToken) {
+        if (pendingImageFile && created?.id) {
           try {
-            await uploadAdminCategoryImage(accessToken, created.id, pendingImageFile);
+            await uploadAdminCategoryImage(api, created.id, pendingImageFile);
           } catch (uploadErr) {
             toast.error(
-              uploadErr instanceof Error
-                ? `Category created, but the image upload failed: ${uploadErr.message}`
-                : "Category created, but the image upload failed.",
+              `Category created, but the image upload failed: ${getApiErrorMessage(uploadErr)}`,
             );
           }
         }

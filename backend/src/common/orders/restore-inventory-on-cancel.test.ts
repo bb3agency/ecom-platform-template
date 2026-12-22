@@ -135,6 +135,27 @@ describe('restore-inventory-on-cancel', () => {
     expect(tx.orderStatusHistory.findFirst).not.toHaveBeenCalled();
   });
 
+  // The cancel paths load the history first and claim the status after, so the deduction can
+  // commit in between. Trusting the stale list left the sold units off the shelf for good.
+  it('restores new-flow PREPAID inventory when the deduction committed after the history was read', async () => {
+    const { tx } = makeTx();
+    tx.orderStatusHistory.findFirst.mockImplementation(async (args: { where: { triggeredBy?: string } }) =>
+      args.where.triggeredBy === 'PREPAID_CONFIRMED' ? { id: 'hist_marker' } : null
+    );
+    const staleHistory = [{ triggeredBy: 'SYSTEM', fromStatus: null, toStatus: 'CONFIRMED' }];
+    const order = {
+      id: 'order_new_flow',
+      paymentMode: 'PREPAID',
+      items: [{ variantId: 'v1', quantity: 3 }],
+      statusHistory: staleHistory
+    };
+
+    expect(await shouldRestoreInventoryOnCancel(tx as never, order)).toBe(true);
+
+    tx.orderStatusHistory.findFirst.mockResolvedValue(null);
+    expect(await shouldRestoreInventoryOnCancel(tx as never, order)).toBe(false);
+  });
+
   it('restores old-flow PREPAID inventory (born PENDING_PAYMENT, deducted at confirmation)', async () => {
     const { tx } = makeTx();
     tx.orderStatusHistory.findFirst.mockResolvedValue(null);

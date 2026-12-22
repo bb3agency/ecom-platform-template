@@ -1,6 +1,7 @@
 import { refreshAccessToken } from "@/lib/auth-api";
 import { getCurrentUser } from "@/lib/users-api";
 import { parseAccessTokenClaims } from "@/lib/jwt-utils";
+import { isTransientRequestError } from "@/lib/transient-error";
 import type { User } from "@/types/user";
 
 export type AuthSessionRestoreResult =
@@ -107,8 +108,11 @@ export async function restoreAuthSessionFromCookie(
     }
 
     return { ok: true, accessToken: refreshed.accessToken, user };
-  } catch {
-    return { ok: false, reason: "unauthorised" };
+  } catch (error) {
+    // No answer, a timeout, a 429 or a 5xx is not proof that the session ended. Report
+    // it as "timeout" (soft, retryable) — "unauthorised" clears the session and blocks
+    // any further restore until the next login.
+    return { ok: false, reason: isTransientRequestError(error) ? "timeout" : "unauthorised" };
   }
 }
 

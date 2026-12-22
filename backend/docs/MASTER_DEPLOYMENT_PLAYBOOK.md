@@ -1995,6 +1995,7 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | `API_PREFIX` | No | `/api/v1` | Route prefix for all API endpoints. Default: `/api/v1`. |
 | `LOG_LEVEL` | No | `info` | Pino log level: `fatal`, `error`, `warn`, `info`, `debug`, `trace`. |
 | `CART_RESERVATION_TTL_MINUTES` | No | `20` | How long a hot-SKU reservation holds stock. Default: `20`. |
+| `CART_RESERVATION_MAX_HOLD_MINUTES` | No | `120` | Ceiling on renewing one stock hold, counted from when it was first taken. Every cart touch renews the hold for another TTL until then. Default: `120`; values below the TTL are treated as the TTL. |
 | `LOAD_SHED_MODE` | No | `normal` | Load-shed override: `normal`, `reduced`, `emergency`. Redis override takes precedence. Default: `normal`. |
 | `ENABLE_VERBOSE_VALIDATION_ERRORS` | No | `false` | Verbose Ajv validation errors (dev only). **Must be `false` in production.** |
 
@@ -2027,7 +2028,6 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | Variable | Required | Example | Notes |
 |----------|----------|---------|-------|
 | `PAYMENT_PROVIDER` | No | `razorpay` | Default: `razorpay`. Supported: `razorpay`, `cod`, `noop` (dev only). Unrecognised values are rejected at startup. Use `cod` only for COD-only stores; normally leave as `razorpay` and enable COD via admin settings (`isCodEnabled`). |
-| `PAYMENT_PROVIDER_FAILOVER_ENABLED` | No | `false` | Enable failover to secondary provider. Default: `false`. |
 | `PAYMENT_CB_FAILURE_THRESHOLD` | No | `5` | Circuit breaker: failures before opening. Default: `5`. |
 | `PAYMENT_CB_COOLDOWN_MS` | No | `30000` | Circuit breaker: cooldown before retry. Default: `30000`. |
 | `RAZORPAY_KEY_ID` | When `PAYMENT_PROVIDER=razorpay` | `rzp_live_XXXXX` | **Use `rzp_test_*` for dev, `rzp_live_*` for production.** Not required when `PAYMENT_PROVIDER=cod`. |
@@ -2052,14 +2052,14 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | `DELHIVERY_PICKUP_PINCODE` | No | `522006` | Bootstrap default for shipping rate calc. Admin can override via settings API. |
 | `DELHIVERY_WEBHOOK_TOKEN` | **Prod** (when Delhivery active) | `webhook-token` | Token for webhook verification. |
 | `DELHIVERY_WEBHOOK_ALLOWLIST_CIDR` | No | `13.234.0.0/16` | Comma-separated CIDRs. |
-| `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS` | No | `300` | Reject webhooks with stale timestamps. Default: `300`. |
+| `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS` | No | `300` | Reject events dated further in the future than this. Old events are accepted (couriers push late); duplicates are dropped by the webhook inbox. Default: `300`. |
 | `SHIPROCKET_EMAIL` | To activate Shiprocket | `api-user@domain.com` | Presence (with PASSWORD) activates Shiprocket. Dedicated API user email. |
 | `SHIPROCKET_PASSWORD` | To activate Shiprocket | `password` | Shiprocket API user password. |
 | `SHIPROCKET_BASE_URL` | No | `https://apiv2.shiprocket.in/v1/external` | API base URL. Has sensible default. |
 | `SHIPROCKET_PICKUP_PINCODE` | No | `522006` | Bootstrap default for shipping rate calc. Admin can override via settings API. |
 | `SHIPROCKET_WEBHOOK_TOKEN` | **Prod** (when Shiprocket active) | `webhook-token` | Token for webhook verification. |
 | `SHIPROCKET_WEBHOOK_ALLOWLIST_CIDR` | No | `—` | Comma-separated CIDRs. |
-| `SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS` | No | `300` | Reject webhooks with stale timestamps. Default: `300`. |
+| `SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS` | No | `300` | Not applied: Shiprocket events are only deduplicated by the webhook inbox. |
 | `SHIPPING_WEBHOOK_ALLOWLIST_CIDR` | No | `—` | Provider-agnostic alias for shipping webhook allowlist. Falls back to `DELHIVERY_WEBHOOK_ALLOWLIST_CIDR` for backward compatibility. |
 | `TRUSTED_PROXY_ALLOWLIST_CIDR` | No | `10.0.0.0/8` | CIDRs trusted as reverse proxies (for `X-Forwarded-For`). |
 

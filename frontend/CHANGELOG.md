@@ -12,6 +12,27 @@ Each entry MUST carry the **Propagation** block.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-22
+
+### Added
+- Admin order page: record a cash on delivery refund, see what is still owed, download credit notes.
+- Loading states for the ops, sign-in, checkout and storefront routes.
+
+### Fixed
+- Checkout never offers a second payment while the first one is unconfirmed, and keeps items added late.
+- Every retry of the same action reuses its idempotency key; a refusal releases it. Image uploads, exports and PDF downloads refresh an expired session instead of failing.
+- The guest cart survives login, and an old response never replaces a newer cart.
+- A session is kept when a refresh fails for a reason other than an invalid session.
+- Admin date presets use the local day. Lists ignore responses that arrive out of order.
+- The consoles no longer show a second scrollbar, and notices stack on phones.
+
+**Propagation:**
+- Severity: **HIGH** - Layers: frontend core (checkout, cart store, API clients, admin, ops, `components/ui`) and theme
+- Migration: NO - Flag: none - Breaking: NO.
+- **Requires backend-core 0.8.0**: merge the backend sync first.
+- Theme files to carry by hand into each client (not synced): `app/(account)/orders/[id]/page.tsx` (credit notes), the `loading.tsx` files under `app/(storefront)` outside checkout, `components/storefront/ContentPageSkeleton.tsx`.
+- Rollback: revert the commit.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added

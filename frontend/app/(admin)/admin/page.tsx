@@ -20,8 +20,11 @@ import {
 import { useAdminShell } from "@/contexts/admin-shell-context";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
-import { useAuthStore } from "@/stores/auth";
-import { resolveApiBaseUrl } from "@/lib/api-base";
+import { useFileDownloader } from "@/hooks/use-authenticated-api";
+import { buildOrdersExportQuery } from "@/lib/admin-api";
+import { saveFile } from "@/lib/authenticated-download";
+import { getApiErrorMessage } from "@/lib/error-messages";
+import { toast } from "@/lib/toast";
 
 export default function AdminDashboardPage() {
   const [range, setRange] = useState<DateRange>(defaultDateRange());
@@ -31,31 +34,21 @@ export default function AdminDashboardPage() {
   const { registerExportHandler } = useAdminShell();
   const { adminUser } = useAdminAuth();
   const canExport = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.ordersExport);
-  const accessToken = useAuthStore((s) => s.accessToken);
+  const files = useFileDownloader();
 
   useEffect(() => {
     if (!canExport) return;
     return registerExportHandler(async () => {
-      const base = resolveApiBaseUrl();
-      if (!base) return;
-      const params = new URLSearchParams({
-        from: new Date(range.from + "T00:00:00").toISOString(),
-        to: new Date(range.to + "T23:59:59").toISOString(),
-      });
-      const res = await fetch(`${base}/admin/orders/export?${params}`, {
-        headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
-        credentials: "include",
-      });
-      if (!res.ok) return;
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `orders-${range.from}-to-${range.to}.csv`;
-      a.click();
-      URL.revokeObjectURL(url);
+      const filename = `orders-${range.from}-to-${range.to}.csv`;
+      try {
+        const query = buildOrdersExportQuery({ from: range.from, to: range.to });
+        const response = await files.fetch(`/admin/orders/export${query}`, "Export failed.");
+        await saveFile(response, { fallback: filename, filename });
+      } catch (err) {
+        toast.error(getApiErrorMessage(err));
+      }
     });
-  }, [registerExportHandler, range.from, range.to, accessToken, canExport]);
+  }, [registerExportHandler, range.from, range.to, files, canExport]);
 
   return (
     <ConsolePage>

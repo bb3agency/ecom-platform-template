@@ -1171,7 +1171,7 @@ PCI scope, caller-class JSON minimisation (public vs customer vs admin vs ops), 
 5. Shiprocket fires `delivered` webhook → `shipping.worker.ts` auto-marks `Payment.status = CAPTURED`; merchant website does nothing
 6. Shiprocket remits net COD amount to merchant (D+8 working days standard; D+2 with Early COD plan)
 7. `POST /payments/retry` returns `400 VALIDATION_ERROR` for COD orders
-8. `CodPaymentAdapter` implements `PaymentProviderAdapter`: `verifyPaymentSignature` always returns `true`; `verifyWebhookSignature` always returns `false`; `initiateRefund` returns a manual-refund reference
+8. `CodPaymentAdapter` implements `PaymentProviderAdapter`: `createOrder` and `initiateRefund` refuse, and both signature checks return `false`. COD refunds are paid by the merchant and recorded via `POST /admin/orders/:id/refund/manual`
 
 ### 🚚 Shipping Module (Dual-provider — `IShippingProvider`)
 - **Delhivery**: API token auth (`Authorization: Token <key>`). Programmatic AWB generation. Push webhook tracking.

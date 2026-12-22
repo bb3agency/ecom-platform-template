@@ -6,11 +6,9 @@ import { ExternalLink, FileDown, Loader2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { KeyValueList, Notice, PageHeader, Panel, StatusDot } from "@/components/ui/console";
-import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
+import { useAuthenticatedApi, useFileDownloader } from "@/hooks/use-authenticated-api";
 import type { AdminOrderDetailFull } from "@/lib/admin-api";
-import { getBrowserApiBaseUrl } from "@/lib/api-base";
-import { resolveDownloadFilename } from "@/lib/download-filename";
-import { parseApiErrorFromResponse } from "@/lib/api";
+import { saveFile } from "@/lib/authenticated-download";
 import {
   formatAdminDate,
   formatPaise,
@@ -21,8 +19,8 @@ import {
 import { isDeliveryOrder } from "@/lib/delivery-mode";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { isInvoiceEligibleOrderStatus } from "@/lib/order-status-ui";
+import { createRequestSequence, runLatest } from "@/lib/request-sequence";
 import { toast } from "@/lib/toast";
-import { useAuthStore } from "@/stores/auth";
 
 /** One fetch for the whole detail page; panels below receive the order as a prop. */
 export function useAdminOrderDetail(orderId: string) {
@@ -30,17 +28,17 @@ export function useAdminOrderDetail(orderId: string) {
   const [order, setOrder] = useState<AdminOrderDetailFull | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [sequence] = useState(createRequestSequence);
 
   const reload = useCallback(async () => {
     setError(null);
-    try {
-      setOrder(await api<AdminOrderDetailFull>(`/admin/orders/${orderId}`));
-    } catch (err) {
-      setError(getApiErrorMessage(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [api, orderId]);
+    // The 30s poll, the focus refresh and the reload after an action overlap.
+    await runLatest(sequence, () => api<AdminOrderDetailFull>(`/admin/orders/${orderId}`), {
+      success: setOrder,
+      error: (err) => setError(getApiErrorMessage(err)),
+      settled: () => setLoading(false),
+    });
+  }, [api, orderId, sequence]);
 
   useEffect(() => {
     void reload();
@@ -49,30 +47,24 @@ export function useAdminOrderDetail(orderId: string) {
   return { order, loading, error, reload };
 }
 
-function useInvoiceDownload(order: AdminOrderDetailFull | null, onGenerated: () => void) {
-  const accessToken = useAuthStore((s) => s.accessToken);
+function useDocumentDownload(order: AdminOrderDetailFull | null, onGenerated: () => void) {
+  const files = useFileDownloader();
   const [busy, setBusy] = useState(false);
 
-  async function download() {
-    if (!order || !accessToken) return;
+  /** The invoice, or one of the order's credit notes when its number is given. */
+  async function download(creditNoteNumber?: string) {
+    if (!order) return;
+    const path = creditNoteNumber ? `credit-notes/${encodeURIComponent(creditNoteNumber)}/pdf` : "invoice.pdf";
+    const invoiceFilename = order.invoice?.invoiceNumber
+      ? `${order.invoice.invoiceNumber}.pdf`
+      : `${order.orderNumber}-invoice.pdf`;
     setBusy(true);
     try {
-      const response = await fetch(`${getBrowserApiBaseUrl()}/admin/orders/${order.id}/invoice.pdf`, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-        credentials: "include",
-      });
-      if (!response.ok) throw await parseApiErrorFromResponse(response, "Unable to download invoice.");
-      const blob = await response.blob();
-      const objectUrl = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = objectUrl;
-      anchor.download = resolveDownloadFilename(
-        response,
-        order.invoice?.invoiceNumber ? `${order.invoice.invoiceNumber}.pdf` : `${order.orderNumber}-invoice.pdf`,
+      const response = await files.fetch(
+        `/admin/orders/${order.id}/${path}`,
+        creditNoteNumber ? "Unable to download credit note." : "Unable to download invoice.",
       );
-      anchor.click();
-      // Deferred: revoking synchronously can abort the save in Firefox/Safari.
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+      await saveFile(response, { fallback: creditNoteNumber ? `${creditNoteNumber}.pdf` : invoiceFilename });
       // The first download may have generated the invoice — refresh to show its number.
       if (!order.invoice?.hasPdf) onGenerated();
     } catch (err) {
@@ -93,7 +85,7 @@ export function AdminOrderDetailHeader({
   onChanged: () => void;
 }) {
   const status = orderStatusDisplay(order.status, order);
-  const invoice = useInvoiceDownload(order, onChanged);
+  const invoice = useDocumentDownload(order, onChanged);
   const canInvoice = Boolean(order.invoice?.hasPdf) || isInvoiceEligibleOrderStatus(order.status);
 
   return (
@@ -108,12 +100,27 @@ export function AdminOrderDetailHeader({
         </>
       }
       actions={
-        canInvoice ? (
-          <Button type="button" variant="outline" size="lg" onClick={() => void invoice.download()} disabled={invoice.busy}>
-            {invoice.busy ? <Loader2 className="animate-spin" aria-hidden /> : <FileDown aria-hidden />}
-            {order.invoice?.invoiceNumber ? `Invoice ${order.invoice.invoiceNumber}` : "Download invoice"}
-          </Button>
-        ) : null
+        <>
+          {canInvoice ? (
+            <Button type="button" variant="outline" size="lg" onClick={() => void invoice.download()} disabled={invoice.busy}>
+              {invoice.busy ? <Loader2 className="animate-spin" aria-hidden /> : <FileDown aria-hidden />}
+              {order.invoice?.invoiceNumber ? `Invoice ${order.invoice.invoiceNumber}` : "Download invoice"}
+            </Button>
+          ) : null}
+          {(order.creditNotes ?? []).map(({ creditNoteNumber }) => (
+            <Button
+              key={creditNoteNumber}
+              type="button"
+              variant="outline"
+              size="lg"
+              onClick={() => void invoice.download(creditNoteNumber)}
+              disabled={invoice.busy}
+            >
+              <FileDown aria-hidden />
+              {`Credit note ${creditNoteNumber}`}
+            </Button>
+          ))}
+        </>
       }
     />
   );

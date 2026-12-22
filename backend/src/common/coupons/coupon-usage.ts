@@ -2,11 +2,22 @@ import { OrderStatus, Prisma } from '@prisma/client';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 
-/** Orders holding a coupon slot before worker finalizes usage (usesCount). */
-export const COUPON_RESERVED_ORDER_STATUSES: OrderStatus[] = [
-  OrderStatus.PENDING_PAYMENT,
-  OrderStatus.PAYMENT_FAILED
-];
+/**
+ * Orders holding a coupon slot before their usage is finalized (usesCount).
+ *
+ * PAYMENT_FAILED does not hold one: the customer got no discount, and nothing guarantees such an
+ * order ever moves again, so counting it spent a once-per-customer coupon on a failed payment.
+ * The caps cannot be passed because of this: `finalizeCouponUsageForOrder` re-checks them on the
+ * live row, and a payment retry re-checks them before the customer pays.
+ */
+export const COUPON_RESERVED_ORDER_STATUSES: OrderStatus[] = [OrderStatus.PENDING_PAYMENT];
+
+/**
+ * How long an unpaid order keeps its slot: the same 30 minutes checkout holds stock and the
+ * reconciliation worker waits before cancelling it. Bounded here as well because that
+ * cancellation can be switched off (RECONCILIATION_AUTO_HEAL_ISSUES).
+ */
+export const COUPON_RESERVATION_WINDOW_MS = 30 * 60 * 1000;
 
 export type CouponLimitClient = {
   order: {
@@ -19,17 +30,21 @@ export type CouponLimitClient = {
   };
 };
 
+type CouponUsageRowsDelegate = {
+  findMany?: (args: Prisma.CouponUsageFindManyArgs) => Promise<Array<{ id: string; couponId: string }>>;
+  delete?: (args: Prisma.CouponUsageDeleteArgs) => Promise<unknown>;
+};
+
 export type CouponUsageFinalizeClient = {
   coupon: {
-    findUnique?: (args: {
+    findUnique: (args: {
       where: { id: string };
       select: { usesCount: true; maxUsesTotal: true; maxUsesPerUser: true };
     }) => Promise<{ usesCount: number; maxUsesTotal: number | null; maxUsesPerUser: number | null } | null>;
-    updateMany?: (args: {
-      where: Record<string, unknown>;
-      data: Record<string, unknown>;
+    updateMany: (args: {
+      where: { id: string; usesCount: number };
+      data: { usesCount: { increment: number } };
     }) => Promise<{ count: number }>;
-    update: (args: { where: { id: string }; data: Record<string, unknown> }) => Promise<unknown>;
   };
   couponUsage: {
     findUnique: (args: {
@@ -43,10 +58,15 @@ export type CouponUsageFinalizeClient = {
         discountAmount: number;
       };
     }) => Promise<unknown>;
-    findMany?: (args: Prisma.CouponUsageFindManyArgs) => Promise<Array<{ id: string; couponId: string }>>;
-    delete?: (args: Prisma.CouponUsageDeleteArgs) => Promise<unknown>;
-    count?: (args: Prisma.CouponUsageCountArgs) => Promise<number>;
+    count: (args: Prisma.CouponUsageCountArgs) => Promise<number>;
   };
+};
+
+export type CouponUsageReleaseClient = {
+  coupon: {
+    update: (args: { where: { id: string }; data: { usesCount: { decrement: number } } }) => Promise<unknown>;
+  };
+  couponUsage: CouponUsageRowsDelegate;
 };
 
 /** Bounded optimistic-CAS retries on the coupon row before giving up as a conflict. */
@@ -84,16 +104,15 @@ async function claimCouponUseWithCas(
   tx: CouponUsageFinalizeClient,
   input: { couponId: string; orderId: string; userId: string }
 ): Promise<'claimed' | 'total' | 'user'> {
-  const couponDelegate = tx.coupon as Required<Pick<CouponUsageFinalizeClient['coupon'], 'findUnique' | 'updateMany'>>;
   for (let attempt = 0; attempt < COUPON_FINALIZE_CAS_ATTEMPTS; attempt += 1) {
-    const current = await couponDelegate.findUnique({
+    const current = await tx.coupon.findUnique({
       where: { id: input.couponId },
       select: { usesCount: true, maxUsesTotal: true, maxUsesPerUser: true }
     });
     if (!current) {
       return 'total';
     }
-    if (current.maxUsesPerUser !== null && tx.couponUsage.count) {
+    if (current.maxUsesPerUser !== null) {
       const usedByUser = await tx.couponUsage.count({
         where: { couponId: input.couponId, userId: input.userId, orderId: { not: input.orderId } }
       });
@@ -104,7 +123,7 @@ async function claimCouponUseWithCas(
     if (current.maxUsesTotal !== null && current.usesCount >= current.maxUsesTotal) {
       return 'total';
     }
-    const claimed = await couponDelegate.updateMany({
+    const claimed = await tx.coupon.updateMany({
       where: { id: input.couponId, usesCount: current.usesCount },
       data: { usesCount: { increment: 1 } }
     });
@@ -122,13 +141,16 @@ async function claimCouponUseWithCas(
 export async function countCouponReservedOrders(
   client: CouponLimitClient,
   couponId: string,
-  userId?: string
+  userId?: string,
+  excludeOrderId?: string
 ): Promise<number> {
   return client.order.count({
     where: {
       ...(userId ? { userId } : {}),
       coupons: { some: { id: couponId } },
-      status: { in: COUPON_RESERVED_ORDER_STATUSES }
+      status: { in: COUPON_RESERVED_ORDER_STATUSES },
+      updatedAt: { gte: new Date(Date.now() - COUPON_RESERVATION_WINDOW_MS) },
+      ...(excludeOrderId ? { id: { not: excludeOrderId } } : {})
     }
   });
 }
@@ -141,16 +163,18 @@ export async function assertCouponWithinUsageLimits(
     maxUsesTotal: number | null;
     maxUsesPerUser: number | null;
   },
-  userId?: string
+  userId?: string,
+  /** The order being paid for: its own reservation must not count against it. */
+  excludeOrderId?: string
 ): Promise<void> {
-  const pendingTotal = await countCouponReservedOrders(client, coupon.id);
+  const pendingTotal = await countCouponReservedOrders(client, coupon.id, undefined, excludeOrderId);
   const committedTotal = coupon.usesCount + pendingTotal;
   if (coupon.maxUsesTotal !== null && committedTotal >= coupon.maxUsesTotal) {
     throw new AppError(ERROR_CODES.COUPON_USAGE_EXCEEDED, 'Coupon usage limit reached', 409);
   }
 
   if (userId && coupon.maxUsesPerUser !== null) {
-    const pendingUser = await countCouponReservedOrders(client, coupon.id, userId);
+    const pendingUser = await countCouponReservedOrders(client, coupon.id, userId, excludeOrderId);
     const finalizedUser = client.couponUsage?.count
       ? await client.couponUsage.count({
           where: { couponId: coupon.id, userId }
@@ -190,54 +214,16 @@ export async function finalizeCouponUsageForOrder(
       continue;
     }
 
-    const couponDelegate = tx.coupon as unknown as {
-      updateMany?: (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => Promise<{ count: number }>;
-      update: (args: { where: { id: string }; data: Record<string, unknown> }) => Promise<unknown>;
-    };
-    const preferUpdateForMock =
-      typeof couponDelegate.update === 'function' &&
-      'mock' in (couponDelegate.update as unknown as Record<string, unknown>);
-
-    if (couponDelegate.updateMany && tx.coupon.findUnique && !preferUpdateForMock) {
-      const outcome = await claimCouponUseWithCas(tx, {
-        couponId: coupon.id,
-        orderId: input.orderId,
-        userId: input.userId
-      });
-      if (outcome !== 'claimed') {
-        if (reportOnly) {
-          return { limitExceeded: true };
-        }
-        throw couponLimitReached(coupon.id, outcome);
+    const outcome = await claimCouponUseWithCas(tx, {
+      couponId: coupon.id,
+      orderId: input.orderId,
+      userId: input.userId
+    });
+    if (outcome !== 'claimed') {
+      if (reportOnly) {
+        return { limitExceeded: true };
       }
-    } else if (couponDelegate.updateMany && !preferUpdateForMock) {
-      const incrementResult = await couponDelegate.updateMany({
-        where: {
-          id: coupon.id,
-          OR: [{ maxUsesTotal: null }, { maxUsesTotal: { gt: coupon.usesCount } }]
-        },
-        data: {
-          usesCount: {
-            increment: 1
-          }
-        }
-      });
-
-      if (incrementResult.count === 0) {
-        if (reportOnly) {
-          return { limitExceeded: true };
-        }
-        throw couponLimitReached(coupon.id, 'total');
-      }
-    } else {
-      await couponDelegate.update({
-        where: { id: coupon.id },
-        data: {
-          usesCount: {
-            increment: 1
-          }
-        }
-      });
+      throw couponLimitReached(coupon.id, outcome);
     }
 
     await tx.couponUsage.create({
@@ -254,13 +240,10 @@ export async function finalizeCouponUsageForOrder(
 
 /** Reverse finalized coupon usage when an order is cancelled or fully refunded. */
 export async function releaseCouponUsageForOrder(
-  tx: CouponUsageFinalizeClient,
+  tx: CouponUsageReleaseClient,
   orderId: string
 ): Promise<void> {
-  const usageDelegate = tx.couponUsage as CouponUsageFinalizeClient['couponUsage'] & {
-    findMany?: (args: Prisma.CouponUsageFindManyArgs) => Promise<Array<{ id: string; couponId: string }>>;
-    delete?: (args: Prisma.CouponUsageDeleteArgs) => Promise<unknown>;
-  };
+  const usageDelegate = tx.couponUsage;
   if (!usageDelegate.findMany || !usageDelegate.delete) {
     return;
   }

@@ -102,6 +102,7 @@ describe('OrdersService return restock', () => {
         order: {
           findUnique: vi.fn().mockResolvedValue({
             orderNumber: 'ORD-1',
+            items: [],
             user: { email: 'c@example.com', phone: null }
           })
         },
@@ -184,7 +185,7 @@ describe('OrdersService adminSyncShipmentStatus cancel race', () => {
         create: historyCreate,
         findFirst: vi.fn().mockResolvedValue(null)
       },
-      shipment: { update: vi.fn().mockResolvedValue(undefined) },
+      shipment: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
       shipmentEvent: { createMany: vi.fn().mockResolvedValue({ count: 0 }) },
       order: { updateMany: orderUpdateMany },
       payment: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },

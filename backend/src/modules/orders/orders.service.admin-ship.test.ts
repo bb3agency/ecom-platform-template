@@ -147,6 +147,46 @@ describe('OrdersService admin ship enqueue', () => {
     expect(shippingAdd).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['owed', { refundOwedPaise: 10000, refundPendingAmountPaise: 0 }, false],
+    ['with the provider', { refundOwedPaise: 0, refundPendingAmountPaise: 10000 }, false],
+    ['the rest is owed after a part refund', { refundedAmountPaise: 4000, refundOwedPaise: 6000 }, false],
+    ['only partly owed', { refundOwedPaise: 9999, refundPendingAmountPaise: 0 }, true]
+  ])('a full refund that is %s decides whether the order can ship', async (_label, refund, canShip) => {
+    const shippingAdd = vi.fn().mockResolvedValue(undefined);
+    const order = buildOrder({
+      payment: {
+        id: 'payment_1',
+        provider: 'RAZORPAY',
+        providerOrderId: 'order_provider_1',
+        providerPaymentId: 'pay_1',
+        amount: 10000,
+        status: PaymentStatus.CAPTURED,
+        method: null,
+        refundedAmountPaise: 0,
+        refundPendingAmountPaise: 0,
+        refundOwedSince: new Date(),
+        ...refund
+      }
+    });
+    const service = new OrdersService({
+      prisma: {
+        storeSettings: { findUnique: vi.fn().mockResolvedValue({ pickupPincode: '500001' }) },
+        order: { findUnique: vi.fn().mockResolvedValue(order) }
+      },
+      queues: { shipping: { add: shippingAdd }, notifications: { add: vi.fn() } },
+      log: { error: vi.fn() }
+    } as unknown as FastifyInstance);
+
+    const shipping = service.adminShipOrder('order_1');
+    if (canShip) {
+      await expect(shipping).resolves.toMatchObject({ canShipNow: true });
+    } else {
+      await expect(shipping).rejects.toMatchObject({ code: 'VALIDATION_ERROR', message: expect.stringContaining('refunded') });
+    }
+    expect(shippingAdd).toHaveBeenCalledTimes(canShip ? 1 : 0);
+  });
+
   it('blocks re-ship while a courier booking intent is in flight (PENDING shipment, no AWB)', async () => {
     const shippingAdd = vi.fn().mockResolvedValue(undefined);
     const order = buildOrder({

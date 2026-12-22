@@ -24,6 +24,8 @@ import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { formatOpsDateTime, formatOpsRelativeExpiry } from "@/lib/ops-format";
 import { getApiErrorMessageWithHint } from "@/lib/error-messages";
+import { runLatest } from "@/lib/request-sequence";
+import { useRequestSequence } from "@/hooks/use-request-sequence";
 import { INVITE_STATUS_LABELS, inviteStatusTone } from "@/lib/ops-status-maps";
 import {
   cleanupExpiredAdminInvitesClient,
@@ -72,23 +74,26 @@ export function OpsInvitesPanel({ initialInvite = null }: OpsInvitesPanelProps) 
   const [revoke, setRevoke] = useState<{ kind: InviteKind; row: InviteRow } | null>(null);
   const [cleaning, setCleaning] = useState(false);
 
+  const sequence = useRequestSequence();
   const load = useCallback(async () => {
     setLoading(true);
-    try {
-      const [ops, admins] = await Promise.all([listOpsInvitesClient({ limit: 50 }), listAdminInvitesClient({ limit: 50 })]);
-      setOpsItems(Array.isArray(ops.items) ? ops.items : []);
-      setAdminItems(Array.isArray(admins.items) ? admins.items : []);
-      setError(null);
-    } catch (err) {
-      if (isOpsUnauthorisedError(err)) {
-        router.replace("/ops/login");
-        return;
-      }
-      setError(getApiErrorMessageWithHint(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [router]);
+    await runLatest(
+      sequence,
+      () => Promise.all([listOpsInvitesClient({ limit: 50 }), listAdminInvitesClient({ limit: 50 })]),
+      {
+        success: ([ops, admins]) => {
+          setOpsItems(Array.isArray(ops.items) ? ops.items : []);
+          setAdminItems(Array.isArray(admins.items) ? admins.items : []);
+          setError(null);
+        },
+        error: (err) => {
+          if (isOpsUnauthorisedError(err)) router.replace("/ops/login");
+          else setError(getApiErrorMessageWithHint(err));
+        },
+        settled: () => setLoading(false),
+      },
+    );
+  }, [router, sequence]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), 0);

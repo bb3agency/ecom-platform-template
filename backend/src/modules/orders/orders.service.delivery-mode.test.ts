@@ -85,8 +85,8 @@ function harness(options: {
     $executeRaw: async () => undefined,
     address: { findFirst: async () => null },
     cart: { findFirst: async () => cart, update: async () => undefined },
-    cartItem: { update: async () => undefined, deleteMany: async () => undefined },
-    cartReservation: { aggregate: async () => ({ _sum: { quantity: 0 } }), updateMany: async () => undefined },
+    cartItem: { update: async () => undefined, updateMany: async () => undefined, deleteMany: async () => undefined },
+    cartReservation: { aggregate: async () => ({ _sum: { quantity: 0 } }), updateMany: async () => undefined, upsert: async () => undefined },
     storeSettings: {
       findUnique: async () => ({ minOrderValuePaise: 0, isCodEnabled: true, couponsEnabled: true })
     },
@@ -305,6 +305,7 @@ describe('an existing order follows its own stamp', () => {
     const prisma: Record<string, unknown> = {
       deliveryModeState: { findUnique: async () => ({ deliveryEnabled: liveSwitch }) },
       storeSettings: { findUnique: async () => ({ pickupPincode: '500001', returnsEnabled: true }) },
+      $queryRaw: async () => [],
       order: { findUnique: async () => row, findFirst: async () => row },
       shipment: {
         findFirst: async () => null,

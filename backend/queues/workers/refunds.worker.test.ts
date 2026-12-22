@@ -134,6 +134,126 @@ describe('refunds worker', () => {
     tx.orderStatusHistory.create.mockReset();
   });
 
+  describe('recorded debt (return or admin refund on a live order)', () => {
+    const owing = (payment: Record<string, unknown>) => {
+      const base = capturedOrder();
+      return { ...base, status: 'DELIVERED', payment: { ...base.payment, ...payment } };
+    };
+    const job = (refundAmountPaise: number) =>
+      makeJob({ orderId: 'order_1', reason: 'r', refundAmountPaise, recordedOwed: true });
+
+    it.each([
+      ['an admin retry already has it in flight', { refundOwedPaise: 3000, refundPendingAmountPaise: 3000 }],
+      ['it was already paid', { refundOwedPaise: 0, refundedAmountPaise: 3000, status: 'PARTIALLY_REFUNDED' }]
+    ])('a late automatic retry pays nothing when %s, although the balance would allow it', async (_label, payment) => {
+      startWorker();
+      orderFindUnique.mockResolvedValue(owing(payment));
+      tx.payment.updateMany.mockResolvedValue({ count: 1 });
+      await processor?.(job(3000));
+      expect(tx.payment.updateMany).not.toHaveBeenCalled();
+      expect(razorpayInitiateRefund).not.toHaveBeenCalled();
+    });
+
+    it('never sends more than is still owed, and claims the debt it read', async () => {
+      startWorker();
+      orderFindUnique.mockResolvedValue(owing({ refundOwedPaise: 2000 }));
+      tx.payment.updateMany.mockResolvedValue({ count: 1 });
+      razorpayInitiateRefund.mockResolvedValue({ providerRefundId: 'rfnd_1' });
+      await processor?.(job(3000));
+      expect(razorpayInitiateRefund).toHaveBeenCalledWith(expect.objectContaining({ amount: 2000 }));
+      expect(tx.payment.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({ where: expect.objectContaining({ refundOwedPaise: 2000 }) })
+      );
+    });
+  });
+
+  describe('a job queued before debts were recorded (no recordedOwed, order not cancelled)', () => {
+    /** One payment row the worker really reads and writes, so several jobs can be run against it. */
+    function useRow(overrides: Record<string, unknown> = {}) {
+      const row: Record<string, unknown> & { refundPendingAmountPaise: number; refundOwedPaise: number } = {
+        ...capturedOrder().payment,
+        refundOwedPaise: 0,
+        refundOwedSince: null,
+        ...overrides
+      };
+      orderFindUnique.mockImplementation(async () => ({ id: 'order_1', status: 'DELIVERED', payment: { ...row } }));
+      tx.payment.updateMany.mockImplementation(async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
+        const matches = Object.entries(where).every(([key, value]) => typeof value === 'object' || row[key] === value);
+        if (!matches) return { count: 0 };
+        for (const [key, value] of Object.entries(data)) {
+          const change = value as { increment?: number; decrement?: number };
+          row[key] =
+            typeof change === 'object' && ('increment' in change || 'decrement' in change)
+              ? (row[key] as number) + (change.increment ?? 0) - (change.decrement ?? 0)
+              : value;
+        }
+        return { count: 1 };
+      });
+      return row;
+    }
+    const legacy = (overrides: Partial<TestJob> = {}) =>
+      makeJob({ orderId: 'order_1', reason: 'Refund for approved return', refundAmountPaise: 3000, autoRetryRound: 4 }, overrides);
+
+    it.each([
+      ['was already paid', { refundedAmountPaise: 3000, status: 'PARTIALLY_REFUNDED' }],
+      ['is with the provider', { refundPendingAmountPaise: 3000, refundOwedPaise: 3000 }],
+      ['is recorded as owed', { refundOwedPaise: 3000 }]
+    ])('sends nothing when a refund on the order %s, and says so', async (_label, payment) => {
+      startWorker();
+      const row = useRow(payment);
+      const before = { ...row };
+      await processor?.(legacy());
+      expect(razorpayInitiateRefund).not.toHaveBeenCalled();
+      expect(row).toEqual(before);
+      expect(tx.orderStatusHistory.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ note: expect.stringMatching(/^Refund not sent \(3000 paise\)/) })
+      });
+      expect(sendTechnicalFailureAlert).toHaveBeenCalledTimes(1);
+    });
+
+    it('still pays the only refund the order ever had, and records it as owed until it settles', async () => {
+      startWorker();
+      const row = useRow();
+      razorpayInitiateRefund.mockResolvedValue({ providerRefundId: 'rfnd_1' });
+      const job = legacy();
+      await processor?.(job);
+      expect(razorpayInitiateRefund).toHaveBeenCalledWith(expect.objectContaining({ amount: 3000 }));
+      expect(row).toMatchObject({ refundPendingAmountPaise: 3000, refundOwedPaise: 3000, refundOwedSince: new Date(NOW) });
+      expect(job.updateData).toHaveBeenCalledWith(expect.objectContaining({ recordedOwed: true }));
+    });
+
+    it('keeps the debt and retries it as a recorded one when the provider refuses', async () => {
+      startWorker();
+      const row = useRow();
+      razorpayInitiateRefund.mockRejectedValue(lowBalance());
+      const job = legacy();
+      await expect(processor?.(job, 'token')).rejects.toBeInstanceOf(DelayedError);
+      expect(row).toMatchObject({ refundPendingAmountPaise: 0, refundOwedPaise: 3000 });
+      expect(job.updateData).toHaveBeenLastCalledWith(expect.objectContaining({ recordedOwed: true, autoRetryRound: 5 }));
+    });
+
+    it('two old jobs for one order never both pay', async () => {
+      startWorker();
+      useRow();
+      razorpayInitiateRefund.mockResolvedValue({ providerRefundId: 'rfnd_1' });
+      await processor?.(legacy());
+      await processor?.(legacy({ id: 'job_2' }));
+      expect(razorpayInitiateRefund).toHaveBeenCalledTimes(1);
+    });
+
+    it('is untouched on a cancelled order: the whole balance is owed there', async () => {
+      startWorker();
+      orderFindUnique.mockResolvedValue({
+        ...capturedOrder(),
+        payment: { ...capturedOrder().payment, refundedAmountPaise: 4000, refundOwedPaise: 0, status: 'PARTIALLY_REFUNDED' }
+      });
+      tx.payment.updateMany.mockResolvedValue({ count: 1 });
+      razorpayInitiateRefund.mockResolvedValue({ providerRefundId: 'rfnd_1' });
+      await processor?.(makeJob({ orderId: 'order_1', reason: 'r' }));
+      expect(razorpayInitiateRefund).toHaveBeenCalledWith(expect.objectContaining({ amount: 6000 }));
+    });
+  });
+
   it('no-ops when order does not exist', async () => {
     startWorker();
     orderFindUnique.mockResolvedValue(null);
@@ -173,12 +293,21 @@ describe('refunds worker', () => {
 
   it('supports a partial refund amount', async () => {
     startWorker();
-    orderFindUnique.mockResolvedValue(capturedOrder({ id: 'order_2', status: 'DELIVERED' }));
+    orderFindUnique.mockResolvedValue({
+      ...capturedOrder({ id: 'order_2', status: 'DELIVERED' }),
+      payment: { ...capturedOrder().payment, refundOwedPaise: 2500 }
+    });
     razorpayInitiateRefund.mockResolvedValue({ providerRefundId: 'rfnd_2', status: 'processed', amount: 2500 });
     tx.payment.updateMany.mockResolvedValue({ count: 1 });
 
     await processor?.(
-      makeJob({ orderId: 'order_2', reason: 'Partial goodwill refund', refundAmountPaise: 2500, initiatedBy: 'ADMIN' })
+      makeJob({
+        orderId: 'order_2',
+        reason: 'Partial goodwill refund',
+        refundAmountPaise: 2500,
+        initiatedBy: 'ADMIN',
+        recordedOwed: true
+      })
     );
 
     expect(razorpayInitiateRefund).toHaveBeenCalledWith(expect.objectContaining({ amount: 2500 }));

@@ -37,7 +37,7 @@ function buildFastify(previousChainHash: string | null = null) {
         findFirst: vi.fn().mockResolvedValue(null),
         create: vi.fn().mockResolvedValue(created),
         findUnique: vi.fn().mockResolvedValue(created),
-        update: vi.fn().mockResolvedValue(buildCoupon({ value: 20, updatedBy: 'admin-2' }))
+        updateManyAndReturn: vi.fn().mockResolvedValue([buildCoupon({ value: 20, updatedBy: 'admin-2' })])
       },
       couponAuditLog: {
         findFirst: vi.fn().mockResolvedValue(previousChainHash ? { chainHash: previousChainHash } : null),
@@ -92,5 +92,48 @@ describe('CouponsService audit trail', () => {
         chainHash: expect.stringMatching(/^[a-f0-9]{64}$/)
       })
     });
+  });
+
+  it('records the row it replaced as previousState, not a listed copy from the cache', async () => {
+    const fastify = buildFastify();
+    const listed = buildCoupon();
+    const editedElsewhere = buildCoupon({ value: 15, updatedAt: new Date('2026-02-01T00:00:00.000Z') });
+    Object.assign(fastify.prisma, {
+      $transaction: vi.fn().mockResolvedValue([[listed], 1])
+    });
+    Object.assign(fastify.prisma.coupon, {
+      findMany: vi.fn(),
+      count: vi.fn(),
+      findUnique: vi.fn().mockResolvedValue(editedElsewhere)
+    });
+    const service = CouponsService.getInstance(fastify);
+
+    await service.adminListCoupons({});
+    await service.adminUpdateCoupon('coupon-1', { value: 20 }, 'admin-2');
+
+    expect(fastify.prisma.couponAuditLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        previousState: expect.objectContaining({ value: 15 }),
+        changes: expect.objectContaining({ value: { from: 15, to: 20 } })
+      })
+    });
+  });
+
+  it('writes nothing and logs nothing when another admin saved first', async () => {
+    const fastify = buildFastify();
+    vi.mocked(fastify.prisma.coupon.updateManyAndReturn).mockResolvedValue([]);
+    const service = CouponsService.getInstance(fastify);
+
+    await expect(service.adminUpdateCouponStatus('coupon-1', { isActive: false }, 'admin-2')).rejects.toMatchObject({
+      code: 'CONFLICT',
+      statusCode: 409
+    });
+
+    expect(fastify.prisma.coupon.updateManyAndReturn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'coupon-1', updatedAt: new Date('2026-01-01T00:00:00.000Z'), deletedAt: null }
+      })
+    );
+    expect(fastify.prisma.couponAuditLog.create).not.toHaveBeenCalled();
   });
 });

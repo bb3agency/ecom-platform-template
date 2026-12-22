@@ -18,6 +18,8 @@ import { Button } from "@/components/ui/button";
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { formatOpsDateTime } from "@/lib/ops-format";
 import { getApiErrorMessageWithHint } from "@/lib/error-messages";
+import { runLatest } from "@/lib/request-sequence";
+import { useRequestSequence } from "@/hooks/use-request-sequence";
 import { AUDIT_ACTION_LABELS, auditActionLabel, auditStatusTone } from "@/lib/ops-status-maps";
 import {
   OPS_AUDIT_ACTION_TYPES,
@@ -65,25 +67,30 @@ export function OpsAuditPanel({ initialStatus = "" }: OpsAuditPanelProps) {
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<OpsAuditRecord | null>(null);
 
+  const sequence = useRequestSequence();
   const load = useCallback(async () => {
     setLoading(true);
-    try {
-      const result = await getOpsAuditLogsClient({
-        page,
-        limit: PAGE_SIZE,
-        ...(status ? { actionStatus: status } : {}),
-        ...(isActionType(actionType) ? { actionType } : {}),
-        ...(operatorId ? { opsUserId: operatorId } : {}),
-      });
-      setItems(Array.isArray(result.items) ? result.items : []);
-      setTotal(result.total ?? 0);
-      setError(null);
-    } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [page, status, actionType, operatorId]);
+    await runLatest(
+      sequence,
+      () =>
+        getOpsAuditLogsClient({
+          page,
+          limit: PAGE_SIZE,
+          ...(status ? { actionStatus: status } : {}),
+          ...(isActionType(actionType) ? { actionType } : {}),
+          ...(operatorId ? { opsUserId: operatorId } : {}),
+        }),
+      {
+        success: (result) => {
+          setItems(Array.isArray(result.items) ? result.items : []);
+          setTotal(result.total ?? 0);
+          setError(null);
+        },
+        error: (err) => setError(getApiErrorMessageWithHint(err)),
+        settled: () => setLoading(false),
+      },
+    );
+  }, [page, status, actionType, operatorId, sequence]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), 0);

@@ -1,9 +1,11 @@
-import { type Prisma, type PrismaClient } from '@prisma/client';
+import { Prisma, type PrismaClient } from '@prisma/client';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { lockOrderRow } from '@common/orders/lock-order-row';
 import { orderHasDelivery } from '@common/reliability/delivery-mode';
 import { type InvoiceStorageAdapter } from '@common/interfaces/invoice-storage.interface';
-import { renderInvoicePdfBuffer } from '@modules/invoices/invoice-renderer';
+import { renderInvoicePdfBuffer, type InvoicePdfPayload } from '@modules/invoices/invoice-renderer';
+import { couponScopeCoversLine, parseCouponScope } from '@common/coupons/coupon-scope';
 import {
   resolveInvoiceHsnCode,
   resolveLineItemGstRatePercent
@@ -32,9 +34,10 @@ import { resolvePickupPincode } from '@common/shipping/resolve-pickup-pincode';
  * `Invoice` row, and `Invoice.orderId` is unique, so a concurrent duplicate run
  * fails the insert instead of double-issuing an invoice number for the order.
  * The invoice NUMBER is SEQUENTIAL (`INV-<year>-<seq>`, see
- * computeNextSequentialInvoiceNumber) and allocated exactly once, inside the same
- * transaction that creates the row — regeneration/self-heal reuses the stored
- * number, so re-rendering never consumes a serial and never leaves a gap.
+ * computeNextSequentialInvoiceNumber) and allocated inside the same transaction that
+ * creates the row — regeneration/self-heal reuses the stored number, so re-rendering
+ * never consumes a serial and never leaves a gap. Only an order that changes before
+ * dispatch gets a new number (see replaceOutdatedInvoice).
  */
 
 export type ShippingAddress = {
@@ -59,8 +62,10 @@ export type InvoiceOrderItem = {
     gstRatePercent: number;
     /** Current catalogue weight — fallback only, for orders placed before weightGrams existed. */
     weight?: number | null;
+    productId?: string;
     product: {
       attributes: Prisma.JsonValue;
+      categoryId?: string;
     } | null;
   } | null;
 };
@@ -427,7 +432,34 @@ type LoadedInvoiceOrder = {
   discountAmount: number;
   total: number;
   items: InvoiceOrderItem[];
+  /** The coupon the discount came from; its scope decides which lines were discounted. */
+  coupons?: Array<{ applicableTo: Prisma.JsonValue }>;
 };
+
+/** Everything an invoice prints, except the logo image. */
+export type InvoiceDocument = Omit<InvoicePdfPayload, 'logo'>;
+
+/**
+ * What an issued invoice said, frozen on `Invoice.documentSnapshot`. An invoice is a legal
+ * record: a later change to a product's GST rate or HSN, the seller's GSTIN or state, or the
+ * GST mode must not change it, so re-rendering reads this and nothing else.
+ */
+export type InvoiceDocumentSnapshot = {
+  version: 1;
+  document: InvoiceDocument;
+  /** The order item behind each `document.lineItems` entry, in the same order. */
+  lineOrderItemIds: string[];
+  /** Set when the invoice predates snapshots and this was rebuilt from current records. */
+  reconstructedAt?: string;
+};
+
+export const REISSUED_DOCUMENT_NOTICE =
+  'Reissued copy. The details of the original were not kept, so tax rates, HSN codes and seller details are taken from current records.';
+
+function readInvoiceSnapshot(value: unknown): InvoiceDocumentSnapshot | null {
+  const snapshot = value as InvoiceDocumentSnapshot | null | undefined;
+  return snapshot?.version === 1 && Array.isArray(snapshot.document?.lineItems) ? snapshot : null;
+}
 
 /**
  * Weight to bill an invoice line by, in grams.
@@ -449,9 +481,13 @@ export function resolveInvoiceLineWeightGrams(
   return snapshotWeightGrams ?? currentVariantWeightGrams ?? null;
 }
 
-const INVOICE_ORDER_INCLUDE = {
+/** The order relations the invoice lines are built from. */
+export const INVOICE_ORDER_INCLUDE = {
   user: {
     select: { email: true }
+  },
+  coupons: {
+    select: { applicableTo: true }
   },
   items: {
     include: {
@@ -460,9 +496,11 @@ const INVOICE_ORDER_INCLUDE = {
           hsnCode: true,
           gstRatePercent: true,
           weight: true,
+          productId: true,
           product: {
             select: {
-              attributes: true
+              attributes: true,
+              categoryId: true
             }
           }
         }
@@ -471,29 +509,16 @@ const INVOICE_ORDER_INCLUDE = {
   }
 } as const;
 
-/**
- * Pure render step shared by first-time generation and self-heal regeneration:
- * builds the line items (GST carved out of the GST-inclusive amounts — never
- * added on top), totals, and amount-in-words, and returns the PDF buffer.
- * With GST billing off, rates/taxes are zeroed and the renderer produces a
- * plain "INVOICE" instead of a "TAX INVOICE". Never changes totals.
- */
-async function renderInvoicePdfContent(
-  order: LoadedInvoiceOrder,
-  sellerProfile: SellerProfile,
-  invoiceLogo: Awaited<ReturnType<typeof fetchInvoiceLogo>>,
-  invoiceNumber: string
-): Promise<Buffer> {
-  const shippingAddress = (order.shippingAddress ?? {}) as ShippingAddress;
-  const sellerState = sellerProfile.state;
-  // Place-of-supply: pincodes are the primary signal (admin pickup pincode vs
-  // shipping-address pincode); typed state strings only disambiguate/fall back.
-  const { isInterState } = classifyInterStateSupply({
-    seller: { pincode: sellerProfile.pincode, stateName: sellerState },
-    buyer: { pincode: shippingAddress.pincode, stateName: shippingAddress.state }
-  });
-  const gstBilling = sellerProfile.gstBillingEnabled;
-  const lineItems = buildInvoiceTaxLines({
+/** What the invoice lines are built from. */
+type InvoiceLineSource = Pick<LoadedInvoiceOrder, 'items' | 'discountAmount' | 'coupons'>;
+
+/** The invoice lines of an order: net of the discount its coupon gave, GST carved out. */
+function buildOrderInvoiceLines(
+  order: InvoiceLineSource,
+  options: { gstBilling: boolean; isInterState: boolean }
+) {
+  const couponScope = parseCouponScope(order.coupons?.[0]?.applicableTo);
+  return buildInvoiceTaxLines({
     items: order.items.map((item: InvoiceOrderItem) => {
       const attributes = item.variant?.product?.attributes ?? null;
       return {
@@ -506,28 +531,94 @@ async function renderInvoicePdfContent(
         weightGrams: resolveInvoiceLineWeightGrams(item.weightGrams, item.variant?.weight),
         unitPricePaise: item.unitPrice,
         lineTotalPaise: item.totalPrice,
-        taxRatePercent: gstBilling
+        taxRatePercent: options.gstBilling
           ? resolveLineItemGstRatePercent(item.variant?.gstRatePercent, attributes)
-          : 0
+          : 0,
+        discountEligible: couponScopeCoversLine(couponScope, {
+          productId: item.variant?.productId,
+          categoryId: item.variant?.product?.categoryId
+        })
       };
     }),
     // Delivery/shipping is intentionally NOT in the tax base and NOT an item row —
     // it is billed untaxed in the totals section only (merchant policy 2026-08-10).
     discountPaise: order.discountAmount,
-    isInterState
+    isInterState: options.isInterState
   });
+}
+
+export type InvoicedOrder = InvoiceLineSource & {
+  subtotal: number;
+  invoice?: { documentSnapshot: unknown } | null;
+};
+
+/**
+ * What the customer paid for each order line, net of the discount. The issued invoice decides;
+ * without one (or when it does not describe the order any more) the lines are built the same
+ * way the invoice would be.
+ */
+export function resolveInvoicedLines(
+  order: InvoicedOrder
+): Array<{ orderItemId: string; quantity: number; netPaise: number }> {
+  const snapshot = readInvoiceSnapshot(order.invoice?.documentSnapshot);
+  const lines =
+    snapshot && snapshotMatchesOrder(snapshot, order)
+      ? snapshot.document.lineItems.map((line, index) => ({ id: snapshot.lineOrderItemIds[index] ?? '', line }))
+      : buildOrderInvoiceLines(order, { gstBilling: false, isInterState: false }).map((line, index) => ({
+          id: order.items[index]?.id ?? '',
+          line
+        }));
+  return lines.map(({ id, line }) => ({ orderItemId: id, quantity: line.quantity, netPaise: line.lineTotalPaise }));
+}
+
+/** Whether the invoice still bills the order's current lines and discount. */
+function snapshotMatchesOrder(snapshot: InvoiceDocumentSnapshot, order: InvoicedOrder): boolean {
+  const { document, lineOrderItemIds } = snapshot;
+  return (
+    document.subtotalPaise === order.subtotal &&
+    document.discountPaise === order.discountAmount &&
+    document.lineItems.length === order.items.length &&
+    order.items.every((item) => {
+      const line = document.lineItems[lineOrderItemIds.indexOf(item.id)];
+      return line?.quantity === item.quantity && line.unitPricePaise === item.unitPrice;
+    })
+  );
+}
+
+/**
+ * Build what the invoice prints from the live order, catalogue and settings: the line
+ * items (GST carved out of the GST-inclusive amounts — never added on top), totals and
+ * amount-in-words. With GST billing off, rates/taxes are zeroed and the renderer produces
+ * a plain "INVOICE" instead of a "TAX INVOICE". Never changes totals.
+ */
+function buildInvoiceSnapshot(
+  order: LoadedInvoiceOrder,
+  sellerProfile: SellerProfile,
+  invoiceNumber: string,
+  issuedAt: Date,
+  options: { reconstructed: boolean }
+): InvoiceDocumentSnapshot {
+  const shippingAddress = (order.shippingAddress ?? {}) as ShippingAddress;
+  const sellerState = sellerProfile.state;
+  // Place-of-supply: pincodes are the primary signal (admin pickup pincode vs
+  // shipping-address pincode); typed state strings only disambiguate/fall back.
+  const { isInterState } = classifyInterStateSupply({
+    seller: { pincode: sellerProfile.pincode, stateName: sellerState },
+    buyer: { pincode: shippingAddress.pincode, stateName: shippingAddress.state }
+  });
+  const gstBilling = sellerProfile.gstBillingEnabled;
+  const lineItems = buildOrderInvoiceLines(order, { gstBilling, isInterState });
 
   const cgstPaise = lineItems.reduce((sum, item) => sum + item.cgstPaise, 0);
   const sgstPaise = lineItems.reduce((sum, item) => sum + item.sgstPaise, 0);
   const igstPaise = lineItems.reduce((sum, item) => sum + item.igstPaise, 0);
   const amountInWords = amountPaiseToIndianWords(order.total);
 
-  return renderInvoicePdfBuffer({
+  const document: InvoiceDocument = {
     storeDisplayName: sellerProfile.storeName,
-    logo: invoiceLogo,
     invoiceNumber,
     orderNumber: order.orderNumber,
-    issuedAtIso: new Date().toISOString(),
+    issuedAtIso: issuedAt.toISOString(),
     seller: {
       legalName: sellerProfile.legalName,
       addressLine: sellerProfile.addressLine,
@@ -552,8 +643,74 @@ async function renderInvoicePdfContent(
     igstPaise,
     amountInWords,
     gstBilling,
-    isInterState
+    isInterState,
+    ...(options.reconstructed ? { notice: REISSUED_DOCUMENT_NOTICE } : {})
+  };
+  return {
+    version: 1,
+    document,
+    lineOrderItemIds: order.items.map((item) => item.id),
+    ...(options.reconstructed ? { reconstructedAt: new Date().toISOString() } : {})
+  };
+}
+
+/**
+ * The snapshot of an issued invoice. One issued before snapshots existed has none: its
+ * details are rebuilt ONCE from current records under the stored number and issue date,
+ * marked as a reissue, and kept, so the document cannot drift again. The PDF stored when
+ * that invoice was issued stays the original and is served unchanged while it exists.
+ */
+export async function ensureInvoiceSnapshot(
+  prisma: PrismaClient,
+  orderId: string
+): Promise<{ invoiceId: string; invoiceNumber: string; snapshot: InvoiceDocumentSnapshot } | null> {
+  const loadInvoice = () =>
+    prisma.invoice.findUnique({
+      where: { orderId },
+      select: { id: true, invoiceNumber: true, issuedAt: true, documentSnapshot: true }
+    });
+  const invoice = await loadInvoice();
+  if (!invoice) {
+    return null;
+  }
+  const identity = { invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber };
+  const stored = readInvoiceSnapshot(invoice.documentSnapshot);
+  if (stored) {
+    return { ...identity, snapshot: stored };
+  }
+
+  const order = await prisma.order.findUnique({ where: { id: orderId }, include: INVOICE_ORDER_INCLUDE });
+  if (!order) {
+    return null;
+  }
+  const rebuilt = buildInvoiceSnapshot(
+    order,
+    await resolveSellerProfileOrThrow(prisma),
+    invoice.invoiceNumber,
+    invoice.issuedAt,
+    { reconstructed: true }
+  );
+  const saved = await prisma.invoice.updateMany({
+    where: { id: invoice.id, documentSnapshot: { equals: Prisma.DbNull } },
+    data: { documentSnapshot: rebuilt as unknown as Prisma.InputJsonValue }
   });
+  // Another request rebuilt it first: use the one that was kept.
+  const winner = saved.count === 0 ? readInvoiceSnapshot((await loadInvoice())?.documentSnapshot) : null;
+  return { ...identity, snapshot: winner ?? rebuilt };
+}
+
+/** The store logo for re-rendering an issued document. A broken store profile must not block it. */
+export async function resolveDocumentLogo(
+  prisma: PrismaClient
+): Promise<{ data: Buffer; format: 'png' | 'jpg' } | null> {
+  try {
+    return await resolveInvoiceLogo(await resolveSellerProfileOrThrow(prisma));
+  } catch (error) {
+    if (error instanceof AppError) {
+      return null;
+    }
+    throw error;
+  }
 }
 
 /**
@@ -561,52 +718,40 @@ async function renderInvoicePdfContent(
  * missing (storage loss: wiped/replaced container filesystem before the shared
  * volume existed, host migration, manual delete). Re-renders the PDF under the
  * row's already-issued invoice number — the legal serial never changes — and
- * points pdfUrl at the fresh storage reference. Renders with CURRENT order data
- * and store settings (totals are immutable order fields, so amounts cannot
- * drift; presentation follows the current GST-billing mode). Returns null when
- * the order has no Invoice row (callers fall back to full generation).
+ * points pdfUrl at the fresh storage reference. Prints exactly what was issued, from
+ * the invoice's snapshot (see ensureInvoiceSnapshot for invoices that predate it).
+ * Returns null when the order has no Invoice row (callers fall back to full generation).
  */
 export async function regenerateInvoicePdfForOrder(
   prisma: PrismaClient,
   orderId: string,
   invoiceStorageAdapter: InvoiceStorageAdapter
 ): Promise<{ invoiceNumber: string; pdfUrl: string } | null> {
-  const existingInvoice = await prisma.invoice.findUnique({
-    where: { orderId },
-    select: { id: true, invoiceNumber: true }
-  });
-  if (!existingInvoice) {
+  const issued = await ensureInvoiceSnapshot(prisma, orderId);
+  if (!issued) {
     return null;
   }
 
-  const sellerProfile = await resolveSellerProfileOrThrow(prisma);
-  const invoiceLogo = await resolveInvoiceLogo(sellerProfile);
-
-  const order = await prisma.order.findUnique({
-    where: { id: orderId },
-    include: INVOICE_ORDER_INCLUDE
+  const content = await renderInvoicePdfBuffer({
+    ...issued.snapshot.document,
+    logo: await resolveDocumentLogo(prisma)
   });
-  if (!order) {
-    return null;
-  }
-
-  const content = await renderInvoicePdfContent(order, sellerProfile, invoiceLogo, existingInvoice.invoiceNumber);
   const uploaded = await invoiceStorageAdapter.uploadInvoicePdf({
-    orderId: order.id,
-    invoiceNumber: existingInvoice.invoiceNumber,
+    orderId,
+    invoiceNumber: issued.invoiceNumber,
     content
   });
 
   await prisma.invoice.update({
-    where: { id: existingInvoice.id },
+    where: { id: issued.invoiceId },
     data: { pdfUrl: uploaded.storageReference }
   });
 
-  return { invoiceNumber: existingInvoice.invoiceNumber, pdfUrl: uploaded.storageReference };
+  return { invoiceNumber: issued.invoiceNumber, pdfUrl: uploaded.storageReference };
 }
 
 /** Prisma P2002 = unique-constraint violation — the sequence race signal. */
-function isUniqueConstraintViolation(error: unknown): boolean {
+export function isUniqueConstraintViolation(error: unknown): boolean {
   return (
     typeof error === 'object' &&
     error !== null &&
@@ -614,11 +759,22 @@ function isUniqueConstraintViolation(error: unknown): boolean {
   );
 }
 
+/** `OUT_OF_DATE`: the invoice bills other lines than the order has, and may no longer be replaced. */
+export type InvoiceOutcome = 'CURRENT' | 'OUT_OF_DATE';
+
+/**
+ * Make sure the order has an invoice that bills what the order says. Issues a missing one, and
+ * replaces one whose order was changed before dispatch (see replaceOutdatedInvoice).
+ *
+ * @param options.orderEdited the order's items were changed. Only needed for an invoice issued
+ *   before snapshots existed, whose lines cannot be compared.
+ */
 export async function generateInvoiceForOrder(
   prisma: PrismaClient,
   orderId: string,
-  invoiceStorageAdapter: InvoiceStorageAdapter
-): Promise<void> {
+  invoiceStorageAdapter: InvoiceStorageAdapter,
+  options: { orderEdited?: boolean } = {}
+): Promise<InvoiceOutcome> {
   // NOT gated on the GST flag — every order gets a document. With GST off it renders as
   // a plain "INVOICE" with no tax columns (see SellerProfile.gstBillingEnabled).
   const sellerProfile = await resolveSellerProfileOrThrow(prisma);
@@ -634,7 +790,16 @@ export async function generateInvoiceForOrder(
   for (let attempt = 1; attempt <= MAX_ALLOCATION_ATTEMPTS; attempt += 1) {
     try {
       await generateInvoiceForOrderOnce(prisma, orderId, invoiceStorageAdapter, sellerProfile, invoiceLogo);
-      return;
+      const { outcome, pdfMissing } = await replaceOutdatedInvoice(
+        prisma,
+        orderId,
+        sellerProfile,
+        options.orderEdited === true
+      );
+      if (pdfMissing) {
+        await regenerateInvoicePdfForOrder(prisma, orderId, invoiceStorageAdapter);
+      }
+      return outcome;
     } catch (error) {
       if (isUniqueConstraintViolation(error) && attempt < MAX_ALLOCATION_ATTEMPTS) {
         continue;
@@ -642,6 +807,99 @@ export async function generateInvoiceForOrder(
       throw error;
     }
   }
+  return 'CURRENT';
+}
+
+/**
+ * Replace the invoice of an order that was changed before dispatch.
+ *
+ * A number identifies one document (CGST Rule 46(b): consecutive, unique for the financial
+ * year), so other contents need another number. The government's e-invoice FAQ says so for
+ * e-invoices: cancel the original in full, issue a new one under a new number, never reuse the
+ * old. The same is done here; GSTR-1 table 13 reports how many numbers of a series were
+ * cancelled. A credit note (CGST Act s.34) corrects a supply that was made, and here nothing has
+ * been supplied yet.
+ *   https://cbic-gst.gov.in/gst-invoice-rules.html
+ *   https://taxguru.in/goods-and-service-tax/faqs-e-invoicing-gst.html
+ *   https://tutorial.gst.gov.in/userguide/returns/Creation_of_Outward_Supplies_Return_in_GSTR-1.htm
+ *
+ * The cancelled invoice is kept in `CancelledInvoice` with its number, date, contents and PDF.
+ * The row is written under the order's lock, so neither a dispatch nor another edit can get in
+ * between; its PDF follows after the commit.
+ *
+ * @returns `pdfMissing` when the invoice has no PDF yet: replaced just now, or by an earlier run
+ *   that stopped before the file was stored.
+ */
+async function replaceOutdatedInvoice(
+  prisma: PrismaClient,
+  orderId: string,
+  sellerProfile: SellerProfile,
+  orderEdited: boolean
+): Promise<{ outcome: InvoiceOutcome; pdfMissing: boolean }> {
+  const isOutdated = (order: InvoicedOrder & { total: number }) => {
+    const snapshot = readInvoiceSnapshot(order.invoice?.documentSnapshot);
+    return snapshot
+      ? !snapshotMatchesOrder(snapshot, order) || snapshot.document.totalPaise !== order.total
+      : orderEdited && Boolean(order.invoice);
+  };
+  const include = {
+    ...INVOICE_ORDER_INCLUDE,
+    invoice: { include: { creditNotes: { select: { id: true }, take: 1 } } },
+    shipment: { select: { status: true, awbNumber: true } }
+  } as const;
+  const current = await prisma.order.findUnique({ where: { id: orderId }, include });
+  if (!current || !isOutdated(current)) {
+    return { outcome: 'CURRENT', pdfMissing: current?.invoice?.pdfUrl === '' };
+  }
+
+  return prisma.$transaction(async (tx) => {
+    await lockOrderRow(tx, orderId);
+    const order = await tx.order.findUnique({ where: { id: orderId }, include });
+    if (!order?.invoice || !isOutdated(order)) {
+      return { outcome: 'CURRENT', pdfMissing: false }; // Another run replaced it and stores its PDF.
+    }
+    const { invoice, shipment } = order;
+    if (!isInvoiceEligibleOrderStatus(order.status)) {
+      return { outcome: 'CURRENT', pdfMissing: false }; // Cancelled meanwhile: nothing left to bill.
+    }
+    // A booked parcel may have been collected before the courier tells us, so it counts as sent.
+    const dispatched =
+      !(order.status === 'CONFIRMED' || order.status === 'PROCESSING') ||
+      (shipment?.status !== 'CANCELLED' && Boolean(shipment?.awbNumber));
+    if (dispatched || invoice.creditNotes.length > 0 || invoice.irnNumber) {
+      return { outcome: 'OUT_OF_DATE', pdfMissing: false };
+    }
+
+    const invoiceNumber = await computeNextSequentialInvoiceNumber(tx);
+    const issuedAt = new Date();
+    const snapshot = buildInvoiceSnapshot(order, sellerProfile, invoiceNumber, issuedAt, { reconstructed: false });
+    await tx.invoice.update({
+      where: { id: invoice.id },
+      data: { invoiceNumber, issuedAt, pdfUrl: '', documentSnapshot: snapshot as unknown as Prisma.InputJsonValue }
+    });
+    await tx.cancelledInvoice.create({
+      data: {
+        orderId,
+        invoiceNumber: invoice.invoiceNumber,
+        replacedByInvoiceNumber: invoiceNumber,
+        pdfUrl: invoice.pdfUrl,
+        issuedAt: invoice.issuedAt,
+        ...(invoice.documentSnapshot === null
+          ? {}
+          : { documentSnapshot: invoice.documentSnapshot as Prisma.InputJsonValue })
+      }
+    });
+    await tx.orderStatusHistory.create({
+      data: {
+        orderId,
+        fromStatus: order.status,
+        toStatus: order.status,
+        triggeredBy: 'SYSTEM',
+        note: `Invoice ${invoice.invoiceNumber} cancelled before dispatch because the order was changed. Replaced by invoice ${invoiceNumber}`
+      }
+    });
+    return { outcome: 'CURRENT', pdfMissing: true };
+  });
 }
 
 async function generateInvoiceForOrderOnce(
@@ -666,6 +924,11 @@ async function generateInvoiceForOrderOnce(
     if (!order) {
       return;
     }
+    // Cancelled before the document was made: there was no supply to invoice, and the refund
+    // has already run without an invoice to credit.
+    if (order.status === 'CANCELLED' || order.status === 'REFUNDED') {
+      return;
+    }
 
     // HSN is OPTIONAL per line item (2026-07-11): a missing code renders as "N/A" on the
     // PDF instead of failing generation. The old hard throw here left orders permanently
@@ -679,7 +942,11 @@ async function generateInvoiceForOrderOnce(
     // the same number — the UNIQUE constraint on invoiceNumber aborts the loser's
     // transaction, and the retry loop around this $transaction re-scans.
     const invoiceNumber = await computeNextSequentialInvoiceNumber(tx);
-    const content = await renderInvoicePdfContent(order, sellerProfile, invoiceLogo, invoiceNumber);
+    const issuedAt = new Date();
+    const snapshot = buildInvoiceSnapshot(order, sellerProfile, invoiceNumber, issuedAt, {
+      reconstructed: false
+    });
+    const content = await renderInvoicePdfBuffer({ ...snapshot.document, logo: invoiceLogo });
 
     const uploaded = await invoiceStorageAdapter.uploadInvoicePdf({
       orderId: order.id,
@@ -691,7 +958,9 @@ async function generateInvoiceForOrderOnce(
       data: {
         orderId: order.id,
         invoiceNumber,
-        pdfUrl: uploaded.storageReference
+        pdfUrl: uploaded.storageReference,
+        issuedAt,
+        documentSnapshot: snapshot as unknown as Prisma.InputJsonValue
       }
     });
   });

@@ -1,3 +1,6 @@
+import { parseCourierTime } from './courier-time';
+import { resolveDelhiveryStatus } from './delhivery-status';
+
 export type NormalizedShippingWebhookPayload = {
   awb: string;
   status: string;
@@ -32,20 +35,6 @@ function readFirstString(source: Record<string, unknown>, keys: string[]): strin
   return null;
 }
 
-function parseShiprocketLocalDateMs(raw: string): number {
-  const isoLike = raw.match(/^(\d{4})-(\d{2})-(\d{2})\s(\d{2}):(\d{2}):(\d{2})$/);
-  if (isoLike) {
-    const [, year, month, day, hour, minute, second] = isoLike;
-    return new Date(`${year}-${month}-${day}T${hour}:${minute}:${second}+05:30`).getTime();
-  }
-  const shiprocketStyle = raw.match(/^(\d{2})\s(\d{2})\s(\d{4})\s(\d{2}):(\d{2}):(\d{2})$/);
-  if (shiprocketStyle) {
-    const [, day, month, year, hour, minute, second] = shiprocketStyle;
-    return new Date(`${year}-${month}-${day}T${hour}:${minute}:${second}+05:30`).getTime();
-  }
-  return Date.parse(raw);
-}
-
 function readLatestScan(body: Record<string, unknown>): Record<string, unknown> | null {
   const scans = body.scans;
   if (!Array.isArray(scans) || scans.length === 0) {
@@ -61,7 +50,7 @@ function readLatestScan(body: Record<string, unknown>): Record<string, unknown> 
     }
     const scan = entry as Record<string, unknown>;
     const dateRaw = readString(scan.date);
-    const parsedMs = dateRaw ? parseShiprocketLocalDateMs(dateRaw) : Number.NaN;
+    const parsedMs = Date.parse(parseCourierTime(dateRaw) ?? '');
     if (Number.isFinite(parsedMs) && parsedMs >= latestMs) {
       latestMs = parsedMs;
       latest = scan;
@@ -73,36 +62,6 @@ function readLatestScan(body: Record<string, unknown>): Record<string, unknown> 
   }
 
   return latest;
-}
-
-function normalizeOccurredAt(raw: string | null): string | undefined {
-  if (!raw) {
-    return undefined;
-  }
-  // Check IST-specific formats FIRST. new Date("YYYY-MM-DD HH:MM:SS") parses as UTC in
-  // Node.js, making timestamps 5h30m too early for Delhivery/Shiprocket IST dates.
-  const isoLike = raw.match(/^(\d{4})-(\d{2})-(\d{2})\s(\d{2}):(\d{2}):(\d{2})$/);
-  if (isoLike) {
-    const [, year, month, day, hour, minute, second] = isoLike;
-    const isoCandidate = new Date(`${year}-${month}-${day}T${hour}:${minute}:${second}+05:30`);
-    if (!Number.isNaN(isoCandidate.getTime())) {
-      return isoCandidate.toISOString();
-    }
-  }
-  const shiprocketStyle = raw.match(/^(\d{2})\s(\d{2})\s(\d{4})\s(\d{2}):(\d{2}):(\d{2})$/);
-  if (shiprocketStyle) {
-    const [, day, month, year, hour, minute, second] = shiprocketStyle;
-    const isoCandidate = new Date(`${year}-${month}-${day}T${hour}:${minute}:${second}+05:30`);
-    if (!Number.isNaN(isoCandidate.getTime())) {
-      return isoCandidate.toISOString();
-    }
-  }
-  // Only fall back to raw Date parsing for true ISO 8601 strings that carry TZ info.
-  const parsed = new Date(raw);
-  if (!Number.isNaN(parsed.getTime())) {
-    return parsed.toISOString();
-  }
-  return undefined;
 }
 
 function unwrapWebhookBody(raw: unknown): Record<string, unknown> | null {
@@ -174,16 +133,13 @@ export function normalizeShippingWebhookPayload(raw: unknown): NormalizedShippin
   const latestScan = readLatestScan(body);
   // 'Waybill' (capital W) and 'AWB' (uppercase) are used by Delhivery Push API
   const awbRaw = readFirstString(body, ['awb', 'awb_code', 'AWB', 'Waybill', 'waybill', 'tracking_number']);
-  // 'StatusType' (short code e.g. "DL", "OFD") is preferred over human-readable 'Status' for Delhivery
-  const status = readFirstString(body, [
-    'status',
-    'StatusType',
-    'Status',
-    'current_status',
-    'shipment_status',
-    'currentStatus',
-    'shipmentStatus'
-  ]) ?? (latestScan ? readFirstString(latestScan, ['sr-status-label', 'status']) : null);
+  // Delhivery's `Status` and `StatusType` only mean something together: "DL" alone covers both
+  // "delivered to the customer" and "returned to the seller".
+  const status =
+    readFirstString(body, ['status']) ??
+    resolveDelhiveryStatus(readString(body.Status), readString(body.StatusType)) ??
+    readFirstString(body, ['current_status', 'shipment_status', 'currentStatus', 'shipmentStatus']) ??
+    (latestScan ? readFirstString(latestScan, ['sr-status-label', 'status']) : null);
 
   if (!status) {
     return null;
@@ -210,7 +166,7 @@ export function normalizeShippingWebhookPayload(raw: unknown): NormalizedShippin
     undefined;
 
   // 'StatusDateTime' is the Delhivery Push API timestamp field
-  const occurredAt = normalizeOccurredAt(
+  const occurredAt = parseCourierTime(
     readFirstString(body, ['occurredAt', 'occurred_at', 'StatusDateTime', 'current_timestamp', 'currentTimestamp']) ??
       (latestScan ? readFirstString(latestScan, ['date']) : null)
   );

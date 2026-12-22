@@ -12,11 +12,11 @@ import { ensureArray, type AdminOrderDetailFull, type AdminOrderTimeline } from 
 import { formatAdminWhen } from "@/lib/admin-format";
 import { notifyAdminDataChanged } from "@/lib/admin-data-refresh";
 import { getAdminOrderErrorMessage } from "@/lib/delivery-errors";
-import { createIdempotencyKey } from "@/lib/idempotency";
 import { isDeliveryOrder } from "@/lib/delivery-mode";
 import { buildOrderJourney, type JourneyStage } from "@/lib/order-journey";
 import type { OrderStatusValue } from "@/lib/order-state-machine";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
+import { createRetryableAction } from "@/lib/retryable-action";
 import { shippingProviderLabel } from "@/lib/shipping-provider-labels";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
@@ -56,6 +56,8 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  // A retry after a timeout replays the same move instead of requesting it twice.
+  const [moveAction] = useState(createRetryableAction);
 
   // The order's own flag, never the live switch: it was fixed when the order was placed.
   const deliveryOff = !isDeliveryOrder(order);
@@ -84,16 +86,30 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
     history,
     canRefund,
   });
+  // The server takes one refund at a time; the notice at the top of the page settles this one.
+  const canMarkRefunded = journey.canMarkRefunded && !order.refundOwed;
 
   async function move(status: OrderStatusValue) {
     setSaving(true);
     try {
-      await api(`/admin/orders/${order.id}/status`, {
-        method: "PATCH",
-        idempotencyKey: createIdempotencyKey(),
-        body: JSON.stringify({ status, ...(note.trim() ? { note: note.trim() } : {}) }),
-      });
-      toast.success(`Order marked ${status === "OUT_FOR_DELIVERY" ? "out for delivery" : status.toLowerCase().replaceAll("_", " ")}.`);
+      const body = { status, ...(note.trim() ? { note: note.trim() } : {}) };
+      await moveAction.run({ orderId: order.id, body }, (idempotencyKey) =>
+        api(`/admin/orders/${order.id}/status`, {
+          method: "PATCH",
+          idempotencyKey,
+          body: JSON.stringify(body),
+        }),
+      );
+      if (status === "REFUNDED") {
+        // The status changes only once the money has really gone back.
+        toast.success(
+          order.paymentMode === "COD"
+            ? "Refund added. Pay the customer, then record it at the top of this page."
+            : "Refund requested. The order updates once Razorpay confirms it.",
+        );
+      } else {
+        toast.success(`Order marked ${status === "OUT_FOR_DELIVERY" ? "out for delivery" : status.toLowerCase().replaceAll("_", " ")}.`);
+      }
       setPending(null);
       setNote("");
       onUpdated?.();
@@ -112,8 +128,10 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
       const result = await api<{ synced: boolean; message: string }>(`/admin/shipments/${shipment.id}/sync`, {
         method: "POST",
       });
-      toast.success(result.message);
-      if (result.synced) {
+      if (!result.synced) {
+        toast.info(result.message); // Nothing changed: already up to date, or a status we don't map.
+      } else {
+        toast.success(result.message);
         onUpdated?.();
         notifyAdminDataChanged(["orders", "shipments", "dashboard"]);
       }
@@ -184,14 +202,14 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
         ))}
       </ol>
 
-      {canWrite && (journey.canMarkRefunded || journey.canMarkPaymentFailed) && !pending ? (
+      {canWrite && (canMarkRefunded || journey.canMarkPaymentFailed) && !pending ? (
         <div className="mt-4 flex flex-wrap gap-2 border-t border-border pt-4">
           {journey.canMarkPaymentFailed ? (
             <Button type="button" variant="outline" size="sm" onClick={() => setPending("PAYMENT_FAILED")}>
               Mark payment failed
             </Button>
           ) : null}
-          {journey.canMarkRefunded ? (
+          {canMarkRefunded ? (
             <Button type="button" variant="outline" size="sm" onClick={() => setPending("REFUNDED")}>
               Mark as refunded
             </Button>
@@ -203,7 +221,13 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
         <div className="mt-4 flex flex-col gap-3 rounded-lg border border-border bg-muted/40 p-3">
           <p className="text-sm text-foreground">
             <span className="font-medium">{MOVE_VERB[pending] ?? "Update status"}?</span>{" "}
-            <span className="text-muted-foreground">The customer will be notified.</span>
+            <span className="text-muted-foreground">
+              {pending !== "REFUNDED"
+                ? "The customer will be notified."
+                : order.paymentMode === "COD"
+                  ? "You will need to pay the customer yourself."
+                  : "The full amount goes back to the customer through Razorpay."}
+            </span>
           </p>
           <Textarea
             value={note}
@@ -211,7 +235,11 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
             rows={2}
             maxLength={500}
             aria-label="Note (optional, internal)"
-            placeholder="Note (optional, internal) — e.g. handed to Ravi for evening delivery"
+            placeholder={
+              pending === "REFUNDED"
+                ? "Note (optional, internal) — e.g. box arrived damaged"
+                : "Note (optional, internal) — e.g. handed over for evening delivery"
+            }
             disabled={saving}
           />
           <div className="flex justify-end gap-2">

@@ -35,6 +35,7 @@ describe('OrdersService adminUpdateOrderStatus', () => {
     };
 
     const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
       order: {
         findUnique: vi.fn().mockResolvedValue(existingOrder),
         update: vi.fn(),
@@ -99,6 +100,7 @@ describe('OrdersService adminUpdateOrderStatus', () => {
 
   function buildHarness(existingOrder: Record<string, unknown>) {
     const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
       order: {
         findUnique: vi.fn().mockResolvedValue(existingOrder),
         update: vi.fn().mockResolvedValue({ ...existingOrder, status: OrderStatus.SHIPPED }),
@@ -155,6 +157,26 @@ describe('OrdersService adminUpdateOrderStatus', () => {
 
     await service.adminUpdateOrderStatus('order_1', { status: OrderStatus.SHIPPED });
     expect(tx.order.update).toHaveBeenCalled();
+  });
+
+  it('refuses to hand over a local order whose whole payment is being refunded', async () => {
+    const { tx, service } = buildHarness(
+      buildOrder({
+        selectedShippingProvider: 'LOCAL',
+        payment: {
+          status: 'CAPTURED',
+          amount: 10000,
+          refundedAmountPaise: 0,
+          refundPendingAmountPaise: 10000,
+          refundOwedPaise: 10000
+        }
+      })
+    );
+
+    await expect(
+      service.adminUpdateOrderStatus('order_1', { status: OrderStatus.OUT_FOR_DELIVERY })
+    ).rejects.toMatchObject({ code: ERROR_CODES.CONFLICT, statusCode: 409 });
+    expect(tx.order.update).not.toHaveBeenCalled();
   });
 
   // Previously this allowed a manual advance as soon as an AWB existed. That is what let

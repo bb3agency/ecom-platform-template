@@ -1,4 +1,4 @@
-import { OrderStatus, ReturnRequestStatus } from '@prisma/client';
+import { ManualRefundMethod, OrderStatus, ReturnRequestStatus } from '@prisma/client';
 
 export type { ReturnRequestStatus };
 
@@ -23,6 +23,8 @@ export type AdminOrderExportQuery = {
   status?: OrderStatus;
   search?: string;
   paymentMode?: 'PREPAID' | 'COD';
+  refund?: 'owed';
+  deliveryEnabled?: boolean;
 };
 
 export type UpdateOrderStatusInput = {
@@ -103,6 +105,12 @@ export type ConfirmPrepaidInput = {
   razorpayOrderId: string;
   razorpayPaymentId: string;
   razorpaySignature: string;
+};
+
+export type RecordManualRefundInput = {
+  amountPaise: number;
+  method: ManualRefundMethod;
+  reference: string;
 };
 
 export type CancelOrderInput = {

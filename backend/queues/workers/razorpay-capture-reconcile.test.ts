@@ -23,6 +23,10 @@ type LocalPayment = {
   providerPaymentId: string | null;
   status: 'CREATED' | 'CAPTURED' | 'FAILED' | 'REFUNDED' | 'PARTIALLY_REFUNDED';
   orderStatus: string;
+  /** Payment.amount; defaults to what capture() reports. */
+  amount?: number;
+  /** Order.total; defaults to the payment amount. */
+  orderTotal?: number;
 };
 
 type Issue = { id: string; issueType: string; aggregateRef: string; details: unknown; isResolved: boolean };
@@ -72,7 +76,10 @@ function setup(options: {
           providerOrderId: p.providerOrderId,
           providerPaymentId: p.providerPaymentId,
           status: p.status,
-          order: { status: p.orderStatus }
+          orderId: `local_${p.providerOrderId}`,
+          amount: p.amount ?? 5000,
+          currency: 'INR',
+          order: { status: p.orderStatus, total: p.orderTotal ?? p.amount ?? 5000 }
         }));
     }
     const ids = (where['providerPaymentId'] as InFilter).in;
@@ -85,9 +92,11 @@ function setup(options: {
   const prisma = {
     payment: { findMany: paymentFindMany },
     reconciliationIssue: {
-      findFirst: vi.fn(async (args: { where: { aggregateRef: string; issueType: string } }) =>
+      findFirst: vi.fn(async (args: { where: { aggregateRef: string; issueType: string; isResolved?: boolean } }) =>
         issues.find(
-          (i) => !i.isResolved && i.aggregateRef === args.where.aggregateRef && i.issueType === args.where.issueType
+          (i) =>
+            (args.where.isResolved === undefined || i.isResolved === args.where.isResolved) &&
+            i.aggregateRef === args.where.aggregateRef && i.issueType === args.where.issueType
         ) ?? null
       ),
       create: vi.fn(async (args: { data: { aggregateRef: string; issueType: string; details: unknown } }) => {
@@ -143,6 +152,73 @@ describe('runRazorpayCaptureReconcile', () => {
       to: new Date(NOW),
       count: RAZORPAY_CAPTURE_RECONCILE_PAGE_SIZE,
       skip: 0
+    });
+  });
+
+  describe('captured amount versus the order', () => {
+    const recorded = (over: Partial<LocalPayment> = {}): LocalPayment => ({
+      providerOrderId: 'order_a',
+      providerPaymentId: 'pay_a',
+      status: 'CAPTURED',
+      orderStatus: 'CONFIRMED',
+      ...over
+    });
+
+    it('raises one critical issue and alert when Razorpay captured less than the order total', async () => {
+      const { deps, issues, alert, refundsAdd, orderProcessingAdd } = setup({
+        pages: [[{ ...capture('pay_a', 'order_a', 2 * HOUR), amount: 100 }]],
+        payments: [recorded()]
+      });
+
+      await runRazorpayCaptureReconcile(deps);
+      await runRazorpayCaptureReconcile(deps);
+
+      expect(issues).toHaveLength(1);
+      expect(issues[0]).toMatchObject({
+        issueType: 'CAPTURED_AMOUNT_MISMATCH',
+        aggregateRef: 'pay_a:CAPTURED_AMOUNT_MISMATCH',
+        details: expect.objectContaining({ capturedPaise: 100, orderTotalPaise: 5000, severity: 'critical', healPolicy: 'manual_review' })
+      });
+      expect(alert).toHaveBeenCalledTimes(1);
+      // The captured payment is kept: nothing is refunded or re-driven.
+      expect(refundsAdd).not.toHaveBeenCalled();
+      expect(orderProcessingAdd).not.toHaveBeenCalled();
+    });
+
+    it('also flags an order whose total was changed after the payment was minted', async () => {
+      const { deps, issues } = setup({
+        pages: [[capture('pay_a', 'order_a', 2 * HOUR)]],
+        payments: [recorded({ orderTotal: 7000 })]
+      });
+      await runRazorpayCaptureReconcile(deps);
+      expect(issues).toHaveLength(1);
+    });
+
+    it('does not flag a payment that is exactly the order plus the gateway fee', async () => {
+      const { deps, issues } = setup({
+        pages: [[{ ...capture('pay_a', 'order_a', 2 * HOUR), amount: 5118, fee: 118 }]],
+        payments: [recorded()]
+      });
+      await runRazorpayCaptureReconcile(deps);
+      expect(issues).toHaveLength(0);
+    });
+
+    it('resolves the issue once the payment was refunded in full', async () => {
+      const { deps, issues } = setup({
+        pages: [[]],
+        payments: [recorded({ status: 'REFUNDED' })],
+        issues: [
+          {
+            id: 'i1',
+            issueType: 'CAPTURED_AMOUNT_MISMATCH',
+            aggregateRef: 'pay_a:CAPTURED_AMOUNT_MISMATCH',
+            details: {},
+            isResolved: false
+          }
+        ]
+      });
+      await runRazorpayCaptureReconcile(deps);
+      expect(issues[0]?.isResolved).toBe(true);
     });
   });
 
