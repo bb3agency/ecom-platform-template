@@ -79,6 +79,44 @@ describe("storefrontApiClient (refresh-on-401 for customer calls)", () => {
     expect(apiClientMock).toHaveBeenCalledTimes(1);
   });
 
+  it("reports the retried request's own error and keeps the session", async () => {
+    apiClientMock
+      .mockRejectedValueOnce(new ApiError("TOKEN_EXPIRED", "expired", 401))
+      .mockRejectedValueOnce(new ApiError("PRICE_CHANGED", "changed", 409));
+    refreshMock.mockResolvedValueOnce({ accessToken: "fresh-token" });
+
+    await expect(createOrder({ paymentMode: "COD" }, "expired-token", "k")).rejects.toMatchObject({
+      code: "PRICE_CHANGED",
+      status: 409,
+    });
+    expect(onAuthFailure).not.toHaveBeenCalled();
+    expect(token).toBe("fresh-token");
+  });
+
+  it("signs out once when the retried request is still 401", async () => {
+    apiClientMock.mockRejectedValue(new ApiError("UNAUTHORISED", "no", 401));
+    refreshMock.mockResolvedValueOnce({ accessToken: "fresh-token" });
+
+    await expect(createOrder({ paymentMode: "COD" }, "expired-token", "k")).rejects.toMatchObject({
+      status: 401,
+    });
+    expect(onAuthFailure).toHaveBeenCalledTimes(1);
+    expect(apiClientMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["a timeout", new ApiError("REQUEST_TIMEOUT", "Request timed out", 408)],
+    ["a rate limit", new ApiError("RATE_LIMIT_EXCEEDED", "slow down", 429)],
+    ["a server failure", new ApiError("INTERNAL_ERROR", "boom", 503)],
+    ["a dropped connection", new TypeError("Failed to fetch")],
+  ])("keeps the session when the refresh fails with %s", async (_label, refreshError) => {
+    apiClientMock.mockRejectedValueOnce(new ApiError("TOKEN_EXPIRED", "expired", 401));
+    refreshMock.mockRejectedValueOnce(refreshError);
+
+    await expect(createOrder({ paymentMode: "COD" }, "expired-token", "k")).rejects.toBe(refreshError);
+    expect(onAuthFailure).not.toHaveBeenCalled();
+  });
+
   it("does not refresh for non-auth errors", async () => {
     apiClientMock.mockRejectedValueOnce(new ApiError("VALIDATION_ERROR", "bad", 400));
     await expect(createOrder({ paymentMode: "COD" }, "tok", "k")).rejects.toMatchObject({ status: 400 });

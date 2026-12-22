@@ -1,6 +1,7 @@
 import { apiClient, ApiError, type ApiClientOptions } from "@/lib/api";
 import { refreshAccessTokenOnce } from "@/lib/restore-auth-session";
 import { shouldAttemptTokenRefresh, shouldForceLogin } from "@/lib/error-messages";
+import { isTransientRequestError } from "@/lib/transient-error";
 
 export interface AuthenticatedApiDeps {
   getAccessToken: () => string | null;
@@ -37,20 +38,29 @@ export function createAuthenticatedApiClient(deps: AuthenticatedApiDeps) {
         shouldAttemptTokenRefresh(error) &&
         !_retryAfterRefresh
       ) {
+        let refreshedToken: string;
         try {
           // Single-flight: concurrent 401s (parallel admin GETs at token expiry)
           // collapse into ONE /auth/refresh call — see refreshAccessTokenOnce.
-          const refreshed = await refreshAccessTokenOnce();
-          deps.setAccessToken(refreshed.accessToken);
-          return await authenticatedApiClient<T>(endpoint, {
-            ...rest,
-            accessToken: refreshed.accessToken,
-            _retryAfterRefresh: true,
-          });
-        } catch {
+          refreshedToken = (await refreshAccessTokenOnce()).accessToken;
+        } catch (refreshError) {
+          // A timeout, 429 or 5xx on /auth/refresh does not mean the session is gone:
+          // keep it and report the real problem, so the caller can simply retry.
+          if (isTransientRequestError(refreshError)) {
+            throw refreshError;
+          }
           deps.onAuthFailure();
           throw error;
         }
+        deps.setAccessToken(refreshedToken);
+        // Outside the try above on purpose: an error from the retried request (409
+        // PRICE_CHANGED, 422, timeout…) belongs to the caller. It is not a refresh
+        // failure, so it must neither sign the user out nor be masked by the 401.
+        return authenticatedApiClient<T>(endpoint, {
+          ...rest,
+          accessToken: refreshedToken,
+          _retryAfterRefresh: true,
+        });
       }
 
       // Rapidly switching admin sections can burst past the per-minute rate
