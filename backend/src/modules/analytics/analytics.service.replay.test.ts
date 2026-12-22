@@ -242,6 +242,13 @@ describe('outbox dead-letter replay', () => {
     expect(h.decisions()).toEqual(['requested', 'enqueued']);
   });
 
+  it('previews the clean attempt count the dispatcher gives a replayed message', async () => {
+    const h = createHarness({ outbox: [{ ...deadLetter(), payload: { orderId: 'o1' } }] });
+    const preview = await h.service.previewOutboxDeadLetterReplay({ outboxMessageId: 'ob_1', requestedBy: 'admin_1' });
+    expect(preview.current.attemptCount).toBe(5);
+    expect(preview.proposed.nextAttemptCount).toBe(0);
+  });
+
   it('changes nothing on a dry run', async () => {
     const h = createHarness({ outbox: [deadLetter()] });
     await expect(h.service.replayOutboxDeadLetter({ ...outboxReplay, dryRun: true })).resolves.toMatchObject({

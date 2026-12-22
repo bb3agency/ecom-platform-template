@@ -654,7 +654,8 @@ export class AnalyticsService {
       proposed: {
         action: 'enqueue-replay',
         nextJobName: 'replay-dead-letter',
-        nextAttemptCount: outbox.attemptCount + 1
+        // The dispatcher starts a replayed message over with a clean count.
+        nextAttemptCount: 0
       },
       diff: {
         fields: ['status', 'attemptCount', 'lastError'],
