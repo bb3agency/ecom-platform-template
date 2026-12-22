@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from "react";
+import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -622,8 +623,14 @@ export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
                       >
                         <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border/50 bg-muted/40 overflow-hidden">
                           {img && img !== "/next.svg" ? (
-                            // eslint-disable-next-line @next/next/no-img-element
-                            <img src={img} alt="" className="h-full w-full object-cover" />
+                            <Image
+                              src={img}
+                              alt={product.name}
+                              width={32}
+                              height={32}
+                              sizes="32px"
+                              className="h-full w-full object-cover"
+                            />
                           ) : (
                             <Box className="h-4 w-4 text-muted-foreground/50" />
                           )}

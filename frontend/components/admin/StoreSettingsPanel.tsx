@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import { useEffect, useState } from "react";
 import { useRefetchKey } from "@/hooks/use-refetch-key";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
@@ -531,17 +532,19 @@ export function StoreSettingsPanel() {
                       never the intrinsic image size driving the panel layout. */}
                   <span className="flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-md border border-border bg-background">
                     {(hasUploadedLogo || logoUrl.trim()) && !logoPreviewFailed ? (
-                      /* Merchant-supplied bytes served by the API (or a legacy URL) — outside
-                         next/image remotePatterns, so a plain img is required here. */
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img
+                      /* Merchant-supplied bytes served by the API (or a legacy URL on any host):
+                         `unoptimized` loads them as they are, so no remotePatterns entry is needed. */
+                      <Image
+                        unoptimized
+                        width={56}
+                        height={56}
                         src={
                           hasUploadedLogo
                             ? `${process.env.NEXT_PUBLIC_API_BASE_URL}/store/logo?v=${logoBust}`
                             : logoUrl.trim()
                         }
                         alt="Invoice logo preview"
-                        className="max-h-full max-w-full object-contain p-1"
+                        className="h-full w-full object-contain p-1"
                         onError={() => setLogoPreviewFailed(true)}
                       />
                     ) : (
