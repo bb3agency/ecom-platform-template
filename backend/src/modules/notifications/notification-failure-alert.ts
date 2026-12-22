@@ -1,4 +1,5 @@
 import { PrismaClient, Role } from '@prisma/client';
+import pino from 'pino';
 import { decryptOpsConfigValue } from '@common/security/ops-config-crypto';
 import { ResendAdapter } from './adapters/resend.adapter';
 
@@ -39,21 +40,25 @@ export type NotificationFailureStage = TechnicalFailureStage;
 export type NotificationFailureChannel = TechnicalFailureChannel;
 export type NotificationFailureAlertInput = TechnicalFailureAlertInput;
 
-const OPS_RUNTIME_NOTIFICATION_KEYS = [
-  'RESEND_API_KEY',
-  'RESEND_FROM'
-] as const;
+/**
+ * What happened to an alert:
+ * - sent: at least one recipient's email was accepted by the provider
+ * - suppressed: severity tier or storm cap; the failure is in the logs (and digest)
+ * - unconfigured: no Resend key, or nobody to send to
+ * - failed: every send was rejected, or the attempt itself threw
+ */
+export type AlertDeliveryResult = 'sent' | 'suppressed' | 'unconfigured' | 'failed';
+
+const OPS_RUNTIME_NOTIFICATION_KEYS = ['RESEND_API_KEY', 'RESEND_FROM'] as const;
+
+const logger = pino({ name: 'technical-alerts', enabled: process.env.NODE_ENV !== 'test' });
+
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /**
  * Severity tiers for technical failure alerts.
- * - critical: email always sent (bypasses dedup for terminalFailure=true)
- * - high: email sent, subject to 15-min dedup cooldown
+ * - critical / high: email sent, subject to the storm cap below
  * - suppressed: no email — failure is already captured by structured logger
- *
- * Note: CORE_LOGIC covers both critical infrastructure errors (process crash,
- * Redis down — marked with terminalFailure:true, bypass dedup) and low-priority
- * side-effect failures (cache miss, analytics enqueue — suppressed by tier).
- * The terminalFailure bypass in shouldSuppressAlert handles this distinction.
  */
 const ALERT_SEVERITY_MAP: Record<TechnicalFailureStage, 'critical' | 'high' | 'suppressed'> = {
   PROCESS_RESTART:    'critical',
@@ -68,97 +73,222 @@ const ALERT_SEVERITY_MAP: Record<TechnicalFailureStage, 'critical' | 'high' | 's
   CORE_LOGIC:         'high',       // promoted: infrastructure failures (Redis, BullMQ, audit chain) need visibility
 };
 
-/** 15-minute cooldown between identical alerts (same stage:domain:component). */
-const ALERT_COOLDOWN_MS = 15 * 60 * 1000;
+/** Window over which repeats of the same failure are capped. */
+const ALERT_WINDOW_MS = 15 * 60 * 1000;
+/**
+ * Terminal failures are usually one lost piece of work each (a refund, a shipment), so
+ * several are emailed individually before the cap applies. A provider outage that
+ * exhausts hundreds of jobs then produces this many emails plus one digest.
+ */
+const TERMINAL_ALERTS_PER_WINDOW = 5;
+const REPEATABLE_ALERTS_PER_WINDOW = 1;
+const MAX_DIGEST_REFERENCES = 50;
+
+type AlertWindow = {
+  startedAt: number;
+  sent: number;
+  suppressed: number;
+  references: string[];
+  digestTimer: NodeJS.Timeout | null;
+};
 
 /**
- * In-process dedup cache: maps a dedup key → timestamp of last sent alert.
+ * In-process storm cap: failure signature → current window.
  * Resets on process restart (intentional — fresh process = fresh alerting).
- * Stale entries (> 2× cooldown) are evicted on each cache write to prevent unbounded growth.
  */
-const alertCooldownCache = new Map<string, number>();
+const alertWindows = new Map<string, AlertWindow>();
 
-/** Evicts cache entries older than 2× the cooldown window. */
-function evictStaleCacheEntries(now: number): void {
-  const staleThreshold = now - ALERT_COOLDOWN_MS * 2;
-  for (const [key, lastSentAt] of alertCooldownCache) {
-    if (lastSentAt < staleThreshold) {
-      alertCooldownCache.delete(key);
-    }
+/** Test hook: forget every window and cancel pending digests. */
+export function resetTechnicalFailureAlertState(): void {
+  for (const window of alertWindows.values()) {
+    if (window.digestTimer) clearTimeout(window.digestTimer);
   }
+  alertWindows.clear();
+  lastKnownAudience = null;
+}
+
+/** Strips the parts of an error that differ per occurrence, so repeats share a signature. */
+function normalizeErrorSignature(message: string): string {
+  return message
+    .slice(0, 500)
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '#')
+    .replace(/[^\s@"'<>]+@[^\s@"'<>]+/g, '#')
+    .replace(/\b[a-z]{2,8}_[A-Za-z0-9]{10,}\b/g, '#')
+    .replace(/\b(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]+\b/g, '#')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Two alerts are repeats of each other only if every one of these matches. */
+function buildAlertSignature(input: TechnicalFailureAlertInput): string {
+  return [
+    input.failureStage,
+    input.domain ?? 'system',
+    input.component ?? 'unknown',
+    input.template,
+    input.queueName ?? '',
+    input.jobName ?? '',
+    `${input.method ?? ''} ${input.route ?? ''}`,
+    input.terminalFailure ? 'terminal' : 'retryable',
+    normalizeErrorSignature(input.errorMessage)
+  ].join('|');
+}
+
+function describeOccurrence(input: TechnicalFailureAlertInput): string {
+  return [input.jobId ? `job ${input.jobId}` : null, input.outboxMessageId ? `outbox ${input.outboxMessageId}` : null, input.recipient]
+    .filter(Boolean)
+    .join(', ');
 }
 
 /**
- * Returns the dedup key if this alert should go through the cooldown check,
- * or null if the alert bypasses dedup (terminal / process-level events).
- * Returns false if the alert is suppressed entirely (low severity tier).
+ * Takes a send slot in the failure's current window. Slots are taken before the send
+ * so that alerts raised at the same moment are capped too; a failed send gives its slot
+ * back, so it can never silence the next occurrence.
  */
-function resolveDedupDecision(input: TechnicalFailureAlertInput): string | null | false {
-  const severity = ALERT_SEVERITY_MAP[input.failureStage];
-  if (severity === 'suppressed') {
-    return false;
-  }
-
-  // Terminal events (process restart, job exhausted) always fire — never deduplicated.
-  if (input.failureStage === 'PROCESS_RESTART' || input.terminalFailure === true) {
-    return null;
-  }
-
-  return `${input.failureStage}:${input.domain ?? 'system'}:${input.component ?? 'unknown'}`;
-}
-
-/**
- * Returns true if this alert should be suppressed (either low severity or within cooldown window).
- * Must be called BEFORE the send attempt. Use recordAlertSent() after a successful send.
- */
-function shouldSuppressAlert(input: TechnicalFailureAlertInput): boolean {
-  const decision = resolveDedupDecision(input);
-  if (decision === false) {
-    return true; // severity-suppressed
-  }
-  if (decision === null) {
-    return false; // always-fire (terminal)
-  }
-
-  const lastSentAt = alertCooldownCache.get(decision);
+function acquireAlertSlot(input: TechnicalFailureAlertInput): AlertWindow | null {
   const now = Date.now();
-  return lastSentAt !== undefined && now - lastSentAt < ALERT_COOLDOWN_MS;
-}
-
-/**
- * Records that an alert was successfully dispatched, starting the cooldown window.
- * Called AFTER a successful send to avoid suppressing retries when transport fails.
- */
-function recordAlertSent(input: TechnicalFailureAlertInput): void {
-  const decision = resolveDedupDecision(input);
-  if (decision === null || decision === false) {
-    return; // terminal events and suppressed events don't use the cache
+  for (const [key, window] of alertWindows) {
+    if (now - window.startedAt >= ALERT_WINDOW_MS && !window.digestTimer) alertWindows.delete(key);
   }
-  const now = Date.now();
-  evictStaleCacheEntries(now);
-  alertCooldownCache.set(decision, now);
+  const signature = buildAlertSignature(input);
+  let window = alertWindows.get(signature);
+  if (!window || now - window.startedAt >= ALERT_WINDOW_MS) {
+    window = { startedAt: now, sent: 0, suppressed: 0, references: [], digestTimer: null };
+    alertWindows.set(signature, window);
+  }
+  const limit = input.terminalFailure ? TERMINAL_ALERTS_PER_WINDOW : REPEATABLE_ALERTS_PER_WINDOW;
+  if (window.sent < limit) {
+    window.sent += 1;
+    return window;
+  }
+
+  window.suppressed += 1;
+  if (window.references.length < MAX_DIGEST_REFERENCES) {
+    window.references.push(describeOccurrence(input));
+  }
+  if (!window.digestTimer) {
+    const open = window;
+    window.digestTimer = setTimeout(() => {
+      open.digestTimer = null;
+      void sendAlertDigest(input, open);
+    }, Math.max(0, window.startedAt + ALERT_WINDOW_MS - now));
+    // Never keeps a shutting-down process alive; the occurrences are in the logs.
+    window.digestTimer.unref();
+  }
+  return null;
 }
 
-async function resolveRuntimeConfig(prisma: PrismaClient): Promise<NodeJS.ProcessEnv> {
-  const runtimeConfig: NodeJS.ProcessEnv = {};
-  const rows = await prisma.opsConfigSecret.findMany({
-    where: {
-      isActive: true,
-      secretKey: {
-        in: [...OPS_RUNTIME_NOTIFICATION_KEYS]
-      }
-    },
-    select: {
-      secretKey: true,
-      encryptedValue: true
-    }
+/** One email accounting for every occurrence the cap held back. */
+async function sendAlertDigest(input: TechnicalFailureAlertInput, window: AlertWindow): Promise<void> {
+  const unlisted = window.suppressed - window.references.length;
+  const result = await deliverFailureEmail({
+    ...input,
+    errorMessage:
+      `${window.suppressed} more occurrence(s) of this failure since ${new Date(window.startedAt).toISOString()} ` +
+      `were not emailed individually: ${window.references.join('; ')}${unlisted > 0 ? `; and ${unlisted} more` : ''}. ` +
+      `Last seen error: ${input.errorMessage}`
   });
-
-  for (const row of rows) {
-    runtimeConfig[row.secretKey] = decryptOpsConfigValue(row.encryptedValue);
+  if (result !== 'sent') {
+    logger.error(
+      { template: input.template, component: input.component, suppressed: window.suppressed, result },
+      'Alert digest was not delivered'
+    );
   }
+}
 
-  return runtimeConfig;
+/**
+ * Resend settings for alerts: environment first, then the Ops config overlay on top, the
+ * same precedence as every other notification path. Unlike those, a database or decrypt
+ * failure falls back to the environment: alerts matter most when something is broken.
+ */
+async function resolveRuntimeConfig(prisma: PrismaClient): Promise<{ apiKey: string; from: string }> {
+  const config: Partial<Record<string, string>> = {};
+  for (const key of OPS_RUNTIME_NOTIFICATION_KEYS) {
+    config[key] = process.env[key];
+  }
+  try {
+    const rows = await prisma.opsConfigSecret.findMany({
+      where: { isActive: true, secretKey: { in: [...OPS_RUNTIME_NOTIFICATION_KEYS] } },
+      select: { secretKey: true, encryptedValue: true }
+    });
+    for (const row of rows) {
+      try {
+        config[row.secretKey] = decryptOpsConfigValue(row.encryptedValue);
+      } catch {
+        logger.error({ secretKey: row.secretKey }, 'Stored alert setting could not be decrypted; using the environment value');
+      }
+    }
+  } catch (error) {
+    logger.error({ error: errorText(error) }, 'Alert settings could not be read; using environment values');
+  }
+  return {
+    apiKey: (config.RESEND_API_KEY ?? '').trim(),
+    from: config.RESEND_FROM?.trim() || 'noreply@example.com'
+  };
+}
+
+type AlertAudience = { recipients: string[]; clientName: string; websiteUrl: string };
+
+/** Last audience read successfully, so a database outage can still be reported. */
+let lastKnownAudience: AlertAudience | null = null;
+
+async function resolveAlertAudience(prisma: PrismaClient): Promise<AlertAudience> {
+  try {
+    const [recipients, metadata] = await Promise.all([
+      resolveFailureAlertRecipients(prisma),
+      resolveClientMetadata(prisma)
+    ]);
+    lastKnownAudience = { recipients, ...metadata };
+    return lastKnownAudience;
+  } catch (error) {
+    if (!lastKnownAudience) throw error;
+    logger.error({ error: errorText(error) }, 'Alert recipients could not be read; using the last known list');
+    return lastKnownAudience;
+  }
+}
+
+/** Sends one template to every active ops user and admin. Never throws. */
+async function emailAlertAudience(
+  prisma: PrismaClient,
+  template: string,
+  data: Record<string, unknown>,
+  context: Record<string, unknown>
+): Promise<AlertDeliveryResult> {
+  try {
+    const { apiKey, from } = await resolveRuntimeConfig(prisma);
+    if (!apiKey) {
+      logger.error(context, 'ALERT NOT SENT: RESEND_API_KEY is not set in the environment or in Ops config');
+      return 'unconfigured';
+    }
+    const { recipients, clientName, websiteUrl } = await resolveAlertAudience(prisma);
+    if (recipients.length === 0) {
+      logger.error(context, 'ALERT NOT SENT: there is no active ops user or admin with an email address');
+      return 'unconfigured';
+    }
+
+    const adapter = new ResendAdapter({ apiKey, fromEmail: from });
+    const results = await Promise.allSettled(
+      recipients.map((to) => adapter.sendEmail({ to, template, data: { ...data, clientName, websiteUrl } }))
+    );
+    const rejected = results.filter((result) => result.status === 'rejected');
+    if (rejected.length > 0) {
+      logger.error(
+        {
+          ...context,
+          recipients: recipients.length,
+          rejected: rejected.length,
+          // The provider's text is not ours; make sure it can never echo the key.
+          error: errorText(rejected[0]?.reason).replaceAll(apiKey, '[REDACTED]')
+        },
+        'Alert email was rejected'
+      );
+    }
+    return rejected.length < results.length ? 'sent' : 'failed';
+  } catch (error) {
+    logger.error({ ...context, error: errorText(error) }, 'ALERT NOT SENT: delivery attempt failed');
+    return 'failed';
+  }
 }
 
 async function resolveFailureAlertRecipients(prisma: PrismaClient): Promise<string[]> {
@@ -213,71 +343,72 @@ async function resolveClientMetadata(prisma: PrismaClient): Promise<{ clientName
   };
 }
 
+function deliverFailureEmail(input: TechnicalFailureAlertInput): Promise<AlertDeliveryResult> {
+  return emailAlertAudience(
+    input.prisma,
+    'NotificationDeliveryFailure',
+    {
+      template: input.template,
+      channel: input.channel,
+      recipient: input.recipient,
+      errorMessage: input.errorMessage,
+      failureStage: input.failureStage,
+      queueName: input.queueName ?? 'unknown',
+      jobName: input.jobName ?? 'unknown',
+      jobId: input.jobId ?? 'unknown',
+      outboxMessageId: input.outboxMessageId ?? 'n/a',
+      domain: input.domain ?? 'system',
+      component: input.component ?? 'unknown-component',
+      route: input.route ?? 'n/a',
+      method: input.method ?? 'n/a',
+      statusCode: input.statusCode ?? 500,
+      terminalFailure: input.terminalFailure ?? false
+    },
+    { template: input.template, failureStage: input.failureStage, component: input.component }
+  );
+}
+
 /**
- * Sends a technical failure alert email to active ops identities and verified admin users.
- * This helper is best-effort and intentionally swallows alert transport errors.
+ * Sends a technical failure alert email to active ops identities and verified admin
+ * users. Best-effort: it never throws, and says in the logs why an alert was not sent.
+ *
+ * Repeats of the same failure are capped per 15-minute window and then summed up in one
+ * digest. The first alert of a distinct failure is always sent.
  */
 export async function sendTechnicalFailureAlert(input: TechnicalFailureAlertInput): Promise<void> {
   if (input.template === 'NotificationDeliveryFailure') {
     return;
   }
-
-  if (shouldSuppressAlert(input)) {
+  if (ALERT_SEVERITY_MAP[input.failureStage] === 'suppressed') {
     return;
   }
-
-  try {
-    const runtimeConfig = await resolveRuntimeConfig(input.prisma);
-    const resendApiKey = (runtimeConfig.RESEND_API_KEY ?? '').trim();
-    if (!resendApiKey) {
-      return;
-    }
-
-    const recipients = await resolveFailureAlertRecipients(input.prisma);
-    if (recipients.length === 0) {
-      return;
-    }
-    const clientMetadata = await resolveClientMetadata(input.prisma);
-
-    const adapter = new ResendAdapter({
-      apiKey: resendApiKey,
-      fromEmail: runtimeConfig.RESEND_FROM ?? 'noreply@example.com'
-    });
-
-    await Promise.allSettled(
-      recipients.map((to) =>
-        adapter.sendEmail({
-          to,
-          template: 'NotificationDeliveryFailure',
-          data: {
-            template: input.template,
-            channel: input.channel,
-            recipient: input.recipient,
-            errorMessage: input.errorMessage,
-            failureStage: input.failureStage,
-            queueName: input.queueName ?? 'unknown',
-            jobName: input.jobName ?? 'unknown',
-            jobId: input.jobId ?? 'unknown',
-            outboxMessageId: input.outboxMessageId ?? 'n/a',
-            domain: input.domain ?? 'system',
-            component: input.component ?? 'unknown-component',
-            route: input.route ?? 'n/a',
-            method: input.method ?? 'n/a',
-            statusCode: input.statusCode ?? 500,
-            terminalFailure: input.terminalFailure ?? false,
-            clientName: clientMetadata.clientName,
-            websiteUrl: clientMetadata.websiteUrl
-          }
-        })
-      )
-    );
-
-    // Record cooldown AFTER successful dispatch — not before — so transport
-    // failures don't suppress the next legitimate alert occurrence.
-    recordAlertSent(input);
-  } catch {
+  // A restart raises a handful of one-off alerts at most; none may be held back.
+  if (input.failureStage === 'PROCESS_RESTART') {
+    await deliverFailureEmail(input);
     return;
   }
+  const window = acquireAlertSlot(input);
+  if (!window) {
+    return;
+  }
+  const result = await deliverFailureEmail(input);
+  if (result !== 'sent') {
+    window.sent -= 1;
+  }
+}
+
+export type LowStockAlertItem = { sku: string; quantity: number; lowStockThreshold: number };
+
+/**
+ * Emails the low-stock report to ops and admin users. A business event, not a technical
+ * failure: it has its own template and is never held back by the storm cap. The caller
+ * must check the result before recording the items as alerted.
+ */
+export async function sendLowStockAlert(input: {
+  prisma: PrismaClient;
+  items: LowStockAlertItem[];
+}): Promise<AlertDeliveryResult> {
+  return emailAlertAudience(input.prisma, 'LowStockAlert', { items: input.items }, { template: 'LowStockAlert' });
 }
 
 export type ProcessRestartAlertInput = {
@@ -293,43 +424,12 @@ export type ProcessRestartAlertInput = {
  * Best-effort — never throws so it cannot block the exit.
  */
 export async function sendProcessRestartAlert(input: ProcessRestartAlertInput): Promise<void> {
-  try {
-    const runtimeConfig = await resolveRuntimeConfig(input.prisma);
-    const resendApiKey = (runtimeConfig.RESEND_API_KEY ?? '').trim();
-    if (!resendApiKey) {
-      return;
-    }
-
-    const recipients = await resolveFailureAlertRecipients(input.prisma);
-    if (recipients.length === 0) {
-      return;
-    }
-
-    const clientMetadata = await resolveClientMetadata(input.prisma);
-
-    const adapter = new ResendAdapter({
-      apiKey: resendApiKey,
-      fromEmail: runtimeConfig.RESEND_FROM ?? 'noreply@example.com'
-    });
-
-    await Promise.allSettled(
-      recipients.map((to) =>
-        adapter.sendEmail({
-          to,
-          template: 'ProcessRestartAlert',
-          data: {
-            requestedBy: input.requestedBy,
-            scheduledFor: input.scheduledFor,
-            jobId: input.jobId,
-            clientName: clientMetadata.clientName,
-            websiteUrl: clientMetadata.websiteUrl
-          }
-        })
-      )
-    );
-  } catch {
-    return;
-  }
+  await emailAlertAudience(
+    input.prisma,
+    'ProcessRestartAlert',
+    { requestedBy: input.requestedBy, scheduledFor: input.scheduledFor, jobId: input.jobId },
+    { template: 'ProcessRestartAlert', jobId: input.jobId }
+  );
 }
 
 /**

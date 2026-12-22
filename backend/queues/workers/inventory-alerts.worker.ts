@@ -1,12 +1,16 @@
 import { Worker, type ConnectionOptions } from 'bullmq';
 import { PrismaClient as RealPrismaClient } from '@prisma/client';
-import { sendTechnicalFailureAlert } from '../../src/modules/notifications/notification-failure-alert';
+import pino from 'pino';
+import { sendLowStockAlert } from '../../src/modules/notifications/notification-failure-alert';
+
+const log = pino({ name: 'inventory-alerts-worker' });
 
 type InventoryAlertsWorkerDeps = {
   PrismaClient?: typeof RealPrismaClient;
   /** Shared process-wide client (workers/index.ts) — avoids one connection pool per worker. */
   prisma?: RealPrismaClient;
   Worker?: typeof Worker;
+  sendLowStockAlert?: typeof sendLowStockAlert;
 };
 
 export function createInventoryAlertsWorker(
@@ -15,6 +19,7 @@ export function createInventoryAlertsWorker(
 ): Worker {
   const PrismaClientCtor = deps?.PrismaClient ?? RealPrismaClient;
   const WorkerCtor = deps?.Worker ?? Worker;
+  const alertFn = deps?.sendLowStockAlert ?? sendLowStockAlert;
   const prisma = deps?.prisma ?? new PrismaClientCtor();
 
   return new WorkerCtor(
@@ -69,44 +74,40 @@ export function createInventoryAlertsWorker(
         return;
       }
 
-      const claimedItems: typeof lowStockItems = [];
-      for (const item of lowStockItems) {
-        const claimResult = await prisma.inventory.updateMany({
-          where: {
-            id: item.id,
-            lowStockAlerted: false
-          },
-          data: {
-            lowStockAlerted: true
-          }
-        });
-
-        if (claimResult.count > 0) {
-          claimedItems.push(item);
-        }
-      }
-
-      if (claimedItems.length === 0) {
+      // Alert first, record second. An item marked as alerted stays silent until it is
+      // restocked, so marking it before the email is accepted can hide it for good. If
+      // the alert does not go out, nothing is recorded and the next hourly run retries.
+      const result = await alertFn({
+        prisma,
+        items: lowStockItems.map((item) => ({
+          sku: item.variant.sku,
+          quantity: item.availableQuantity,
+          lowStockThreshold: item.lowStockThreshold
+        }))
+      });
+      if (result !== 'sent') {
+        log.error({ items: lowStockItems.length, result }, 'Low-stock alert not delivered; will retry on the next run');
         return;
       }
 
-      void sendTechnicalFailureAlert({
-        prisma,
-        template: 'LowStockAlert',
-        channel: 'UNKNOWN',
-        recipient: 'inventory-alerts-worker',
-        errorMessage: `Low stock detected for ${claimedItems.length} item(s): ${claimedItems.map((i) => i.variant.sku).join(', ')}`,
-        failureStage: 'CORE_LOGIC',
-        queueName: 'inventory-alerts',
-        jobName: job.name,
-        jobId: job.id ?? 'unknown',
-        domain: 'inventory',
-        component: 'inventory-alerts-worker',
-        terminalFailure: false
-      });
+      const alertedItems: typeof lowStockItems = [];
+      for (const item of lowStockItems) {
+        const marked = await prisma.inventory.updateMany({
+          // Quantity unchanged since it was read: a restock that landed while the email
+          // was going out must not end up marked as already alerted.
+          where: { id: item.id, lowStockAlerted: false, quantity: item.quantity },
+          data: { lowStockAlerted: true }
+        });
+        if (marked.count > 0) {
+          alertedItems.push(item);
+        }
+      }
+      if (alertedItems.length === 0) {
+        return;
+      }
 
       await prisma.lowStockAlertEvent.createMany({
-        data: claimedItems.map((item) => ({
+        data: alertedItems.map((item) => ({
           inventoryId: item.id,
           variantId: item.variantId,
           sku: item.variant.sku,
