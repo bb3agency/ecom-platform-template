@@ -264,11 +264,10 @@ export const checkIdentifierSchema = {
     200: {
       type: 'object',
       additionalProperties: false,
-      required: ['exists', 'identifierType', 'hasPhone'],
+      required: ['exists', 'identifierType'],
       properties: {
         exists: { type: 'boolean' },
-        identifierType: { type: 'string', enum: ['phone', 'email'], maxLength: 8 },
-        hasPhone: { type: 'boolean' }
+        identifierType: { type: 'string', enum: ['phone', 'email'], maxLength: 8 }
       }
     },
     ...standardErrorResponses

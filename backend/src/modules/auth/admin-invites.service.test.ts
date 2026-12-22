@@ -2,6 +2,13 @@ import crypto from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { AdminInvitesService } from './admin-invites.service';
 
+const actor = {
+  opsUserId: 'ops_1',
+  requestIp: '203.0.113.7',
+  requestPath: '/api/v1/ops/admin-invites',
+  method: 'POST'
+};
+
 function createHarness() {
   const adminUserInviteCreate = vi.fn(async () => ({ id: 'invite_1' }));
   const adminUserInviteUpdate = vi.fn(async () => ({ id: 'invite_1' }));
@@ -34,21 +41,24 @@ function createHarness() {
   const txGrantCreateMany = vi.fn(async () => ({ count: 3 }));
   const txGrantDeleteMany = vi.fn(async () => ({ count: 2 }));
   const txInviteUpdateMany = vi.fn(async () => ({ count: 1 }));
+  const opsAuditLogCreate = vi.fn(async (_args: { data: Record<string, unknown> }) => ({}));
+  const opsOtpChallengeFindUnique = vi.fn(async (): Promise<unknown> => null);
+  const opsOtpChallengeUpdateMany = vi.fn(async () => ({ count: 1 }));
   const transaction = vi.fn(
     async (
-      callback: (tx: {
-        user: { create: typeof txUserCreate; update: typeof txUserUpdate };
-        adminPermissionGrant: {
-          createMany: typeof txGrantCreateMany;
-          deleteMany: typeof txGrantDeleteMany;
-        };
-        adminUserInvite: { updateMany: typeof txInviteUpdateMany };
-      }) => Promise<unknown>
+      callback: (tx: unknown) => Promise<unknown>
     ) =>
       callback({
         user: { create: txUserCreate, update: txUserUpdate },
         adminPermissionGrant: { createMany: txGrantCreateMany, deleteMany: txGrantDeleteMany },
-        adminUserInvite: { updateMany: txInviteUpdateMany }
+        adminUserInvite: {
+          create: adminUserInviteCreate,
+          findUnique: adminUserInviteFindUnique,
+          findMany: adminUserInviteFindMany,
+          updateMany: txInviteUpdateMany
+        },
+        opsAuditLog: { findFirst: vi.fn(async () => null), create: opsAuditLogCreate },
+        opsOtpChallenge: { findUnique: opsOtpChallengeFindUnique, updateMany: opsOtpChallengeUpdateMany }
       })
   );
   const notificationsAdd = vi.fn(async () => ({ id: 'job_1' }));
@@ -68,6 +78,8 @@ function createHarness() {
         updateMany: adminUserInviteUpdateMany
       },
       storeSettings: { findUnique: storeSettingsFindUnique },
+      opsAuditLog: { findFirst: vi.fn(async () => null), create: opsAuditLogCreate },
+      opsOtpChallenge: { findUnique: opsOtpChallengeFindUnique, updateMany: opsOtpChallengeUpdateMany },
       opsConfigSecret: { findMany: vi.fn().mockResolvedValue([]) },
       $transaction: transaction
     },
@@ -79,7 +91,8 @@ function createHarness() {
       set: redisSet,
       del: redisDel,
       incr: redisIncr,
-      expire: redisExpire
+      expire: redisExpire,
+      eval: vi.fn(async () => 1)
     }
   } as unknown as ConstructorParameters<typeof AdminInvitesService>[0];
   return {
@@ -107,6 +120,9 @@ function createHarness() {
       txGrantDeleteMany,
       txInviteUpdateMany,
       transaction,
+      opsAuditLogCreate,
+      opsOtpChallengeFindUnique,
+      opsOtpChallengeUpdateMany,
       notificationsAdd
     }
   };
@@ -117,7 +133,7 @@ describe('AdminInvitesService', () => {
     const { service, mocks } = createHarness();
 
     const result = await service.createAdminInvite({
-      createdByOpsUserId: 'ops_1',
+      actor,
       inviteEmail: 'Merchant@Example.com',
       inviteName: 'Merchant Owner',
       setupBaseUrl: 'https://client.example.com',
@@ -152,18 +168,20 @@ describe('AdminInvitesService', () => {
     const { service } = createHarness();
 
     await expect(service.createAdminInvite({
+      actor,
       inviteEmail: 'merchant@example.com',
       inviteName: 'Merchant Owner',
       setupBaseUrl: 'https://client.example.com',
       permissions: ['products:read', 'ops:read']
-    })).rejects.toThrow('Permission is not allowed for merchant admin invite: ops:read');
+    })).rejects.toThrow('Permission is not allowed for a merchant admin: ops:read');
 
     await expect(service.createAdminInvite({
+      actor,
       inviteEmail: 'merchant2@example.com',
       inviteName: 'Merchant Owner 2',
       setupBaseUrl: 'https://client.example.com',
       permissions: ['products:read', 'queues:inspect']
-    })).rejects.toThrow('Permission is not allowed for merchant admin invite: queues:inspect');
+    })).rejects.toThrow('Permission is not allowed for a merchant admin: queues:inspect');
   });
 
   it('consumes an active invite by creating an admin user and permission grants once', async () => {
@@ -397,24 +415,78 @@ describe('AdminInvitesService', () => {
     });
   });
 
-  it('revokeAdminInvite marks active invite as cancelled', async () => {
+  it('revokeAdminInvite uses up the code, cancels the invite and writes the audit row in one transaction', async () => {
     const { service, mocks } = createHarness();
-    mocks.adminUserInviteFindUnique.mockResolvedValue({
-      id: 'invite_1',
-      status: 'EMAIL_SENT',
-      consumedAt: null
+    mocks.opsOtpChallengeFindUnique.mockResolvedValue({
+      id: 'challenge_1',
+      opsUserId: 'ops_1',
+      action: 'invite-revoke',
+      targetId: 'invite_1',
+      status: 'PENDING',
+      codeHash: crypto.createHash('sha256').update('123456').digest('hex'),
+      failedAttempts: 0,
+      expiresAt: new Date(Date.now() + 60_000)
     });
-    mocks.adminUserInviteUpdateMany.mockResolvedValueOnce({ count: 1 });
+    mocks.adminUserInviteFindUnique.mockResolvedValue({ id: 'invite_1', inviteEmail: 'merchant@example.com' });
 
-    const result = await service.revokeAdminInvite({ inviteId: 'invite_1', revokerOpsUserId: 'ops_1' });
+    const input = { actor, challengeId: 'challenge_1', otpCode: '123456' };
+    const result = await service.revokeAdminInvite({ ...input, inviteId: 'invite_1' });
 
     expect(result).toEqual({ inviteId: 'invite_1', revoked: true });
-    expect(mocks.adminUserInviteUpdateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: 'invite_1', status: { in: ['CREATED', 'EMAIL_SENT'] } },
-        data: { status: 'CANCELLED' }
+    expect(mocks.txInviteUpdateMany).toHaveBeenCalledWith({
+      where: { id: 'invite_1', status: { in: ['CREATED', 'EMAIL_SENT'] } },
+      data: { status: 'CANCELLED' }
+    });
+    expect(mocks.opsAuditLogCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({ actionType: 'INVITE_REVOKED', opsUserId: 'ops_1' })
+    });
+
+    // The same code does not revoke another invite.
+    mocks.txInviteUpdateMany.mockClear();
+    await expect(service.revokeAdminInvite({ ...input, inviteId: 'invite_2' })).rejects.toMatchObject({
+      details: expect.objectContaining({ hintKey: 'ops_otp_target_mismatch' })
+    });
+    expect(mocks.txInviteUpdateMany).not.toHaveBeenCalled();
+  });
+
+  it('records who invited an admin and with which permissions', async () => {
+    const { service, mocks } = createHarness();
+
+    await service.createAdminInvite({
+      actor,
+      inviteEmail: 'merchant@example.com',
+      inviteName: 'Merchant Owner',
+      setupBaseUrl: 'https://client.example.com',
+      permissions: ['products:read']
+    });
+
+    expect(mocks.opsAuditLogCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        opsUserId: 'ops_1',
+        actionType: 'INVITE_CREATED',
+        summary: expect.objectContaining({ inviteEmail: 'merchant@example.com', permissions: ['products:read'] })
       })
-    );
+    });
+  });
+
+  it('cancels the invite when its email cannot be queued, so the next attempt is not blocked', async () => {
+    const { service, mocks } = createHarness();
+    mocks.notificationsAdd.mockRejectedValue(new Error('queue-down'));
+
+    await expect(
+      service.createAdminInvite({
+        actor,
+        inviteEmail: 'merchant@example.com',
+        inviteName: 'Merchant Owner',
+        setupBaseUrl: 'https://client.example.com',
+        permissions: ['products:read']
+      })
+    ).rejects.toThrow('queue-down');
+
+    expect(mocks.txInviteUpdateMany).toHaveBeenCalledWith({
+      where: { id: 'invite_1', status: 'CREATED' },
+      data: { status: 'CANCELLED' }
+    });
   });
 
   it('consumeAdminInvite creates admin user with null phone when phone was not provided at setup', async () => {
@@ -451,13 +523,21 @@ describe('AdminInvitesService', () => {
   it('cleans up expired active merchant admin invites', async () => {
     const { service, mocks } = createHarness();
 
-    await expect(service.cleanupExpiredAdminInvites()).resolves.toEqual({ cleaned: 2 });
-    expect(mocks.adminUserInviteUpdateMany).toHaveBeenCalledWith({
-      where: {
-        status: { in: ['CREATED', 'EMAIL_SENT'] },
-        expiresAt: { lt: expect.any(Date) }
-      },
+    mocks.adminUserInviteFindMany.mockResolvedValue([{ id: 'invite_1' }, { id: 'invite_2' }]);
+    mocks.txInviteUpdateMany.mockResolvedValue({ count: 2 });
+
+    await expect(service.cleanupExpiredAdminInvites({ actor })).resolves.toEqual({ cleaned: 2 });
+    expect(mocks.adminUserInviteFindMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { status: { in: ['CREATED', 'EMAIL_SENT'] }, expiresAt: { lt: expect.any(Date) } }
+      })
+    );
+    expect(mocks.txInviteUpdateMany).toHaveBeenCalledWith({
+      where: { id: { in: ['invite_1', 'invite_2'] }, status: { in: ['CREATED', 'EMAIL_SENT'] } },
       data: { status: 'EXPIRED_CLEANED' }
+    });
+    expect(mocks.opsAuditLogCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({ actionType: 'INVITE_EXPIRED_CLEANED', opsUserId: 'ops_1' })
     });
   });
 
@@ -467,6 +547,7 @@ describe('AdminInvitesService', () => {
 
     await expect(
       service.createAdminInvite({
+        actor,
         inviteEmail: 'shared@example.com',
         inviteName: 'Merchant Owner',
         setupBaseUrl: 'https://client.example.com',
@@ -481,18 +562,20 @@ describe('AdminInvitesService', () => {
     const { service } = createHarness();
 
     await expect(service.createAdminInvite({
+      actor,
       inviteEmail: 'developer@example.com',
       inviteName: 'Dev Admin',
       setupBaseUrl: 'https://client.example.com',
       permissions: ['products:read', 'ops:read']
-    })).rejects.toThrow('Permission is not allowed for merchant admin invite: ops:read');
+    })).rejects.toThrow('Permission is not allowed for a merchant admin: ops:read');
 
     await expect(service.createAdminInvite({
+      actor,
       inviteEmail: 'developer2@example.com',
       inviteName: 'Dev Admin 2',
       setupBaseUrl: 'https://client.example.com',
       permissions: ['products:read', 'ops:write']
-    })).rejects.toThrow('Permission is not allowed for merchant admin invite: ops:write');
+    })).rejects.toThrow('Permission is not allowed for a merchant admin: ops:write');
   });
 
   it('allows createAdminInvite for a deactivated merchant admin email', async () => {
@@ -505,6 +588,7 @@ describe('AdminInvitesService', () => {
     mocks.opsUserFindUnique.mockResolvedValueOnce(null);
 
     const result = await service.createAdminInvite({
+      actor,
       inviteEmail: 'merchant@example.com',
       inviteName: 'Merchant Owner',
       setupBaseUrl: 'https://client.example.com',
@@ -525,6 +609,7 @@ describe('AdminInvitesService', () => {
 
     await expect(
       service.createAdminInvite({
+        actor,
         inviteEmail: 'customer@example.com',
         inviteName: 'Not Admin',
         setupBaseUrl: 'https://client.example.com',
@@ -699,6 +784,7 @@ describe('AdminInvitesService', () => {
 
     await expect(
       service.createAdminInvite({
+        actor,
         inviteEmail: 'merchant@example.com',
         inviteName: 'Merchant Owner',
         setupBaseUrl: 'https://client.example.com',
@@ -772,6 +858,7 @@ describe('AdminInvitesService', () => {
 
     await expect(
       service.createAdminInvite({
+        actor,
         inviteEmail: 'merchant@example.com',
         inviteName: 'Merchant Owner',
         setupBaseUrl: 'https://client.example.com',
@@ -787,6 +874,7 @@ describe('AdminInvitesService', () => {
 
     await expect(
       service.createAdminInvite({
+        actor,
         inviteEmail: 'merchant@example.com',
         inviteName: 'Merchant Owner',
         setupBaseUrl: 'https://127.0.0.1',

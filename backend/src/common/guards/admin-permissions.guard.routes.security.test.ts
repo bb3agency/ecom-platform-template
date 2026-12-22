@@ -86,44 +86,4 @@ describe('adminPermissionGuard route-level enforcement', () => {
     expect(allowed.statusCode).toBe(200);
     await app.close();
   });
-
-  it('enforces layer-C mutation restriction for ops:write', async () => {
-    const app = buildApp();
-    app.post('/t/ops-write', { preHandler: adminPermissionGuard('ops:write') }, async () => ({ ok: true }));
-
-    const merchantDenied = await app.inject({
-      method: 'POST',
-      url: '/t/ops-write',
-      headers: { 'x-role': 'ADMIN', 'x-permissions': 'ops:write,merchant:*' }
-    });
-    expect(merchantDenied.statusCode).toBe(403);
-
-    const developerAllowed = await app.inject({
-      method: 'POST',
-      url: '/t/ops-write',
-      headers: { 'x-role': 'ADMIN', 'x-permissions': 'ops:write,developer:*' }
-    });
-    expect(developerAllowed.statusCode).toBe(200);
-    await app.close();
-  });
-
-  it('enforces ops:read permission path', async () => {
-    const app = buildApp();
-    app.get('/t/ops-read', { preHandler: adminPermissionGuard('ops:read') }, async () => ({ ok: true }));
-
-    const denied = await app.inject({
-      method: 'GET',
-      url: '/t/ops-read',
-      headers: { 'x-role': 'ADMIN', 'x-permissions': 'users:read' }
-    });
-    expect(denied.statusCode).toBe(403);
-
-    const allowed = await app.inject({
-      method: 'GET',
-      url: '/t/ops-read',
-      headers: { 'x-role': 'ADMIN', 'x-permissions': 'ops:read,developer:*' }
-    });
-    expect(allowed.statusCode).toBe(200);
-    await app.close();
-  });
 });

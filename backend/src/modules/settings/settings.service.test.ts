@@ -9,7 +9,26 @@ describe('SettingsService', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
-  });  it('returns database pickup pincode when persisted setting exists', async () => {
+  });
+
+  it('logs when the notification settings cannot be read, instead of silently showing them as not set up', async () => {
+    const failure = new Error('db down');
+    const error = vi.fn();
+    const service = new SettingsService({
+      log: { error },
+      prisma: {
+        storeSettings: { findUnique: vi.fn().mockResolvedValue(null) },
+        opsConfigSecret: { findMany: vi.fn().mockRejectedValue(failure) }
+      }
+    } as unknown as FastifyInstance);
+
+    const settings = await service.getNotificationSettings();
+
+    expect(settings.providerAvailability.emailProvisioned).toBe(false);
+    expect(error).toHaveBeenCalledWith({ err: failure }, expect.stringContaining('notification settings'));
+  });
+
+  it('returns database pickup pincode when persisted setting exists', async () => {
     const fastify = {
       prisma: {
         storeSettings: {

@@ -58,7 +58,6 @@ export interface CheckIdentifierInput {
 export interface CheckIdentifierResponse {
   exists: boolean;
   identifierType: "phone" | "email";
-  hasPhone: boolean;
 }
 
 export interface EmailLoginInput {

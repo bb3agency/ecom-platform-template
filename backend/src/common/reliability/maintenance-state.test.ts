@@ -3,7 +3,10 @@ import {
   buildBullMQActivationVerifier,
   DEFAULT_MAINTENANCE_ACTIVATION_GRACE_MS,
   DEFAULT_MAINTENANCE_FAST_PROMOTE_GRACE_MS,
-  invalidateMaintenanceProcessCache,
+  buildMaintenanceActivationJobId,
+  buildRestartShedReason,
+  resetMaintenanceStateForTests,
+  transitionMaintenanceState,
   isMaintenanceActive,
   isMaintenancePendingOrActive,
   MAINTENANCE_STATE_REDIS_KEY,
@@ -22,6 +25,7 @@ import {
   type MaintenanceStateRedisLike,
   type VerifyActivationJobExists
 } from './maintenance-state';
+import { createFakeMaintenanceState } from './maintenance-state.fake';
 
 type Row = {
   mode: string;
@@ -38,6 +42,7 @@ interface PrismaHarness {
   prisma: MaintenanceStatePrismaLike;
   findUnique: ReturnType<typeof vi.fn>;
   upsert: ReturnType<typeof vi.fn>;
+  updateMany: ReturnType<typeof vi.fn>;
   getRow: () => Row;
 }
 
@@ -58,10 +63,25 @@ function buildPrisma(initialRow: Row): PrismaHarness {
     };
     return row;
   });
+  const updateMany = vi.fn(
+    async (args: { where: { mode: string; phase: string | null; setAt: Date }; data: NonNullable<Row> }) => {
+      if (
+        !row ||
+        row.mode !== args.where.mode ||
+        row.phase !== args.where.phase ||
+        row.setAt.getTime() !== args.where.setAt.getTime()
+      ) {
+        return { count: 0 };
+      }
+      row = { ...args.data, updatedAt: new Date() };
+      return { count: 1 };
+    }
+  );
   return {
-    prisma: { maintenanceState: { findUnique, upsert } } as unknown as MaintenanceStatePrismaLike,
+    prisma: { maintenanceState: { findUnique, upsert, updateMany } } as unknown as MaintenanceStatePrismaLike,
     findUnique,
     upsert,
+    updateMany,
     getRow: () => row
   };
 }
@@ -90,11 +110,11 @@ function buildRedis(initialValue: string | null = null): RedisHarness {
 
 describe('maintenance-state helpers', () => {
   beforeEach(() => {
-    invalidateMaintenanceProcessCache();
+    resetMaintenanceStateForTests();
   });
 
   afterEach(() => {
-    invalidateMaintenanceProcessCache();
+    resetMaintenanceStateForTests();
     vi.restoreAllMocks();
   });
 
@@ -140,32 +160,107 @@ describe('maintenance-state helpers', () => {
     expect(r.getValue()).toContain('"mode":"maintenance"');
   });
 
-  it('serves from Redis cache when present (DB never consulted)', async () => {
-    const p = buildPrisma({
-      mode: 'normal',
-      phase: null,
-      pendingUntil: null,
+  const MAINTENANCE_ACTIVE: MaintenanceStateRecord = {
+    mode: 'maintenance',
+    phase: 'active',
+    pendingUntil: null,
+    activatedAt: '2026-12-22T10:00:00.000Z',
+    reason: 'planned',
+    setByOpsUserId: 'ops-1',
+    setAt: '2026-12-22T10:00:00.000Z',
+    updatedAt: '2026-12-22T10:00:00.000Z'
+  };
+  const NORMAL: MaintenanceStateRecord = {
+    ...MAINTENANCE_ACTIVE,
+    mode: 'normal',
+    phase: null,
+    activatedAt: null,
+    setAt: '2026-12-22T11:00:00.000Z',
+    updatedAt: '2026-12-22T11:00:00.000Z'
+  };
+
+  it('believes Postgres over a stale Redis copy, in both directions', async () => {
+    const store = createFakeMaintenanceState(NORMAL);
+    const stale = buildRedis(JSON.stringify(MAINTENANCE_ACTIVE));
+    expect((await readMaintenanceState({ prisma: store.prisma, redis: stale.redis })).mode).toBe('normal');
+    expect(stale.getValue()).toContain('"mode":"normal"');
+
+    resetMaintenanceStateForTests();
+    store.replace(MAINTENANCE_ACTIVE);
+    const other = buildRedis(JSON.stringify(NORMAL));
+    expect((await readMaintenanceState({ prisma: store.prisma, redis: other.redis })).mode).toBe('maintenance');
+  });
+
+  it('stays in maintenance while the database does not answer', async () => {
+    const store = createFakeMaintenanceState(MAINTENANCE_ACTIVE);
+    const r = buildRedis(null);
+    let now = Date.parse('2026-12-22T10:30:00.000Z');
+    const read = (redis: MaintenanceStateRedisLike | null) =>
+      readMaintenanceState({ prisma: store.prisma, redis, now: () => now });
+    await read(r.redis);
+    store.setDown(true);
+
+    now += 60_000;
+    expect((await read(null)).mode).toBe('maintenance'); // from this process's memory
+
+    resetMaintenanceStateForTests();
+    expect((await read(r.redis)).mode).toBe('maintenance'); // new process: from the Redis copy
+  });
+
+  it('gives the Redis copy an expiry', async () => {
+    const r = buildRedis(null);
+    await readMaintenanceState({ prisma: createFakeMaintenanceState(NORMAL).prisma, redis: r.redis });
+    expect(r.set).toHaveBeenCalledWith(MAINTENANCE_STATE_REDIS_KEY, expect.any(String), 'EX', expect.any(Number));
+  });
+
+  it('does not promote over an operator who left maintenance after it was read', async () => {
+    const pending: MaintenanceStateRecord = {
+      ...MAINTENANCE_ACTIVE,
+      phase: 'pending',
       activatedAt: null,
-      reason: null,
-      setByOpsUserId: null,
-      setAt: new Date(),
-      updatedAt: new Date()
-    });
-    const cachedRecord: MaintenanceStateRecord = {
-      mode: 'maintenance',
-      phase: 'active',
-      pendingUntil: null,
-      activatedAt: new Date().toISOString(),
-      reason: null,
-      setByOpsUserId: null,
-      setAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      pendingUntil: '2026-12-22T10:02:00.000Z'
     };
-    const r = buildRedis(JSON.stringify(cachedRecord));
-    const state = await readMaintenanceState({ prisma: p.prisma, redis: r.redis });
-    expect(state.mode).toBe('maintenance');
-    expect(state.phase).toBe('active');
-    expect(p.findUnique).not.toHaveBeenCalled();
+    const store = createFakeMaintenanceState(pending);
+    const state = await readMaintenanceState({
+      prisma: store.prisma,
+      redis: null,
+      now: () => Date.parse('2026-12-22T10:20:00.000Z'),
+      verifyActivationJob: async () => {
+        store.replace(NORMAL); // the operator's change lands between read and heal
+        return 'missing';
+      }
+    });
+    expect(state.mode).toBe('normal');
+    expect(store.current()?.mode).toBe('normal');
+  });
+
+  it('lifts a restart shed once its deadline has passed, never an operator emergency', async () => {
+    const shed: MaintenanceStateRecord = {
+      ...NORMAL,
+      mode: 'emergency',
+      pendingUntil: '2026-12-22T11:15:00.000Z',
+      reason: buildRestartShedReason('ops-restart-1', 'reduced')
+    };
+    const store = createFakeMaintenanceState(shed);
+    const at = (iso: string) =>
+      readMaintenanceState({ prisma: store.prisma, redis: null, now: () => Date.parse(iso) });
+    expect((await at('2026-12-22T11:14:59.000Z')).mode).toBe('emergency');
+    resetMaintenanceStateForTests();
+    expect((await at('2026-12-22T11:15:00.000Z')).mode).toBe('reduced');
+    expect(store.current()?.mode).toBe('reduced');
+
+    resetMaintenanceStateForTests();
+    store.replace({ ...shed, reason: 'checkout is broken' });
+    expect((await at('2026-12-23T11:00:00.000Z')).mode).toBe('emergency');
+  });
+
+  it('creates the row on the first transition ever and refuses a lost race', async () => {
+    const store = createFakeMaintenanceState(null);
+    const from = await readMaintenanceState({ prisma: store.prisma, redis: null });
+    const transition = (fromRecord: MaintenanceStateRecord) =>
+      transitionMaintenanceState({ prisma: store.prisma, redis: null, from: fromRecord, to: MAINTENANCE_ACTIVE });
+    expect((await transition(from))?.mode).toBe('maintenance');
+    expect(await transition(from)).toBeNull();
   });
 
   it('survives Redis loss by re-reading from DB (no exception)', async () => {
@@ -404,7 +499,7 @@ describe('maintenance-state helpers', () => {
       expect(state.mode).toBe('maintenance');
       expect(state.phase).toBe('active');
       // Source-of-truth write happened so other replicas see active too.
-      expect(p.upsert).toHaveBeenCalledTimes(1);
+      expect(p.updateMany).toHaveBeenCalledTimes(1);
       const upsertedRow = p.getRow();
       expect(upsertedRow?.phase).toBe('active');
       // Redis cache reflects the promotion.
@@ -417,7 +512,9 @@ describe('maintenance-state helpers', () => {
         ...baseRecord,
         pendingUntil: pendingUntilIso
       };
-      const p = buildPrisma(null);
+      // Postgres down: the Redis copy is all there is.
+      const p = createFakeMaintenanceState(null);
+      p.setDown(true);
       const r = buildRedis(JSON.stringify(cached));
       const farPast = Date.parse(pendingUntilIso) + DEFAULT_MAINTENANCE_ACTIVATION_GRACE_MS + 60_000;
       const state = await readMaintenanceState({
@@ -450,22 +547,18 @@ describe('maintenance-state helpers', () => {
         now: () => insideGrace
       });
       expect(state.phase).toBe('pending');
-      expect(p.upsert).not.toHaveBeenCalled();
+      expect(p.updateMany).not.toHaveBeenCalled();
     });
 
-    it('readMaintenanceState falls back to cache write when DB upsert during self-heal fails', async () => {
+    it('readMaintenanceState applies a self-heal it cannot save in this process only', async () => {
       const pendingUntilIso = '2030-01-01T00:02:00Z';
       const cached: MaintenanceStateRecord = {
         ...baseRecord,
         pendingUntil: pendingUntilIso
       };
-      const failingUpsert = vi.fn(async () => {
-        throw new Error('DB temporarily unavailable');
-      });
-      const findUnique = vi.fn(async () => null);
-      const prisma = {
-        maintenanceState: { findUnique, upsert: failingUpsert }
-      } as unknown as MaintenanceStatePrismaLike;
+      const store = createFakeMaintenanceState(null);
+      store.setDown(true);
+      const prisma = store.prisma;
       const r = buildRedis(JSON.stringify(cached));
       const farPast = Date.parse(pendingUntilIso) + DEFAULT_MAINTENANCE_ACTIVATION_GRACE_MS + 60_000;
       const state = await readMaintenanceState({
@@ -476,9 +569,8 @@ describe('maintenance-state helpers', () => {
       // Even with DB write failure the returned record is promoted, so the
       // local guard immediately blocks traffic instead of waiting for DB.
       expect(state.phase).toBe('active');
-      // Cache still gets the new value as a fallback so subsequent reads
-      // converge on active too.
-      expect(r.getValue()).toContain('"phase":"active"');
+      // Postgres never accepted it, so it must not spread to other replicas.
+      expect(r.getValue()).toContain('"phase":"pending"');
     });
   });
 
@@ -606,7 +698,7 @@ describe('maintenance-state helpers', () => {
         expect(verifier).toHaveBeenCalledTimes(1);
         expect(state.phase).toBe('active');
         // Promotion is persisted to DB so other replicas converge.
-        expect(p.upsert).toHaveBeenCalledTimes(1);
+        expect(p.updateMany).toHaveBeenCalledTimes(1);
       });
 
       it('does NOT promote when verifier reports present (worker mid-drain)', async () => {
@@ -636,7 +728,7 @@ describe('maintenance-state helpers', () => {
         expect(verifier).toHaveBeenCalledTimes(1);
         expect(state.phase).toBe('pending');
         // No promotion persisted — verifier correctly held off.
-        expect(p.upsert).not.toHaveBeenCalled();
+        expect(p.updateMany).not.toHaveBeenCalled();
       });
 
       it('falls back to long grace when verifier reports unknown (probe failure)', async () => {
@@ -664,7 +756,7 @@ describe('maintenance-state helpers', () => {
         });
         // Verifier was unhelpful; we are inside the long grace so phase stays pending.
         expect(state.phase).toBe('pending');
-        expect(p.upsert).not.toHaveBeenCalled();
+        expect(p.updateMany).not.toHaveBeenCalled();
       });
 
       it('falls back to long grace when verifier throws', async () => {
@@ -733,6 +825,27 @@ describe('maintenance-state helpers', () => {
         const verifier = buildBullMQActivationVerifier(fakeQueue);
         const status = await verifier(baseRecord);
         expect(status).toBe('present');
+      });
+
+      it('finds a cutover job parked in a paused queue', async () => {
+        const setAtMs = Date.parse(baseRecord.setAt);
+        const verifier = buildBullMQActivationVerifier({
+          getJobs: vi.fn(async (types: readonly string[]) =>
+            // BullMQ reports paused jobs under 'waiting'.
+            types.includes('waiting') ? [{ name: 'maintenance-activation', timestamp: setAtMs }] : []
+          )
+        });
+        expect(await verifier(baseRecord)).toBe('present');
+      });
+
+      it('finds the job by its id even when the scan would miss it', async () => {
+        const verifier = buildBullMQActivationVerifier({
+          getJob: vi.fn(async (id: string) =>
+            id === buildMaintenanceActivationJobId(baseRecord.setAt) ? { id } : undefined
+          ),
+          getJobs: vi.fn(async () => [])
+        });
+        expect(await verifier(baseRecord)).toBe('present');
       });
 
       it('reports missing when the queue has no matching job', async () => {

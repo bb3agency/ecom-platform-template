@@ -55,7 +55,7 @@ type ReclaimDeps = {
   sendTechnicalFailureAlert: (input: TechnicalFailureAlertInput) => Promise<void>;
   config?: WebhookInboxReclaimConfig;
   now?: () => number;
-  log?: { warn: (obj: object, msg: string) => void; error: (obj: object, msg: string) => void };
+  log?: Record<'info' | 'warn' | 'error', (obj: object, msg: string) => void>;
 };
 
 /** BullMQ rejects ':' in custom job ids; the outbox stores the sanitized form. */
@@ -102,6 +102,49 @@ export function resolveWebhookInboxReclaimConfig(
     maxAttempts: readPositiveInt(env.WEBHOOK_INBOX_RECLAIM_MAX_ATTEMPTS, DEFAULT_INBOX_RECLAIM_MAX_ATTEMPTS),
     batchSize: DEFAULT_INBOX_RECLAIM_BATCH_SIZE
   };
+}
+
+type RedriveTx = Pick<Prisma.TransactionClient, 'outboxMessage'>;
+
+export type WebhookInboxRedriveOutcome = 're-enqueued' | 'rearmed' | 'already-enqueued';
+
+/**
+ * Puts an inbox event's stored outbox message (back) into the outbox. The one
+ * write path shared by the stuck-PROCESSING sweep and the operator replay.
+ *
+ * The outbox jobId is deterministic per event, so an existing row means the event
+ * already reached the outbox: it is never written twice. A row that dead-lettered
+ * (FAILED) is re-armed, because "already there" would otherwise mean "never runs".
+ *
+ * The caller must hold the inbox row (a successful CAS in the same transaction).
+ */
+export async function writeWebhookInboxRedrive(
+  tx: RedriveTx,
+  spec: WebhookInboxRedriveSpec
+): Promise<WebhookInboxRedriveOutcome> {
+  const existing = await tx.outboxMessage.findFirst({
+    where: { jobId: spec.jobId, queueName: spec.queueName, jobName: spec.jobName },
+    select: { id: true, status: true }
+  });
+  if (!existing) {
+    await tx.outboxMessage.create({
+      data: {
+        queueName: spec.queueName,
+        jobName: spec.jobName,
+        payload: spec.payload as Prisma.InputJsonValue,
+        jobId: spec.jobId
+      }
+    });
+    return 're-enqueued';
+  }
+  if (existing.status === 'FAILED') {
+    const rearmed = await tx.outboxMessage.updateMany({
+      where: { id: existing.id, status: 'FAILED' },
+      data: { status: 'PENDING', attemptCount: 0 }
+    });
+    if (rearmed.count > 0) return 'rearmed';
+  }
+  return 'already-enqueued';
 }
 
 /** Thrown inside the re-drive transaction to roll it back when the row left PROCESSING. */
@@ -208,34 +251,21 @@ export async function reclaimStuckWebhookInboxEvents(deps: ReclaimDeps): Promise
 
     try {
       const outcome = await prisma.$transaction(async (tx) => {
-        const existing = await tx.outboxMessage.findFirst({
-          where: { jobId: spec.jobId, queueName: spec.queueName, jobName: spec.jobName },
-          select: { id: true }
-        });
-        if (!existing) {
-          await tx.outboxMessage.create({
-            data: {
-              queueName: spec.queueName,
-              jobName: spec.jobName,
-              payload: spec.payload as Prisma.InputJsonValue,
-              jobId: spec.jobId
-            }
-          });
-        }
+        const redrive = await writeWebhookInboxRedrive(tx, spec);
         const moved = await tx.webhookInboxEvent.updateMany({
           where: { id: row.id, status: 'PROCESSING' },
           data: {
             status: 'ENQUEUED',
             enqueuedAt: new Date(nowMs),
             lastError: `Reclaimed by inbox sweep after ${stuckForMinutes}m in PROCESSING (attempt ${attempt}${
-              existing ? ', outbox row already present' : ''
+              redrive === 'already-enqueued' ? ', outbox row already present' : ''
             })`
           }
         });
         if (moved.count === 0) {
           throw new InboxRowChangedError();
         }
-        return existing ? 'already-enqueued' : 're-enqueued';
+        return redrive;
       });
       if (outcome === 'already-enqueued') {
         summary.alreadyEnqueued += 1;
@@ -272,5 +302,9 @@ export async function reclaimStuckWebhookInboxEvents(deps: ReclaimDeps): Promise
     }
   }
 
+  if (summary.scanned > 0) {
+    // Without this a sweep that re-drove payment webhooks left no trace anywhere.
+    log?.info({ ...summary }, 'Webhook inbox reclaim sweep finished');
+  }
   return summary;
 }

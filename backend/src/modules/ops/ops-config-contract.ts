@@ -195,11 +195,12 @@ export const OPS_CONFIG_OVERVIEW_GROUPS: Array<{
       { key: 'OPS_METRICS_ALLOWLIST', mutableViaOps: true, requiresRestart: true },
       { key: 'OPS_DB_ENCRYPTION_KEY', mutableViaOps: false, requiresRestart: true, runtimeSource: 'env-bootstrap', note: 'Bootstrap-only encryption key required to decrypt DB-stored ops config.' },
       { key: 'REPLAY_APPROVAL_TOKEN', mutableViaOps: true, requiresRestart: true },
-      { key: 'REPLAY_AUDIT_RETENTION_DAYS', mutableViaOps: true, requiresRestart: true, note: 'Number of days to retain replay audit NDJSON log entries. Read in analytics.service.ts.' },
+      { key: 'REPLAY_AUDIT_RETENTION_DAYS', mutableViaOps: true, requiresRestart: true, note: 'Number of days to keep replay audit entries (Postgres). Read in analytics.service.ts.' },
       { key: 'TRUSTED_PROXY_ALLOWLIST_CIDR', mutableViaOps: true, requiresRestart: true, runtimeSource: 'db-overlay', note: 'CIDR allowlist for trusted reverse proxies. Read in main.ts, observability.plugin.ts, orders.routes.ts.' },
       { key: 'OPS_COOKIE_SECRET', mutableViaOps: true, requiresRestart: true, note: 'Secret used to sign ops session cookies. Rotate via ops UI; requires restart to take effect.' },
       { key: 'OPS_BROWSER_SESSION_TTL_SECONDS', mutableViaOps: false, requiresRestart: true, runtimeSource: 'env-bootstrap', note: 'Absolute TTL for ops browser sessions in Redis. Must be set in deployment environment.' },
-      { key: 'OPS_LOGIN_OTP_TTL_SECONDS', mutableViaOps: false, requiresRestart: true, runtimeSource: 'env-bootstrap', note: 'TTL for ops login OTPs stored in Redis. Must be set in deployment environment.' }
+      { key: 'OPS_LOGIN_OTP_TTL_SECONDS', mutableViaOps: false, requiresRestart: true, runtimeSource: 'env-bootstrap', note: 'TTL for ops login OTPs stored in Redis. Must be set in deployment environment.' },
+      { key: 'OPS_IP_ALLOWLIST_ENFORCED', mutableViaOps: false, requiresRestart: true, runtimeSource: 'env-bootstrap', note: 'true = refuse ops requests from outside the operator\'s IP allowlist. Default off: such requests are only logged and audited. Set in deployment environment only, so a lock-out can always be undone from the server.' }
     ]
   }
 ];

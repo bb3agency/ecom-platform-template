@@ -680,7 +680,7 @@ Use this section as the final release candidate sign-off artifact before deploym
 - Circuit breaker state is process-local per replica for payment/shipping unless explicitly redesigned for shared state.
 - Shipping webhook `noop` acceptance remains intentionally permissive for development-like simulation and is blocked by production-like startup guardrails.
 - `promtool`-based SLO tests may be skipped locally on dev machines; CI remains source of truth.
-- `contract:admin` gate requires a running seeded backend — cannot pass in offline/local environment; runs only in CI with provisioned environment. Requires `ADMIN_EMAIL` and `ADMIN_PASSWORD` set in `.env` matching a real seeded admin account. The script auto-reads the OTP from Redis when `NODE_ENV != production` (backend writes a `ci-plaintext` key); set `NODE_ENV=development` in `.env` for local runs. See `.env.example` CI/contract-check section.
+- `contract:admin` gate requires a running seeded backend — cannot pass in offline/local environment; runs only in CI with provisioned environment. Requires `ADMIN_EMAIL` and `ADMIN_PASSWORD` set in `.env` matching a real seeded admin account. The script auto-reads the OTP from Redis (backend writes a `ci-plaintext` key) only when `NODE_ENV` is explicitly `development` or `test`; set it in `.env` for local runs. See `.env.example` CI/contract-check section.
 
 #### Rollback strategy (backend)
 
@@ -1762,7 +1762,7 @@ if (!response.success) {
 ```jsonc
 // Request body
 { "amountPaise": 903900, "reason": "Customer request" }
-// Note: orders:refund is a HIGH RISK permission (Layer B, requiresApproval: true)
+// Note: orders:refund is a HIGH RISK permission (Layer B)
 ```
 
 #### `GET /api/v1/admin/orders/export` `[orders:export]`
@@ -1834,6 +1834,8 @@ if (!response.success) {
 ```jsonc
 // GET /api/v1/ops/queues             [ops:read]  — Bull Board UI
 // GET /api/v1/ops/queues/dlq/summary [ops:read]  — DLQ summary card
+// GET /api/v1/ops/queues/dlq/entries [ops:read]  — dead-letter jobs and whether each can be replayed
+// POST /api/v1/ops/queues/dlq/entries/:id/replay [ops:write] — run the original job once more
 ```
 
 ---
@@ -2130,14 +2132,15 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | Variable | Required | Example | Notes |
 |----------|----------|---------|-------|
 | `REPLAY_APPROVAL_TOKEN` | **Prod** | `random-token` | Required in production profile for secure replay approval flows. |
-| `REPLAY_AUDIT_RETENTION_DAYS` | No | `90` | Replay audit trail retention in days. NDJSON entries older than this are pruned. Default: `90`. |
-| `OPS_MFA_ENFORCE` | No | `true` | Require MFA for ops control plane access. Default: `true`. |
+| `REPLAY_AUDIT_RETENTION_DAYS` | No | `90` | Replay audit trail retention in days (Postgres `AuditChainEntry`). Older entries are replaced by a signed checkpoint, so the chain still verifies. Default: `90`. |
+| `OPS_MFA_ENFORCE` | No | `true` | Has no effect; kept for compatibility. Every ops sign-in already needs an emailed code. |
+| `OPS_IP_ALLOWLIST_ENFORCED` | No | `false` | Refuse ops requests from outside each operator's IP allowlist. Read `OPS_CONTROL_PLANE_GUIDE.md` 2.5.1 before enabling. |
 | `OPS_METRICS_ALLOWLIST` | No | `10.0.0.1,10.0.0.2` | IP allowlist for `/metrics` endpoint. |
 | `OPS_METRICS_TOKEN` | **Prod** | `metrics-bearer-token` | Bearer token protecting metrics scrape endpoint. |
 | `ADMIN_DEFAULT_PERMISSIONS` | No | *(empty)* | Override default admin permissions (comma-separated). See `src/common/auth/admin-permissions.ts`. When unset, new admins get the built-in default set. |
 | `ADMIN_SCOPE_ENFORCEMENT` | No | `true` | Enable admin permission scope enforcement. Default: `true`. |
 | `ALLOW_ADMIN_SCOPE_BYPASS` | No | `false` | Allow admin scope bypass (dev only). Set to `true` + `ADMIN_SCOPE_ENFORCEMENT=false` in dev to skip permission enforcement. Default: `false`. |
-| `AUDIT_ANCHOR_SECRET` | No | `random-secret` | HMAC secret for tamper-evident audit log chain. |
+| `AUDIT_ANCHOR_SECRET` | No | `random-secret` | HMAC secret for the tamper-evident admin audit log chain. |
 
 ### F.11 Checkout risk
 

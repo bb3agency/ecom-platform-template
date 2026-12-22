@@ -45,6 +45,7 @@ Canonical low-noise index of backend HTTP endpoints. Route files and schemas rem
 | POST | `/api/v1/auth/verify-otp` | Verify OTP and issue auth | Sets refresh cookie. Wrong code adds a strike to `otp:verify-fails:<phone>`; the 3rd strike in 15 min deletes the live OTP. Non-customer users get `401` |
 | POST | `/api/v1/auth/signup-phone` | Phone signup flow | Idempotency guarded |
 | POST | `/api/v1/auth/forgot-password` | Forgot password flow | Idempotency guarded |
+| POST | `/api/v1/auth/check-identifier` | Is this email or phone registered? | A hint for the login form; never refuses because of other visitors. After many unknown identifiers from one address it answers `exists: true` for everyone |
 | POST | `/api/v1/auth/login` | Customer login | Sets refresh cookie |
 | POST | `/api/v1/auth/refresh` | Refresh access token | Uses HTTP-only refresh cookie. Token stored as `sha256:<hex>` (legacy bcrypt rows verify until expiry) |
 | POST | `/api/v1/auth/logout` | Logout | Clears refresh cookie |
@@ -294,7 +295,7 @@ Ops endpoints are platform/developer controls. Do not expose write controls in n
 | GET | `/api/v1/ops/config/stored` | DB-backed config rows. Per item: `{ domain, key, maskedValue, plaintextValue, keyVersion, requiresRestart, updatedAt }`. `plaintextValue` is **required** and returned for every active row, INCLUDING real cryptographic secrets — deliberate operator-UX policy for the Ops console (see `HARDENING_HISTORY.md` and `DECISIONS.md`). `isOpsConfigSecretKey()` predicate still drives `<input type="password">` rendering on the frontend but no longer gates plaintext disclosure. (ops:read) |
 | POST | `/api/v1/ops/config/save` | Save encrypted DB config (OTP `config-save`; `domain?` optional; `null` deactivates key) |
 | GET | `/api/v1/ops/notifications/whatsapp-otp-cost` | WhatsApp-OTP spend estimate (ops:read): `{ costPerMessagePaise, billingCycleStart, allTime:{count,costPaise}, currentCycle:{count,costPaise} }` — counted from `NotificationLog` WhatsApp OTP sends × `WHATSAPP_OTP_COST_PAISE`. Surfaced as a card on Ops → Config (added `backend-core 0.1.26`) |
-| POST | `/api/v1/ops/otp/request` | Request privileged-write OTP — body `{ action }` ∈ `config-save`, `load-shed-change`, `user-deactivate`, `admin-user-deactivate`, `system-restart`, `invite-revoke`, `delivery-mode` |
+| POST | `/api/v1/ops/otp/request` | Request privileged-write OTP — body `{ action, targetId? }`, `action` ∈ `config-save`, `load-shed-change`, `user-deactivate`, `admin-user-deactivate`, `admin-permissions-update`, `system-restart`, `invite-revoke`, `delivery-mode` |
 | POST | `/api/v1/ops/otp/verify` | Verify privileged-write OTP |
 | GET | `/api/v1/ops/otp/pending` | List caller's pending OTP challenges |
 | GET | `/api/v1/ops/invites` | List all invites (filterable by status) |
@@ -308,14 +309,18 @@ Ops endpoints are platform/developer controls. Do not expose write controls in n
 | POST | `/api/v1/ops/users/:opsUserId/deactivate` | Deactivate ops user account — requires OTP (`challengeId`, `otpCode`) |
 | GET | `/api/v1/ops/admin-users` | List merchant admin accounts (`User.role = ADMIN`) |
 | POST | `/api/v1/ops/admin-users/:adminUserId/deactivate` | Deactivate merchant admin — requires OTP action `admin-user-deactivate` |
+| POST | `/api/v1/ops/admin-users/:adminUserId/permissions` | Replace a merchant admin's permissions — requires `reason` and OTP action `admin-permissions-update` |
 | GET | `/api/v1/ops/load-shed` | Current load-shed snapshot: `{ mode, phase, pendingUntil, activatedAt, reason }`. Mode ∈ `normal | reduced | emergency | maintenance`; `phase` ∈ `null | pending | active` (only non-null in `maintenance`) |
 | POST | `/api/v1/ops/load-shed` | Apply load-shed mode change immediately — requires OTP (`challengeId`, `otpCode`). `mode: 'maintenance'` writes durable `MaintenanceState` row, starts 2-min `pending` window, enqueues `maintenance-activation` job that pauses outbox+producer queues, drains active counts, drains `PENDING_PAYMENT`, flips `active`, then resumes queues (background work continues; Nginx serves the maintenance page at the edge). Exit by setting any other mode — durable row's phase/pendingUntil/activatedAt are cleared; no separate deactivation job needed |
 | GET | `/api/v1/ops/delivery-mode` | Delivery switch: `{ deliveryEnabled, reason, setAt, setByOpsUserId, openDeliveryOrders }`. Never used = enabled. `ops:read` |
 | POST | `/api/v1/ops/delivery-mode` | Turn delivery on/off for new checkouts, no restart. Body `{ deliveryEnabled, reason (10-500), challengeId, otpCode }`, OTP action `delivery-mode`; returns `{ deliveryEnabled, updated, setAt }`. Audited as `DELIVERY_MODE_CHANGE`. `ops:write` |
 | GET | `/api/v1/ops/audit/logs` | Ops audit timeline (filterable by opsUserId) |
+| GET | `/api/v1/ops/audit/verify` | Recompute the audit hash chain and report problems (ops:read, read-only) |
 | POST | `/api/v1/ops/system/restart` | Schedule process restart — requires OTP (`challengeId`, `otpCode`); `delayMinutes:0` = now, `>0` = deferred (survives logout). Worker runs 6-step drain: pause outboxDispatch → grace (`RESTART_QUEUE_PAUSE_GRACE_MS`) → pause all producer queues → poll `getActiveCount()` until 0 or `RESTART_QUEUE_DRAIN_TIMEOUT_MS` → drain PENDING_PAYMENT orders (`RESTART_PAYMENT_DRAIN_TIMEOUT_MS`) → resume queues → publish restart signal → `process.exit(0)`. Feature-flagged via `RESTART_PAUSE_AND_DRAIN_QUEUES_ENABLED` (default `true`). No queue job lost. |
 | GET | `/api/v1/ops/queues` | BullMQ Bull Board UI — queue dashboard (ops:read) |
 | GET | `/api/v1/ops/queues/dlq/summary` | DLQ summary card — totals and per-source-queue counts (ops:read) |
+| GET | `/api/v1/ops/queues/dlq/entries` | Dead-letter jobs, newest first, with whether each can be replayed (ops:read) |
+| POST | `/api/v1/ops/queues/dlq/entries/:id/replay` | Run a dead-lettered job once more on its own queue (ops:write, audited) |
 
 Setup URL contract:
 
@@ -384,13 +389,14 @@ All 7 critical mutation endpoints require secondary OTP verification:
 3. `POST /api/v1/ops/system/restart` — Process restart scheduling
 4. `POST /api/v1/ops/users/:opsUserId/deactivate` — Ops operator deactivation
 5. `POST /api/v1/ops/admin-users/:adminUserId/deactivate` — Merchant admin deactivation
-6. `POST /api/v1/ops/invites/:inviteId/revoke` — Invite revocation
-7. `POST /api/v1/ops/delivery-mode` — Delivery on/off switch
+6. `POST /api/v1/ops/invites/:inviteId/revoke` and `POST /api/v1/ops/admin-invites/:inviteId/revoke` — Invite revocation
+7. `POST /api/v1/ops/admin-users/:adminUserId/permissions` — Merchant admin permission changes
+8. `POST /api/v1/ops/delivery-mode` — Delivery on/off switch
 
 **OTP Challenge Pattern:**
-1. Call `POST /api/v1/ops/otp/request` with `{ action }` (not `actionType`) → receive `challengeId`
+1. Call `POST /api/v1/ops/otp/request` with `{ action, targetId? }` (not `actionType`) → receive `challengeId`
 2. User receives 6-digit OTP via email (600s TTL, 3 max attempts per challenge)
-3. Submit mutation with `challengeId` and `otpCode` in body — backend verifies `challenge.action` matches the operation (`403` on mismatch)
+3. Submit mutation with `challengeId` and `otpCode` in body — backend verifies the action, and the target when one was named, match the operation (`403` on mismatch). A code authorises one request
 
 ### Permission Model
 

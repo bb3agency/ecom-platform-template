@@ -2,11 +2,11 @@ import { FastifyReply, FastifyRequest } from 'fastify';
 import { Role } from '@prisma/client';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { markPermissionGuard } from '@common/auth/route-permission-guards';
 import {
   AdminPermission,
   resolveAdminControlPolicy,
-  resolveAdminDutyRole,
-  roleHasOwnershipOrHigher
+  resolveAdminDutyRole
 } from '@common/auth/admin-permissions';
 
 function isScopeEnforcementEnabled(): boolean {
@@ -32,7 +32,7 @@ export function adminPermissionGuard(...requiredPermissions: AdminPermission[]) 
     throw new Error('adminPermissionGuard requires at least one permission');
   }
 
-  return async function enforceAdminPermission(
+  return markPermissionGuard(async function enforceAdminPermission(
     request: FastifyRequest,
     _reply: FastifyReply
   ): Promise<void> {
@@ -46,8 +46,6 @@ export function adminPermissionGuard(...requiredPermissions: AdminPermission[]) 
     const permissions = request.user.permissions ?? [];
     const policy = resolveAdminControlPolicy(primaryPermission);
     const dutyRole = resolveAdminDutyRole(permissions);
-    const method = typeof request.method === 'string' ? request.method.toUpperCase() : 'GET';
-    const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
 
     const hasRequiredPermission =
       permissions.includes('*') ||
@@ -62,30 +60,10 @@ export function adminPermissionGuard(...requiredPermissions: AdminPermission[]) 
       });
     }
 
-    // Layer C controls are platform-owned. Merchant roles may only read diagnostics.
-    if (policy.layer === 'C' && isMutation && dutyRole !== 'developer') {
-      throw new AppError(ERROR_CODES.FORBIDDEN, 'Layer C controls are platform-owned', 403, {
-        kind: 'permission',
-        hintKey: 'developer_role_required',
-        layer: policy.layer,
-        requiredPermission: primaryPermission
-      });
-    }
-
-    if (policy.requiresApproval && !roleHasOwnershipOrHigher(dutyRole, policy)) {
-      throw new AppError(ERROR_CODES.FORBIDDEN, 'Elevated role required for sensitive operation', 403, {
-        kind: 'permission',
-        hintKey: 'sensitive_control_requires_elevated_role',
-        ownerRole: policy.ownerRole,
-        requiredPermission: primaryPermission
-      });
-    }
-
     request.adminControlDecision = {
       permission: primaryPermission,
       layer: policy.layer,
-      role: dutyRole,
-      requiresApproval: policy.requiresApproval
+      role: dutyRole
     };
-  };
+  });
 }

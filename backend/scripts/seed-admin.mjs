@@ -33,7 +33,7 @@ const allPermissions = [
   'dashboard:read','analytics:read','orders:read','orders:write',
   'orders:export','orders:refund','orders:notify','analytics:export',
   'analytics:replay','users:read','users:write','shipments:read',
-  'payments:read','ops:read','ops:write'
+  'payments:read'
 ];
 
 async function main() {

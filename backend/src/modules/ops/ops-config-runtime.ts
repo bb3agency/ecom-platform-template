@@ -4,7 +4,6 @@ import { isOpsConfigBootstrapKey, isOpsConfigKnownKey, isOpsConfigRuntimeOverlay
 type OpsConfigSecretRow = {
   secretKey: string;
   encryptedValue: string;
-  isActive?: boolean;
 };
 
 export type OpsConfigRuntimePrismaLike = {
@@ -17,7 +16,6 @@ export type OpsConfigRuntimeOverlayReport = {
   appliedKeys: string[];
   skippedBootstrapKeys: string[];
   skippedUnknownKeys: string[];
-  skippedInactiveKeys: string[];
   failedKeys: string[];
 };
 
@@ -33,7 +31,6 @@ export async function applyOpsConfigRuntimeOverlay(
     appliedKeys: [],
     skippedBootstrapKeys: [],
     skippedUnknownKeys: [],
-    skippedInactiveKeys: [],
     failedKeys: []
   };
 
@@ -41,10 +38,6 @@ export async function applyOpsConfigRuntimeOverlay(
 
   for (const row of rows) {
     const key = row.secretKey;
-    if (row.isActive === false) {
-      report.skippedInactiveKeys.push(key);
-      continue;
-    }
     if (isOpsConfigBootstrapKey(key)) {
       report.skippedBootstrapKeys.push(key);
       continue;

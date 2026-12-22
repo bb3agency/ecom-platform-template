@@ -10,7 +10,9 @@ type MockRequest = {
   server: {
     redis: {
       get: ReturnType<typeof vi.fn>;
+      set: ReturnType<typeof vi.fn>;
     };
+    prisma: { maintenanceState: { findUnique: ReturnType<typeof vi.fn> } };
   };
 };
 
@@ -20,7 +22,7 @@ function buildRequest(args: {
   ip?: string;
   headers?: Record<string, string | undefined>;
   body?: unknown;
-  redisMode?: string | null;
+  durableMode?: string;
 }): MockRequest {
   return {
     url: args.url,
@@ -31,7 +33,27 @@ function buildRequest(args: {
     body: args.body,
     server: {
       redis: {
-        get: vi.fn(async () => args.redisMode ?? 'normal')
+        // A stale leftover of the old Redis-only mode key; must be ignored.
+        get: vi.fn(async (key: string) => (key === 'ops:load_shed:mode' ? 'normal' : null)),
+        set: vi.fn(async () => 'OK')
+      },
+      prisma: {
+        maintenanceState: {
+          findUnique: vi.fn(async () =>
+            args.durableMode
+              ? {
+                  mode: args.durableMode,
+                  phase: null,
+                  pendingUntil: null,
+                  activatedAt: null,
+                  reason: null,
+                  setByOpsUserId: null,
+                  setAt: new Date(),
+                  updatedAt: new Date()
+                }
+              : null
+          )
+        }
       }
     }
   };
@@ -106,6 +128,29 @@ describe('rate-limit policies', () => {
     expect(key).not.toContain('Customer@Example.com');
   });
 
+  it('lets a customer check their identifier after someone else at the address used up the limit', async () => {
+    const { default: Fastify } = await import('fastify');
+    const { registerGlobalErrorHandler } = await import('@common/errors/error-handler');
+    const { registerRateLimitPlugin } = await import('@common/plugins/rate-limit.plugin');
+    const { registerAuthRoutes } = await import('@modules/auth/auth.routes');
+    const { AuthService } = await import('@modules/auth/auth.service');
+    vi.spyOn(AuthService.prototype, 'checkIdentifier').mockResolvedValue({ exists: true, identifierType: 'email' });
+    const app = Fastify();
+    await registerGlobalErrorHandler(app);
+    await registerRateLimitPlugin(app);
+    await registerAuthRoutes(app);
+    const check = (identifier: string) =>
+      app.inject({ method: 'POST', url: '/api/v1/auth/check-identifier', payload: { identifier } });
+
+    const statuses: number[] = [];
+    for (let i = 0; i < 10; i += 1) statuses.push((await check('attacker@example.com')).statusCode);
+
+    expect(statuses).toContain(429);
+    expect((await check('customer@example.com')).statusCode).toBe(200);
+    await app.close();
+    vi.restoreAllMocks();
+  });
+
   it('uses ops_session cookie as per-user key for admin-tier ops routes with no Bearer token', async () => {
     const { rateLimitKeyGenerator } = await import('./rate-limit-policies');
     const request = buildRequest({
@@ -156,5 +201,11 @@ describe('rate-limit policies', () => {
     // 30% of the admin class limit (180/min since the console-starvation fix).
     expect(adminMax).toBe(54);
     expect(checkoutMax).toBe(30);
+  });
+
+  it('tightens limits by the durable mode, not by the old Redis key', async () => {
+    const { resolveRateLimitMax } = await import('./rate-limit-policies');
+    const request = buildRequest({ url: '/api/v1/admin/users', durableMode: 'emergency' });
+    expect(await resolveRateLimitMax(request as never)).toBe(54);
   });
 });

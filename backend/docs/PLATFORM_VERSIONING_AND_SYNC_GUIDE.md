@@ -42,6 +42,27 @@ We run **separately-deployed** client sites (per-client repo + VPS), not one sha
 - **The governance config must itself propagate.** Incident lesson (2026-06-21): a sync re-contaminated a client because `core-manifest.json` wasn't synced, so it used stale excludes. Fix: `core-manifest.json` + `core-purity-denylist.txt` are now in the core include — every client enforces the *same* rules. **Rule: anything that governs the sync must itself be synced.**
 - **Sync model mirrors the .NET VMR** ([devblogs.microsoft.com](https://devblogs.microsoft.com/dotnet/how-we-synchronize-dotnets-virtual-monorepo/)): clean upstream (template) → automated downstream sync, with per-client divergence confined to **declared, time-boxed** `approved-divergence` patches — never silent forks. Per-client **theme** (the entire storefront + account UI, plus legal/marketing/Footer/email content) is excluded from core because it is presentation/content, not shared engine logic. **Core TEST files and the committed `.env.example` ARE core (since `backend-core 0.1.29`)** — they sync with the source they cover so a core change that alters a test expectation or adds an env key propagates to every client automatically (no manual hand-delivery). Only *client-specific* tests are excluded, via the client-extension paths (`src/modules/client/**/*.test.ts`, `frontend/{components/client,app/(client)}/**/*.test.*`). Real secret env files (`.env`, `.env.*.local`) are gitignored/untracked and are never synced regardless.
 
+### 1.2 A client's own admin or ops routes
+
+The API refuses to start when a route under `/api/v1/admin/`, `/api/v1/ops/` or `/api/v1/auth/admin/` has no permission guard, or has one but no entry in the endpoint policy registry. Both lists are core files, so a client declares its own routes in `backend/src/modules/client/admin-route-policy.ts`. Core sync never touches that folder, and without the file there are no exemptions.
+
+```ts
+import type { ClientRoutePolicy } from '@common/auth/client-route-policy';
+
+export const clientRoutePolicy: ClientRoutePolicy = {
+  // Routes behind adminPermissionGuard / opsPermissionGuard.
+  endpoints: [{ method: 'GET', path: '/api/v1/admin/client/report', permission: 'orders:read', layer: 'A' }],
+  // Routes protected another way. The reason is required.
+  withoutPermissionGuard: [
+    { method: 'GET', path: '/api/v1/admin/client/feed', reason: 'Signed URL, checked in the handler' }
+  ]
+};
+```
+
+- Plain data only (`import type`), because CI scripts read the file too.
+- A core route cannot be exempted, and there are no wildcards.
+- `npm run check:route-guards` registers every route the way the API does at start. It runs in `ci:reliability-gates` and Reliability CI, so a missing guard shows before a deploy.
+
 If you're ever tempted to branch a core file for one client, that's the anti-pattern: parameterize it via config, gate it behind a flag, or move it to the client extension layer — `backend/src/modules/client/**`, `frontend/app/(client)/**` (pages; route groups keep URLs unchanged, add a `(client)/layout.tsx` for chrome), `frontend/components/client/**` (components).
 
 ---

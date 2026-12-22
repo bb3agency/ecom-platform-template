@@ -3,9 +3,9 @@ import { FastifyRequest } from 'fastify';
 import { RateLimitOptions } from '@fastify/rate-limit';
 import { recordReliabilityMode } from '@common/observability/metrics';
 import { getEdgeRule } from '@common/security/edge-policy';
+import { readMaintenanceStateFromRequest } from '@common/reliability/maintenance-state';
 
 const ONE_MINUTE = '1 minute';
-const LOAD_SHED_MODE_KEY = 'ops:load_shed:mode';
 const LOAD_SHED_CACHE_TTL_MS = 5000;
 
 let cachedLoadShedMode = 'normal';
@@ -224,10 +224,12 @@ async function resolveLoadShedMode(request: FastifyRequest): Promise<'normal' | 
   }
 
   try {
-    const fromRedis = (await request.server.redis.get(LOAD_SHED_MODE_KEY))?.trim().toLowerCase();
-    if (fromRedis === 'reduced' || fromRedis === 'emergency') {
-      cachedLoadShedMode = fromRedis;
-    } else if (fromRedis === 'maintenance') {
+    // The same durable state the load-shed guard enforces, so limits and shedding
+    // cannot disagree after a Redis flush or a restart.
+    const { mode } = await readMaintenanceStateFromRequest(request);
+    if (mode === 'reduced' || mode === 'emergency') {
+      cachedLoadShedMode = mode;
+    } else if (mode === 'maintenance') {
       // Maintenance mode (both `pending` and `active` phases) collapses to
       // `emergency` for rate-limit purposes. During `pending` we want
       // emergency-style limits so the warning window protects the backend
@@ -239,8 +241,8 @@ async function resolveLoadShedMode(request: FastifyRequest): Promise<'normal' | 
     } else {
       cachedLoadShedMode = 'normal';
     }
-  } catch {
-    cachedLoadShedMode = 'normal';
+  } catch (error) {
+    request.log?.error({ err: error, mode: cachedLoadShedMode }, 'Load-shed mode could not be read; keeping the last one');
   }
   cachedLoadShedFetchedAt = now;
   recordReliabilityMode(cachedLoadShedMode);
@@ -317,11 +319,27 @@ export async function resolveRateLimitMax(request: FastifyRequest): Promise<numb
 
 export const baseRateLimitWindow = ONE_MINUTE;
 
+/**
+ * Per identifier and address. By address alone, a handful of requests a minute would keep every
+ * customer behind the same address from signing in. Trying many identifiers is limited in
+ * `AuthService.checkIdentifier`.
+ */
+function identifierCheckKeyGenerator(request: FastifyRequest): string {
+  const identifier = (request.body as { identifier?: unknown } | null | undefined)?.identifier;
+  const subject = typeof identifier === 'string' ? identifier.trim().toLowerCase() : 'anonymous';
+  return `tier:auth:path:${getRoutePath(request)}:id:${hashValue(subject)}:ip:${request.ip}`;
+}
+
 export const routeRateLimitProfiles = {
   authLogin: {
     max: getEdgeRule('auth').appLimitPerMinute,
     timeWindow: '1 minute',
     keyGenerator: rateLimitKeyGenerator
+  },
+  authIdentifierCheck: {
+    max: Math.max(4, Math.floor(getEdgeRule('auth').appLimitPerMinute / 2)),
+    timeWindow: '1 minute',
+    keyGenerator: identifierCheckKeyGenerator
   },
   authSensitive: {
     max: Math.max(4, Math.floor(getEdgeRule('auth').appLimitPerMinute / 2)),

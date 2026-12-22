@@ -5,31 +5,19 @@ import { Role } from '@prisma/client';
 import { normalizeOtpCode } from '@common/auth/otp-code.js';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
-import { AdminPermission, MERCHANT_DEFAULT_PERMISSIONS } from '@common/auth/admin-permissions';
+import { normalizeMerchantGrantablePermissions } from '@common/auth/admin-permissions';
 import { validateSetupBaseUrl } from '@common/security/setup-base-url';
 import { sendNotificationFailureAlert } from '@modules/notifications/notification-failure-alert';
+import { OpsService } from '@modules/ops/ops.service';
 
 const ADMIN_INVITE_TTL_MS = 10 * 60 * 1000;
 const ADMIN_SETUP_OTP_TTL_SECONDS = 5 * 60;
 const ADMIN_SETUP_OTP_MAX_ATTEMPTS = 3;
-const MERCHANT_INVITE_ALLOWED_PERMISSIONS = new Set<AdminPermission>([
-  ...MERCHANT_DEFAULT_PERMISSIONS,
-  'orders:refund',
-  'analytics:replay'
-]);
+/** Invites cleaned per call, so the audited transaction stays short. */
+const ADMIN_INVITE_CLEANUP_BATCH = 100;
 
 function hashOpaqueToken(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
-}
-
-function normalizeInvitePermissions(permissions: string[]): AdminPermission[] {
-  const unique = [...new Set(permissions)];
-  for (const p of unique) {
-    if (!MERCHANT_INVITE_ALLOWED_PERMISSIONS.has(p as AdminPermission)) {
-      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Permission is not allowed for merchant admin invite: ${p}`, 400);
-    }
-  }
-  return unique as AdminPermission[];
 }
 
 function splitInviteName(inviteName: string): { firstName: string; lastName: string } {
@@ -49,8 +37,20 @@ function isDeactivatedMerchantAdmin(user: MerchantAdminEmailLookup): boolean {
   return user.role === Role.ADMIN && user.isBanned;
 }
 
+/** The operator and request recorded in the ops audit log. */
+export interface AdminInviteActor {
+  opsUserId: string;
+  requestIp: string;
+  requestPath: string;
+  method: string;
+}
+
 export class AdminInvitesService {
-  constructor(private readonly fastify: FastifyInstance) {}
+  private readonly opsService: OpsService;
+
+  constructor(private readonly fastify: FastifyInstance) {
+    this.opsService = new OpsService(fastify);
+  }
 
   private setupPayloadKey(inviteTokenHash: string): string {
     return `admin-invite:setup:payload:${inviteTokenHash}`;
@@ -123,7 +123,7 @@ export class AdminInvitesService {
   }
 
   async createAdminInvite(input: {
-    createdByOpsUserId?: string;
+    actor: AdminInviteActor;
     inviteEmail: string;
     inviteName: string;
     permissions: string[];
@@ -150,22 +150,38 @@ export class AdminInvitesService {
       throw new AppError(ERROR_CODES.CONFLICT, 'An active admin invite already exists for this email', 409);
     }
 
-    const permissions = normalizeInvitePermissions(input.permissions);
+    const permissions = normalizeMerchantGrantablePermissions(input.permissions);
     const token = crypto.randomBytes(32).toString('base64url');
     const inviteTokenHash = hashOpaqueToken(token);
     const expiresAt = new Date(Date.now() + ADMIN_INVITE_TTL_MS);
 
-    const invite = await this.fastify.prisma.adminUserInvite.create({
-      data: {
-        inviteEmail,
-        inviteName,
-        inviteTokenHash,
-        setupBaseUrl: input.setupBaseUrl,
-        status: 'CREATED',
-        permissions,
-        expiresAt,
-        ...(input.createdByOpsUserId ? { createdByOpsUserId: input.createdByOpsUserId } : {})
-      }
+    const invite = await this.opsService.runAuditedMutation(async ({ tx, audit }) => {
+      const created = await tx.adminUserInvite.create({
+        data: {
+          inviteEmail,
+          inviteName,
+          inviteTokenHash,
+          setupBaseUrl: input.setupBaseUrl,
+          status: 'CREATED',
+          permissions,
+          expiresAt,
+          createdByOpsUserId: input.actor.opsUserId
+        }
+      });
+      await audit({
+        ...input.actor,
+        actionType: 'INVITE_CREATED',
+        actionStatus: 'EXECUTED',
+        requestId: `admin-invite-create:${created.id}`,
+        summary: {
+          targetType: 'merchant_admin',
+          inviteId: created.id,
+          inviteEmail,
+          permissions,
+          expiresAt: expiresAt.toISOString()
+        }
+      });
+      return created;
     });
 
     const setupUrl = `${input.setupBaseUrl.replace(/\/$/, '')}/admin/setup?token=${encodeURIComponent(token)}`;
@@ -194,6 +210,25 @@ export class AdminInvitesService {
         jobName: 'send-email',
         jobId: inviteJobId
       });
+      // The caller is told this failed, so the unsent invite must not block the next attempt.
+      try {
+        await this.opsService.runAuditedMutation(async ({ tx, audit }) => {
+          const cancelled = await tx.adminUserInvite.updateMany({
+            where: { id: invite.id, status: 'CREATED' },
+            data: { status: 'CANCELLED' }
+          });
+          if (cancelled.count === 0) return;
+          await audit({
+            ...input.actor,
+            actionType: 'INVITE_REVOKED',
+            actionStatus: 'EXECUTED',
+            requestId: `admin-invite-unsent:${invite.id}`,
+            summary: { targetType: 'merchant_admin', inviteId: invite.id, inviteEmail, reason: 'email_enqueue_failed' }
+          });
+        });
+      } catch (cancelError) {
+        this.fastify.log.error({ err: cancelError, inviteId: invite.id }, 'Could not cancel an admin invite whose email was not sent');
+      }
       throw error;
     }
 
@@ -277,38 +312,41 @@ export class AdminInvitesService {
     };
   }
 
+  /** Uses up the operator's `invite-revoke` code. `revoked` is false when the invite was no longer active. */
   async revokeAdminInvite(input: {
     inviteId: string;
-    revokerOpsUserId?: string;
+    actor: AdminInviteActor;
+    challengeId: string;
+    otpCode: string;
   }): Promise<{ inviteId: string; revoked: boolean }> {
-    const invite = await this.fastify.prisma.adminUserInvite.findUnique({
-      where: { id: input.inviteId },
-      select: { id: true, status: true, consumedAt: true }
-    });
-    if (!invite) {
-      throw new AppError(ERROR_CODES.NOT_FOUND, 'Admin invite not found', 404);
-    }
+    const { actor, inviteId } = input;
+    return this.opsService.runOtpAuthorisedMutation(
+      { ...actor, challengeId: input.challengeId, code: input.otpCode, expectedAction: 'invite-revoke', targetId: inviteId },
+      async ({ tx, audit }) => {
+        const invite = await tx.adminUserInvite.findUnique({
+          where: { id: inviteId },
+          select: { id: true, inviteEmail: true }
+        });
+        if (!invite) {
+          throw new AppError(ERROR_CODES.NOT_FOUND, 'Admin invite not found', 404);
+        }
 
-    const result = await this.fastify.prisma.adminUserInvite.updateMany({
-      where: {
-        id: input.inviteId,
-        status: { in: ['CREATED', 'EMAIL_SENT'] }
-      },
-      data: { status: 'CANCELLED' }
-    });
-
-    this.fastify.log.info(
-      {
-        event: 'ADMIN_INVITE_REVOKE',
-        inviteId: input.inviteId,
-        revokerOpsUserId: input.revokerOpsUserId ?? null,
-        previousStatus: invite.status,
-        revoked: result.count > 0
-      },
-      'Merchant admin invite revoke requested'
+        const result = await tx.adminUserInvite.updateMany({
+          where: { id: inviteId, status: { in: ['CREATED', 'EMAIL_SENT'] } },
+          data: { status: 'CANCELLED' }
+        });
+        if (result.count > 0) {
+          await audit({
+            ...actor,
+            actionType: 'INVITE_REVOKED',
+            actionStatus: 'EXECUTED',
+            requestId: `admin-invite-revoke:${inviteId}`,
+            summary: { targetType: 'merchant_admin', inviteId, inviteEmail: invite.inviteEmail }
+          });
+        }
+        return { inviteId, revoked: result.count > 0 };
+      }
     );
-
-    return { inviteId: input.inviteId, revoked: result.count > 0 };
   }
 
   async consumeAdminInvite(input: {
@@ -377,7 +415,7 @@ export class AdminInvitesService {
 
     const displayName = setupPayload.name?.trim() || invite.inviteName;
     const { firstName, lastName } = splitInviteName(displayName);
-    const permissions = normalizeInvitePermissions(invite.permissions);
+    const permissions = normalizeMerchantGrantablePermissions(invite.permissions);
 
     const user = await this.fastify.prisma.$transaction(async (tx) => {
       const admin = reactivateUserId
@@ -534,19 +572,30 @@ export class AdminInvitesService {
     };
   }
 
-  async cleanupExpiredAdminInvites(input?: { actorOpsUserId?: string }): Promise<{ cleaned: number }> {
-    const result = await this.fastify.prisma.adminUserInvite.updateMany({
-      where: {
-        status: { in: ['CREATED', 'EMAIL_SENT'] },
-        expiresAt: { lt: new Date() }
-      },
-      data: { status: 'EXPIRED_CLEANED' }
+  /** Marks expired invites as cleaned, up to 100 per call. */
+  async cleanupExpiredAdminInvites(input: { actor: AdminInviteActor }): Promise<{ cleaned: number }> {
+    return this.opsService.runAuditedMutation(async ({ tx, audit }) => {
+      const expired = await tx.adminUserInvite.findMany({
+        where: { status: { in: ['CREATED', 'EMAIL_SENT'] }, expiresAt: { lt: new Date() } },
+        select: { id: true },
+        orderBy: { createdAt: 'asc' },
+        take: ADMIN_INVITE_CLEANUP_BATCH
+      });
+      const inviteIds = expired.map((invite) => invite.id);
+      if (inviteIds.length === 0) return { cleaned: 0 };
+
+      const result = await tx.adminUserInvite.updateMany({
+        where: { id: { in: inviteIds }, status: { in: ['CREATED', 'EMAIL_SENT'] } },
+        data: { status: 'EXPIRED_CLEANED' }
+      });
+      await audit({
+        ...input.actor,
+        actionType: 'INVITE_EXPIRED_CLEANED',
+        actionStatus: 'EXECUTED',
+        requestId: `admin-invite-cleanup:${crypto.randomUUID()}`,
+        summary: { targetType: 'merchant_admin', cleaned: result.count, inviteIds }
+      });
+      return { cleaned: result.count };
     });
-    this.fastify.log.info({
-      event: 'ADMIN_INVITE_CLEANUP',
-      cleaned: result.count,
-      actorOpsUserId: input?.actorOpsUserId ?? 'system'
-    }, 'Expired admin invites cleaned up');
-    return { cleaned: result.count };
   }
 }

@@ -80,4 +80,29 @@ describe('opsAuthGuard permission resolution', () => {
       await expect(opsPermissionGuard('ops:read')(request, reply)).resolves.toBeUndefined();
     }
   });
+
+  it('checks the operator IP allowlist on every request and refuses only when told to', async () => {
+    const request = buildRequest(['OPS_READ']);
+    request.server.prisma.opsUser.findUnique = vi.fn(async () => ({
+      isActive: true,
+      ipAllowlist: ['203.0.113.0/24']
+    })) as never;
+    Object.assign(request, { ip: '198.51.100.9', url: '/api/v1/ops/overview' });
+    const check = vi.spyOn(OpsService.prototype, 'isBlockedByIpAllowlist').mockResolvedValue(false);
+
+    await expect(opsAuthGuard(request, reply)).resolves.toBeUndefined();
+    expect(check).toHaveBeenCalledWith({
+      opsUserId: 'ops_1',
+      ipAllowlist: ['203.0.113.0/24'],
+      requestIp: '198.51.100.9',
+      requestPath: '/api/v1/ops/overview',
+      method: 'GET'
+    });
+
+    check.mockResolvedValue(true);
+    await expect(opsAuthGuard(request, reply)).rejects.toMatchObject({
+      statusCode: 403,
+      details: expect.objectContaining({ hintKey: 'ops_ip_not_allowed' })
+    });
+  });
 });

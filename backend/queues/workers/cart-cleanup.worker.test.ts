@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createCartCleanupWorker, type CartCleanupWorkerDeps } from './cart-cleanup.worker';
+import {
+  ADMIN_AUDIT_CHAIN,
+  appendAuditChainEntry,
+  ensureAuditChain,
+  verifyAuditChain
+} from '@common/audit/audit-chain';
+import { createFakeAuditChainStore } from '@common/audit/audit-chain.fake';
 import * as alertModule from '@modules/notifications/notification-failure-alert';
 import { SYSTEM_RESTART_CHANNEL } from '@common/restart/system-restart';
 
@@ -66,6 +73,92 @@ describe('cart-cleanup worker', () => {
         })
       })
     );
+  });
+
+  it('alerts when an audit chain is broken and stays quiet when both verify', async () => {
+    vi.stubEnv('JWT_SECRET', 'test-secret');
+    const alert = vi.spyOn(alertModule, 'sendTechnicalFailureAlert').mockResolvedValue({ status: 'sent' } as never);
+    let headMissing = false;
+    const prisma = {
+      auditChainHead: { findUnique: async () => null },
+      auditChainEntry: {
+        // `createdAt` is only asked for by retention, which has nothing to remove here.
+        findFirst: async ({ where }: { where: { createdAt?: unknown } }) =>
+          headMissing && !where.createdAt ? { sequence: 4 } : null
+      }
+    };
+    createCartCleanupWorker({}, { ...workerDeps, prisma: prisma as never });
+
+    await processor?.({ name: 'verify-audit-chains', data: {} });
+    expect(alert).not.toHaveBeenCalled();
+
+    headMissing = true;
+    await processor?.({ name: 'verify-audit-chains', data: {} });
+    expect(alert.mock.calls.map(([input]) => input.errorMessage)).toEqual([
+      expect.stringContaining('"admin" is broken at entry 4'),
+      expect.stringContaining('"analytics-replay" is broken at entry 4')
+    ]);
+    alert.mockRestore();
+    vi.unstubAllEnvs();
+  });
+
+  describe('admin audit chain retention', () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+
+    /** Five entries: the first two are three years old, the third is just under two years old. */
+    async function createAgedChain() {
+      vi.stubEnv('AUDIT_ANCHOR_SECRET', 'audit-chain-test-key');
+      const store = createFakeAuditChainStore();
+      await ensureAuditChain(store.prisma, ADMIN_AUDIT_CHAIN);
+      for (let i = 1; i <= 4; i += 1) await appendAuditChainEntry(store.prisma, ADMIN_AUDIT_CHAIN, { i });
+      store.entries.slice(0, 2).forEach((entry) => { entry.createdAt = new Date(Date.now() - 3 * 365 * DAY_MS); });
+      store.entries[2]!.createdAt = new Date(Date.now() - 720 * DAY_MS);
+      createCartCleanupWorker({}, { ...workerDeps, prisma: store.prisma as never });
+      return store;
+    }
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    });
+
+    it('removes entries older than two years, day after day, and what is left still verifies', async () => {
+      const store = await createAgedChain();
+
+      await processor?.({ name: 'verify-audit-chains', data: {} });
+      expect(store.entries.map((entry) => `${entry.sequence}:${entry.kind}`)).toEqual([
+        '2:ENTRY', '3:ENTRY', '4:ENTRY', '5:CHECKPOINT'
+      ]);
+      // Eleven days later the next entry has expired as well.
+      store.entries[0]!.createdAt = new Date(Date.now() - 731 * DAY_MS);
+      await processor?.({ name: 'verify-audit-chains', data: {} });
+      expect(store.entries.map((entry) => entry.sequence)).toEqual([3, 4, 5, 6]);
+
+      // Finally the chain has been idle for so long that everything in it has expired.
+      store.entries.forEach((entry) => { entry.createdAt = new Date(Date.now() - 731 * DAY_MS); });
+      await processor?.({ name: 'verify-audit-chains', data: {} });
+      await appendAuditChainEntry(store.prisma, ADMIN_AUDIT_CHAIN, { i: 5 });
+      expect(store.entries.map((entry) => entry.sequence)).toEqual([7, 8]);
+      await expect(verifyAuditChain(store.prisma, ADMIN_AUDIT_CHAIN)).resolves.toMatchObject({ valid: true });
+    });
+
+    it('removes nothing from a chain that has been tampered with', async () => {
+      const alert = vi.spyOn(alertModule, 'sendTechnicalFailureAlert').mockResolvedValue(undefined);
+      const store = await createAgedChain();
+      store.entries[1]!.payload = '{"i":99}';
+
+      await processor?.({ name: 'verify-audit-chains', data: {} });
+
+      expect(alert).toHaveBeenCalledTimes(1);
+      expect(store.entries).toHaveLength(5);
+    });
+  });
+
+  it('keeps notification acceptance records for longer than a failed job can be replayed', async () => {
+    const deleteMany = vi.fn(async (_args: { where: { acceptedAt: { lt: Date } } }) => ({ count: 0 }));
+    createCartCleanupWorker({}, { ...workerDeps, prisma: { notificationAcceptance: { deleteMany } } as never });
+    await processor?.({ name: 'purge-old-notification-acceptances', data: {} });
+    const cutoff = deleteMany.mock.calls[0]![0].where.acceptedAt.lt.getTime();
+    expect(Date.now() - cutoff).toBeGreaterThan(7 * 24 * 60 * 60 * 1000);
   });
 
   it('purges expired idempotency records', async () => {
@@ -191,7 +284,6 @@ describe('cart-cleanup worker — scheduled-process-restart', () => {
   const orderCount = vi.fn();
   const publishMock = vi.fn();
   const quitMock = vi.fn();
-  const setMock = vi.fn();
 
   // ── Queue registry mocks ──────────────────────────────────────────────────
   // Captured call order (pause/resume) is asserted by tests below to verify
@@ -253,7 +345,7 @@ describe('cart-cleanup worker — scheduled-process-restart', () => {
     queueMocks as unknown as ReturnType<NonNullable<CartCleanupWorkerDeps['createQueueRegistry']>>;
 
   function makePublisher() {
-    return { publish: publishMock, quit: quitMock, set: setMock };
+    return { publish: publishMock, quit: quitMock };
   }
 
   function MockWorker(_name: string, proc: (job: { name: string; id?: string; data: unknown }) => Promise<void>) {
@@ -277,14 +369,14 @@ describe('cart-cleanup worker — scheduled-process-restart', () => {
   let exitSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
+    // The job opens its own Redis connection; these tests must not depend on one being there.
+    vi.stubEnv('REDIS_URL', '');
     processor = undefined;
     orderCount.mockReset();
     publishMock.mockReset();
     quitMock.mockReset();
-    setMock.mockReset();
     publishMock.mockResolvedValue(1 as unknown);
     quitMock.mockResolvedValue('OK' as unknown);
-    setMock.mockResolvedValue('OK' as unknown);
 
     pauseCallOrder = [];
     resumeCallOrder = [];
@@ -409,25 +501,6 @@ describe('cart-cleanup worker — scheduled-process-restart', () => {
     const parsed = JSON.parse(publishArg ?? '{}') as { jobId: string; requestedBy: string };
     expect(parsed.jobId).toBe('unknown');
     expect(parsed.requestedBy).toBe('unknown');
-  });
-
-  it('resets load-shed mode to normal before publishing restart signal', async () => {
-    orderCount.mockResolvedValue(0);
-    let loadShedResetBeforePublish = false;
-    setMock.mockImplementation(async () => {
-      loadShedResetBeforePublish = true;
-      return 'OK';
-    });
-    publishMock.mockImplementation(async () => {
-      expect(loadShedResetBeforePublish).toBe(true);
-      return 1;
-    });
-
-    createCartCleanupWorker({}, baseWorkerDeps());
-    await processor?.({ name: 'scheduled-process-restart', id: 'job-ls', data: { requestedBy: 'ops-1', scheduledFor: '2026-01-01T00:00:00.000Z' } });
-
-    expect(setMock).toHaveBeenCalledWith('ops:load_shed:mode', 'normal');
-    expect(publishMock).toHaveBeenCalledOnce();
   });
 
   it('sends publish-failure alert and still calls process.exit(0) when publish throws', async () => {

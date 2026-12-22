@@ -1,5 +1,6 @@
 import Fastify from 'fastify';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type * as OpsServiceModule from './ops.service';
 
 vi.mock('@common/guards/ops-auth.guard', () => ({
   opsAuthGuard: vi.fn(async (request: { opsUser?: { id: string } }) => {
@@ -74,9 +75,11 @@ const opsServiceState = vi.hoisted(() => ({
     email: 'ops@example.com',
     name: 'Ops User',
     permissions: ['OPS_READ'],
-    mfaEnabled: true,
     ipAllowlist: ['10.0.0.0/8'],
-    lastLoginAt: null
+    lastLoginAt: null,
+    clientIp: '10.1.2.3',
+    ipAllowlistStatus: 'allowed',
+    ipAllowlistEnforced: false
   })),
   setLoadShedModeDirect: vi.fn(async () => ({ mode: 'normal', updated: true })),
   listAuditLogs: vi.fn(async () => ({ items: [], page: 1, limit: 20, total: 0 })),
@@ -89,7 +92,6 @@ const opsServiceState = vi.hoisted(() => ({
     name: 'Ops User',
     phone: null,
     permissions: ['OPS_READ'],
-    mfaEnabled: true,
     isActive: true,
     ipAllowlist: ['127.0.0.1/32'],
     lastLoginAt: null,
@@ -113,6 +115,23 @@ const opsServiceState = vi.hoisted(() => ({
   scheduleRestart: vi.fn(async () => ({
     jobId: 'ops-restart:test-uuid',
     scheduledFor: new Date(Date.now() + 5 * 60 * 1000).toISOString()
+  })),
+  runOtpProtected: vi.fn(async (_request: unknown, _opsUserId: string, run: () => Promise<unknown>) => run()),
+  updateMerchantAdminPermissions: vi.fn(async (input: { targetAdminUserId: string; permissions: string[] }) => ({
+    adminUserId: input.targetAdminUserId,
+    permissions: input.permissions
+  })),
+  verifyAuditChain: vi.fn(async () => ({
+    valid: false,
+    complete: true,
+    checkedAt: new Date().toISOString(),
+    checkedEntries: 2,
+    totalEntries: 2,
+    legacyEntries: 1,
+    unverifiableEntries: 0,
+    latestHash: 'a'.repeat(64),
+    issueCount: 1,
+    issues: [{ id: 'row_2', requestId: 'r2', createdAt: new Date().toISOString(), kind: 'CONTENT_CHANGED' }]
   })),
   getOpsOverview: vi.fn(async () => ({
     generatedAt: new Date().toISOString(),
@@ -147,7 +166,7 @@ const opsServiceState = vi.hoisted(() => ({
   }))
 }));
 
-vi.mock('./ops.service', () => {
+vi.mock('./ops.service', async (importOriginal) => {
   class MockOpsService {
     getConfigOverview = opsServiceState.getConfigOverview;
     validateConfigDraft = opsServiceState.validateConfigDraft;
@@ -175,12 +194,15 @@ vi.mock('./ops.service', () => {
     logoutBrowserSession = opsServiceState.logoutBrowserSession;
     scheduleRestart = opsServiceState.scheduleRestart;
     getOpsOverview = opsServiceState.getOpsOverview;
+    runOtpProtected = opsServiceState.runOtpProtected;
+    updateMerchantAdminPermissions = opsServiceState.updateMerchantAdminPermissions;
+    verifyAuditChain = opsServiceState.verifyAuditChain;
     constructor(_fastify: unknown) {}
   }
-  return { OpsService: MockOpsService, OPS_BROWSER_SESSION_COOKIE_NAME: 'ops_session' };
+  return { ...(await importOriginal<typeof OpsServiceModule>()), OpsService: MockOpsService };
 });
 
-vi.mock('./ops.service.js', () => {
+vi.mock('./ops.service.js', async (importOriginal) => {
   class MockOpsService {
     getConfigOverview = opsServiceState.getConfigOverview;
     validateConfigDraft = opsServiceState.validateConfigDraft;
@@ -208,12 +230,15 @@ vi.mock('./ops.service.js', () => {
     logoutBrowserSession = opsServiceState.logoutBrowserSession;
     scheduleRestart = opsServiceState.scheduleRestart;
     getOpsOverview = opsServiceState.getOpsOverview;
+    runOtpProtected = opsServiceState.runOtpProtected;
+    updateMerchantAdminPermissions = opsServiceState.updateMerchantAdminPermissions;
+    verifyAuditChain = opsServiceState.verifyAuditChain;
     constructor(_fastify: unknown) {}
   }
-  return { OpsService: MockOpsService, OPS_BROWSER_SESSION_COOKIE_NAME: 'ops_session' };
+  return { ...(await importOriginal<typeof OpsServiceModule>()), OpsService: MockOpsService };
 });
 
-vi.mock('./ops.service.ts', () => {
+vi.mock('./ops.service.ts', async (importOriginal) => {
   class MockOpsService {
     getConfigOverview = opsServiceState.getConfigOverview;
     validateConfigDraft = opsServiceState.validateConfigDraft;
@@ -241,9 +266,12 @@ vi.mock('./ops.service.ts', () => {
     logoutBrowserSession = opsServiceState.logoutBrowserSession;
     scheduleRestart = opsServiceState.scheduleRestart;
     getOpsOverview = opsServiceState.getOpsOverview;
+    runOtpProtected = opsServiceState.runOtpProtected;
+    updateMerchantAdminPermissions = opsServiceState.updateMerchantAdminPermissions;
+    verifyAuditChain = opsServiceState.verifyAuditChain;
     constructor(_fastify: unknown) {}
   }
-  return { OpsService: MockOpsService, OPS_BROWSER_SESSION_COOKIE_NAME: 'ops_session' };
+  return { ...(await importOriginal<typeof OpsServiceModule>()), OpsService: MockOpsService };
 });
 
 import { registerOpsRoutes } from './ops.routes';
@@ -660,5 +688,96 @@ describe('ops routes schema and handlers', { timeout: 20_000 }, () => {
     expect(permissionEnum).toContain('OPS_READ');
     expect(permissionEnum).toContain('OPS_WRITE');
     expect(permissionEnum).not.toContain('OPS_APPROVE');
+  });
+
+  it('passes the target of an OTP request through, and still accepts one without a target', async () => {
+    const app = Fastify();
+    await registerOpsRoutes(app);
+    const post = (payload: object) => app.inject({ method: 'POST', url: '/api/v1/ops/otp/request', payload });
+
+    expect((await post({ action: 'admin-permissions-update', targetId: 'admin_2' })).statusCode).toBe(200);
+    expect(opsServiceState.requestEmailOtp).toHaveBeenLastCalledWith(
+      expect.objectContaining({ action: 'admin-permissions-update', targetId: 'admin_2' })
+    );
+
+    expect((await post({ action: 'system-restart' })).statusCode).toBe(200);
+    expect(opsServiceState.requestEmailOtp).toHaveBeenLastCalledWith(expect.not.objectContaining({ targetId: expect.anything() }));
+    await app.close();
+  });
+
+  it('updates merchant admin permissions, and refuses ops permissions before reaching the service', async () => {
+    const app = Fastify();
+    app.setErrorHandler((error: { statusCode?: number; message: string }, _request, reply) => {
+      const statusCode = error.statusCode ?? 500;
+      const details = { retryable: false, remediation: 'Fix the request.' };
+      void reply
+        .status(statusCode)
+        .send({ success: false, error: { code: 'VALIDATION_ERROR', message: error.message.slice(0, 300), statusCode, details } });
+    });
+    await registerOpsRoutes(app);
+    const post = (permissions: string[]) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/ops/admin-users/admin_2/permissions',
+        payload: { permissions, reason: 'Joined the dispatch team', challengeId: 'challenge_1', otpCode: '123456' }
+      });
+
+    const ok = await post(['orders:read', 'orders:write']);
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toEqual({ adminUserId: 'admin_2', permissions: ['orders:read', 'orders:write'] });
+    expect(opsServiceState.updateMerchantAdminPermissions).toHaveBeenCalledWith(
+      expect.objectContaining({ targetAdminUserId: 'admin_2', requestorOpsUserId: 'ops_1' })
+    );
+
+    opsServiceState.updateMerchantAdminPermissions.mockClear();
+    for (const refused of [['ops:write'], ['orders:read', 'queues:inspect'], []]) {
+      expect((await post(refused)).statusCode).toBe(400);
+    }
+    expect(opsServiceState.updateMerchantAdminPermissions).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('returns the audit verification report with the problem entries', async () => {
+    const app = Fastify();
+    await registerOpsRoutes(app);
+    const response = await app.inject({ method: 'GET', url: '/api/v1/ops/audit/verify?limit=500' });
+
+    expect(response.statusCode).toBe(200);
+    expect(opsServiceState.verifyAuditChain).toHaveBeenCalledWith({ limit: 500 });
+    expect(response.json()).toMatchObject({ valid: false, issues: [{ id: 'row_2', kind: 'CONTENT_CHANGED' }] });
+    await app.close();
+  });
+
+  it('GET /ops/session shows the client IP and whether the allowlist would accept it', async () => {
+    const app = Fastify();
+    await registerOpsRoutes(app);
+    const response = await app.inject({ method: 'GET', url: '/api/v1/ops/session' });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ clientIp: '10.1.2.3', ipAllowlistStatus: 'allowed', ipAllowlistEnforced: false });
+    expect(opsServiceState.getOpsSessionProfile).toHaveBeenCalledWith('ops_1', '127.0.0.1');
+    await app.close();
+  });
+
+  it('runs restart and load-shed inside the OTP retry wrapper', async () => {
+    const app = Fastify();
+    await registerOpsRoutes(app);
+    opsServiceState.runOtpProtected.mockClear();
+
+    await app.inject({
+      method: 'POST',
+      url: '/api/v1/ops/system/restart',
+      payload: { delayMinutes: 5, challengeId: 'challenge_1', otpCode: '123456' }
+    });
+    await app.inject({
+      method: 'POST',
+      url: '/api/v1/ops/load-shed',
+      payload: { mode: 'reduced', reason: 'High traffic spike', challengeId: 'challenge_1', otpCode: '123456' }
+    });
+
+    expect(opsServiceState.scheduleRestart).toHaveBeenCalled();
+    expect(opsServiceState.setLoadShedModeDirect).toHaveBeenCalled();
+    expect(opsServiceState.runOtpProtected).toHaveBeenCalledTimes(2);
+    await app.close();
   });
 });

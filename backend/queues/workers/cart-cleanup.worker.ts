@@ -4,10 +4,13 @@ import IORedis from 'ioredis';
 import pino from 'pino';
 import { sendProcessRestartAlert, sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
 import { publishRestartSignal, SYSTEM_RESTART_CHANNEL, type RestartPublisherLike } from '@common/restart/system-restart';
-import { LOAD_SHED_MODE_KEY } from '@common/reliability/load-shed.guard';
 import {
+  buildRestartShedReason,
+  buildRestoredState,
+  invalidateMaintenanceProcessCache,
   readMaintenanceState,
-  writeMaintenanceState,
+  transitionMaintenanceState,
+  type MaintenanceStateRecord,
   type MaintenanceStatePrismaLike,
   type MaintenanceStateRedisLike
 } from '@common/reliability/maintenance-state';
@@ -15,6 +18,13 @@ import {
   attachRedisErrorListener,
   buildStandardRedisOptions
 } from '@common/redis/redis-connection';
+import {
+  ADMIN_AUDIT_CHAIN,
+  ADMIN_AUDIT_RETENTION_DAYS,
+  AUDIT_CHAINS,
+  pruneAuditChain,
+  verifyAuditChain
+} from '@common/audit/audit-chain';
 import { createQueueRegistry as createRealQueueRegistry, type QueueRegistry } from '@queues/queue-registry';
 
 /**
@@ -103,6 +113,70 @@ const DRAINABLE_QUEUE_KEYS: ReadonlyArray<Exclude<keyof QueueRegistry, 'outboxDi
   'cartCleanup',
   'reconciliation'
 ];
+
+/**
+ * How long after its own drains a restart may keep checkout paused before the shed
+ * expires by itself. Only matters if the worker dies mid-restart.
+ */
+const RESTART_SHED_EXPIRY_MARGIN_MS = 5 * 60 * 1000;
+
+const PAUSED_QUEUE_KEYS = [...DRAINABLE_QUEUE_KEYS, 'outboxDispatch'] as const;
+
+/**
+ * Jobs still running per paused queue, not counting the drain job itself: it runs on
+ * cart-cleanup, so counting it would make every drain wait for its full timeout.
+ */
+async function sampleActiveJobs(registry: QueueRegistry): Promise<Record<string, number>> {
+  const entries = await Promise.all(
+    PAUSED_QUEUE_KEYS.map(async (key) => {
+      try {
+        const active = await (registry[key] as Queue).getActiveCount();
+        return [key, key === 'cartCleanup' ? Math.max(0, active - 1) : active] as const;
+      } catch {
+        return [key, 0] as const;
+      }
+    })
+  );
+  return Object.fromEntries(entries);
+}
+
+const sumCounts = (counts: Record<string, number>): number =>
+  Object.values(counts).reduce((sum, count) => sum + count, 0);
+
+/**
+ * Pauses checkout for the duration of a restart, in the durable state every API replica
+ * reads. Left alone when an operator already chose emergency or maintenance.
+ *
+ * @returns the saved shed and the mode to go back to, or null when nothing was changed
+ */
+async function beginRestartShed(
+  prisma: MaintenanceStatePrismaLike,
+  redis: MaintenanceStateRedisLike | null,
+  jobId: string,
+  maxDurationMs: number
+): Promise<{ record: MaintenanceStateRecord; restoreMode: 'normal' | 'reduced' } | null> {
+  invalidateMaintenanceProcessCache();
+  const current = await readMaintenanceState({ prisma, redis });
+  if (current.mode !== 'normal' && current.mode !== 'reduced') {
+    return null;
+  }
+  const nowMs = Date.now();
+  const record = await transitionMaintenanceState({
+    prisma,
+    redis,
+    from: current,
+    to: {
+      mode: 'emergency',
+      phase: null,
+      pendingUntil: new Date(nowMs + maxDurationMs).toISOString(),
+      activatedAt: null,
+      reason: buildRestartShedReason(jobId, current.mode),
+      setByOpsUserId: current.setByOpsUserId,
+      setAt: new Date(nowMs).toISOString()
+    }
+  });
+  return record ? { record, restoreMode: current.mode } : null;
+}
 
 function isQueuePauseAndDrainEnabled(): boolean {
   const raw = (process.env['RESTART_PAUSE_AND_DRAIN_QUEUES_ENABLED'] ?? 'true').trim().toLowerCase();
@@ -270,6 +344,49 @@ export function createCartCleanupWorker(
         return;
       }
 
+      if (job.name === 'purge-old-notification-acceptances') {
+        // Only needed while the job that sent the message can still run again: failed jobs
+        // are kept for 7 days.
+        await prisma.notificationAcceptance.deleteMany({
+          where: { acceptedAt: { lt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) } }
+        });
+        return;
+      }
+
+      if (job.name === 'verify-audit-chains') {
+        let adminChainValid = false;
+        for (const chain of AUDIT_CHAINS) {
+          const result = await verifyAuditChain(prisma, chain);
+          if (chain === ADMIN_AUDIT_CHAIN) adminChainValid = result.valid;
+          if (result.valid) {
+            log.info(result, 'Audit chain verified');
+            continue;
+          }
+          log.error(result, 'Audit chain is broken');
+          await sendTechnicalFailureAlert({
+            prisma,
+            template: 'AuditChainBroken',
+            channel: 'UNKNOWN',
+            recipient: chain,
+            errorMessage: `Audit chain "${chain}" is broken at entry ${result.firstBreak?.sequence ?? 'unknown'}: ${result.firstBreak?.reason ?? 'unknown'}`,
+            failureStage: 'WORKER_DELIVERY',
+            queueName: 'cart-cleanup',
+            jobName: job.name,
+            jobId: String(job.id ?? 'unknown'),
+            component: 'audit-chain',
+            terminalFailure: true
+          });
+        }
+        // Retention, which also bounds the daily walk above. A broken chain is evidence: keep all
+        // of it. The replay chain applies its own, shorter retention when a replay is requested.
+        if (adminChainValid) {
+          const cutoff = new Date(Date.now() - ADMIN_AUDIT_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+          const removed = await pruneAuditChain(prisma, ADMIN_AUDIT_CHAIN, cutoff);
+          if (removed > 0) log.info({ removed, cutoff }, 'Admin audit chain retention applied');
+        }
+        return;
+      }
+
       if (job.name === 'maintenance-activation') {
         // ── Maintenance cutover ──────────────────────────────────────────────
         // Fires `DEFAULT_MAINTENANCE_PENDING_WINDOW_MS` after the ops user
@@ -310,7 +427,11 @@ export function createCartCleanupWorker(
           redisForState = null;
         }
 
+        // Declared here so the finally block resumes the queues on every path: a
+        // cutover that fails half-way must not leave them paused.
+        let registry: QueueRegistry | null = null;
         try {
+          invalidateMaintenanceProcessCache();
           const current = await readMaintenanceState({ prisma: prismaState, redis: redisForState });
           if (current.mode !== 'maintenance' || current.phase !== 'pending') {
             // Operator already exited maintenance (or it's already active).
@@ -321,10 +442,22 @@ export function createCartCleanupWorker(
             );
             return;
           }
+          // Maintenance was cancelled and set again: this job belongs to the first
+          // window and would cut the second one short.
+          const ownWindowEnd: unknown = job.data?.pendingUntil;
+          if (
+            typeof ownWindowEnd === 'string' &&
+            Date.parse(ownWindowEnd) !== Date.parse(current.pendingUntil ?? '')
+          ) {
+            log.info(
+              { jobId: activationJobId, ownWindowEnd, pendingUntil: current.pendingUntil },
+              '[maintenance-activation] no-op: job belongs to an earlier maintenance window'
+            );
+            return;
+          }
           log.info({ jobId: activationJobId, pendingUntil: current.pendingUntil }, '[maintenance-activation] state confirmed pending; beginning drain');
 
           // Pause queues to stop the influx.
-          let registry: QueueRegistry | null = null;
           if (pauseAndDrainEnabled) {
             try {
               registry = createQueueRegistry(connection);
@@ -344,24 +477,10 @@ export function createCartCleanupWorker(
 
               // Drain BullMQ active counts.
               const drainDeadline = Date.now() + queueDrainTimeoutMs;
-              const sampleActiveCounts = async (): Promise<number> => {
-                const counts = await Promise.all(
-                  [...DRAINABLE_QUEUE_KEYS, 'outboxDispatch' as const].map(async (key) => {
-                    try {
-                      const q = registry![key as keyof QueueRegistry] as Queue;
-                      return await q.getActiveCount();
-                    } catch {
-                      return 0;
-                    }
-                  })
-                );
-                return counts.reduce((s, n) => s + n, 0);
-              };
-
-              let active = await sampleActiveCounts();
+              let active = sumCounts(await sampleActiveJobs(registry));
               while (active > 0 && Date.now() < drainDeadline) {
                 await sleepFn(QUEUE_DRAIN_POLL_INTERVAL_MS);
-                active = await sampleActiveCounts();
+                active = sumCounts(await sampleActiveJobs(registry));
               }
               if (active > 0) {
                 await sendTechnicalFailureAlert({
@@ -426,10 +545,11 @@ export function createCartCleanupWorker(
           // the maintenance page for non-ops traffic and the storefront
           // banner switches from countdown to "we'll be back soon".
           const activatedAtIso = new Date().toISOString();
-          await writeMaintenanceState({
+          const activated = await transitionMaintenanceState({
             prisma: prismaState,
             redis: redisForState,
-            record: {
+            from: current,
+            to: {
               mode: 'maintenance',
               phase: 'active',
               pendingUntil: current.pendingUntil,
@@ -439,6 +559,14 @@ export function createCartCleanupWorker(
               setAt: activatedAtIso
             }
           });
+          if (!activated) {
+            // The drain takes minutes; an operator who cancelled meanwhile wins.
+            log.info(
+              { jobId: activationJobId },
+              '[maintenance-activation] no-op: state was changed during the drain'
+            );
+            return;
+          }
           log.info(
             {
               jobId: activationJobId,
@@ -447,30 +575,6 @@ export function createCartCleanupWorker(
             },
             '[maintenance-activation] state flipped to active; storefront now gated by Nginx + load-shed guard'
           );
-
-          // Resume queues so internal background work (notifications, refunds)
-          // can continue while the storefront is gated. Best-effort — if a
-          // resume fails the operator can manually resume via Bull Board.
-          if (registry) {
-            try {
-              await Promise.all(
-                [...DRAINABLE_QUEUE_KEYS, 'outboxDispatch' as const].map(async (key) => {
-                  try {
-                    const q = registry![key as keyof QueueRegistry] as Queue;
-                    await q.resume();
-                  } catch (resumeErr) {
-                    log.warn(
-                      { err: resumeErr, jobId: activationJobId, queue: key },
-                      '[maintenance-activation] queue resume failed (best-effort)'
-                    );
-                  }
-                })
-              );
-              log.info({ jobId: activationJobId }, '[maintenance-activation] background queues resumed for post-cutover processing');
-            } finally {
-              await Promise.allSettled(Object.values(registry).map((q) => (q as Queue).close()));
-            }
-          }
         } catch (cutoverErr) {
           // Any unexpected exception in the cutover path. Without this catch,
           // an error here would propagate to BullMQ as a job failure → the
@@ -499,6 +603,26 @@ export function createCartCleanupWorker(
             terminalFailure: true
           });
         } finally {
+          // Resume queues so internal background work (notifications, refunds)
+          // can continue while the storefront is gated. Best-effort — if a
+          // resume fails the operator can manually resume via Bull Board.
+          if (registry) {
+            const paused = registry;
+            await Promise.all(
+              PAUSED_QUEUE_KEYS.map(async (key) => {
+                try {
+                  await (paused[key] as Queue).resume();
+                } catch (resumeErr) {
+                  log.error(
+                    { err: resumeErr, jobId: activationJobId, queue: key },
+                    '[maintenance-activation] queue resume failed; resume it by hand'
+                  );
+                }
+              })
+            );
+            await Promise.allSettled(Object.values(paused).map((q) => (q as Queue).close()));
+            log.info({ jobId: activationJobId }, '[maintenance-activation] background queues resumed');
+          }
           // Always close the local Redis client created for state writes.
           if (redisForState && typeof (redisForState as { quit?: () => Promise<unknown> }).quit === 'function') {
             try {
@@ -515,6 +639,34 @@ export function createCartCleanupWorker(
         const jobId = String(job.id ?? 'unknown');
         const requestedBy = String(job.data?.requestedBy ?? 'unknown');
         const scheduledFor = String(job.data?.scheduledFor ?? new Date().toISOString());
+
+        // This job ends by killing its own process, so BullMQ sees it as stalled and
+        // hands it to the restarted worker (stalled jobs are re-run regardless of
+        // `attempts`). Running it again would restart the platform twice.
+        if (job.data?.restartIssuedAt) {
+          log.info(
+            { jobId, restartIssuedAt: job.data.restartIssuedAt },
+            '[scheduled-process-restart] restart already carried out; nothing to do'
+          );
+          return;
+        }
+
+        // ── Pause checkout while the restart runs ──────────────────────────────
+        // Checkout gets a clean 503 during the drain instead of a refused connection.
+        const prismaState = prisma as unknown as MaintenanceStatePrismaLike;
+        const redisForState = createEphemeralRedisClient('cart-cleanup-restart-state');
+        const stateCache = redisForState as unknown as MaintenanceStateRedisLike | null;
+        let shed: Awaited<ReturnType<typeof beginRestartShed>> = null;
+        try {
+          shed = await beginRestartShed(
+            prismaState,
+            stateCache,
+            jobId,
+            queuePauseGraceMs + queueDrainTimeoutMs + paymentDrainTimeoutMs + RESTART_SHED_EXPIRY_MARGIN_MS
+          );
+        } catch (shedErr) {
+          log.error({ err: shedErr, jobId }, '[scheduled-process-restart] checkout could not be paused; restarting anyway');
+        }
 
         // ── Step 0: Pause outbox first, then producer queues, then drain ───────
         // Two-phase pause is required because the outbox-dispatch worker is the
@@ -584,27 +736,12 @@ export function createCartCleanupWorker(
             // Poll active-count across every paused queue until sum reaches 0
             // (all in-flight handlers completed) or the timeout elapses.
             const queueDrainDeadline = Date.now() + queueDrainTimeoutMs;
-            const sampleActiveCounts = async (): Promise<Record<string, number>> => {
-              const entries = await Promise.all(
-                [...DRAINABLE_QUEUE_KEYS, 'outboxDispatch' as const].map(async (key) => {
-                  try {
-                    const q = registry![key as keyof QueueRegistry] as Queue;
-                    const count = await q.getActiveCount();
-                    return [key, count] as const;
-                  } catch {
-                    return [key, 0] as const;
-                  }
-                })
-              );
-              return Object.fromEntries(entries) as Record<string, number>;
-            };
-
-            let activeCounts = await sampleActiveCounts();
-            let activeTotal = Object.values(activeCounts).reduce((s, n) => s + n, 0);
+            let activeCounts = await sampleActiveJobs(registry);
+            let activeTotal = sumCounts(activeCounts);
             while (activeTotal > 0 && Date.now() < queueDrainDeadline) {
               await sleepFn(QUEUE_DRAIN_POLL_INTERVAL_MS);
-              activeCounts = await sampleActiveCounts();
-              activeTotal = Object.values(activeCounts).reduce((s, n) => s + n, 0);
+              activeCounts = await sampleActiveJobs(registry);
+              activeTotal = sumCounts(activeCounts);
             }
 
             if (activeTotal > 0) {
@@ -723,6 +860,26 @@ export function createCartCleanupWorker(
           }
         }
 
+        // ── Lift the checkout pause ─────────────────────────────────────────────
+        // Before the signal, because this process may be gone right after it. If this
+        // fails, or the worker died before getting here, the shed expires by itself.
+        if (shed) {
+          try {
+            await transitionMaintenanceState({
+              prisma: prismaState,
+              redis: stateCache,
+              from: shed.record,
+              to: buildRestoredState(shed.restoreMode, Date.now())
+            });
+          } catch (restoreErr) {
+            log.error(
+              { err: restoreErr, jobId, expiresAt: shed.record.pendingUntil },
+              '[scheduled-process-restart] checkout pause could not be lifted; it expires by itself'
+            );
+          }
+        }
+        await redisForState?.quit().catch(() => undefined);
+
         // ── Step 3: Pre-exit alert ──────────────────────────────────────────────
         // Notify ops/admin users that the restart is imminent. Best-effort.
         try {
@@ -734,16 +891,21 @@ export function createCartCleanupWorker(
         // ── Step 4: Publish restart signal ─────────────────────────────────────
         // The API process and worker-index both subscribe to SYSTEM_RESTART_CHANNEL.
         // Publishing here triggers graceful shutdown in both processes simultaneously.
+        try {
+          await job.updateData({ ...job.data, restartIssuedAt: new Date().toISOString() });
+        } catch (markErr) {
+          log.error(
+            { err: markErr, jobId },
+            '[scheduled-process-restart] job could not be marked as carried out; the restart may repeat once'
+          );
+        }
+
         const createPublisher = deps?.createPublisher ?? (() => createEphemeralRedisClient('cart-cleanup-restart-publisher'));
 
         let publisher: (RestartPublisherLike & { quit: () => Promise<unknown> }) | null = null;
         try {
           publisher = createPublisher();
           if (publisher) {
-            // Reset load-shed to 'normal' before signalling restart so both
-            // containers come back up in normal serving mode. Best-effort —
-            // a failure here must not block the restart itself.
-            await publisher.set(LOAD_SHED_MODE_KEY, 'normal').catch(() => { /* best-effort */ });
             await publishRestartSignal(publisher, { jobId, requestedBy, scheduledFor });
           }
         } catch (publishErr) {

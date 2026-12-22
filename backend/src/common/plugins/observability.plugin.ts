@@ -1,7 +1,11 @@
 import { FastifyInstance } from 'fastify';
-import { timingSafeEqual, createHmac, randomUUID } from 'crypto';
-import { mkdir, appendFile } from 'fs/promises';
-import path from 'path';
+import { timingSafeEqual } from 'crypto';
+import {
+  ADMIN_AUDIT_CHAIN,
+  appendAuditChainEntry,
+  ensureAuditChain,
+  resolveAuditChainSecret
+} from '@common/audit/audit-chain';
 import { getMetricsContentType, getMetricsSnapshot, recordHttpRequest } from '@common/observability/metrics';
 import { errorDetailsSchema } from '@common/errors/error-response.schema';
 import { Prisma, Role } from '@prisma/client';
@@ -44,6 +48,12 @@ function secureEquals(left: string | undefined, right: string): boolean {
   return timingSafeEqual(leftBuffer, rightBuffer);
 }
 
+/**
+ * Chains an admin audit row into the durable Postgres chain. The first append on
+ * an existing install starts the chain and records the last head of the old
+ * Redis + file chain, so the changeover is explicit. The old file
+ * (`artifacts/audit/admin-audit-chain.log`) and Redis key are left untouched.
+ */
 async function appendAdminAuditAnchor(
   fastify: FastifyInstance,
   payload: {
@@ -54,69 +64,18 @@ async function appendAdminAuditAnchor(
     correlationId?: string;
   }
 ): Promise<void> {
-  const secret = process.env.AUDIT_ANCHOR_SECRET?.trim() || process.env.JWT_SECRET?.trim();
-  if (!secret) {
+  if (!resolveAuditChainSecret()) {
     return;
   }
-  const lockKey = 'audit:admin:chain:lock';
-  const lockToken = randomUUID();
-  const lockWaitTimeoutMs = 2_000;
-  const lockTtlMs = 5_000;
-  const lockRetryDelayMs = 50;
-  const startedAt = Date.now();
-
-  while (true) {
-    const acquired = await fastify.redis.set(lockKey, lockToken, 'PX', lockTtlMs, 'NX');
-    if (acquired === 'OK') {
-      break;
+  await ensureAuditChain(fastify.prisma, ADMIN_AUDIT_CHAIN, async () => {
+    const source = 'redis:audit:admin:last_hash';
+    try {
+      return { source, lastKnownHash: await fastify.redis.get('audit:admin:last_hash') };
+    } catch {
+      return { source, lastKnownHash: null, note: 'previous head could not be read' };
     }
-    if (Date.now() - startedAt >= lockWaitTimeoutMs) {
-      throw new Error('Timed out acquiring admin audit chain lock');
-    }
-    await new Promise((resolve) => setTimeout(resolve, lockRetryDelayMs));
-  }
-
-  let previousHash = 'GENESIS';
-  let hash = '';
-  const body = JSON.stringify(payload);
-  try {
-    previousHash = (await fastify.redis.get('audit:admin:last_hash')) ?? 'GENESIS';
-    hash = createHmac('sha256', secret).update(`${previousHash}:${body}`).digest('hex');
-    await fastify.redis.set('audit:admin:last_hash', hash);
-  } finally {
-    await fastify.redis.eval(
-      "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
-      1,
-      lockKey,
-      lockToken
-    );
-  }
-
-  const dir = path.join(process.cwd(), 'artifacts', 'audit');
-  await mkdir(dir, { recursive: true });
-  try {
-    await appendFile(
-      path.join(dir, 'admin-audit-chain.log'),
-      `${JSON.stringify({ previousHash, hash, body })}\n`,
-      'utf8'
-    );
-  } catch (fileErr) {
-    // Redis chain-head was already updated; log divergence so operators can reconcile.
-    fastify.log.error(
-      { err: fileErr, hash, previousHash },
-      'audit-chain: Redis updated but file append failed — manual reconciliation required'
-    );
-    await sendTechnicalFailureAlert({
-      prisma: fastify.prisma,
-      template: 'AuditChainAppend',
-      channel: 'UNKNOWN',
-      recipient: 'audit-chain',
-      errorMessage: fileErr instanceof Error ? fileErr.message : String(fileErr),
-      failureStage: 'CORE_LOGIC',
-      domain: 'observability',
-      component: 'admin-audit-chain'
-    });
-  }
+  });
+  await appendAuditChainEntry(fastify.prisma, ADMIN_AUDIT_CHAIN, payload);
 }
 
 export async function registerObservabilityPlugin(fastify: FastifyInstance): Promise<void> {

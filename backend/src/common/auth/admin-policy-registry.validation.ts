@@ -1,5 +1,5 @@
-import { ADMIN_CONTROL_POLICY_REGISTRY } from './admin-permissions';
-import { ADMIN_ENDPOINT_POLICY_REGISTRY } from './admin-endpoint-policy-registry';
+import { ADMIN_CONTROL_POLICY_REGISTRY, isAdminPermission } from './admin-permissions';
+import { ADMIN_ENDPOINT_POLICY_REGISTRY, type EndpointPolicy } from './admin-endpoint-policy-registry';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -97,6 +97,9 @@ function parseGuardedRoutesFromWorkspace(workspaceRoot: string): GuardedRouteRec
   }
   records.push({ method: 'GET', path: '/api/v1/ops/queues', permission: 'ops:read' });
   records.push({ method: 'GET', path: '/api/v1/ops/queues/dlq/summary', permission: 'ops:read' });
+  // Registered on the queues plugin scope with a `handler` property, which the parser does not read.
+  records.push({ method: 'GET', path: '/api/v1/ops/queues/dlq/entries', permission: 'ops:read' });
+  records.push({ method: 'POST', path: '/api/v1/ops/queues/dlq/entries/:id/replay', permission: 'ops:write' });
   records.push({ method: 'GET', path: '/api/v1/admin/settings/cod', permission: 'settings:read' });
   records.push({ method: 'PATCH', path: '/api/v1/admin/settings/cod', permission: 'settings:write' });
   records.push({ method: 'GET', path: '/api/v1/admin/settings/box-presets', permission: 'settings:read' });
@@ -109,16 +112,23 @@ function parseGuardedRoutesFromWorkspace(workspaceRoot: string): GuardedRouteRec
   return records;
 }
 
-export function assertAdminPolicyRegistryIntegrity(): void {
+/** @param clientEndpoints - The client repo's own entries (client-route-policy.ts). */
+export function assertAdminPolicyRegistryIntegrity(clientEndpoints: readonly EndpointPolicy[] = []): void {
+  const registry = [...ADMIN_ENDPOINT_POLICY_REGISTRY, ...clientEndpoints];
   const seen = new Set<string>();
-  const registryIndex = new Map<string, (typeof ADMIN_ENDPOINT_POLICY_REGISTRY)[number]>();
-  for (const entry of ADMIN_ENDPOINT_POLICY_REGISTRY) {
+  const registryIndex = new Map<string, EndpointPolicy>();
+  for (const entry of registry) {
     const key = `${entry.method} ${entry.path}`;
     if (seen.has(key)) {
       throw new Error(`Duplicate admin endpoint policy mapping: ${key}`);
     }
     seen.add(key);
-    const expectedLayer = ADMIN_CONTROL_POLICY_REGISTRY[entry.permission].layer;
+    const expectedLayer = isAdminPermission(entry.permission)
+      ? ADMIN_CONTROL_POLICY_REGISTRY[entry.permission].layer
+      : 'C';
+    if ((expectedLayer === 'C') !== entry.path.startsWith('/api/v1/ops/')) {
+      throw new Error(`Ops permissions belong to /ops routes only: ${key} uses ${entry.permission}`);
+    }
     if (entry.layer !== expectedLayer) {
       throw new Error(
         `Policy layer mismatch for ${key}: endpoint=${entry.layer}, permission(${entry.permission})=${expectedLayer}`
@@ -139,6 +149,8 @@ export function assertAdminPolicyRegistryIntegrity(): void {
     }
   }
 
+  // Core entries only: this parser misses routes with a nested inline schema, and core lists those by
+  // hand above. Client entries are matched to their routes in CI (admin-layer-drift-check.js).
   for (const entry of ADMIN_ENDPOINT_POLICY_REGISTRY) {
     const key = `${entry.method} ${entry.path}`;
     const hasRoute = guardedRoutes.some((route) => `${route.method} ${route.path}` === key);

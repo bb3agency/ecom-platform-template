@@ -326,7 +326,7 @@ curl -X POST https://your-domain.com/api/v1/auth/admin/login/request-otp \
 
 When running `npm run ci:reliability-gates` or `npm run contract:admin` locally:
 
-1. **`NODE_ENV=development`** must be set in `.env` — the server writes a Redis ci-plaintext OTP key only in non-production mode. With `NODE_ENV=production` the script cannot auto-read the OTP.
+1. **`NODE_ENV=development`** must be set in `.env` — the server writes a Redis ci-plaintext OTP key only when `NODE_ENV` is explicitly `development` or `test`. With any other value, or none, the script cannot auto-read the OTP.
 2. **`ADMIN_EMAIL` / `ADMIN_PASSWORD`** must match a real seeded admin account in your local DB. Defaults are `admin@example.com` / `Admin@12345` — override in `.env` if your seed uses different credentials.
 3. **`npm run dev` / `npm start`** now auto-loads `.env` (via `tsx --env-file` and bootstrap file dotenv loader) — no need to pre-export env vars in the shell.
 4. The server must be running before executing the contract check.

@@ -56,7 +56,7 @@ All subsequent requests:
 - ❌ No key issuance in invite consumption
 - ✅ Browser session is the only authentication mechanism
 
-### 2.2 Privileged Operations Require OTP (6 Endpoints)
+### 2.2 Privileged Operations Require OTP (7 Endpoints)
 
 All critical mutations require a **secondary OTP challenge** (email-based 2FA):
 
@@ -67,7 +67,9 @@ All critical mutations require a **secondary OTP challenge** (email-based 2FA):
 | `POST /api/v1/ops/system/restart` | system-restart | `challengeId`, `otpCode` |
 | `POST /api/v1/ops/users/:id/deactivate` | user-deactivate | `challengeId`, `otpCode` |
 | `POST /api/v1/ops/admin-users/:id/deactivate` | admin-user-deactivate | `challengeId`, `otpCode`, `reason` |
+| `POST /api/v1/ops/admin-users/:id/permissions` | admin-permissions-update | `challengeId`, `otpCode`, `permissions[]`, `reason` |
 | `POST /api/v1/ops/invites/:id/revoke` | invite-revoke | `challengeId`, `otpCode` |
+| `POST /api/v1/ops/admin-invites/:id/revoke` | invite-revoke | `challengeId`, `otpCode` |
 | `POST /api/v1/ops/delivery-mode` | delivery-mode | `challengeId`, `otpCode`, `deliveryEnabled`, `reason` |
 
 **OTP Challenge Pattern:**
@@ -75,6 +77,7 @@ All critical mutations require a **secondary OTP challenge** (email-based 2FA):
 // 1. Request challenge for specific action (body field is `action`, not actionType)
 const { challengeId } = await api.post('/api/v1/ops/otp/request', {
   action: 'system-restart'  // Must match the operation being executed
+  // targetId: '<id>'       // Send it when the action changes one user or invite: the code then works for that record only
 });
 // → OTP sent to ops user's email
 
@@ -98,7 +101,8 @@ await api.post('/api/v1/ops/system/restart', {
 | `system-restart` | `POST /api/v1/ops/system/restart` |
 | `user-deactivate` | `POST /api/v1/ops/users/:opsUserId/deactivate` |
 | `admin-user-deactivate` | `POST /api/v1/ops/admin-users/:adminUserId/deactivate` |
-| `invite-revoke` | `POST /api/v1/ops/invites/:inviteId/revoke` |
+| `admin-permissions-update` | `POST /api/v1/ops/admin-users/:adminUserId/permissions` |
+| `invite-revoke` | `POST /api/v1/ops/invites/:inviteId/revoke`, `POST /api/v1/ops/admin-invites/:inviteId/revoke` |
 | `delivery-mode` | `POST /api/v1/ops/delivery-mode` |
 
 Requests with any other `action` string return `400 VALIDATION_ERROR`. On commit, each critical endpoint passes `expectedAction` into `verifyEmailOtp()` — a challenge issued for `config-save` cannot be used to restart the system (`403 FORBIDDEN` action mismatch).
@@ -109,8 +113,9 @@ Requests with any other `action` string return `400 VALIDATION_ERROR`. On commit
 - **Delivery:** Email via Resend (async, best-effort)
 - **Storage:** SHA256 hash in `OpsOtpChallenge.codeHash`
 - **Lockout:** After max failures, challenge status becomes `FAILED`, must request new
-- **Single-use by default:** Challenge moves to `VERIFIED` on successful verify.
-- **Idempotent retry exception (critical reliability hardening):** If a downstream step fails *after* OTP verification (for example queue enqueue failure during `system-restart`), `verifyEmailOtp()` accepts a retry using the same `challengeId` + same OTP code while the challenge is still within TTL and hash-matches. This prevents "first click fails with transient 500, second click fails with OTP not pending" loops.
+- **Single-use:** A code authorises one request. Using it sets `consumedAt` and stores a hash of the request (method, path, body); a second, different request with the same code gets `409 CONFLICT` (`hintKey: ops_otp_challenge_not_pending`).
+- **Bound to a target when one was named:** If `targetId` was sent to `otp/request`, using the code on another record returns `403` (`hintKey: ops_otp_target_mismatch`). `targetId` is optional: actions without a target, and older clients that don't send it, still work, but such a code is bound to its action only.
+- **Retrying the same request:** Config save, deactivations, permission changes and invite revokes claim the code, change the data and write the audit entry in one database transaction, so a failure leaves the code unused. Restart and load-shed also do work outside the database, so an identical repeat of the same request (same body, same code, within the TTL) is accepted. That covers the automatic retry on `503` with `hintKey: ops_audit_chain_lock_timeout`.
 
 ### 2.3 Permission Model (2 Permissions Only)
 
@@ -144,24 +149,53 @@ Requests with any other `action` string return `400 VALIDATION_ERROR`. On commit
 
 Every ops action is logged to `OpsAuditLog` with cryptographic chain hashing:
 
-```typescript
-// Chain hash computation
-const chainHash = hashChain(previousChainHash, {
-  requestId,
-  actionStatus,
-  requestPath,
-  method,
-  previousState,
-  newState,
-  summary
-});
+```text
+chainHash = SHA256(previousChainHash + canonical JSON of the entry)
 ```
 
-**Properties:**
-- **Immutable sequence:** Each log entry references previous entry's hash
-- **Verification:** Chain can be verified by recomputing hashes
-- **Contention handling:** `503 ops_audit_chain_lock_timeout` for concurrent writes
-- **Lock mechanism:** Redis-based with Lua CAS (compare-and-swap)
+`OpsAuditLog.hashVersion` says which format an entry uses. Old entries were never rewritten.
+
+| Version | Covered by the hash |
+|---------|---------------------|
+| 1 (before this change) | request ID, result, path, method, previous state, new state, summary |
+| 2 (current) | everything in version 1, plus the operator, the action type, the IP address and the time |
+
+**Checking the chain:** `GET /api/v1/ops/audit/verify?limit=1..10000` (`ops:read`, read-only), or **Check integrity** on the audit page. It returns:
+
+- `valid`, `issueCount` and `issues[]` with a `kind`: `CONTENT_CHANGED`, `PREVIOUS_ENTRY_MISSING`, `DUPLICATE_POSITION`, `OLD_FORMAT_AFTER_NEW` or `UNKNOWN_FORMAT`.
+- `complete`: false when `limit` left older entries unchecked. `checkedEntries` and `totalEntries` give the counts.
+- `legacyEntries`: version 1 entries. A change to the operator, action, IP or time of these cannot be detected.
+- `unverifiableEntries`: version 1 entries whose hash cannot be recomputed, because the database does not keep the key order of the stored JSON. Only their position in the chain is checked.
+- `latestHash`: hash of the newest entry.
+
+**What it cannot detect:** deleting the newest entries (compare `totalEntries` or `latestHash` with a copy kept elsewhere), or someone with full database access rewriting the whole chain, since the hash uses no secret key. `OLD_FORMAT_AFTER_NEW` is expected for entries written by the previous release during a rollback or a rolling deploy.
+
+**Audit and change together:** config save, user and admin deactivation, permission changes, and invite creation and revocation write the audit entry in the same transaction as the change, so neither exists without the other.
+
+**Contention:** writers queue on a lock; a writer that waits too long gets `503` with `hintKey: ops_audit_chain_lock_timeout`. Retry it.
+
+### 2.5.1 IP allowlist
+
+Each operator can have a list of allowed addresses, set when they are invited: single IPv4 or IPv6 addresses, or CIDR ranges. An empty list means no restriction.
+
+`OPS_IP_ALLOWLIST_ENFORCED` (backend `.env`, default `false`) decides what happens when a request comes from somewhere else:
+
+| Value | Sign-in and every console request from outside the list |
+|-------|---------------------------------------------------------|
+| `false` | Allowed. A warning is logged and an `IP_ALLOWLIST_VIOLATION` audit entry is written. |
+| `true` | Refused with `403` and `hintKey: ops_ip_not_allowed`, and recorded the same way. |
+
+It ships off because earlier releases stored these lists without enforcing them, so an existing list may be wrong. The key is read only from `.env`, not from the ops console: if a wrong list locks everyone out, set it to `false` on the server and restart the API.
+
+**Turning it on safely**
+
+1. Make sure the API sees real client addresses. It uses `X-Forwarded-For` only from proxies listed in `TRUSTED_PROXY_ALLOWLIST_CIDR`. If that is empty, every visitor appears as Nginx or the Docker gateway. Behind Cloudflare, either add Cloudflare's published ranges to it or have Nginx restore the visitor address; otherwise every visitor appears as a Cloudflare edge server.
+2. Sign in and open the account menu, or call `GET /api/v1/ops/session`. `clientIp` must equal your own public address. If it does not, go back to step 1.
+3. Check that `ipAllowlistStatus` is `allowed` or `unrestricted` for every operator, including the one you would use in an emergency.
+4. Leave it off for a few working days, then filter the audit log for `IP_ALLOWLIST_VIOLATION`. Each entry is a request that would have been refused.
+5. Set `OPS_IP_ALLOWLIST_ENFORCED=true` and restart the API. Keep a server shell open until you have signed in again.
+
+The list is set at invite time and there is no screen to edit it later. To change it, update `OpsUser.ipAllowlist` in the database. Home and mobile connections often change address, so avoid listing them.
 
 ### 2.6 Additional Security Controls
 
@@ -360,8 +394,8 @@ Response fields:
 
 - `id`, `email`, `name`
 - `permissions`
-- `mfaEnabled`
-- `ipAllowlist`
+- `ipAllowlist`, `ipAllowlistStatus` (`unrestricted`, `allowed` or `not_allowed` for this request), `ipAllowlistEnforced`
+- `clientIp`: the address the server sees for this request
 - `lastLoginAt`
 
 ### 6.2 Config foundations (Phase 2)
@@ -424,7 +458,7 @@ Response fields:
 `POST /api/v1/ops/invites` (`ops:write`)
 
 - Creates and emails invite links for new ops users.
-- Required body: `{ email, name, setupBaseUrl }`. Optional: `permissions[]` (backward-compatible input), `ipAllowlist[]` (defaults to `[]`; stored in DB for audit trail but **not enforced**).
+- Required body: `{ email, name, setupBaseUrl }`. Optional: `permissions[]` (backward-compatible input), `ipAllowlist[]` (defaults to `[]`, no restriction; IP addresses or CIDR ranges, anything else is `400`; enforcement: see 2.5.1).
 - Effective permission set is always both `OPS_READ` + `OPS_WRITE`.
 - `setupBaseUrl` input must be base origin only; backend composes `${setupBaseUrl}/ops/setup?token=...`.
 
@@ -452,7 +486,7 @@ Response fields:
 `POST /api/v1/ops/otp/request` (`ops:write`)
 
 - Sends email OTP for privileged write action authorization.
-- Body: `{ action }` where `action` is one of: `config-save`, `load-shed-change`, `user-deactivate`, `system-restart`, `invite-revoke`, `delivery-mode`.
+- Body: `{ action, targetId? }`. Allowed `action` values are in 2.2. Send `targetId` (user or invite ID) for actions that change one record.
 
 `POST /api/v1/ops/otp/verify` (`ops:write`)
 
@@ -470,7 +504,7 @@ Response fields:
 
 - Paginated list of all ops users.
 - Query params: `isActive` (true/false), `page`, `limit`.
-- Returns per user: id, email, name, permissions, mfaEnabled, isActive, ipAllowlist, lastLoginAt, createdAt. **No credential data returned.**
+- Returns per user: id, email, name, permissions, isActive, ipAllowlist, lastLoginAt, createdAt. **No credential data returned.**
 - Use in UI for an operator roster table.
 
 `GET /api/v1/ops/users/:opsUserId` (`ops:read`)
@@ -488,6 +522,15 @@ Response fields:
 - Response: `{ opsUserId, deactivated: true }`.
 - **Incident response pattern:** deactivate compromised user immediately, then issue a replacement invite.
 
+`POST /api/v1/ops/admin-users/:adminUserId/permissions` (`ops:write`)
+
+- Replaces a merchant admin's permission set.
+- **Body:** `{ permissions[], reason, challengeId, otpCode }`: at least one permission, reason 10 to 500 characters, code from an `admin-permissions-update` challenge.
+- Only merchant admin permissions are accepted; `ops:*` and `developer:*` return `400`.
+- Takes effect when the admin's access token is next refreshed (within 15 minutes) or at their next sign-in, because permissions are stored in the token.
+- Audited as `ADMIN_PERMISSIONS_UPDATED` with the old and new sets, in the same transaction.
+- Response: `{ adminUserId, permissions }`.
+
 ### 6.6 Load-shed controls
 
 Load shedding drops non-essential traffic during system stress. Three modes: `normal` (all traffic), `reduced` (non-critical admin shed), `emergency` (admin + checkout mutations shed).
@@ -498,15 +541,15 @@ Load shedding drops non-essential traffic during system stress. Three modes: `no
 |----------|----------|----------|
 | Always allowed | `/health`, `/auth`, `/payments/webhook`, `/shipping/webhook` | Never shed |
 | Non-critical admin | `/admin/analytics`, `/admin/dashboard`, `/admin/orders/export`, `/admin/coupons`, `/admin/settings`, `/admin/inventory`, `/admin/reviews`, `/admin/users`, `/admin/products`, `/admin/categories` | Shed in `reduced` + `emergency` |
-| Checkout mutations | `/orders` (POST/PATCH/PUT/DELETE), `/payments/initiate`, `/cart` | Shed in `emergency` only |
+| Checkout mutations | `/orders` (POST/PATCH/PUT/DELETE), `/payments/initiate`, `/payments/prepare-checkout`, `/cart` | Shed in `emergency` only. `/payments/confirm-prepaid` stays open: the money is already captured |
 
 **Mode resolution priority:**
 1. `LOAD_SHED_MODE` env var (immediate override — `normal | reduced | emergency` only; cannot force `maintenance`)
-2. Durable `MaintenanceState` row in Postgres (`maintenance`) — source of truth for `maintenance` and survives Redis flushes
-3. Redis key `ops:load_shed:mode` (fast cache, also written by writer)
-4. Default: `normal`
+2. Durable `MaintenanceState` row in Postgres — source of truth for every mode, for the guard and for rate-limit tiers
+3. Only while Postgres does not answer: the newest of the Redis copy (`ops:maintenance:state`) and what this process last read. The mode in force is kept; a database hiccup never ends maintenance
+4. Default: `normal` (no row, or nothing is known yet)
 
-Mode is **cached 5 seconds** per request to avoid Redis hammering. The `MaintenanceState` row is itself fronted by a Redis cache (`ops:maintenance:state`) with a 5-minute TTL; a missed Redis read falls back to Postgres and rehydrates the cache, so the mode persists across Redis restarts/flushes.
+The mode is **cached 5 seconds** per process. The Redis copy is rewritten after every Postgres read and expires after 24 hours; it never outranks the row. The old Redis key `ops:load_shed:mode` is no longer read or written. Changing the mode by hand in Redis has no effect: use the console.
 
 `GET /api/v1/ops/load-shed` (`ops:read`)
 
@@ -520,7 +563,7 @@ Mode is **cached 5 seconds** per request to avoid Redis hammering. The `Maintena
 
 - Request: `{ mode, reason, challengeId, otpCode }` (reason min 10 chars)
 - `mode`: `normal | reduced | emergency | maintenance`
-- Applies the mode change immediately after OTP confirmation (writes durable `MaintenanceState` row + Redis cache + Redis fast-path key)
+- Applies the mode change immediately after OTP confirmation (writes the durable `MaintenanceState` row, then the Redis copy)
 - For `mode: maintenance`: persists `phase=pending`, sets `pendingUntil = now + 120s` (`DEFAULT_MAINTENANCE_PENDING_WINDOW_MS`), and enqueues a `maintenance-activation` job on the `cart-cleanup` queue with `delay = 120s`.
 - For any other mode (when previous mode was `maintenance`): explicitly clears `phase`, `pendingUntil`, and `activatedAt` so the durable row reverts cleanly.
 - Returns `200 { mode, phase, pendingUntil, reason, updatedAt }`
@@ -566,15 +609,15 @@ normal/reduced/emergency  ──(POST /ops/load-shed mode=maintenance)──>  m
 **Phase 1 — `pending` (0–120s):**
 
 - Triggered the moment ops POSTs `mode: 'maintenance'` (after OTP verification).
-- Writes durable row to `MaintenanceState` (Postgres) + Redis cache + Redis fast-path key.
+- Writes the durable `MaintenanceState` row (Postgres), then the Redis copy.
 - Enqueues a delayed (`delay = 120000 ms`) `maintenance-activation` job on the `cart-cleanup` queue.
-- During this phase the load-shed guard (`backend/src/common/reliability/load-shed.guard.ts → enforceMaintenance`) blocks every new checkout/order/payment mutation with `503 MAINTENANCE_PENDING` and lets only the `PAYMENT_DRAIN_ALLOWLIST` through (`/api/v1/payments/initiate`, `/api/v1/payments/verify`, `/api/v1/payments/retry`, `/api/v1/payments/webhook`, `/api/v1/shipping/webhook`, `/api/v1/orders/:id`, `/api/v1/orders/:id/payment-status`) so in-flight purchases can complete cleanly.
+- During this phase the load-shed guard (`backend/src/common/reliability/load-shed.guard.ts → enforceMaintenance`) blocks every new checkout/order/payment mutation with `503 MAINTENANCE_PENDING` and lets only the `PAYMENT_DRAIN_ALLOWLIST` through (`/api/v1/payments/verify`, `/api/v1/payments/retry`, `/api/v1/payments/confirm-prepaid`, `/api/v1/payments/webhook`, `/api/v1/shipping/webhook`, `/api/v1/orders/:id`, `/api/v1/orders/:id/payment-status`) so in-flight purchases can complete cleanly.
 - `/ops/*`, `/api/v1/health*`, `/api/v1/maintenance/*`, and `/api/v1/auth/*` remain fully open.
 - Frontend storefront polls `GET /api/v1/maintenance/status` every ~5 s and shows the `MaintenanceBanner` countdown on every non-ops route.
 
 **Phase 2 — activation job runs at `pendingUntil`:**
 
-- Worker re-reads the durable state; if it has been cancelled (mode flipped away), the job exits as a no-op.
+- Worker re-reads the durable state; if it has been cancelled (mode flipped away), or belongs to a later pending window than this job, the job exits as a no-op. The final flip to `active` is a compare-and-set, so cancelling during the drain also wins.
 - Pauses the `outbox-dispatch` queue first (the main producer of all other queues), then pauses every other producer queue.
 - Polls `Queue.getActiveCount()` on every paused queue until the sum reaches 0 or `MAINTENANCE_QUEUE_DRAIN_TIMEOUT_MS` (default 120 s) elapses. Drain timeout emits a `MaintenanceQueueDrainTimeout` alert and the activation proceeds (BullMQ at-least-once semantics handle the stragglers when queues resume after the maintenance window).
 - Polls `prisma.order.count({ where: { status: 'PENDING_PAYMENT' } })` every 5 s until it reaches 0 or `MAINTENANCE_PAYMENT_DRAIN_TIMEOUT_MS` (default 5 min) elapses. Drain timeout emits a `MaintenancePaymentDrainTimeout` alert and the activation proceeds.
@@ -585,7 +628,7 @@ normal/reduced/emergency  ──(POST /ops/load-shed mode=maintenance)──>  m
 
 - Nginx subrequests `/_maintenance_gate → /api/v1/maintenance/gate`. For routes outside `ALWAYS_ALLOWED_PREFIXES` the backend returns **`401 Unauthorized`** with `{ allowed: false }` (and the legacy `X-Maintenance-Active: 1` header for backward compat). The gated Nginx `location` catches this via `error_page 401 = @maintenance_block;`, the named location returns `503`, and `error_page 502 503 /maintenance.html` serves the friendly downtime page with `Retry-After: 15`. For paths inside `ALWAYS_ALLOWED_PREFIXES` (ops, health, auth, provider webhooks, the maintenance routes themselves) the gate returns `200 { allowed: true }` and the request proceeds to upstream unchanged.
 - The older "always-200 + `X-Maintenance-Active: 0|1` header + `auth_request_set` + `if ($maintenance_active = "1") { return 503; }`" design (2026-05-25) was structurally broken — `if` inside a `location` runs in Nginx's REWRITE phase, **before** `auth_request` populates the variable in the ACCESS phase, so the `if` never fired and the storefront was never blocked. See `docs/HARDENING_HISTORY.md` "May 2026 — Maintenance gate bypass (auth_request phase ordering)" and `docs/DECISIONS.md` "[2026-05-26] Maintenance gate switches to 401 + error_page" for the full incident write-up.
-- Durable state survives Redis flushes, backend container restarts, worker restarts, and database failovers. On boot, `backend/src/main.ts` rehydrates `MaintenanceState` from Postgres into Redis so the gate keeps serving correctly even after a cold start in the middle of a maintenance window.
+- Durable state survives Redis flushes, backend container restarts, worker restarts, and database failovers. The gate reads `MaintenanceState` from Postgres, so it is correct from the first request after a cold start.
 
 **Read-side self-heal (silent-failure recovery — two-tier as of May 2026):**
 
@@ -593,7 +636,7 @@ The cutover is asynchronous — the `maintenance-activation` BullMQ job is what 
 
 **Tier 1 — BullMQ-aware fast-promote (~15 s past `pendingUntil`):**
 
-When the read path sees `mode='maintenance' phase='pending'` AND `now > pendingUntil + MAINTENANCE_FAST_PROMOTE_GRACE_MS` (default 15 s, env-tunable), it asks BullMQ whether a `maintenance-activation` job exists in `delayed`/`active`/`completed`/`failed` for the current window (filtered by `name === 'maintenance-activation'` AND `timestamp >= setAt - 5 s`):
+When the read path sees `mode='maintenance' phase='pending'` AND `now > pendingUntil + MAINTENANCE_FAST_PROMOTE_GRACE_MS` (default 15 s, env-tunable), it asks BullMQ whether a `maintenance-activation` job exists for the current window, first by its id (`maintenance-activation-<setAt ms>`) and then in `waiting` (which includes a paused queue)/`delayed`/`active`/`prioritized`/`completed`/`failed` (filtered by `name === 'maintenance-activation'` AND `timestamp >= setAt - 5 s`):
 
 - **Probe returns `'present'`:** worker is healthy and on it (job is delayed, currently processing, or already completed but the state write hasn't landed yet). Do **not** promote — let the worker finish. Falls through to Tier 2 long grace as the ultimate safety net.
 - **Probe returns `'missing'`:** there is no record of the activation job anywhere in BullMQ. This is the silent-failure signature (enqueue was skipped, queue evicted the delayed job, worker was offline when the delay fired). Promote immediately to `phase='active'`, write through to Postgres + Redis, every replica converges on the next read.
@@ -605,7 +648,7 @@ The probe is automatically wired by `readMaintenanceStateFromRequest` whenever `
 
 If Tier 1 didn't fire (verifier unwired, probe returned `'unknown'`, or worker was correctly mid-drain), `readMaintenanceState` then checks `now > pendingUntil + MAINTENANCE_ACTIVATION_GRACE_MS` (default 7 min, env-tunable). At that point it promotes to `'active'` unconditionally — the worst-case healthy drain is 60 s queue + 300 s payment + a ~1 min cushion = 7 min, so anything past that means the worker has failed to flip the state even in the worst legitimate case. This tier is the absolute last-resort guarantee that the system **cannot** get stuck in `pending` indefinitely, even when BullMQ itself is unreachable for probes.
 
-Both tiers are idempotent (subsequent reads simply observe `active` from the DB), and both tolerate DB write failures — the in-process + Redis caches still serve the promoted record for the rest of that process's lifetime so the local guard blocks traffic immediately while the DB recovers.
+Both tiers are idempotent (subsequent reads simply observe `active` from the DB), and both tolerate DB write failures: the promoted state then applies in this process only, and the next successful read decides again. A promotion never overwrites a change made after the state was read.
 
 **Observable timeline (after the May 2026 fix):**
 
@@ -637,7 +680,7 @@ Exceptions during the cutover are caught at the handler level: the worker writes
 **Exiting maintenance:**
 
 - Ops POSTs `mode: 'normal' | 'reduced' | 'emergency'` to `/api/v1/ops/load-shed` (OTP required).
-- The writer (`setLoadShedModeDirect`) updates the durable row and unconditionally clears `phase`/`pendingUntil`/`activatedAt` (so any stale activation job that fires after the exit is a no-op via its re-check of the durable state). The Nginx `auth_request` gate sees `mode !== 'maintenance'` on its next subrequest and starts returning `200 { allowed: true }` (with `X-Maintenance-Active: 0` for backward compat) immediately — traffic flows again on the next request. There is no separate "deactivation" job because the activation handler already resumed every paused queue when it completed the cutover.
+- The writer (`setLoadShedModeDirect`) updates the durable row and unconditionally clears `phase`/`pendingUntil`/`activatedAt` and removes the pending activation job (a job that still fires is a no-op via its re-check of the durable state). The Nginx `auth_request` gate sees `mode !== 'maintenance'` on its next subrequest and starts returning `200 { allowed: true }` (with `X-Maintenance-Active: 0` for backward compat) immediately — traffic flows again on the next request. There is no separate "deactivation" job because the activation handler already resumed every paused queue when it completed the cutover.
 
 **Operational tunables (workers `.env`):**
 
@@ -712,8 +755,8 @@ Response: `{ jobId, scheduledFor }` — ISO-8601 timestamp of when the restart w
 
 **How the restart works (full sequence):**
 
-0. **At schedule time (before the job fires):** `scheduleRestart` immediately sets the Redis load-shed mode key (`ops:load_shed:mode`) to `emergency`. This proactively sheds non-essential traffic while the restart is pending, protecting the database from write pressure during the drain window.
-1. BullMQ fires the `scheduled-process-restart` job in the worker process.
+0. **At schedule time nothing is shed.** The restart can be up to 24 hours away; the store trades normally until the job fires.
+1. BullMQ fires the `scheduled-process-restart` job in the worker process. The worker sets the durable mode to `emergency` with a reason ending in `[restart-shed job=<id> restore=<mode>]` and an expiry (drain timeouts + 5 minutes) in `pendingUntil`. If an operator already chose `emergency` or `maintenance`, that mode is left alone.
 2. **Queue pause + active-count drain (Step 0 of the worker handler):**
    - The worker pauses the `outbox-dispatch` queue FIRST. This stops the recurring `publish-pending` scheduler from claiming new outbox rows. Outbox messages written by the API process during the drain window keep accumulating in the DB as `PENDING` (no work lost) and are dispatched by the new worker after restart.
    - The worker waits a grace period (default 1500 ms, override via `RESTART_QUEUE_PAUSE_GRACE_MS`) so any in-flight outbox-dispatch handler iteration can finish fanning out the jobs it has already claimed.
@@ -725,7 +768,7 @@ Response: `{ jobId, scheduledFor }` — ISO-8601 timestamp of when the restart w
 3. **Payment-safe drain:** Worker polls `prisma.order.count({ where: { status: 'PENDING_PAYMENT' } })` every 5 s until the count reaches 0 or the drain timeout elapses (default 5 min; override via `RESTART_PAYMENT_DRAIN_TIMEOUT_MS`). If orders are still pending when the timeout fires, a `ProcessRestartPaymentDrainTimeout` alert is sent to all ops/admin recipients and the restart proceeds — the system is never blocked indefinitely.
 4. **Resume all paused queues** before publishing the restart signal. This ensures the new worker containers boot with queues in resumed state and immediately start processing the backlog accumulated during the pause window. Resume failure on any queue emits `ProcessRestartQueueResumeFailed` (`terminalFailure: true`). **Belt-and-suspenders safety net (added May 26, 2026):** if a resume fails silently — for example because the alert it would emit also enqueues to the now-paused notifications queue and joins the orphaned jobs — the new worker process self-heals on boot. Immediately after constructing the Redis connection and before any `Worker` starts polling, `bootstrapWorkers()` in `queues/workers/index.ts` opens a temporary `Queue` handle for every drainable queue, calls `isPaused()`, and if true calls `resume()` and re-verifies. Any queue that auto-resumed emits a structured `Detected queues paused at boot — likely incomplete drain from a prior restart. Auto-resumed.` warn log. Any queue that stays paused after auto-resume fires a terminal `WorkerBootQueueResumeFailed` technical alert. Operators can also run the manual recovery tool `node scripts/resume-paused-queues.js` inside the workers container at any time (supports `--dry-run` to inspect state without modifying it).
 5. Worker calls `sendProcessRestartAlert()` — best-effort pre-exit email to all active ops users and verified admin users. Wrapped in its own `try/catch` so a failed send never blocks step 6.
-6. **Load-shed reset to `normal`** — best-effort `redis.set(ops:load_shed:mode, 'normal')` before publishing the restart signal, so both containers come back up in full-serving mode. Failure here is swallowed and does not block the restart.
+6. **Checkout pause lifted** (after step 4) — the durable mode goes back to what it was, unless an operator changed it meanwhile. If the worker dies before this, the pause ends by itself at its expiry. The job is then marked as carried out (`restartIssuedAt`): BullMQ hands a job whose worker exited to the restarted worker, and the mark makes that second run a no-op instead of a second restart.
 7. Worker creates a short-lived Redis publisher connection and calls `publishRestartSignal()` on the `system:restart` pub/sub channel. If the publish call throws (e.g. Redis unreachable), a `ProcessRestartPublishFailed` alert is sent (`terminalFailure: true`) warning that the API container will **not** restart automatically.
 8. `process.exit(0)` is called unconditionally — all failure paths above are guarded and never prevent this step.
 9. **API process** (`src/main.ts`) receives the pub/sub message → calls `gracefulShutdown()` (Fastify drain + tracing shutdown + subscriber connection close) → `process.exit(0)`. Docker restarts the `backend` container.
@@ -894,9 +937,10 @@ The system emits structured technical failure alerts via email to active ops ide
   | `CORE_LOGIC` | `high` | Infrastructure or business-logic errors (Redis, BullMQ scheduler, audit chain) |
   | `WORKER_DELIVERY` | `suppressed` | Individual non-terminal job failure — recorded in `NotificationLog`, not emailed |
 
-  `critical` alerts are always delivered and never deduplicated for terminal events. `high` alerts are deduplicated per a 15-minute cooldown window keyed on `<stage>:<domain>:<component>`. `suppressed` alerts are never emailed.
+  `suppressed` alerts are never emailed. The others are capped per distinct failure and 15-minute window. A failure is distinct by stage, domain, component, template, queue, job name, route, terminal or not, and its error text with ids, numbers and addresses removed. The first alert of a distinct failure is always sent. Non-terminal: 1 email per window. Terminal (`terminalFailure: true`): 5 per window. Everything held back is listed in one digest email at the end of the window. `PROCESS_RESTART` is never capped.
 
-- **Dedup behaviour:** `recordAlertSent()` is called after `Promise.allSettled()` completes, so a failed email send does not poison the dedup cache and silently suppress the next attempt. Terminal events (`PROCESS_RESTART` or `terminalFailure: true`) bypass dedup entirely and always fire. The in-process `alertCooldownCache` (`Map`) is automatically evicted of stale entries on every write to prevent unbounded growth.
+- **Delivery:** an alert nobody received does not count against the cap. `RESEND_API_KEY` / `RESEND_FROM` come from the environment with Ops config on top. When an alert cannot be sent, the logger `technical-alerts` writes `ALERT NOT SENT` with the reason (no key, no recipient, provider error). The cap is per process and resets on restart; a digest still waiting at that moment is lost, but every failure is in the logs.
+- **Low stock** uses its own `LowStockAlert` email. Items are marked as alerted only after somebody was reached; otherwise the next hourly run tries again.
 - **Verification:** Confirm alert emails are received by checking Resend dashboard for sent emails with template names matching failure alert patterns (e.g., `orders:send-primary`, `RedisClientError`, `WorkerUnhandledRejection`).
 
 ### 8.2 Per-template primary notification channel
@@ -919,6 +963,8 @@ Ops does not run these jobs by hand; it needs to know they exist, what they aler
 | `reclaim-stuck-webhook-inbox` (`reconciliation`, scheduler id `reconciliation:reclaim-stuck-webhook-inbox`) | 5 min | API, `bullmq.plugin.ts` | Re-drives `WebhookInboxEvent` rows stuck in `PROCESSING` from their stored `redriveSpec`; after the max attempts the row goes `FAILED` (admin inbox failures) with a `WEBHOOK_PROCESSING` alert | `WEBHOOK_INBOX_RECLAIM_AFTER_MINUTES` (default `10`), `WEBHOOK_INBOX_RECLAIM_MAX_ATTEMPTS` (default `3`) — workers `.env` only, not ops overlay |
 | `reconcile-booking-intents` (`shipping`, jobId `reconcile-booking-intents-repeatable`) | 10 min | workers, `queues/workers/index.ts` | Adopts, re-enqueues (max 3) or releases courier booking intents untouched for 15 min. Alerts `ShipmentBookingIntent` when the merchant must act | Runs when Shiprocket **or** Delhivery credentials are present. See `SHIPMENT_BOOKING_LIFECYCLE.md` |
 | `orphan-capture-check` (`order-processing`, delayed, not repeatable) | once, 45 min after a `payment.captured` with no local payment | webhook path | Refunds the capture if it is still orphaned | Same provenance check as above |
+| `verify-audit-chains` (`cart-cleanup`, scheduler id `cart-cleanup:verify-audit-chains`) | daily 03:30 | API, `bullmq.plugin.ts` | Recomputes the admin and analytics-replay audit chains in Postgres (`AuditChainEntry`) and alerts `AuditChainBroken` with the first broken entry | Workers need the same `AUDIT_ANCHOR_SECRET` (or `JWT_SECRET`) as the API. Entries signed with an earlier key are counted, not reported as broken. **Retention:** when the admin chain is intact, entries older than **two years** (`ADMIN_AUDIT_RETENTION_DAYS` in `src/common/audit/audit-chain.ts`) are replaced by a signed checkpoint, so the rest still verifies. PCI DSS 10.5.1 asks for at least 12 months and India's DPDP Rules 2025 (rule 6) for one year; the second year leaves room for an investigation that starts late. A broken chain is never cut. Only the chain is cut: the `AdminAuditLog` rows shown in the consoles stay |
+| `purge-old-notification-acceptances` (`cart-cleanup`) | daily 03:45 | API, `bullmq.plugin.ts` | Deletes `NotificationAcceptance` rows older than 30 days. They stop a repeated job from sending the same email, SMS or WhatsApp twice | — |
 
 New `ReconciliationIssue` types (rows keyed `aggregateRef = <pay_id>:<type>`):
 
@@ -946,7 +992,7 @@ Full detail: `REFUND_LIFECYCLE.md` §9, `SHIPMENT_BOOKING_LIFECYCLE.md`, `ENV_VS
 
 Common error responses:
 
-- `401 UNAUTHORISED`: missing/invalid ops auth or MFA
+- `401 UNAUTHORISED`: missing/invalid ops auth
 - `403 FORBIDDEN`: permission missing or self-deactivation attempted
 - `404 NOT_FOUND`: resource/user missing
 - `409 CONFLICT`: invite/OTP state mismatch (for OTP, usually stale/terminal challenge state)

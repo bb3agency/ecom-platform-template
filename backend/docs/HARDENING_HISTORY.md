@@ -1184,7 +1184,7 @@ Complete removal of the legacy ops API key authentication path. Ops users now au
 
 *Retained intentionally:*
 - `apiKeyId` / `apiKeyHash` columns on `OpsUser` Prisma model — nullable, no longer populated; retained for backward migration compatibility and DB audit trail
-- `ipAllowlist` field on `OpsUser` and `OpsUserInvite` — stored for audit trail, never enforced at runtime
+- `ipAllowlist` field on `OpsUser` and `OpsUserInvite` — stored for audit trail, never enforced at runtime *(Superseded in December 2026: enforcement is back behind `OPS_IP_ALLOWLIST_ENFORCED`, default off. See `OPS_CONTROL_PLANE_GUIDE.md` 2.5.1.)*
 - `USER_KEY_ROTATED` value in `prisma/migrations/20260518120000_ops_user_mgmt_routes/migration.sql` — migrations are immutable history; enum value simply becomes unused
 
 *Docs updated:*
@@ -1337,6 +1337,7 @@ All core documentation synchronized with final security model:
 - `docs/CLIENT_VPS_SETUP_GUIDE.md` §11: Added maintenance page deployment instructions as a sub-bullet of the nginx setup step.
 
 *Invariants established:*
+- **Superseded (Dec 2026):** the two load-shed rules below shed checkout for up to 24 hours before a scheduled restart, and only in Redis. The worker now sheds in the durable `MaintenanceState` when the job fires and lifts it before the signal; see `OPS_CONTROL_PLANE_GUIDE.md`.
 - `scheduleRestart` MUST call `setLoadShedModeViaRedis(redis, 'emergency')` before enqueue. If Redis set fails, alert is sent but the job is still enqueued.
 - The `scheduled-process-restart` worker handler MUST call `publisher.set(LOAD_SHED_MODE_KEY, 'normal')` before `publishRestartSignal()`. Failure is swallowed — it must never block the restart.
 - `/etc/nginx/maintenance/maintenance.html` MUST be deployed on every VPS before nginx is enabled. The `nginx/maintenance.html` source file is the single source of truth.

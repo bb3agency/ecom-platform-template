@@ -47,9 +47,10 @@ export const enforceMandatoryOpsPermissions = (current: string[]) => {
 | **Non-critical Writes** | ops:write | No | POST /ops/invites, POST /ops/otp/request |
 | **Critical Writes** | ops:write | **Yes** | POST /ops/config/save, POST /ops/load-shed, POST /ops/system/restart |
 
-### Optional Controls (Future)
-- **IP Allowlist**: `OpsUser.ipAllowlist` (CIDR array) — enforced on session creation (not yet wired to guard)
-- **MFA**: `OpsUser.mfaEnabled` (boolean) — challenge flow designed but not enforced (future gate)
+### Optional Controls
+- **IP Allowlist**: `OpsUser.ipAllowlist` (addresses or CIDR ranges) — checked at sign-in and on every request; refuses only when `OPS_IP_ALLOWLIST_ENFORCED=true` (default off). See `backend/docs/OPS_CONTROL_PLANE_GUIDE.md` 2.5.1.
+
+There is no authenticator-app MFA and no second-approver step. The emailed code is the only second factor.
 
 ---
 
@@ -301,7 +302,8 @@ model OpsAuditLog {
   requestIp String       // Ops user's source IP
   requestPath String     // Route called (e.g., '/api/v1/ops/config/save')
   method String          // HTTP method (POST, GET)
-  chainHash String       // SHA256(previousHash || id || createdAt)
+  chainHash String       // SHA256(previousHash + canonical entry)
+  hashVersion Int        // Which fields the hash covers (1 = old entries, 2 = current)
   previousChainHash String  // Reference to prior audit entry (for chain)
   summary Json           // Action-specific data (e.g., { keysUpdated: [...] })
   createdAt DateTime
@@ -314,8 +316,8 @@ model OpsAuditLog {
 ```typescript
 // When appending new audit log entry:
 const lastLog = await findLastAuditLog();
-const inputStr = `${lastLog?.chainHash || ''}||${newId}||${Date.now()}`;
-const chainHash = crypto.createHash('sha256').update(inputStr).digest('hex');
+// Covers operator, action, result, request, IP, states, summary and time (src/modules/ops/ops-audit-chain.ts)
+const chainHash = sha256((lastLog?.chainHash ?? 'GENESIS') + canonicalJson(entry));
 
 await createAuditLog({
   ...entry,
@@ -324,24 +326,7 @@ await createAuditLog({
 });
 ```
 
-**Verification (Client-Side or Monitoring):**
-```javascript
-// Detect if any audit log was tampered
-const logs = await fetch('/api/v1/ops/audit/logs').then(r => r.json());
-const validated = logs.items.map((log, i) => {
-  const prev = i > 0 ? logs.items[i - 1].chainHash : null;
-  const recomputed = SHA256(`${prev || ''}||${log.id}||${new Date(log.createdAt).getTime()}`);
-  return {
-    log,
-    tampered: recomputed !== log.chainHash
-  };
-});
-
-const tamperedLogs = validated.filter(v => v.tampered);
-if (tamperedLogs.length > 0) {
-  console.error('CRITICAL: Audit log tampering detected', tamperedLogs);
-}
-```
+**Verification:** `GET /api/v1/ops/audit/verify`, or **Check integrity** on the audit page. Hash formats and limits: `backend/docs/OPS_CONTROL_PLANE_GUIDE.md` 2.5.
 
 ### Append Concurrency Control
 

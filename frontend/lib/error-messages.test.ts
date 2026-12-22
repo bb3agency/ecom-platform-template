@@ -9,6 +9,9 @@ import {
   getResetPasswordErrorMessage,
   getRetryAfterSeconds,
   isAuthFailureCode,
+  isOpsAuditLockTimeout,
+  isOpsIpNotAllowed,
+  isOpsOtpChallengeConsumed,
   isOpsOtpVerificationError,
   isOpsSessionAuthFailure,
   shouldAttemptTokenRefresh,
@@ -186,5 +189,32 @@ describe("error-messages", () => {
   it("getApiErrorMessage keeps generic copy for schema-level validation failures", () => {
     const err = new ApiError("VALIDATION_ERROR", "Request validation failed", 400);
     expect(getApiErrorMessage(err)).toContain("highlighted fields");
+  });
+});
+
+describe("ops one-time codes and IP allowlist", () => {
+  // The API sends this as INTERNAL_ERROR + hintKey; matching on the code meant the retry never ran.
+  it("recognises a busy audit log from the hint, so the same request is retried", () => {
+    const err = new ApiError("INTERNAL_ERROR", "Audit chain busy", 503, { hintKey: "ops_audit_chain_lock_timeout" });
+    expect(isOpsAuditLockTimeout(err)).toBe(true);
+    expect(isOpsOtpChallengeConsumed(err)).toBe(false);
+    expect(getApiErrorMessageWithHint(err)).toBe(getErrorMessage("ops_audit_chain_lock_timeout"));
+    expect(isOpsAuditLockTimeout(new ApiError("INTERNAL_ERROR", "Down", 503))).toBe(false);
+  });
+
+  it("asks for a new code when the code belongs to another record or action", () => {
+    for (const hintKey of ["ops_otp_target_mismatch", "ops_otp_action_mismatch", "ops_otp_challenge_not_found"]) {
+      const err = new ApiError("FORBIDDEN", "Mismatch", 403, { hintKey });
+      expect(isOpsOtpChallengeConsumed(err), hintKey).toBe(true);
+      expect(getApiErrorMessageWithHint(err), hintKey).toContain("Send a new code");
+    }
+  });
+
+  it("explains a blocked network at sign-in and in the console", () => {
+    const err = new ApiError("FORBIDDEN", "Blocked", 403, { hintKey: "ops_ip_not_allowed" });
+    expect(isOpsIpNotAllowed(err)).toBe(true);
+    expect(isOpsSessionAuthFailure(err)).toBe(false);
+    expect(getApiErrorMessage(err)).toContain("IP allowlist");
+    expect(getOpsLoginErrorMessage(err)).toContain("IP allowlist");
   });
 });

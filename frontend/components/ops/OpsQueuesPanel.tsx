@@ -1,6 +1,7 @@
 "use client";
 
 import { ExternalLink, RefreshCw } from "lucide-react";
+import { OpsDeadLettersPanel } from "@/components/ops/OpsDeadLettersPanel";
 import { useOpsOverview } from "@/components/ops/use-ops-overview";
 import { OpsLoadError } from "@/components/ops/ui/ops-ui";
 import {
@@ -118,11 +119,13 @@ export function OpsQueuesPanel() {
           description="Jobs that failed every retry, by where they came from."
           flush
         >
-          {loading ? null : (queues?.deadLetterBySource.length ?? 0) === 0 ? (
+          {loading ? null : !queues || queues.deadLetterTotal === null ? (
+            <p className="px-4 py-4 text-sm text-muted-foreground sm:px-5">The dead-letter queue could not be read.</p>
+          ) : queues.deadLetterBySource.length === 0 ? (
             <p className="px-4 py-4 text-sm text-muted-foreground sm:px-5">Empty — no jobs have given up.</p>
           ) : (
             <ul className="divide-y divide-border">
-              {queues?.deadLetterBySource.map((entry) => (
+              {queues.deadLetterBySource.map((entry) => (
                 <li key={entry.queue} className="flex min-w-0 items-center justify-between gap-3 px-4 py-3 sm:px-5">
                   <span className="min-w-0 truncate text-sm text-foreground">{queueLabel(entry.queue)}</span>
                   <span className="shrink-0 text-sm font-medium tabular text-foreground">{entry.count}</span>
@@ -132,6 +135,8 @@ export function OpsQueuesPanel() {
           )}
         </Panel>
       </div>
+
+      <OpsDeadLettersPanel onReplayed={() => void reload()} />
 
       <p className="text-sm text-muted-foreground">
         Bull Board opens on the API host and uses your ops session cookie. If it asks you to sign in, sign in here first in the

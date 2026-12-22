@@ -7,7 +7,6 @@
  */
 export type RestartPublisherLike = {
   publish: (channel: string, message: string) => Promise<number>;
-  set: (key: string, value: string) => Promise<unknown>;
 };
 
 /**

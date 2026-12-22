@@ -1,13 +1,16 @@
 import crypto from 'crypto';
+import { Prisma } from '@prisma/client';
 import { FastifyInstance, FastifyRequest } from 'fastify';
+import { normalizeMerchantGrantablePermissions } from '@common/auth/admin-permissions';
 import { getAuthDevOtp, isAuthDevBypassEnabled } from '@common/auth/auth-dev-bypass';
 import { normalizeStoredOpsPermissions } from '@common/auth/ops-permissions';
 import { assertTurnstileToken } from '@common/auth/turnstile-verify';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
-import { invalidateLoadShedProcessCache, LOAD_SHED_MODE_KEY, setLoadShedMode, setLoadShedModeViaRedis } from '@common/reliability/load-shed.guard';
-import { readDeliveryMode, writeDeliveryMode } from '@common/reliability/delivery-mode';
+import { invalidateLoadShedProcessCache } from '@common/reliability/load-shed.guard';
+import { forgetDeliveryModeMemo, readDeliveryMode, writeDeliveryMode } from '@common/reliability/delivery-mode';
 import {
+  buildMaintenanceActivationJobId,
   DEFAULT_MAINTENANCE_PENDING_WINDOW_MS,
   invalidateMaintenanceProcessCache,
   readMaintenanceState,
@@ -19,6 +22,7 @@ import {
   type MaintenanceStateRecord
 } from '@common/reliability/maintenance-state';
 import { decryptOpsConfigValue, encryptOpsConfigValue, maskSecretValue, resolveOpsEncryptionKeyVersion } from '@common/security/ops-config-crypto';
+import { checkOpsIpAllowlist, isOpsIpAllowlistEnforced, isValidIpAllowlistEntry, type OpsIpAllowlistVerdict } from '@common/security/ops-ip-allowlist';
 import { validateSetupBaseUrl } from '@common/security/setup-base-url';
 import { sendNotificationFailureAlert, sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
 import {
@@ -30,7 +34,16 @@ import {
   OpsConfigDomain,
   resolveOpsConfigDomainForKey
 } from './ops-config-contract';
+import {
+  hashOpsAuditEntryV2,
+  OPS_AUDIT_GENESIS,
+  OPS_AUDIT_HASH_VERSION,
+  verifyOpsAuditChain,
+  type OpsAuditChainReport,
+  type OpsAuditChainRow
+} from './ops-audit-chain';
 import { normalizeOpsOtpCode } from './ops-otp-code.js';
+import { hashOpsOtpRequest, opsOtpRequestContext, type OpsOtpRequestContext } from './ops-otp-request-context';
 import { computeRestartPendingKeys, summarizeOpsQueues, type OpsOverviewQueueLike, type OpsOverviewQueueSummary } from './ops-overview';
 
 type LoadShedMode = LoadShedModeWithMaintenance;
@@ -68,7 +81,9 @@ type OpsActionTypeValue =
   | 'OPS_USER_LOGGED_IN'
   | 'OPS_USER_LOGGED_OUT'
   | 'QUEUE_MUTATION'
-  | 'DELIVERY_MODE_CHANGE';
+  | 'DELIVERY_MODE_CHANGE'
+  | 'ADMIN_PERMISSIONS_UPDATED'
+  | 'IP_ALLOWLIST_VIOLATION';
 
 type OpsActionStatusValue = 'EXECUTED' | 'FAILED';
 
@@ -123,7 +138,19 @@ const OPS_AUDIT_CHAIN_LOCK_KEY = 'ops:audit:chain:lock';
 const OPS_AUDIT_CHAIN_LOCK_WAIT_TIMEOUT_MS = 2_000;
 const OPS_AUDIT_CHAIN_LOCK_TTL_MS = 5_000;
 const OPS_AUDIT_CHAIN_LOCK_RETRY_DELAY_MS = 50;
+/**
+ * Budget for work done while holding the audit lock. Must stay below the lock TTL: if the lock
+ * expired mid-transaction, a second writer could append to the same position in the chain.
+ */
+const OPS_AUDIT_TX_OPTIONS = { maxWait: 1_000, timeout: 3_500 } as const;
+const OPS_AUDIT_VERIFY_DEFAULT_ENTRIES = 2_000;
+const OPS_AUDIT_VERIFY_MAX_ENTRIES = 10_000;
+const OPS_AUDIT_VERIFY_PAGE_SIZE = 500;
+/** One log line and audit entry per operator, IP and mode in this window; the console polls every few seconds. */
+const OPS_IP_ALLOWLIST_REPORT_WINDOW_SECONDS = 60 * 60;
 const OPS_INVITE_TTL_MS = 10 * 60 * 1000;
+/** Invites cleaned per call, so the transaction fits the lock budget. Run it again for more. */
+const OPS_INVITE_CLEANUP_BATCH = 100;
 const OPS_OTP_TTL_MS = 10 * 60 * 1000;
 const OPS_OTP_MAX_ATTEMPTS = 3;
 
@@ -132,6 +159,7 @@ export const OPS_CRITICAL_OTP_ACTIONS = [
   'load-shed-change',
   'user-deactivate',
   'admin-user-deactivate',
+  'admin-permissions-update',
   'system-restart',
   'invite-revoke',
   'delivery-mode'
@@ -154,6 +182,13 @@ function getBrowserSessionTtlSeconds(): number {
 }
 
 const OPS_LOGIN_OTP_MAX_ATTEMPTS = 5;
+/** Removes the code if it is still the one we read. Returns its remaining life in ms, or 0. */
+const TAKE_LOGIN_OTP_SCRIPT = `
+if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end
+local ttl = redis.call('pttl', KEYS[1])
+redis.call('del', KEYS[1])
+return ttl
+`;
 export const OPS_BROWSER_SESSION_COOKIE_NAME = 'ops_session';
 const OPS_BROWSER_SESSION_REDIS_PREFIX = 'ops:browser-session:';
 
@@ -171,13 +206,43 @@ type OpsAuditLogRecord = {
   chainHash: string;
 };
 
+export interface OpsAuditEntryInput {
+  opsUserId: string;
+  actionType: OpsActionTypeValue;
+  actionStatus: OpsActionStatusValue;
+  requestId: string;
+  requestIp: string;
+  requestPath: string;
+  method: string;
+  previousState?: unknown;
+  newState?: unknown;
+  summary?: unknown;
+}
+
+/** Handed to work that must commit together with its audit entry. */
+export interface OpsAuditedMutationContext {
+  tx: Prisma.TransactionClient;
+  audit(entry: OpsAuditEntryInput): Promise<void>;
+}
+
+interface OpsOtpActionInput {
+  opsUserId: string;
+  challengeId: string;
+  code: string;
+  expectedAction: OpsCriticalOtpAction;
+  /** Id of the record being changed. Compared with the target the code was requested for, if any. */
+  targetId?: string;
+  requestIp: string;
+  requestPath: string;
+  method: string;
+}
+
 type OpsUserProfileRecord = {
   id: string;
   email: string;
   phone?: string | null;
   name: string;
   permissions: string[];
-  mfaEnabled: boolean;
   ipAllowlist: string[];
   lastLoginAt: Date | null;
   isActive: boolean;
@@ -208,6 +273,9 @@ type OpsOtpChallengeRecord = {
   status: OpsOtpChallengeStatus;
   expiresAt: Date;
   failedAttempts: number;
+  targetId?: string | null;
+  consumedAt?: Date | null;
+  requestHash?: string | null;
 };
 
 type MerchantAdminUserListRecord = {
@@ -224,15 +292,6 @@ type MerchantAdminUserListRecord = {
   adminPermissionGrants: Array<{ permission: string }>;
 };
 
-type MerchantAdminUserTargetRecord = {
-  id: string;
-  email: string | null;
-  role: string;
-  isBanned: boolean;
-  firstName: string | null;
-  lastName: string | null;
-};
-
 type OpsPrismaLike = {
   user: {
     findMany(args: {
@@ -243,20 +302,6 @@ type OpsPrismaLike = {
       select?: Record<string, unknown>;
     }): Promise<MerchantAdminUserListRecord[]>;
     count(args: { where: { role: 'ADMIN'; isBanned?: boolean } }): Promise<number>;
-    findUnique(args: {
-      where: { id: string };
-      select?: Record<string, unknown>;
-    }): Promise<MerchantAdminUserTargetRecord | null>;
-    updateMany(args: {
-      where: { id: string; role: 'ADMIN'; isBanned: boolean };
-      data: { isBanned: boolean; bannedAt: Date; bannedReason: string };
-    }): Promise<{ count: number }>;
-  };
-  refreshToken: {
-    updateMany(args: {
-      where: { userId: string; revokedAt: null };
-      data: { revokedAt: Date };
-    }): Promise<{ count: number }>;
   };
   opsUser: {
     findUnique(args: {
@@ -266,7 +311,6 @@ type OpsPrismaLike = {
         email?: true;
         name?: true;
         permissions?: true;
-        mfaEnabled?: true;
         ipAllowlist?: true;
         lastLoginAt?: true;
         isActive?: true;
@@ -313,6 +357,7 @@ type OpsPrismaLike = {
     }): Promise<OpsOtpChallengeRecord[]>;
     update(args: { where: { id: string }; data: Record<string, unknown> }): Promise<OpsOtpChallengeRecord>;
     updateMany(args: { where: Record<string, unknown>; data: Record<string, unknown> }): Promise<{ count: number }>;
+    updateManyAndReturn(args: { where: Record<string, unknown>; data: Record<string, unknown> }): Promise<OpsOtpChallengeRecord[]>;
   };
   opsConfigSecret: {
     findMany(args: {
@@ -340,7 +385,7 @@ type OpsPrismaLike = {
     }): Promise<{ count: number }>;
   };
   opsAuditLog: {
-    findFirst(args: { orderBy: { createdAt: 'desc' }; select: { chainHash: true } }): Promise<OpsAuditLogRecord | null>;
+    findFirst(args: { orderBy: { createdAt: 'desc' }; select: { chainHash: true; createdAt: true } }): Promise<OpsAuditLogRecord | null>;
     create(args: {
       data: {
         opsUserId: string;
@@ -355,7 +400,8 @@ type OpsPrismaLike = {
         summary?: unknown;
         chainHash: string;
         previousChainHash?: string;
-        approvedByOpsUserId?: string;
+        hashVersion: number;
+        createdAt: Date;
       };
     }): Promise<unknown>;
     findMany(args: {
@@ -379,8 +425,15 @@ type OpsPrismaLike = {
   };
 };
 
-function hashChain(previous: string, payload: unknown): string {
-  return crypto.createHash('sha256').update(`${previous}:${JSON.stringify(payload)}`).digest('hex');
+/** The one refusal used at sign-in and on every request while the allowlist is enforced. */
+export function opsIpNotAllowedError(): AppError {
+  return new AppError(ERROR_CODES.FORBIDDEN, 'This network is not allowed for your ops account', 403, {
+    kind: 'permission',
+    hintKey: 'ops_ip_not_allowed',
+    retryable: false,
+    retryAfterSeconds: null,
+    remediation: 'Connect from an allowed network, or ask the platform owner to set OPS_IP_ALLOWLIST_ENFORCED=false and restart.'
+  });
 }
 
 function getNormalizedNodeEnv(): string {
@@ -472,8 +525,6 @@ export class OpsService {
         data: {
           email: 'ops-system@local.internal',
           name: 'Ops System',
-          mfaEnabled: false,
-          mfaSecretEncrypted: null,
           // Synthetic audit-actor row only (no password, no invite, cannot log in).
           // Least privilege: it exists to satisfy the OpsAuditLog FK.
           permissions: ['OPS_READ']
@@ -529,14 +580,128 @@ export class OpsService {
     }
   }
 
-  async getOpsSessionProfile(opsUserId: string): Promise<{
+  /**
+   * Commits a change together with its audit entry, or neither.
+   *
+   * The chain lock is taken BEFORE the change, so a lock timeout (503, retryable) means nothing
+   * happened. Do not call external services inside `run`; it has a few seconds at most.
+   *
+   * @param run - Receives the transaction client and an `audit` function that must be called for the change.
+   */
+  async runAuditedMutation<T>(run: (context: OpsAuditedMutationContext) => Promise<T>): Promise<T> {
+    return this.withOpsAuditChainLock(() =>
+      this.fastify.prisma.$transaction(
+        (tx) => run({ tx, audit: (entry) => this.insertAuditEntry(tx as unknown as OpsPrismaLike, entry) }),
+        OPS_AUDIT_TX_OPTIONS
+      )
+    );
+  }
+
+  /**
+   * Like `runAuditedMutation`, and uses up the operator's OTP in the same transaction: if the change
+   * fails for any reason, the code has not been used either and the same request can be sent again.
+   */
+  async runOtpAuthorisedMutation<T>(
+    otp: OpsOtpActionInput,
+    run: (context: OpsAuditedMutationContext) => Promise<T>
+  ): Promise<T> {
+    const challenge = await this.checkOtpChallenge(otp);
+    return this.runAuditedMutation(async (context) => {
+      await this.claimOtpChallenge(context, otp, challenge);
+      return run(context);
+    });
+  }
+
+  /**
+   * Wrap a route whose action calls `verifyEmailOtp` and then does work that cannot share its
+   * transaction (Redis, queues). If that work fails with a retryable error, the identical request
+   * may be sent again with the same code; any other request may not.
+   */
+  async runOtpProtected<T>(
+    request: Pick<FastifyRequest, 'method' | 'url' | 'body'>,
+    opsUserId: string,
+    run: () => Promise<T>
+  ): Promise<T> {
+    const context: OpsOtpRequestContext = {
+      requestHash: hashOpsOtpRequest({ opsUserId, method: request.method, url: request.url, body: request.body }),
+      claimedChallengeId: null
+    };
+    try {
+      return await opsOtpRequestContext.run(context, run);
+    } catch (error) {
+      const retryable = error instanceof AppError && (error.details as { retryable?: unknown } | undefined)?.retryable === true;
+      if (context.claimedChallengeId && retryable) {
+        try {
+          await this.prisma().opsOtpChallenge.updateMany({
+            where: { id: context.claimedChallengeId, opsUserId },
+            data: { consumedAt: null, requestHash: context.requestHash }
+          });
+        } catch (releaseError) {
+          // The operator needs a new code; report the original failure, not this one.
+          this.fastify.log.warn({ err: releaseError, opsUserId }, 'Could not release ops OTP after a failed action');
+        }
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Checks an operator's IP allowlist and records a violation. While enforcement is off
+   * (`OPS_IP_ALLOWLIST_ENFORCED`, the default) the request continues and the entry says it would
+   * have been blocked.
+   *
+   * @returns True when the request must be refused.
+   */
+  async isBlockedByIpAllowlist(input: {
+    opsUserId: string;
+    ipAllowlist: readonly string[] | null | undefined;
+    requestIp: string;
+    requestPath: string;
+    method: string;
+  }): Promise<boolean> {
+    const { verdict, invalidEntries } = checkOpsIpAllowlist(input.requestIp, input.ipAllowlist);
+    if (verdict !== 'not_allowed') return false;
+
+    const enforced = isOpsIpAllowlistEnforced();
+    try {
+      const reportKey = `ops:ip-allowlist:reported:${input.opsUserId}:${hashOpaqueToken(input.requestIp)}:${enforced ? 'on' : 'off'}`;
+      const firstInWindow = await this.fastify.redis.set(reportKey, '1', 'EX', OPS_IP_ALLOWLIST_REPORT_WINDOW_SECONDS, 'NX');
+      if (firstInWindow === 'OK') {
+        this.fastify.log.warn(
+          { opsUserId: input.opsUserId, requestIp: input.requestIp, enforced, invalidEntries },
+          enforced
+            ? 'Ops request blocked: IP is not in the operator allowlist'
+            : 'Ops request would be blocked by the operator IP allowlist (OPS_IP_ALLOWLIST_ENFORCED is off)'
+        );
+        await this.appendAuditLog({
+          opsUserId: input.opsUserId,
+          actionType: 'IP_ALLOWLIST_VIOLATION',
+          actionStatus: enforced ? 'FAILED' : 'EXECUTED',
+          requestId: `ip-allowlist:${crypto.randomUUID()}`,
+          requestIp: input.requestIp,
+          requestPath: input.requestPath,
+          method: input.method,
+          summary: { blocked: enforced, wouldBlock: true, invalidEntries }
+        });
+      }
+    } catch (error) {
+      // Recording must not decide access.
+      this.fastify.log.error({ err: error, opsUserId: input.opsUserId, enforced }, 'Could not record ops IP allowlist violation');
+    }
+    return enforced;
+  }
+
+  async getOpsSessionProfile(opsUserId: string, clientIp: string): Promise<{
     id: string;
     email: string;
     name: string;
     permissions: string[];
-    mfaEnabled: boolean;
     ipAllowlist: string[];
     lastLoginAt: string | null;
+    /** The address the server sees for this request, i.e. the one an allowlist is checked against. */
+    clientIp: string;
+    ipAllowlistStatus: OpsIpAllowlistVerdict;
+    ipAllowlistEnforced: boolean;
   }> {
     const opsUser = await this.prisma().opsUser.findUnique({
       where: { id: opsUserId },
@@ -545,7 +710,6 @@ export class OpsService {
         email: true,
         name: true,
         permissions: true,
-        mfaEnabled: true,
         ipAllowlist: true,
         lastLoginAt: true
       }
@@ -563,9 +727,11 @@ export class OpsService {
       email: opsUser.email,
       name: opsUser.name,
       permissions,
-      mfaEnabled: opsUser.mfaEnabled,
       ipAllowlist: opsUser.ipAllowlist,
-      lastLoginAt: opsUser.lastLoginAt ? opsUser.lastLoginAt.toISOString() : null
+      lastLoginAt: opsUser.lastLoginAt ? opsUser.lastLoginAt.toISOString() : null,
+      clientIp,
+      ipAllowlistStatus: checkOpsIpAllowlist(clientIp, opsUser.ipAllowlist).verdict,
+      ipAllowlistEnforced: isOpsIpAllowlistEnforced()
     };
   }
 
@@ -663,6 +829,15 @@ export class OpsService {
     method: string;
   }): Promise<{ inviteId: string; expiresAt: string; setupUrl: string }> {
     validateSetupBaseUrl(input.setupBaseUrl);
+    const ipAllowlist = (input.ipAllowlist ?? []).map((entry) => entry.trim()).filter(Boolean);
+    const invalidEntry = ipAllowlist.find((entry) => !isValidIpAllowlistEntry(entry));
+    if (invalidEntry !== undefined) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        `Not a valid IP address or CIDR range: ${invalidEntry}`,
+        400
+      );
+    }
     const prisma = this.prisma();
     const inviteEmail = input.inviteEmail.trim().toLowerCase();
     const inviteName = input.inviteName.trim();
@@ -701,18 +876,36 @@ export class OpsService {
     const expiresAt = new Date(Date.now() + OPS_INVITE_TTL_MS);
     const permissions = normalizeStoredOpsPermissions(input.permissions);
 
-    const invite = await prisma.opsUserInvite.create({
-      data: {
-        inviteEmail,
-        inviteName,
-        inviteTokenHash,
-        setupBaseUrl: input.setupBaseUrl,
-        status: 'CREATED',
-        permissions,
-        ipAllowlist: input.ipAllowlist ?? [],
-        expiresAt,
-        ...(input.createdByOpsUserId ? { createdByOpsUserId: input.createdByOpsUserId } : {})
-      }
+    const actorOpsUserId = await this.resolveAuditActorOpsUserId(input.createdByOpsUserId);
+    const invite = await this.runAuditedMutation(async ({ tx, audit }) => {
+      const created = await (tx as unknown as OpsPrismaLike).opsUserInvite.create({
+        data: {
+          inviteEmail,
+          inviteName,
+          inviteTokenHash,
+          setupBaseUrl: input.setupBaseUrl,
+          status: 'CREATED',
+          permissions,
+          ipAllowlist,
+          expiresAt,
+          ...(input.createdByOpsUserId ? { createdByOpsUserId: input.createdByOpsUserId } : {})
+        }
+      });
+      await audit({
+        opsUserId: actorOpsUserId,
+        actionType: 'INVITE_CREATED',
+        actionStatus: 'EXECUTED',
+        requestId: `invite-create:${created.id}`,
+        requestIp: input.requestIp,
+        requestPath: input.requestPath,
+        method: input.method,
+        summary: {
+          inviteId: created.id,
+          inviteEmail,
+          expiresAt: expiresAt.toISOString()
+        }
+      });
+      return created;
     });
 
     const setupUrl = `${input.setupBaseUrl.replace(/\/$/, '')}/ops/setup?token=${encodeURIComponent(token)}`;
@@ -741,6 +934,28 @@ export class OpsService {
         jobName: 'send-email',
         jobId: inviteJobId
       });
+      // The caller is told this failed, so the unsent invite must not block the next attempt.
+      try {
+        await this.runAuditedMutation(async ({ tx, audit }) => {
+          const cancelled = await (tx as unknown as OpsPrismaLike).opsUserInvite.updateMany({
+            where: { id: invite.id, status: 'CREATED' },
+            data: { status: 'CANCELLED' }
+          });
+          if (cancelled.count === 0) return;
+          await audit({
+            opsUserId: actorOpsUserId,
+            actionType: 'INVITE_REVOKED',
+            actionStatus: 'EXECUTED',
+            requestId: `invite-unsent:${invite.id}`,
+            requestIp: input.requestIp,
+            requestPath: input.requestPath,
+            method: input.method,
+            summary: { inviteId: invite.id, inviteEmail, reason: 'email_enqueue_failed' }
+          });
+        });
+      } catch (cancelError) {
+        this.fastify.log.error({ err: cancelError, inviteId: invite.id }, 'Could not cancel an ops invite whose email was not sent');
+      }
       throw error;
     }
 
@@ -751,22 +966,6 @@ export class OpsService {
     if (sentResult.count === 0) {
       throw new AppError(ERROR_CODES.CONFLICT, 'Ops invite state changed concurrently before email sent marker', 409);
     }
-
-    const actorOpsUserId = await this.resolveAuditActorOpsUserId(input.createdByOpsUserId);
-    await this.appendAuditLog({
-      opsUserId: actorOpsUserId,
-      actionType: 'INVITE_CREATED',
-      actionStatus: 'EXECUTED',
-      requestId: `invite-create:${invite.id}`,
-      requestIp: input.requestIp,
-      requestPath: input.requestPath,
-      method: input.method,
-      summary: {
-        inviteId: invite.id,
-        inviteEmail,
-        expiresAt: expiresAt.toISOString()
-      }
-    });
 
     return {
       inviteId: invite.id,
@@ -920,28 +1119,23 @@ export class OpsService {
       }
     }
 
-    // Use $transaction to atomically create the ops user and consume the invite.
-    // Without this, a CAS race could leave a dangling opsUser record.
-    const transactablePrisma = this.fastify.prisma as unknown as {
-      $transaction<T>(fn: (tx: typeof prisma) => Promise<T>): Promise<T>;
-    };
-
-    const opsUser = await transactablePrisma.$transaction(async (tx) => {
+    // The account, the invite and the audit entry commit together; a CAS race must not leave a
+    // dangling opsUser row.
+    const opsUser = await this.runAuditedMutation(async ({ tx: rawTx, audit }) => {
+      const tx = rawTx as unknown as OpsPrismaLike;
       const permissions = normalizeStoredOpsPermissions(invite.permissions);
-      const createdUser = await (tx as typeof prisma).opsUser.create({
+      const createdUser = await tx.opsUser.create({
         data: {
           email: invite.inviteEmail,
           phone: setupPayload.phone ?? null,
           name: setupPayload.name,
-          mfaEnabled: false,
-          mfaSecretEncrypted: null,
           ipAllowlist: invite.ipAllowlist,
           permissions
         }
       });
 
       // Atomic CAS: only consume if still active (prevents races with concurrent consumption)
-      const consumeResult = await (tx as typeof prisma).opsUserInvite.updateMany({
+      const consumeResult = await tx.opsUserInvite.updateMany({
         where: { id: invite.id, status: { in: ['CREATED', 'EMAIL_SENT'] } },
         data: { status: 'CONSUMED', consumedAt: new Date() }
       });
@@ -949,24 +1143,23 @@ export class OpsService {
         throw new AppError(ERROR_CODES.CONFLICT, 'Ops invite is no longer active or was already consumed', 409);
       }
 
+      await audit({
+        opsUserId: createdUser.id,
+        actionType: 'INVITE_CONSUMED',
+        actionStatus: 'EXECUTED',
+        requestId: `invite-consume:${invite.id}`,
+        requestIp: input.requestIp,
+        requestPath: input.requestPath,
+        method: input.method,
+        summary: {
+          inviteId: invite.id,
+          inviteEmail: invite.inviteEmail
+        }
+      });
       return createdUser;
     });
 
     await this.fastify.redis.del(otpKey, payloadKey, attemptKey);
-
-    await this.appendAuditLog({
-      opsUserId: opsUser.id,
-      actionType: 'INVITE_CONSUMED',
-      actionStatus: 'EXECUTED',
-      requestId: `invite-consume:${invite.id}`,
-      requestIp: input.requestIp,
-      requestPath: input.requestPath,
-      method: input.method,
-      summary: {
-        inviteId: invite.id,
-        inviteEmail: invite.inviteEmail
-      }
-    });
 
     return {
       opsUserId: opsUser.id,
@@ -979,6 +1172,8 @@ export class OpsService {
   async requestEmailOtp(input: {
     opsUserId: string;
     action: string;
+    /** Record the action will change. Optional so untargeted actions and older clients keep working. */
+    targetId?: string;
     requestIp: string;
     requestPath: string;
     method: string;
@@ -992,17 +1187,37 @@ export class OpsService {
     if (!opsUser || !opsUser.isActive) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Ops user not found', 404);
     }
+    const targetLabel = input.targetId ? await this.resolveOtpTargetLabel(input.action, input.targetId) : null;
     const code = crypto.randomInt(100000, 999999).toString();
     const codeHash = hashOpaqueToken(code);
     const expiresAt = new Date(Date.now() + OPS_OTP_TTL_MS);
-    const challenge = await prisma.opsOtpChallenge.create({
-      data: {
+    const challenge = await this.runAuditedMutation(async ({ tx, audit }) => {
+      const created = await (tx as unknown as OpsPrismaLike).opsOtpChallenge.create({
+        data: {
+          opsUserId: opsUser.id,
+          action: input.action,
+          ...(input.targetId ? { targetId: input.targetId } : {}),
+          codeHash,
+          status: 'PENDING',
+          expiresAt
+        }
+      });
+      await audit({
         opsUserId: opsUser.id,
-        action: input.action,
-        codeHash,
-        status: 'PENDING',
-        expiresAt
-      }
+        actionType: 'OTP_CHALLENGE_REQUESTED',
+        actionStatus: 'EXECUTED',
+        requestId: `otp-request:${created.id}`,
+        requestIp: input.requestIp,
+        requestPath: input.requestPath,
+        method: input.method,
+        summary: {
+          challengeId: created.id,
+          action: input.action,
+          expiresAt: expiresAt.toISOString(),
+          ...(input.targetId ? { targetId: input.targetId } : {})
+        }
+      });
+      return created;
     });
 
     const opsOtpJobId = `ops-otp-${challenge.id}-${Date.now()}`;
@@ -1012,7 +1227,8 @@ export class OpsService {
         template: 'OpsActionOtp',
         data: {
           name: opsUser.name,
-          action: input.action,
+          // Naming the target lets the operator spot a code requested for something else.
+          action: targetLabel ? `${input.action} (${targetLabel})` : input.action,
           code,
           expiresAt: expiresAt.toISOString()
         }
@@ -1032,43 +1248,163 @@ export class OpsService {
       throw error;
     }
 
-    await this.appendAuditLog({
-      opsUserId: opsUser.id,
-      actionType: 'OTP_CHALLENGE_REQUESTED',
-      actionStatus: 'EXECUTED',
-      requestId: `otp-request:${challenge.id}`,
-      requestIp: input.requestIp,
-      requestPath: input.requestPath,
-      method: input.method,
-      summary: {
-        challengeId: challenge.id,
-        action: input.action,
-        expiresAt: expiresAt.toISOString()
-      }
-    });
-
     return {
       challengeId: challenge.id,
       expiresAt: expiresAt.toISOString()
     };
   }
 
+  /** Human-readable target for the OTP email. Refuses a target that does not exist. */
+  private async resolveOtpTargetLabel(action: string, targetId: string): Promise<string> {
+    const prisma = this.fastify.prisma;
+    let label: string | null | undefined = targetId;
+    if (action === 'user-deactivate') {
+      label = (await prisma.opsUser.findUnique({ where: { id: targetId }, select: { email: true } }))?.email;
+    } else if (action === 'admin-user-deactivate' || action === 'admin-permissions-update') {
+      const user = await prisma.user.findUnique({ where: { id: targetId }, select: { email: true, role: true } });
+      label = user?.role === 'ADMIN' ? (user.email ?? targetId) : null;
+    } else if (action === 'invite-revoke') {
+      const select = { inviteEmail: true } as const;
+      label =
+        (await prisma.opsUserInvite.findUnique({ where: { id: targetId }, select }))?.inviteEmail ??
+        (await prisma.adminUserInvite.findUnique({ where: { id: targetId }, select }))?.inviteEmail;
+    }
+    if (!label) {
+      throw new AppError(ERROR_CODES.NOT_FOUND, 'The record this code is for was not found', 404);
+    }
+    return label;
+  }
+
+  /**
+   * Verifies an emailed OTP.
+   *
+   * With `expectedAction` the code is used up: it cannot authorise anything else afterwards. Without
+   * it (`POST /ops/otp/verify`) the code is only confirmed and the action still has to use it.
+   *
+   * Prefer `runOtpAuthorisedMutation`, which uses the code in the same transaction as the change.
+   */
   async verifyEmailOtp(input: {
     opsUserId: string;
     challengeId: string;
     code: string;
     expectedAction?: OpsCriticalOtpAction;
+    targetId?: string;
     requestIp: string;
     requestPath: string;
     method: string;
   }): Promise<{ verified: true }> {
+    const challenge = await this.checkOtpChallenge(input);
+
+    if (input.expectedAction) {
+      const claim: OpsOtpActionInput = { ...input, expectedAction: input.expectedAction };
+      await this.runAuditedMutation((context) => this.claimOtpChallenge(context, claim, challenge));
+      const requestContext = opsOtpRequestContext.getStore();
+      if (requestContext) requestContext.claimedChallengeId = challenge.id;
+      return { verified: true };
+    }
+
+    if (challenge.status === 'VERIFIED') {
+      return { verified: true };
+    }
+    await this.runAuditedMutation(async ({ tx, audit }) => {
+      // Atomic CAS: only verify if still pending (prevents races with concurrent verification)
+      const result = await (tx as unknown as OpsPrismaLike).opsOtpChallenge.updateMany({
+        where: { id: challenge.id, status: 'PENDING', consumedAt: null, failedAttempts: { lt: OPS_OTP_MAX_ATTEMPTS } },
+        data: { status: 'VERIFIED', verifiedAt: new Date() }
+      });
+      if (result.count === 0) throw this.otpUsedConcurrentlyError();
+      await audit({
+        opsUserId: input.opsUserId,
+        actionType: 'OTP_CHALLENGE_VERIFIED',
+        actionStatus: 'EXECUTED',
+        requestId: `otp-verified:${challenge.id}`,
+        requestIp: input.requestIp,
+        requestPath: input.requestPath,
+        method: input.method,
+        summary: { challengeId: challenge.id }
+      });
+    });
+    return { verified: true };
+  }
+
+  private otpUsedConcurrentlyError(): AppError {
+    return new AppError(
+      ERROR_CODES.CONFLICT,
+      'OTP challenge was concurrently consumed. Request a fresh OTP and retry.',
+      409,
+      {
+        kind: 'business_rule',
+        hintKey: 'ops_otp_challenge_consumed_concurrently',
+        retryable: false,
+        remediation: 'Click "Send OTP to email" to request a new code, then retry the action.'
+      }
+    );
+  }
+
+  /** Marks the code as used, inside the caller's transaction. */
+  private async claimOtpChallenge(
+    { tx, audit }: OpsAuditedMutationContext,
+    input: OpsOtpActionInput,
+    challenge: OpsOtpChallengeRecord
+  ): Promise<void> {
+    const now = new Date();
+    const result = await (tx as unknown as OpsPrismaLike).opsOtpChallenge.updateMany({
+      // The attempts are checked again here: wrong codes sent at the same time may have used them up.
+      where: { id: challenge.id, status: challenge.status, consumedAt: null, failedAttempts: { lt: OPS_OTP_MAX_ATTEMPTS } },
+      data: { status: 'VERIFIED', consumedAt: now, ...(challenge.status === 'PENDING' ? { verifiedAt: now } : {}) }
+    });
+    if (result.count === 0) throw this.otpUsedConcurrentlyError();
+    await audit({
+      opsUserId: input.opsUserId,
+      actionType: 'OTP_CHALLENGE_VERIFIED',
+      actionStatus: 'EXECUTED',
+      // A retry after a transient failure uses the same challenge again; `requestId` is unique.
+      requestId: `otp-used:${challenge.id}${challenge.requestHash ? `:retry-${now.getTime()}` : ''}`,
+      requestIp: input.requestIp,
+      requestPath: input.requestPath,
+      method: input.method,
+      summary: {
+        challengeId: challenge.id,
+        action: input.expectedAction,
+        ...(input.targetId ? { targetId: input.targetId, targetWasBound: Boolean(challenge.targetId) } : {})
+      }
+    });
+  }
+
+  /** Every check that does not change the challenge, plus counting a wrong code. */
+  private async checkOtpChallenge(input: {
+    opsUserId: string;
+    challengeId: string;
+    code: string;
+    expectedAction?: OpsCriticalOtpAction;
+    targetId?: string;
+    requestIp: string;
+    requestPath: string;
+    method: string;
+  }): Promise<OpsOtpChallengeRecord> {
     const prisma = this.prisma();
     const challenge = await prisma.opsOtpChallenge.findUnique({ where: { id: input.challengeId } });
     if (!challenge || challenge.opsUserId !== input.opsUserId) {
-      throw new AppError(ERROR_CODES.NOT_FOUND, 'OTP challenge not found', 404);
+      throw new AppError(ERROR_CODES.NOT_FOUND, 'OTP challenge not found', 404, {
+        kind: 'auth',
+        hintKey: 'ops_otp_challenge_not_found',
+        retryable: false
+      });
     }
     if (input.expectedAction && challenge.action !== input.expectedAction) {
-      throw new AppError(ERROR_CODES.FORBIDDEN, 'OTP challenge action mismatch', 403);
+      throw new AppError(ERROR_CODES.FORBIDDEN, 'OTP challenge action mismatch', 403, {
+        kind: 'auth',
+        hintKey: 'ops_otp_action_mismatch',
+        retryable: false
+      });
+    }
+    if (input.expectedAction && challenge.targetId && challenge.targetId !== input.targetId) {
+      throw new AppError(ERROR_CODES.FORBIDDEN, 'This code was requested for a different record', 403, {
+        kind: 'auth',
+        hintKey: 'ops_otp_target_mismatch',
+        retryable: false,
+        remediation: 'Click "Send OTP to email" to request a code for this record.'
+      });
     }
     const normalizedCode = normalizeOpsOtpCode(input.code);
     if (normalizedCode.length !== 6) {
@@ -1077,40 +1413,27 @@ export class OpsService {
         hintKey: 'ops_otp_invalid_format'
       });
     }
-    const incomingHash = hashOpaqueToken(normalizedCode);
-    // Idempotent retry path: if OTP was already VERIFIED by an earlier request
-    // (for example, verification succeeded but a downstream step failed), allow
-    // one-click retries with the same still-unexpired code instead of forcing a
-    // fresh OTP request. This is safe because the user must still provide the
-    // same correct code hash and have a valid ops session.
-    if (challenge.status === 'VERIFIED') {
-      if (challenge.expiresAt.getTime() >= Date.now() && incomingHash === challenge.codeHash) {
-        return { verified: true };
-      }
+
+    // After a transient failure only the identical request may use the code again.
+    const reservedForOtherRequest =
+      Boolean(challenge.requestHash) && challenge.requestHash !== opsOtpRequestContext.getStore()?.requestHash;
+    const usable =
+      (challenge.status === 'PENDING' || challenge.status === 'VERIFIED') &&
+      challenge.failedAttempts < OPS_OTP_MAX_ATTEMPTS &&
+      !challenge.consumedAt &&
+      !reservedForOtherRequest;
+    if (!usable) {
+      const currentStatus = challenge.consumedAt || reservedForOtherRequest ? 'USED' : challenge.status;
       throw new AppError(
         ERROR_CODES.CONFLICT,
-        `OTP challenge is not pending (current status: ${challenge.status}). Request a fresh OTP and retry.`,
+        `OTP challenge is not pending (current status: ${currentStatus}). Request a fresh OTP and retry.`,
         409,
         {
           kind: 'business_rule',
           hintKey: 'ops_otp_challenge_not_pending',
           retryable: false,
           remediation: 'Click "Send OTP to email" to request a new code, then retry the action.',
-          currentStatus: challenge.status
-        }
-      );
-    }
-    if (challenge.status !== 'PENDING') {
-      throw new AppError(
-        ERROR_CODES.CONFLICT,
-        `OTP challenge is not pending (current status: ${challenge.status}). Request a fresh OTP and retry.`,
-        409,
-        {
-          kind: 'business_rule',
-          hintKey: 'ops_otp_challenge_not_pending',
-          retryable: false,
-          remediation: 'Click "Send OTP to email" to request a new code, then retry the action.',
-          currentStatus: challenge.status
+          currentStatus
         }
       );
     }
@@ -1128,22 +1451,26 @@ export class OpsService {
       });
     }
 
-    if (incomingHash !== challenge.codeHash) {
-      const attempts = challenge.failedAttempts + 1;
-      // Atomic CAS: only update if still PENDING (prevents races with concurrent expiry).
-      await prisma.opsOtpChallenge.updateMany({
-        where: { id: challenge.id, status: 'PENDING' },
-        data: {
-          failedAttempts: attempts,
-          ...(attempts >= OPS_OTP_MAX_ATTEMPTS ? { status: 'FAILED' as OpsOtpChallengeStatus } : {})
-        }
+    if (hashOpaqueToken(normalizedCode) !== challenge.codeHash) {
+      // Counted by the database: codes tried at the same moment all read the same count above.
+      const [counted] = await prisma.opsOtpChallenge.updateManyAndReturn({
+        where: { id: challenge.id, failedAttempts: { lt: OPS_OTP_MAX_ATTEMPTS } },
+        data: { failedAttempts: { increment: 1 } }
       });
+      // No row: other attempts have already used up the limit.
+      const attempts = counted?.failedAttempts ?? OPS_OTP_MAX_ATTEMPTS;
+      if (attempts >= OPS_OTP_MAX_ATTEMPTS) {
+        await prisma.opsOtpChallenge.updateMany({
+          where: { id: challenge.id, status: { in: ['PENDING', 'VERIFIED'] }, consumedAt: null },
+          data: { status: 'FAILED' }
+        });
+      }
 
       await this.appendAuditLog({
         opsUserId: input.opsUserId,
         actionType: 'OTP_CHALLENGE_FAILED',
         actionStatus: 'FAILED',
-        requestId: `otp-failed:${challenge.id}:${attempts}`,
+        requestId: `otp-failed:${challenge.id}:${crypto.randomUUID()}`,
         requestIp: input.requestIp,
         requestPath: input.requestPath,
         method: input.method,
@@ -1166,39 +1493,7 @@ export class OpsService {
       });
     }
 
-    // Atomic CAS: only verify if still pending (prevents races with concurrent verification)
-    const verifyResult = await prisma.opsOtpChallenge.updateMany({
-      where: { id: challenge.id, status: 'PENDING' },
-      data: { status: 'VERIFIED', verifiedAt: new Date() }
-    });
-    if (verifyResult.count === 0) {
-      throw new AppError(
-        ERROR_CODES.CONFLICT,
-        'OTP challenge was concurrently consumed. Request a fresh OTP and retry.',
-        409,
-        {
-          kind: 'business_rule',
-          hintKey: 'ops_otp_challenge_consumed_concurrently',
-          retryable: false,
-          remediation: 'Click "Send OTP to email" to request a new code, then retry the action.'
-        }
-      );
-    }
-
-    await this.appendAuditLog({
-      opsUserId: input.opsUserId,
-      actionType: 'OTP_CHALLENGE_VERIFIED',
-      actionStatus: 'EXECUTED',
-      requestId: `otp-verified:${challenge.id}`,
-      requestIp: input.requestIp,
-      requestPath: input.requestPath,
-      method: input.method,
-      summary: {
-        challengeId: challenge.id
-      }
-    });
-
-    return { verified: true };
+    return challenge;
   }
 
   async saveConfigDraft(input: {
@@ -1217,8 +1512,7 @@ export class OpsService {
     requiresRestart: boolean;
     masked: Array<{ key: string; maskedValue: string }>;
   }> {
-    const prisma = this.prisma();
-    await this.verifyEmailOtp({
+    const otp: OpsOtpActionInput = {
       opsUserId: input.opsUserId,
       challengeId: input.challengeId,
       code: input.otpCode,
@@ -1226,7 +1520,9 @@ export class OpsService {
       requestIp: input.requestIp,
       requestPath: input.requestPath,
       method: input.method
-    });
+    };
+    // Check the code before reporting on the draft.
+    await this.checkOtpChallenge(otp);
 
     const validation = await this.validateConfigDraft({
       opsUserId: input.opsUserId,
@@ -1247,6 +1543,7 @@ export class OpsService {
     const keyVersion = resolveOpsEncryptionKeyVersion();
     const savedKeys: string[] = [];
     const masked: Array<{ key: string; maskedValue: string }> = [];
+    const writes: Array<{ key: string; prismaDomain: ReturnType<typeof toPrismaOpsConfigDomain>; value: string }> = [];
     let primaryDomain: OpsConfigDomain | null = input.domain ?? null;
 
     for (const [key, value] of Object.entries(input.values)) {
@@ -1258,75 +1555,63 @@ export class OpsService {
       if (!resolvedDomain) {
         continue;
       }
-      if (input.domain && resolvedDomain !== input.domain) {
-        throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Key ${key} does not belong to domain ${input.domain}`, 400);
-      }
-
       primaryDomain = primaryDomain ?? resolvedDomain;
-      const prismaDomain = toPrismaOpsConfigDomain(resolvedDomain);
       const normalized = normalizeConfigValue(value);
-
-      if (!normalized) {
-        await prisma.opsConfigSecret.updateMany({
-          where: {
-            domain: prismaDomain,
-            secretKey: key,
-            isActive: true
-          },
-          data: {
-            isActive: false,
-            opsUserId: input.opsUserId
-          }
-        });
-        savedKeys.push(key);
-        masked.push({ key, maskedValue: '••••••••' });
-        continue;
-      }
-
-      await prisma.opsConfigSecret.upsert({
-        where: {
-          domain_secretKey: {
-            domain: prismaDomain,
-            secretKey: key
-          }
-        },
-        create: {
-          opsUserId: input.opsUserId,
-          domain: prismaDomain,
-          secretKey: key,
-          encryptedValue: encryptOpsConfigValue(normalized),
-          keyVersion,
-          requiresRestart: true,
-          isActive: true
-        },
-        update: {
-          opsUserId: input.opsUserId,
-          encryptedValue: encryptOpsConfigValue(normalized),
-          keyVersion,
-          requiresRestart: true,
-          isActive: true
-        }
-      });
+      writes.push({ key, prismaDomain: toPrismaOpsConfigDomain(resolvedDomain), value: normalized });
       savedKeys.push(key);
-      masked.push({ key, maskedValue: maskSecretValue(normalized) });
+      masked.push({ key, maskedValue: normalized ? maskSecretValue(normalized) : '••••••••' });
     }
 
     const responseDomain = primaryDomain ?? input.domain ?? 'core';
 
-    await this.appendAuditLog({
-      opsUserId: input.opsUserId,
-      actionType: 'ENV_UPDATE',
-      actionStatus: 'EXECUTED',
-      requestId: `config-save:${crypto.randomUUID()}`,
-      requestIp: input.requestIp,
-      requestPath: input.requestPath,
-      method: input.method,
-      summary: {
-        domain: responseDomain,
-        savedKeys,
-        requiresRestart: true,
-        dbBacked: true
+    // All keys, the used code and the audit entry are saved together, or none of them are.
+    await this.runOtpAuthorisedMutation(otp, async ({ tx, audit }) => {
+      const prisma = tx as unknown as OpsPrismaLike;
+      for (const { key, prismaDomain, value } of writes) {
+        if (!value) {
+          await prisma.opsConfigSecret.updateMany({
+            where: {
+              domain: prismaDomain,
+              secretKey: key,
+              isActive: true
+            },
+            data: {
+              isActive: false,
+              opsUserId: input.opsUserId
+            }
+          });
+          continue;
+        }
+
+        const saved = {
+          opsUserId: input.opsUserId,
+          encryptedValue: encryptOpsConfigValue(value),
+          keyVersion,
+          requiresRestart: true,
+          isActive: true
+        };
+        await prisma.opsConfigSecret.upsert({
+          where: { domain_secretKey: { domain: prismaDomain, secretKey: key } },
+          create: { ...saved, domain: prismaDomain, secretKey: key },
+          update: saved
+        });
       }
+
+      await audit({
+        opsUserId: input.opsUserId,
+        actionType: 'ENV_UPDATE',
+        actionStatus: 'EXECUTED',
+        requestId: `config-save:${crypto.randomUUID()}`,
+        requestIp: input.requestIp,
+        requestPath: input.requestPath,
+        method: input.method,
+        summary: {
+          domain: responseDomain,
+          savedKeys,
+          requiresRestart: true,
+          dbBacked: true
+        }
+      });
     });
 
     return {
@@ -1344,44 +1629,40 @@ export class OpsService {
     method: string;
     actorOpsUserId?: string;
   }): Promise<{ cleaned: number }> {
-    const prisma = this.prisma();
-    const expired = await prisma.opsUserInvite.findMany({
-      where: {
-        status: { in: ['CREATED', 'EMAIL_SENT'] },
-        expiresAt: { lt: new Date() }
-      }
-    });
-
-    if (expired.length > 0) {
-      await prisma.opsUserInvite.updateMany({
-        where: {
-          id: {
-            in: expired.map((invite: { id: string }) => invite.id)
-          },
-          status: { in: ['CREATED', 'EMAIL_SENT'] }
-        },
-        data: { status: 'EXPIRED_CLEANED' }
-      });
-    }
-
     const resolvedActorId = await this.resolveAuditActorOpsUserId(input.actorOpsUserId);
-    for (const invite of expired) {
-      await this.appendAuditLog({
-        opsUserId: resolvedActorId,
-        actionType: 'INVITE_EXPIRED_CLEANED',
-        actionStatus: 'EXECUTED',
-        requestId: `invite-cleanup:${invite.id}`,
-        requestIp: input.requestIp,
-        requestPath: input.requestPath,
-        method: input.method,
-        summary: {
-          inviteId: invite.id,
-          inviteEmail: invite.inviteEmail
-        }
+    return this.runAuditedMutation(async ({ tx, audit }) => {
+      const prisma = tx as unknown as OpsPrismaLike;
+      const active = { status: { in: ['CREATED', 'EMAIL_SENT'] } };
+      const expired = await prisma.opsUserInvite.findMany({
+        where: { ...active, expiresAt: { lt: new Date() } },
+        orderBy: { createdAt: 'asc' },
+        take: OPS_INVITE_CLEANUP_BATCH
       });
-    }
 
-    return { cleaned: expired.length };
+      let cleaned = 0;
+      for (const invite of expired) {
+        const result = await prisma.opsUserInvite.updateMany({
+          where: { id: invite.id, ...active },
+          data: { status: 'EXPIRED_CLEANED' }
+        });
+        if (result.count === 0) continue;
+        cleaned += 1;
+        await audit({
+          opsUserId: resolvedActorId,
+          actionType: 'INVITE_EXPIRED_CLEANED',
+          actionStatus: 'EXECUTED',
+          requestId: `invite-cleanup:${invite.id}`,
+          requestIp: input.requestIp,
+          requestPath: input.requestPath,
+          method: input.method,
+          summary: {
+            inviteId: invite.id,
+            inviteEmail: invite.inviteEmail
+          }
+        });
+      }
+      return { cleaned };
+    });
   }
 
   async getConfigOverview(input: {
@@ -1690,49 +1971,51 @@ export class OpsService {
     requestPath: string;
     method: string;
   }): Promise<{ inviteId: string; revoked: true }> {
-    await this.verifyEmailOtp({
+    const otp: OpsOtpActionInput = {
       opsUserId: input.revokerOpsUserId,
       challengeId: input.challengeId,
       code: input.otpCode,
       expectedAction: 'invite-revoke',
+      targetId: input.inviteId,
       requestIp: input.requestIp,
       requestPath: input.requestPath,
       method: input.method
-    });
+    };
+    return this.runOtpAuthorisedMutation(otp, async ({ tx, audit }) => {
+      const prisma = tx as unknown as OpsPrismaLike;
+      const invite = await prisma.opsUserInvite.findUnique({ where: { id: input.inviteId } });
 
-    const prisma = this.prisma();
-    const invite = await prisma.opsUserInvite.findUnique({ where: { id: input.inviteId } });
-
-    if (!invite) {
-      throw new AppError(ERROR_CODES.NOT_FOUND, 'Ops invite not found', 404);
-    }
-    if (!['CREATED', 'EMAIL_SENT'].includes(invite.status)) {
-      throw new AppError(ERROR_CODES.CONFLICT, 'Ops invite is no longer active and cannot be revoked', 409);
-    }
-
-    const revokeResult = await prisma.opsUserInvite.updateMany({
-      where: { id: input.inviteId, status: { in: ['CREATED', 'EMAIL_SENT'] } },
-      data: { status: 'CANCELLED' }
-    });
-    if (revokeResult.count === 0) {
-      throw new AppError(ERROR_CODES.CONFLICT, 'Ops invite was concurrently consumed or revoked', 409);
-    }
-
-    await this.appendAuditLog({
-      opsUserId: input.revokerOpsUserId,
-      actionType: 'INVITE_REVOKED',
-      actionStatus: 'EXECUTED',
-      requestId: `invite-revoke:${input.inviteId}`,
-      requestIp: input.requestIp,
-      requestPath: input.requestPath,
-      method: input.method,
-      summary: {
-        inviteId: input.inviteId,
-        inviteEmail: invite.inviteEmail
+      if (!invite) {
+        throw new AppError(ERROR_CODES.NOT_FOUND, 'Ops invite not found', 404);
       }
-    });
+      if (!['CREATED', 'EMAIL_SENT'].includes(invite.status)) {
+        throw new AppError(ERROR_CODES.CONFLICT, 'Ops invite is no longer active and cannot be revoked', 409);
+      }
 
-    return { inviteId: input.inviteId, revoked: true };
+      const revokeResult = await prisma.opsUserInvite.updateMany({
+        where: { id: input.inviteId, status: { in: ['CREATED', 'EMAIL_SENT'] } },
+        data: { status: 'CANCELLED' }
+      });
+      if (revokeResult.count === 0) {
+        throw new AppError(ERROR_CODES.CONFLICT, 'Ops invite was concurrently consumed or revoked', 409);
+      }
+
+      await audit({
+        opsUserId: input.revokerOpsUserId,
+        actionType: 'INVITE_REVOKED',
+        actionStatus: 'EXECUTED',
+        requestId: `invite-revoke:${input.inviteId}`,
+        requestIp: input.requestIp,
+        requestPath: input.requestPath,
+        method: input.method,
+        summary: {
+          inviteId: input.inviteId,
+          inviteEmail: invite.inviteEmail
+        }
+      });
+
+      return { inviteId: input.inviteId, revoked: true as const };
+    });
   }
 
   /**
@@ -1750,7 +2033,6 @@ export class OpsService {
       email: string;
       name: string;
       permissions: string[];
-      mfaEnabled: boolean;
       isActive: boolean;
       ipAllowlist: string[];
       lastLoginAt: string | null;
@@ -1776,7 +2058,6 @@ export class OpsService {
           email: true,
           name: true,
           permissions: true,
-          mfaEnabled: true,
           isActive: true,
           ipAllowlist: true,
           lastLoginAt: true,
@@ -1792,7 +2073,6 @@ export class OpsService {
         email: u.email,
         name: u.name,
         permissions: normalizeStoredOpsPermissions(u.permissions),
-        mfaEnabled: u.mfaEnabled,
         isActive: u.isActive,
         ipAllowlist: u.ipAllowlist,
         lastLoginAt: u.lastLoginAt ? u.lastLoginAt.toISOString() : null,
@@ -1807,7 +2087,7 @@ export class OpsService {
   /**
    * Returns full profile for a single ops user by ID.
    * @param opsUserId - The ops user's UUID.
-   * @returns Full profile including permissions, MFA status, and IP allowlist.
+   * @returns Full profile including permissions and IP allowlist.
    */
   async getOpsUserById(opsUserId: string): Promise<{
     id: string;
@@ -1815,7 +2095,6 @@ export class OpsService {
     name: string;
     phone: string | null;
     permissions: string[];
-    mfaEnabled: boolean;
     isActive: boolean;
     ipAllowlist: string[];
     lastLoginAt: string | null;
@@ -1829,7 +2108,6 @@ export class OpsService {
         name: true,
         phone: true,
         permissions: true,
-        mfaEnabled: true,
         isActive: true,
         ipAllowlist: true,
         lastLoginAt: true,
@@ -1847,7 +2125,6 @@ export class OpsService {
       name: opsUser.name,
       phone: opsUser.phone ?? null,
       permissions: normalizeStoredOpsPermissions(opsUser.permissions),
-      mfaEnabled: opsUser.mfaEnabled,
       isActive: opsUser.isActive,
       ipAllowlist: opsUser.ipAllowlist,
       lastLoginAt: opsUser.lastLoginAt ? opsUser.lastLoginAt.toISOString() : null,
@@ -1871,53 +2148,56 @@ export class OpsService {
     requestPath: string;
     method: string;
   }): Promise<{ opsUserId: string; deactivated: true }> {
-    await this.verifyEmailOtp({
-      opsUserId: input.requestorOpsUserId,
-      challengeId: input.challengeId,
-      code: input.otpCode,
-      expectedAction: 'user-deactivate',
-      requestIp: input.requestIp,
-      requestPath: input.requestPath,
-      method: input.method
-    });
-
     if (input.targetOpsUserId === input.requestorOpsUserId) {
       throw new AppError(ERROR_CODES.FORBIDDEN, 'Ops user cannot deactivate their own account', 403);
     }
 
-    const target = await this.prisma().opsUser.findUnique({ where: { id: input.targetOpsUserId } });
-    if (!target) {
-      throw new AppError(ERROR_CODES.NOT_FOUND, 'Ops user not found', 404);
-    }
-    if (!target.isActive) {
-      throw new AppError(ERROR_CODES.CONFLICT, 'Ops user is already deactivated', 409);
-    }
-
-    // Atomic CAS: only deactivate if still active (prevents races with concurrent deactivation)
-    const deactivateResult = await this.prisma().opsUser.updateMany({
-      where: { id: input.targetOpsUserId, isActive: true },
-      data: { isActive: false }
-    });
-    if (deactivateResult.count === 0) {
-      throw new AppError(ERROR_CODES.CONFLICT, 'Ops user was concurrently deactivated', 409);
-    }
-
-    await this.appendAuditLog({
+    const otp: OpsOtpActionInput = {
       opsUserId: input.requestorOpsUserId,
-      actionType: 'USER_DEACTIVATED',
-      actionStatus: 'EXECUTED',
-      requestId: `user-deactivate:${input.targetOpsUserId}:${crypto.randomUUID()}`,
+      challengeId: input.challengeId,
+      code: input.otpCode,
+      expectedAction: 'user-deactivate',
+      targetId: input.targetOpsUserId,
       requestIp: input.requestIp,
       requestPath: input.requestPath,
-      method: input.method,
-      summary: {
-        targetOpsUserId: input.targetOpsUserId,
-        targetEmail: target.email,
-        reason: input.reason
+      method: input.method
+    };
+    return this.runOtpAuthorisedMutation(otp, async ({ tx, audit }) => {
+      const prisma = tx as unknown as OpsPrismaLike;
+      const target = await prisma.opsUser.findUnique({ where: { id: input.targetOpsUserId } });
+      if (!target) {
+        throw new AppError(ERROR_CODES.NOT_FOUND, 'Ops user not found', 404);
       }
-    });
+      if (!target.isActive) {
+        throw new AppError(ERROR_CODES.CONFLICT, 'Ops user is already deactivated', 409);
+      }
 
-    return { opsUserId: input.targetOpsUserId, deactivated: true };
+      // Atomic CAS: only deactivate if still active (prevents races with concurrent deactivation)
+      const deactivateResult = await prisma.opsUser.updateMany({
+        where: { id: input.targetOpsUserId, isActive: true },
+        data: { isActive: false }
+      });
+      if (deactivateResult.count === 0) {
+        throw new AppError(ERROR_CODES.CONFLICT, 'Ops user was concurrently deactivated', 409);
+      }
+
+      await audit({
+        opsUserId: input.requestorOpsUserId,
+        actionType: 'USER_DEACTIVATED',
+        actionStatus: 'EXECUTED',
+        requestId: `user-deactivate:${input.targetOpsUserId}:${crypto.randomUUID()}`,
+        requestIp: input.requestIp,
+        requestPath: input.requestPath,
+        method: input.method,
+        summary: {
+          targetOpsUserId: input.targetOpsUserId,
+          targetEmail: target.email,
+          reason: input.reason
+        }
+      });
+
+      return { opsUserId: input.targetOpsUserId, deactivated: true as const };
+    });
   }
 
   /**
@@ -2015,26 +2295,64 @@ export class OpsService {
     requestPath: string;
     method: string;
   }): Promise<{ adminUserId: string; deactivated: true }> {
-    await this.verifyEmailOtp({
+    const otp: OpsOtpActionInput = {
       opsUserId: input.requestorOpsUserId,
       challengeId: input.challengeId,
       code: input.otpCode,
       expectedAction: 'admin-user-deactivate',
+      targetId: input.targetAdminUserId,
       requestIp: input.requestIp,
       requestPath: input.requestPath,
       method: input.method
-    });
+    };
+    return this.runOtpAuthorisedMutation(otp, async ({ tx, audit }) => {
+      const target = await this.findActiveMerchantAdminOrThrow(tx, input.targetAdminUserId);
 
-    const target = await this.prisma().user.findUnique({
-      where: { id: input.targetAdminUserId },
-      select: {
-        id: true,
-        email: true,
-        role: true,
-        isBanned: true,
-        firstName: true,
-        lastName: true
+      const deactivateResult = await tx.user.updateMany({
+        where: { id: input.targetAdminUserId, role: 'ADMIN', isBanned: false },
+        data: {
+          isBanned: true,
+          bannedAt: new Date(),
+          bannedReason: `[ops:deactivate] ${input.reason.trim()}`
+        }
+      });
+      if (deactivateResult.count === 0) {
+        throw new AppError(ERROR_CODES.CONFLICT, 'Merchant admin was concurrently deactivated', 409);
       }
+
+      await tx.refreshToken.updateMany({
+        where: { userId: input.targetAdminUserId, revokedAt: null },
+        data: { revokedAt: new Date() }
+      });
+
+      const nameParts = [target.firstName, target.lastName].filter((part): part is string => Boolean(part?.trim()));
+      const displayName = nameParts.join(' ').trim() || target.email || 'Merchant admin';
+
+      await audit({
+        opsUserId: input.requestorOpsUserId,
+        actionType: 'USER_DEACTIVATED',
+        actionStatus: 'EXECUTED',
+        requestId: `admin-user-deactivate:${input.targetAdminUserId}:${crypto.randomUUID()}`,
+        requestIp: input.requestIp,
+        requestPath: input.requestPath,
+        method: input.method,
+        summary: {
+          targetType: 'merchant_admin',
+          targetAdminUserId: input.targetAdminUserId,
+          targetEmail: target.email,
+          targetName: displayName,
+          reason: input.reason
+        }
+      });
+
+      return { adminUserId: input.targetAdminUserId, deactivated: true as const };
+    });
+  }
+
+  private async findActiveMerchantAdminOrThrow(tx: Prisma.TransactionClient, adminUserId: string) {
+    const target = await tx.user.findUnique({
+      where: { id: adminUserId },
+      select: { id: true, email: true, role: true, isBanned: true, firstName: true, lastName: true }
     });
     if (!target || target.role !== 'ADMIN') {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Merchant admin user not found', 404);
@@ -2042,45 +2360,76 @@ export class OpsService {
     if (target.isBanned) {
       throw new AppError(ERROR_CODES.CONFLICT, 'Merchant admin is already deactivated', 409);
     }
+    return target;
+  }
 
-    const deactivateResult = await this.prisma().user.updateMany({
-      where: { id: input.targetAdminUserId, role: 'ADMIN', isBanned: false },
-      data: {
-        isBanned: true,
-        bannedAt: new Date(),
-        bannedReason: `[ops:deactivate] ${input.reason.trim()}`
-      }
-    });
-    if (deactivateResult.count === 0) {
-      throw new AppError(ERROR_CODES.CONFLICT, 'Merchant admin was concurrently deactivated', 409);
-    }
-
-    await this.prisma().refreshToken.updateMany({
-      where: { userId: input.targetAdminUserId, revokedAt: null },
-      data: { revokedAt: new Date() }
-    });
-
-    const nameParts = [target.firstName, target.lastName].filter((part): part is string => Boolean(part?.trim()));
-    const displayName = nameParts.join(' ').trim() || target.email || 'Merchant admin';
-
-    await this.appendAuditLog({
+  /**
+   * Replaces a merchant admin's permission grants. Ops permissions are never grantable here.
+   *
+   * Takes effect when the admin's access token is next issued (refresh or sign-in): permissions are
+   * a snapshot inside the token. To cut access off at once, deactivate the account instead.
+   */
+  async updateMerchantAdminPermissions(input: {
+    targetAdminUserId: string;
+    requestorOpsUserId: string;
+    permissions: string[];
+    reason: string;
+    challengeId: string;
+    otpCode: string;
+    requestIp: string;
+    requestPath: string;
+    method: string;
+  }): Promise<{ adminUserId: string; permissions: string[] }> {
+    const permissions = normalizeMerchantGrantablePermissions(input.permissions);
+    const otp: OpsOtpActionInput = {
       opsUserId: input.requestorOpsUserId,
-      actionType: 'USER_DEACTIVATED',
-      actionStatus: 'EXECUTED',
-      requestId: `admin-user-deactivate:${input.targetAdminUserId}:${crypto.randomUUID()}`,
+      challengeId: input.challengeId,
+      code: input.otpCode,
+      expectedAction: 'admin-permissions-update',
+      targetId: input.targetAdminUserId,
       requestIp: input.requestIp,
       requestPath: input.requestPath,
-      method: input.method,
-      summary: {
-        targetType: 'merchant_admin',
-        targetAdminUserId: input.targetAdminUserId,
-        targetEmail: target.email,
-        targetName: displayName,
-        reason: input.reason
-      }
-    });
+      method: input.method
+    };
+    return this.runOtpAuthorisedMutation(otp, async ({ tx, audit }) => {
+      const target = await this.findActiveMerchantAdminOrThrow(tx, input.targetAdminUserId);
+      const grants = await tx.adminPermissionGrant.findMany({
+        where: { userId: target.id },
+        select: { permission: true },
+        orderBy: { permission: 'asc' }
+      });
+      const before = grants.map((grant) => grant.permission);
 
-    return { adminUserId: input.targetAdminUserId, deactivated: true };
+      await tx.adminPermissionGrant.deleteMany({
+        where: { userId: target.id, permission: { notIn: permissions } }
+      });
+      await tx.adminPermissionGrant.createMany({
+        data: permissions.map((permission) => ({ userId: target.id, permission })),
+        skipDuplicates: true
+      });
+
+      await audit({
+        opsUserId: input.requestorOpsUserId,
+        actionType: 'ADMIN_PERMISSIONS_UPDATED',
+        actionStatus: 'EXECUTED',
+        requestId: `admin-permissions:${crypto.randomUUID()}`,
+        requestIp: input.requestIp,
+        requestPath: input.requestPath,
+        method: input.method,
+        previousState: { permissions: before },
+        newState: { permissions },
+        summary: {
+          targetType: 'merchant_admin',
+          targetAdminUserId: target.id,
+          targetEmail: target.email,
+          added: permissions.filter((permission) => !before.includes(permission)),
+          removed: before.filter((permission) => !(permissions as string[]).includes(permission)),
+          reason: input.reason
+        }
+      });
+
+      return { adminUserId: target.id, permissions };
+    });
   }
 
   /**
@@ -2177,7 +2526,7 @@ export class OpsService {
           setByOpsUserId: input.requesterId,
           setAt: nowIso
         };
-        activationJobId = `maintenance-activation-${nowMs}`;
+        activationJobId = buildMaintenanceActivationJobId(nowIso);
       }
     } else {
       // Exiting maintenance (or staying in normal/reduced/emergency). Clear
@@ -2194,19 +2543,26 @@ export class OpsService {
       };
     }
 
-    // Persist to Postgres first (source of truth), then refresh Redis cache
-    // + in-process memo. We deliberately keep the legacy Redis-only key
-    // (`ops:load_shed:mode`) in sync via `setLoadShedMode` so any code path
-    // still consulting it directly sees a consistent mode string.
+    // Persist to Postgres first (source of truth), then refresh the Redis
+    // fallback copy + in-process memo.
     await writeMaintenanceState({ prisma, redis, record: nextRecord, now: () => nowMs });
-    try {
-      await setLoadShedMode(input.request, nextRecord.mode);
-    } catch {
-      // Best-effort — the durable write already succeeded. The mode is
-      // resolved from the maintenance state cache on the next request.
-    }
     invalidateLoadShedProcessCache();
     invalidateMaintenanceProcessCache();
+
+    // The cutover job of a pending window that this change just ended must not cut
+    // over the next one early. The worker also ignores a job whose window is over, so
+    // a failed removal is harmless.
+    if (previous.mode === 'maintenance' && previous.phase === 'pending') {
+      const staleJobId = buildMaintenanceActivationJobId(previous.setAt);
+      try {
+        await this.fastify.queues?.cartCleanup?.remove(staleJobId);
+      } catch (removeErr) {
+        this.fastify.log.warn(
+          { err: removeErr, jobId: staleJobId },
+          '[setLoadShedModeDirect] stale maintenance-activation job could not be removed; the worker will ignore it'
+        );
+      }
+    }
 
     // For maintenance transitions that need an activation job, enqueue it
     // after the durable write succeeds. The worker drains queues + payments
@@ -2344,7 +2700,7 @@ export class OpsService {
     requestPath: string;
     method: string;
   }): Promise<{ deliveryEnabled: boolean; updated: boolean; setAt: string }> {
-    await this.verifyEmailOtp({
+    const otp: OpsOtpActionInput = {
       opsUserId: input.requesterId,
       challengeId: input.challengeId,
       code: input.otpCode,
@@ -2352,35 +2708,40 @@ export class OpsService {
       requestIp: input.requestIp,
       requestPath: input.requestPath,
       method: input.method
-    });
-
-    const previous = await readDeliveryMode(this.fastify.prisma);
-    const setAt = new Date();
-    await writeDeliveryMode(this.fastify.prisma, {
-      deliveryEnabled: input.deliveryEnabled,
-      reason: input.reason,
-      setByOpsUserId: input.requesterId,
-      setAt
-    });
-
-    await this.appendAuditLog({
-      opsUserId: input.requesterId,
-      actionType: 'DELIVERY_MODE_CHANGE',
-      actionStatus: 'EXECUTED',
-      requestId: crypto.randomUUID(),
-      requestIp: input.requestIp,
-      requestPath: input.requestPath,
-      method: input.method,
-      previousState: { deliveryEnabled: previous.deliveryEnabled },
-      newState: { deliveryEnabled: input.deliveryEnabled },
-      summary: { reason: input.reason }
-    });
-
-    return {
-      deliveryEnabled: input.deliveryEnabled,
-      updated: previous.deliveryEnabled !== input.deliveryEnabled,
-      setAt: setAt.toISOString()
     };
+
+    const result = await this.runOtpAuthorisedMutation(otp, async ({ tx, audit }) => {
+      const previous = await readDeliveryMode(tx);
+      const setAt = new Date();
+      await writeDeliveryMode(tx, {
+        deliveryEnabled: input.deliveryEnabled,
+        reason: input.reason,
+        setByOpsUserId: input.requesterId,
+        setAt
+      });
+
+      await audit({
+        opsUserId: input.requesterId,
+        actionType: 'DELIVERY_MODE_CHANGE',
+        actionStatus: 'EXECUTED',
+        requestId: crypto.randomUUID(),
+        requestIp: input.requestIp,
+        requestPath: input.requestPath,
+        method: input.method,
+        previousState: { deliveryEnabled: previous.deliveryEnabled },
+        newState: { deliveryEnabled: input.deliveryEnabled },
+        summary: { reason: input.reason }
+      });
+
+      return {
+        deliveryEnabled: input.deliveryEnabled,
+        updated: previous.deliveryEnabled !== input.deliveryEnabled,
+        setAt: setAt.toISOString()
+      };
+    });
+    // After the commit: this process answers with the new mode straight away.
+    forgetDeliveryModeMemo(this.fastify.prisma);
+    return result;
   }
 
   /**
@@ -2580,7 +2941,18 @@ export class OpsService {
 
     const ttl = getLoginOtpTtlSeconds();
 
-    if (!opsUser || !opsUser.isActive) {
+    // Same reply as an unknown account, so the allowlist does not reveal which emails exist.
+    const blockedByIp =
+      opsUser?.isActive === true &&
+      (await this.isBlockedByIpAllowlist({
+        opsUserId: opsUser.id,
+        ipAllowlist: opsUser.ipAllowlist,
+        requestIp: input.requestIp,
+        requestPath: '/api/v1/ops/auth/login/request-otp',
+        method: 'POST'
+      }));
+
+    if (!opsUser || !opsUser.isActive || blockedByIp) {
       // Blind audit: record the failed attempt using system actor to preserve anti-enumeration
       // (same response regardless — attacker cannot distinguish found vs not-found)
       const systemActorId = await this.resolveAuditActorOpsUserId(undefined);
@@ -2627,10 +2999,22 @@ export class OpsService {
     const otp = crypto.randomInt(100000, 999999).toString();
     const otpHash = hashOpaqueToken(otp);
 
+    const jobId = `ops-login-otp-${opsUser.id}-${Date.now()}`;
+    // Recorded first: if this fails, no code has been sent and the operator simply tries again.
+    await this.appendAuditLog({
+      opsUserId: opsUser.id,
+      actionType: 'OTP_CHALLENGE_REQUESTED',
+      actionStatus: 'EXECUTED',
+      requestId: jobId,
+      requestIp: input.requestIp,
+      requestPath: '/api/v1/ops/auth/login/request-otp',
+      method: 'POST',
+      summary: { channel: 'email', action: 'ops-login' }
+    });
+
     await this.fastify.redis.set(otpKey, `${opsUser.id}||${otpHash}`, 'EX', ttl);
     await this.fastify.redis.del(attemptKey);
 
-    const jobId = `ops-login-otp-${opsUser.id}-${Date.now()}`;
     try {
       await this.fastify.queues.notifications.add('send-email', {
         to: opsUser.email,
@@ -2656,17 +3040,6 @@ export class OpsService {
       });
       throw error;
     }
-
-    await this.appendAuditLog({
-      opsUserId: opsUser.id,
-      actionType: 'OTP_CHALLENGE_REQUESTED',
-      actionStatus: 'EXECUTED',
-      requestId: jobId,
-      requestIp: input.requestIp,
-      requestPath: '/api/v1/ops/auth/login/request-otp',
-      method: 'POST',
-      summary: { channel: 'email', action: 'ops-login' }
-    });
 
     return {
       message: 'If a registered ops account exists for this email, an OTP has been sent.',
@@ -2737,7 +3110,7 @@ export class OpsService {
         opsUserId: systemActorId,
         actionType: 'OTP_CHALLENGE_FAILED',
         actionStatus: 'FAILED',
-        requestId: `ops-login-otp-fail:${opsUserId}:${Date.now()}`,
+        requestId: `ops-login-otp-fail:${opsUserId}:${crypto.randomUUID()}`,
         requestIp: input.requestIp,
         requestPath: input.requestPath,
         method: input.method,
@@ -2752,12 +3125,65 @@ export class OpsService {
       });
     }
 
-    await this.fastify.redis.del(otpKey, attemptKey);
+    // Taken in one step, so two requests cannot both use the code. Also refuses a code that wrong
+    // attempts, or a newer code, replaced since it was read above.
+    const remainingMs = Number(await this.fastify.redis.eval(TAKE_LOGIN_OTP_SCRIPT, 1, otpKey, stored));
+    if (!(remainingMs > 0)) {
+      throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired login OTP', 401, {
+        kind: 'auth',
+        hintKey: 'ops_login_otp_invalid'
+      });
+    }
 
+    try {
+      const session = await this.createBrowserSession(opsUserId, input);
+      await this.fastify.redis.del(attemptKey).catch((error: unknown) => {
+        // Expires by itself.
+        this.fastify.log.warn({ err: error }, 'Could not clear the ops login attempt counter');
+      });
+      return session;
+    } catch (error) {
+      const refused = error instanceof AppError && error.statusCode < 500;
+      if (!refused) {
+        // Nobody was signed in (audit lock timeout, database or Redis error): the operator can send
+        // the same code again until it would have expired. NX keeps a code requested meanwhile.
+        try {
+          await this.fastify.redis.set(otpKey, stored, 'PX', remainingMs, 'NX');
+        } catch (restoreError) {
+          this.fastify.log.warn({ err: restoreError, opsUserId }, 'Could not restore ops login OTP after a failed sign-in');
+        }
+      }
+      throw error;
+    }
+  }
+
+  /** Signs in an operator whose code has been accepted. */
+  private async createBrowserSession(
+    opsUserId: string,
+    input: { requestIp: string; requestPath: string; method: string }
+  ): Promise<{
+    sessionToken: string;
+    opsUserId: string;
+    name: string;
+    email: string;
+    permissions: string[];
+    expiresAt: string;
+  }> {
     const prisma = this.prisma();
     const opsUser = await prisma.opsUser.findUnique({ where: { id: opsUserId } });
     if (!opsUser || !opsUser.isActive) {
       throw new AppError(ERROR_CODES.UNAUTHORISED, 'Ops account is inactive or not found', 401);
+    }
+    if (
+      await this.isBlockedByIpAllowlist({
+        opsUserId: opsUser.id,
+        ipAllowlist: opsUser.ipAllowlist,
+        requestIp: input.requestIp,
+        requestPath: input.requestPath,
+        method: input.method
+      })
+    ) {
+      throw opsIpNotAllowedError();
     }
     // Login must not mutate the operator's permission grant. Previously this
     // path wrote a widened set back to the row, silently upgrading a read-only
@@ -2769,28 +3195,30 @@ export class OpsService {
     const sessionTtl = getBrowserSessionTtlSeconds();
     const sessionKey = `${OPS_BROWSER_SESSION_REDIS_PREFIX}${sessionTokenHash}`;
 
+    // Recorded before the session exists, so there is never a session without an entry.
+    await this.runAuditedMutation(async ({ tx, audit }) => {
+      await (tx as unknown as OpsPrismaLike).opsUser.updateMany({
+        where: { id: opsUser.id, isActive: true },
+        data: { lastLoginAt: new Date() }
+      });
+      await audit({
+        opsUserId: opsUser.id,
+        actionType: 'OPS_USER_LOGGED_IN',
+        actionStatus: 'EXECUTED',
+        requestId: `ops-login:${opsUser.id}:${Date.now()}`,
+        requestIp: input.requestIp,
+        requestPath: input.requestPath,
+        method: input.method,
+        summary: { loginMethod: 'browser-otp', email: opsUser.email }
+      });
+    });
+
     await this.fastify.redis.set(sessionKey, JSON.stringify({
       opsUserId: opsUser.id,
       email: opsUser.email,
       name: opsUser.name,
       permissions
     }), 'EX', sessionTtl);
-
-    await prisma.opsUser.updateMany({
-      where: { id: opsUser.id, isActive: true },
-      data: { lastLoginAt: new Date() }
-    });
-
-    await this.appendAuditLog({
-      opsUserId: opsUser.id,
-      actionType: 'OPS_USER_LOGGED_IN',
-      actionStatus: 'EXECUTED',
-      requestId: `ops-login:${opsUser.id}:${Date.now()}`,
-      requestIp: input.requestIp,
-      requestPath: input.requestPath,
-      method: input.method,
-      summary: { loginMethod: 'browser-otp', email: opsUser.email }
-    });
 
     return {
       sessionToken,
@@ -2834,6 +3262,8 @@ export class OpsService {
    * delayMinutes=0 means "restart now" (fires as soon as the job is picked up).
    * Any positive value delays the job by that many minutes.
    * The job persists in Redis — it survives the ops user logging out.
+   * Nothing is shed while the restart is only scheduled (up to 24 hours): the worker
+   * pauses checkout when the job fires and lifts it before the restart signal.
    * PM2 / Docker restarts the process after process.exit(0).
    */
   async scheduleRestart(input: {
@@ -2856,9 +3286,11 @@ export class OpsService {
     });
 
     const delayMs = Math.max(0, Math.floor(input.delayMinutes)) * 60_000;
-    const scheduledFor = new Date(Date.now() + delayMs).toISOString();
+    let scheduledFor = new Date(Date.now() + delayMs).toISOString();
+    // One code, one restart: when Redis stored the job but its answer was lost, the operator's
+    // retry carries the same code, and BullMQ ignores a job id it already has.
     // BullMQ custom job ids must not contain ":".
-    const jobId = `ops-restart-${crypto.randomUUID()}`;
+    const jobId = `ops-restart-${input.challengeId}`;
 
     // Guard against a missing cart-cleanup queue (BullMQ plugin failed to
     // register at boot but the process kept running).
@@ -2882,55 +3314,6 @@ export class OpsService {
       );
     }
 
-    // Snapshot the current load-shed mode so we can roll back if a downstream
-    // step (audit write, enqueue) fails after we flip to 'emergency'.
-    let previousModeRaw: string | null = null;
-    try {
-      const raw = await Promise.resolve(this.fastify.redis.get(LOAD_SHED_MODE_KEY));
-      previousModeRaw = typeof raw === 'string' ? raw : null;
-    } catch {
-      previousModeRaw = null;
-    }
-    const normalizedPrevious = previousModeRaw?.trim().toLowerCase();
-    const previousMode: LoadShedMode =
-      normalizedPrevious === 'reduced' || normalizedPrevious === 'emergency' ? normalizedPrevious : 'normal';
-
-    // Set load-shed to emergency immediately so checkout mutations receive a
-    // clean 503 ("Emergency degraded mode") rather than a connection-refused 502
-    // during the Fastify drain window when the container restarts.
-    try {
-      await setLoadShedModeViaRedis(this.fastify.redis, 'emergency');
-    } catch (loadShedErr) {
-      this.fastify.log.error(
-        { err: loadShedErr, opsUserId: input.opsUserId, jobId },
-        '[scheduleRestart] failed to set load-shed mode to emergency'
-      );
-      void sendTechnicalFailureAlert({
-        prisma: this.fastify.prisma,
-        template: 'ScheduledRestartLoadShed',
-        channel: 'UNKNOWN',
-        recipient: input.opsUserId,
-        errorMessage: loadShedErr instanceof Error ? loadShedErr.message : 'Unable to set load-shed mode to emergency',
-        failureStage: 'CORE_LOGIC',
-        domain: 'ops',
-        component: 'scheduleRestart',
-        jobId
-      });
-      throw new AppError(
-        ERROR_CODES.INTERNAL_ERROR,
-        'Unable to schedule restart right now because load-shed state could not be updated.',
-        503,
-        {
-          kind: 'transient',
-          hintKey: 'ops_restart_load_shed_set_failed',
-          retryable: true,
-          retryAfterSeconds: 2,
-          remediation:
-            'Check Redis connectivity (docker compose ps redis) and retry. If issue persists, restart backend/workers and verify /health.'
-        }
-      );
-    }
-
     // Audit intent BEFORE enqueue — if the queue call fails, the audit record still proves
     // the restart was requested. The cart-cleanup worker handles 'scheduled-process-restart'.
     try {
@@ -2938,7 +3321,8 @@ export class OpsService {
         opsUserId: input.opsUserId,
         actionType: 'CONTAINER_RESTART',
         actionStatus: 'EXECUTED',
-        requestId: jobId,
+        // A retry records its own entry; `requestId` is unique.
+        requestId: `${jobId}:requested:${crypto.randomUUID()}`,
         requestIp: input.requestIp,
         requestPath: input.requestPath,
         method: input.method,
@@ -2949,14 +3333,6 @@ export class OpsService {
         { err: auditErr, opsUserId: input.opsUserId, jobId },
         '[scheduleRestart] appendAuditLog (REQUESTED) failed'
       );
-      try {
-        await setLoadShedModeViaRedis(this.fastify.redis, previousMode);
-      } catch (rollbackErr) {
-        this.fastify.log.error(
-          { err: rollbackErr, opsUserId: input.opsUserId, jobId, previousMode },
-          '[scheduleRestart] failed to roll back load-shed after audit failure'
-        );
-      }
       if (auditErr instanceof AppError) {
         throw auditErr;
       }
@@ -2979,21 +3355,17 @@ export class OpsService {
       await cartCleanupQueue.add(
         'scheduled-process-restart',
         { requestedBy: input.opsUserId, scheduledFor },
-        { jobId, delay: delayMs }
+        // One attempt: a retry would restart the platform a second time.
+        { jobId, delay: delayMs, attempts: 1 }
       );
+      // The time of the job that will really run, which on a retry is the first one's.
+      const stored = await cartCleanupQueue.getJob(jobId);
+      if (typeof stored?.data?.scheduledFor === 'string') scheduledFor = stored.data.scheduledFor;
     } catch (enqueueErr) {
       this.fastify.log.error(
         { err: enqueueErr, opsUserId: input.opsUserId, jobId },
         '[scheduleRestart] cart-cleanup queue.add(scheduled-process-restart) failed'
       );
-      try {
-        await setLoadShedModeViaRedis(this.fastify.redis, previousMode);
-      } catch (rollbackErr) {
-        this.fastify.log.error(
-          { err: rollbackErr, opsUserId: input.opsUserId, jobId, previousMode },
-          '[scheduleRestart] failed to roll back load-shed after enqueue failure'
-        );
-      }
       void sendTechnicalFailureAlert({
         prisma: this.fastify.prisma,
         template: 'ScheduledRestartEnqueue',
@@ -3062,16 +3434,31 @@ export class OpsService {
     const sessionTokenHash = hashOpaqueToken(sessionToken);
     const sessionKey = `${OPS_BROWSER_SESSION_REDIS_PREFIX}${sessionTokenHash}`;
     await this.fastify.redis.del(sessionKey);
-    await this.appendAuditLog({
-      opsUserId,
-      actionType: 'OPS_USER_LOGGED_OUT',
-      actionStatus: 'EXECUTED',
-      requestId: `ops-logout:${opsUserId}:${Date.now()}`,
-      requestIp,
-      requestPath,
-      method,
-      summary: { loginMethod: 'browser-otp', action: 'logout' }
-    });
+    try {
+      await this.appendAuditLog({
+        opsUserId,
+        actionType: 'OPS_USER_LOGGED_OUT',
+        actionStatus: 'EXECUTED',
+        requestId: `ops-logout:${opsUserId}:${Date.now()}`,
+        requestIp,
+        requestPath,
+        method,
+        summary: { loginMethod: 'browser-otp', action: 'logout' }
+      });
+    } catch (error) {
+      // The operator IS signed out; do not tell them otherwise. The missing entry is alerted instead.
+      this.fastify.log.error({ err: error, opsUserId }, 'Ops sign-out succeeded but could not be recorded in the audit log');
+      void sendTechnicalFailureAlert({
+        prisma: this.fastify.prisma,
+        template: 'OpsLogoutAudit',
+        channel: 'UNKNOWN',
+        recipient: opsUserId,
+        errorMessage: error instanceof Error ? error.message : 'Unable to record ops sign-out',
+        failureStage: 'CORE_LOGIC',
+        domain: 'ops',
+        component: 'logoutBrowserSession'
+      });
+    }
   }
 
   /**
@@ -3106,50 +3493,86 @@ export class OpsService {
     });
   }
 
-  private async appendAuditLog(input: {
-    opsUserId: string;
-    actionType: OpsActionTypeValue;
-    actionStatus: OpsActionStatusValue;
-    requestId: string;
-    requestIp: string;
-    requestPath: string;
-    method: string;
-    previousState?: unknown;
-    newState?: unknown;
-    summary?: unknown;
-  }): Promise<void> {
-    await this.withOpsAuditChainLock(async () => {
-      const previous = await this.prisma().opsAuditLog.findFirst({
-        orderBy: { createdAt: 'desc' },
-        select: { chainHash: true }
+  /**
+   * Recomputes the audit hash chain over the newest entries. Read-only.
+   *
+   * @param query.limit - Newest entries to check (default 2000, max 10000).
+   */
+  async verifyAuditChain(query: { limit?: number }): Promise<
+    OpsAuditChainReport & {
+      totalEntries: number;
+      /** True when every entry since the first one was checked. */
+      complete: boolean;
+      latestHash: string | null;
+      checkedAt: string;
+    }
+  > {
+    const limit = Math.min(OPS_AUDIT_VERIFY_MAX_ENTRIES, Math.max(1, Math.floor(query.limit ?? OPS_AUDIT_VERIFY_DEFAULT_ENTRIES)));
+    const checkedAt = new Date();
+    // Entries added while this runs are left out, so paging stays stable.
+    const where = { createdAt: { lte: checkedAt } };
+    const totalEntries = await this.fastify.prisma.opsAuditLog.count({ where });
+    const newestFirst: OpsAuditChainRow[] = [];
+    while (newestFirst.length < limit) {
+      const page = await this.fastify.prisma.opsAuditLog.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: newestFirst.length,
+        take: Math.min(OPS_AUDIT_VERIFY_PAGE_SIZE, limit - newestFirst.length)
       });
-      const previousChainHash = previous?.chainHash ?? 'GENESIS';
-      const chainHash = hashChain(previousChainHash, {
-        requestId: input.requestId,
+      newestFirst.push(...page);
+      if (page.length === 0) break;
+    }
+    const rows = newestFirst.reverse();
+    const complete = rows.length >= totalEntries;
+    const report = await verifyOpsAuditChain(rows, { startsAtGenesis: complete });
+    if (!report.valid) {
+      this.fastify.log.error(
+        { issueCount: report.issueCount, issues: report.issues.slice(0, 10) },
+        'Ops audit chain verification found problems'
+      );
+    }
+    return {
+      ...report,
+      totalEntries,
+      complete,
+      latestHash: rows.at(-1)?.chainHash ?? null,
+      checkedAt: checkedAt.toISOString()
+    };
+  }
+
+  private async appendAuditLog(input: OpsAuditEntryInput): Promise<void> {
+    await this.withOpsAuditChainLock(() => this.insertAuditEntry(this.prisma(), input));
+  }
+
+  /** Appends to the chain. The caller must hold the audit chain lock. */
+  private async insertAuditEntry(prisma: OpsPrismaLike, input: OpsAuditEntryInput): Promise<void> {
+    const previous = await prisma.opsAuditLog.findFirst({
+      orderBy: { createdAt: 'desc' },
+      select: { chainHash: true, createdAt: true }
+    });
+    const previousChainHash = previous?.chainHash ?? OPS_AUDIT_GENESIS;
+    // Strictly later than the previous entry, so "the last entry" is never ambiguous.
+    const createdAt = new Date(Math.max(Date.now(), (previous?.createdAt?.getTime() ?? 0) + 1));
+    const chainHash = hashOpsAuditEntryV2(previousChainHash, { ...input, createdAt });
+
+    await prisma.opsAuditLog.create({
+      data: {
+        opsUserId: input.opsUserId,
+        actionType: input.actionType,
         actionStatus: input.actionStatus,
+        requestId: input.requestId,
+        requestIp: input.requestIp,
         requestPath: input.requestPath,
         method: input.method,
-        previousState: input.previousState,
-        newState: input.newState,
-        summary: input.summary
-      });
-
-      await this.prisma().opsAuditLog.create({
-        data: {
-          opsUserId: input.opsUserId,
-          actionType: input.actionType,
-          actionStatus: input.actionStatus,
-          requestId: input.requestId,
-          requestIp: input.requestIp,
-          requestPath: input.requestPath,
-          method: input.method,
-          ...(input.previousState !== undefined ? { previousState: input.previousState } : {}),
-          ...(input.newState !== undefined ? { newState: input.newState } : {}),
-          ...(input.summary !== undefined ? { summary: input.summary } : {}),
-          chainHash,
-          previousChainHash
-        }
-      });
+        ...(input.previousState !== undefined ? { previousState: input.previousState } : {}),
+        ...(input.newState !== undefined ? { newState: input.newState } : {}),
+        ...(input.summary !== undefined ? { summary: input.summary } : {}),
+        chainHash,
+        previousChainHash,
+        hashVersion: OPS_AUDIT_HASH_VERSION,
+        createdAt
+      }
     });
   }
 }

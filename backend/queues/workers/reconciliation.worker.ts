@@ -7,6 +7,7 @@ import {
   type ShipmentStatus
 } from '@prisma/client';
 import { Queue, Worker, type ConnectionOptions } from 'bullmq';
+import pino from 'pino';
 import { releaseCouponUsageForOrder, clearUnfinalizedCouponLinks } from '@common/coupons/coupon-usage';
 import { orderHasDelivery } from '@common/reliability/delivery-mode';
 import { releaseReservationsForOrder } from '@common/orders/release-reservations';
@@ -26,6 +27,8 @@ import {
 import { defaultJobOptions } from '../queue-registry';
 import { RAZORPAY_RECONCILE_ISSUE, runRazorpayCaptureReconcile } from './razorpay-capture-reconcile';
 import { SOLD_STOCK_NOT_DEDUCTED_ISSUE } from './sold-stock-shortage';
+
+const inboxReclaimLog = pino({ name: 'webhook-inbox-reclaim' });
 
 const STALE_PENDING_PAYMENT_MS = 30 * 60 * 1000;
 /** Scan orders that were created, changed, or had their payment change within this window. */
@@ -305,7 +308,7 @@ export function createReconciliationWorker(
         return;
       }
       if (job.name === WEBHOOK_INBOX_RECLAIM_JOB_NAME) {
-        await reclaimStuckWebhookInboxEvents({ prisma, sendTechnicalFailureAlert: alertFn });
+        await reclaimStuckWebhookInboxEvents({ prisma, sendTechnicalFailureAlert: alertFn, log: inboxReclaimLog });
         return;
       }
       if (job.name !== 'run-order-lifecycle-check') {

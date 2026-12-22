@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
+import { ChevronLeft, ChevronRight, RefreshCw, ShieldCheck } from "lucide-react";
+import { OpsAuditVerifyNotice } from "@/components/ops/OpsAuditVerifyNotice";
 import { OPS_SIDE_SHEET_CLASS, OpsCodeBlock, OpsLoadError, formatRelativeTime } from "@/components/ops/ui/ops-ui";
 import {
   ConsolePage,
@@ -27,7 +28,9 @@ import {
   listOpsUsersClient,
   type OpsAuditActionType,
   type OpsAuditRecord,
+  type OpsAuditVerification,
   type OpsUserListItem,
+  verifyOpsAuditChainClient,
 } from "@/lib/ops-client-api";
 
 const PAGE_SIZE = 25;
@@ -66,6 +69,9 @@ export function OpsAuditPanel({ initialStatus = "" }: OpsAuditPanelProps) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<OpsAuditRecord | null>(null);
+  const [verifying, setVerifying] = useState(false);
+  const [verification, setVerification] = useState<OpsAuditVerification | null>(null);
+  const [verifyError, setVerifyError] = useState<string | null>(null);
 
   const sequence = useRequestSequence();
   const load = useCallback(async () => {
@@ -103,6 +109,19 @@ export function OpsAuditPanel({ initialStatus = "" }: OpsAuditPanelProps) {
       .then((result) => setOperators(result.items))
       .catch(() => setOperators([]));
   }, []);
+
+  async function verify() {
+    setVerifying(true);
+    setVerification(null);
+    setVerifyError(null);
+    try {
+      setVerification(await verifyOpsAuditChainClient());
+    } catch (err) {
+      setVerifyError(getApiErrorMessageWithHint(err));
+    } finally {
+      setVerifying(false);
+    }
+  }
 
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const filtersActive = Boolean(status || actionType || operatorId);
@@ -170,14 +189,25 @@ export function OpsAuditPanel({ initialStatus = "" }: OpsAuditPanelProps) {
     <ConsolePage>
       <PageHeader
         title="Audit log"
-        description="Every privileged ops action, newest first. Entries are hash-chained and can't be edited."
+        description="Every privileged ops action, newest first. Entries are hash-chained, so changes made outside the console can be detected."
         actions={
-          <Button type="button" variant="outline" onClick={() => void load()} disabled={loading} className="gap-1.5">
-            <RefreshCw className={loading ? "animate-spin" : undefined} aria-hidden />
-            Refresh
-          </Button>
+          <>
+            <Button type="button" variant="outline" onClick={() => void verify()} loading={verifying} className="gap-1.5">
+              {!verifying ? <ShieldCheck aria-hidden /> : null}
+              Check integrity
+            </Button>
+            <Button type="button" variant="outline" onClick={() => void load()} disabled={loading} className="gap-1.5">
+              <RefreshCw className={loading ? "animate-spin" : undefined} aria-hidden />
+              Refresh
+            </Button>
+          </>
         }
       />
+
+      <div aria-live="polite" className="empty:hidden">
+        {verification ? <OpsAuditVerifyNotice result={verification} /> : null}
+        {verifyError ? <OpsLoadError message={verifyError} onRetry={() => void verify()} /> : null}
+      </div>
 
       <FilterBar
         trailing={

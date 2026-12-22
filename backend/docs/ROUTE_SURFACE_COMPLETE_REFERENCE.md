@@ -163,6 +163,14 @@ Verifies OTP **and** creates a new customer account simultaneously (phone-first 
 ### `POST /api/v1/auth/register`
 Email+password registration for customers. Returns `{ accessToken, user }`. Sets HTTP-only `refresh_token` cookie. Idempotent. Emails are normalized to lowercase before storage and lookup.
 
+### `POST /api/v1/auth/check-identifier`
+
+Tells the login form whether an email or phone is registered: `{ exists, identifierType }`. It is only a hint.
+
+- **`exists: true` does not prove an account.** After 60 unknown identifiers in an hour from one address, the answer is `true` for everyone at that address, without a lookup. The form carries on to the code or password step, which answers the same way for registered and unregistered identifiers. A visitor without an account is then not told "not registered" until the hour is over.
+- **Proxy, internal and Cloudflare addresses** stand for every visitor, so their count is 10 per minute instead. In production the API logs a warning: check `TRUSTED_PROXY_ALLOWLIST_CIDR`.
+- **Rate limit:** per identifier and address, so one visitor cannot use up another's.
+
 ### `POST /api/v1/auth/login`
 Email+password login. Returns `{ accessToken, user }`. Sets refresh cookie.
 
@@ -617,7 +625,7 @@ Customer management includes **read** access to profiles and order history, and 
 All require admin JWT + `settings:read` (GET) or `settings:write` (PATCH).
 
 ### `GET /PATCH /api/v1/admin/settings/store`
-Store profile: store name, contact email, support phone, address, logo URL, timezone, currency.
+Store profile: store name, contact email, support phone, address, logo URL, currency. There is no timezone setting: the business day is India Standard Time everywhere.
 
 ### `GET /PATCH /api/v1/admin/settings/shipping`
 Shipping configuration: default courier provider, free shipping threshold (paise), flat rate, COD surcharge.
@@ -722,7 +730,7 @@ All require admin JWT. All pass through `loadShedGuard`. Rate-limited by `adminR
 
 | Route | Permission | What it does |
 |---|---|---|
-| `GET /admin/analytics/revenue` | `analytics:read` | Revenue totals, order counts, refund totals. Query: `from`, `to`, `granularity`. |
+| `GET /admin/analytics/revenue` | `analytics:read` | Revenue totals, order counts, refund totals. Query: `from`, `to`, `granularity`. Buckets are store time (IST); without `from` the range is the last 30 business days, today included. |
 | `GET /admin/analytics/revenue/export` | `analytics:export` | Revenue data as CSV file download. |
 | `GET /admin/analytics/funnel` | `analytics:read` | Checkout funnel drop-off rates (add-to-cart → checkout → payment). |
 | `GET /admin/analytics/category-breakdown` | `analytics:read` | Revenue split by category. |
@@ -798,6 +806,8 @@ There are two ops permission levels: `ops:read` < `ops:write`.
 |---|---|---|
 | `GET /api/v1/ops/queues` | `ops:read` | BullMQ Bull Board UI (embedded in the API server). Shows all queues, job counts, failure details. |
 | `GET /api/v1/ops/queues/dlq/summary` | `ops:read` | Summary card: `{ total: number, bySourceQueue: Record<string, number> }` — breakdown keys are source queue names (not `byQueue`). |
+| `GET /api/v1/ops/queues/dlq/entries?page&limit` | `ops:read` | Jobs that gave up, newest first: `id`, `sourceQueue`, `jobName`, `jobId`, `errorMessage`, `failedAt`, `status` (`REPLAYABLE`, `IN_PROGRESS`, `DONE`, `GONE`, `NOT_ALLOWED`) and a `note` saying why it cannot be replayed. The job data (customer details) is never returned. |
+| `POST /api/v1/ops/queues/dlq/entries/:id/replay` | `ops:write` | Retries the **original** failed job in place, so its job id and every provider idempotency key built from it stay the same. `409` with the reason when the job already completed, is running, is older than 7 days, runs on a schedule, carries an expired one-time code, or is an order refund (use **Retry refund** on the order: it works out what is still owed). Two replays at the same moment run the job once. The audit row is written first; if it cannot be written nothing is replayed. |
 
 ---
 
@@ -809,7 +819,7 @@ Body: `{ email }`. Looks up the ops user by email. If found and active, generate
 
 #### `POST /api/v1/ops/auth/login/verify-otp`
 **Public — no auth required.** Rate-limited (`authSensitive`).  
-Body: `{ email, otp }`. Verifies the 6-digit OTP against the pending challenge. On success: sets the `ops_session` HTTP-only cookie (path `/api/v1/ops`, `httpOnly`, `sameSite=strict`) and returns `{ opsUserId, name, email, permissions[], expiresAt }`. The cookie has no `Max-Age` (session cookie) — the server-side Redis TTL enforces the absolute expiry. On failure: increments attempt counter; 5 consecutive failures expire the challenge.
+Body: `{ email, otp }`. Verifies the 6-digit OTP against the pending challenge. On success: sets the `ops_session` HTTP-only cookie (path `/api/v1/ops`, `httpOnly`, `sameSite=strict`) and returns `{ opsUserId, name, email, permissions[], expiresAt }`. The cookie has no `Max-Age` (session cookie) — the server-side Redis TTL enforces the absolute expiry. On failure: increments attempt counter; 5 consecutive failures expire the challenge. A code signs in once. If the sign-in fails on our side (5xx, for example `503` while the audit log is busy), nobody is signed in and the same code works again until it expires.
 
 #### `POST /api/v1/ops/auth/logout`
 **`ops:read`** — Clears the `ops_session` cookie. Returns `{ loggedOut: true }`.
@@ -819,14 +829,14 @@ Body: `{ email, otp }`. Verifies the 6-digit OTP against the pending challenge. 
 ### Ops session
 
 ### `GET /api/v1/ops/session`
-**`ops:read`** — Returns the current ops user's profile: id, email, name, permissions, mfaEnabled, ipAllowlist, lastLoginAt.
+**`ops:read`** — Returns the current ops user's profile: id, email, name, permissions, ipAllowlist, lastLoginAt, plus `clientIp` (the address the server sees), `ipAllowlistStatus` (`unrestricted` / `allowed` / `not_allowed`) and `ipAllowlistEnforced`.
 
 ### `GET /api/v1/ops/overview`
 **`ops:read`** — One read for the ops console landing screen (replaces separate load-shed, DLQ summary, pending-OTP and audit calls). Read-only and **not audited**: it returns key names and counts only, never config values. No params or query. Returns:
 - `generatedAt`
 - `loadShed` — same shape as `GET /ops/load-shed` (`mode`, `phase`, `pendingUntil`, `activatedAt`, `reason`)
 - `config` — `runtimeProfile`, `missingRequiredKeys` (strict/production-like profile only; `[]` in development), `restartPendingKeys` (saved DB-overlay keys whose decrypted value differs from this API process's `process.env`, i.e. waiting for an API/worker restart)
-- `queues` — `items[]` (`name`, `waiting`, `active`, `delayed`, `failed` per BullMQ queue, DLQ excluded), `deadLetterTotal`, `deadLetterBySource[]` (`queue`, `count`; same 500 waiting + 500 completed inspection window as `GET /ops/queues/dlq/summary`). A queue that can't be read reports zeros instead of failing the call.
+- `queues` — `items[]` (`name`, `waiting`, `active`, `delayed`, `failed` per BullMQ queue, DLQ excluded), `deadLetterTotal`, `deadLetterBySource[]` (`queue`, `count`). `deadLetterTotal` is the exact count, or `null` when the queue could not be read. A queue that can't be read reports zeros instead of failing the call.
 - `people` — `operatorsActive`, `operatorsTotal`, `merchantAdminsActive` (role ADMIN, not banned), `merchantAdminsTotal`, `pendingOpsInvites`, `pendingAdminInvites` (status CREATED/EMAIL_SENT and not expired)
 - `audit` — `failedLast24h` (FAILED entries in the last 24 h), `recent[]` (latest 6: `id`, `actionType`, `actionStatus`, `createdAt`, `actor`)
 - `pendingOtpChallenges` — the caller's own unexpired PENDING OTP challenges
@@ -889,7 +899,7 @@ All values are encrypted with `AES-256-GCM` before storage using `OPS_DB_ENCRYPT
 ### Ops OTP challenge flow
 
 Required before any critical ops mutation. The flow is:
-1. Call `otp/request` with `{ action }` → get `challengeId`
+1. Call `otp/request` with `{ action, targetId? }` → get `challengeId`
 2. Check email for OTP code
 3. Call `otp/verify` with the code (optional standalone — critical endpoints also verify inline on commit)
 4. Pass `challengeId` + `otpCode` in the mutation body
@@ -897,7 +907,7 @@ Required before any critical ops mutation. The flow is:
 #### `POST /api/v1/ops/otp/request`
 **`ops:write`** — Sends an OTP to the ops user's registered email.
 
-**Body:** `{ action }` — must be one of: `config-save`, `load-shed-change`, `user-deactivate`, `admin-user-deactivate`, `system-restart`, `invite-revoke`, `delivery-mode`. Any other value → `400 VALIDATION_ERROR`.
+**Body:** `{ action, targetId? }`. `action` must be one of: `config-save`, `load-shed-change`, `user-deactivate`, `admin-user-deactivate`, `admin-permissions-update`, `system-restart`, `invite-revoke`, `delivery-mode`. Any other value → `400 VALIDATION_ERROR`. Send `targetId` (the user or invite ID) for actions that change one record; the code then works for that record only (`403`, `ops_otp_target_mismatch`). Each code authorises one request; an identical retry of that request is accepted where the work cannot be rolled back (`OPS_CONTROL_PLANE_GUIDE.md` 2.2).
 
 Returns `{ challengeId, expiresAt }`. Challenge TTL: 10 minutes; max 3 verify attempts.
 
@@ -915,7 +925,7 @@ Returns `{ challengeId, expiresAt }`. Challenge TTL: 10 minutes; max 3 verify at
 **`ops:read`** — Paginated list of all ops user invites. Query: `status` (CREATED/EMAIL_SENT/CONSUMED/EXPIRED_CLEANED), `page`, `limit`. Returns invite metadata (id, email, name, status, permissions, ipAllowlist, expiresAt, createdAt, createdByOpsUserId). **Does not return invite tokens.**
 
 #### `POST /api/v1/ops/invites`
-**`ops:write`** — Create an invite for a new ops user. Body: `{ email, name, setupBaseUrl, ipAllowlist[]?, permissions[]? }`. `permissions[]` is optional/backward-compatible; backend enforces mandatory ops permissions and persists both `OPS_READ` + `OPS_WRITE`. `ipAllowlist` is optional (defaults to `[]`); stored for audit trail but not enforced. Returns `{ inviteId, expiresAt, setupUrl }`. Backend composes setup URL as `${setupBaseUrl}/ops/setup?token=...`. Invite expires in 10 minutes.
+**`ops:write`** — Create an invite for a new ops user. Body: `{ email, name, setupBaseUrl, ipAllowlist[]?, permissions[]? }`. `permissions[]` is optional/backward-compatible; backend enforces mandatory ops permissions and persists both `OPS_READ` + `OPS_WRITE`. `ipAllowlist` is optional (defaults to `[]`, no restriction): IP addresses or CIDR ranges, enforced only when `OPS_IP_ALLOWLIST_ENFORCED=true` (`OPS_CONTROL_PLANE_GUIDE.md` 2.5.1). Returns `{ inviteId, expiresAt, setupUrl }`. Backend composes setup URL as `${setupBaseUrl}/ops/setup?token=...`. Invite expires in 10 minutes.
 
 #### `POST /api/v1/ops/invites/:inviteId/revoke`
 **`ops:write`** — Revoke a pending (CREATED/EMAIL_SENT) invite before it is consumed. **OTP required:** Body must include `{ challengeId, otpCode }` from verified `invite-revoke` OTP challenge. Uses concurrency-safe `updateMany` guard — if the invite was concurrently consumed, returns `409 CONFLICT`. Audit logged with `INVITE_REVOKED` action type. Returns `{ inviteId, revoked: true }`.
@@ -936,7 +946,7 @@ Body: `{ token, otp }`. Creates the ops user account and returns `{ opsUserId, e
 ### Ops user management
 
 #### `GET /api/v1/ops/users`
-**`ops:read`** — Paginated list of all ops users. Query: `isActive` (true/false), `page`, `limit`. Returns id, email, name, permissions, mfaEnabled, isActive, ipAllowlist, lastLoginAt, createdAt per user. Does **not** return credential fields (`apiKeyHash`, `apiKeyId`, `mfaSecretEncrypted`) — columns are nullable and no longer populated; select exclusion remains as defense-in-depth.
+**`ops:read`** — Paginated list of all ops users. Query: `isActive` (true/false), `page`, `limit`. Returns id, email, name, permissions, isActive, ipAllowlist, lastLoginAt, createdAt per user. Does **not** return credential fields (`apiKeyHash`, `apiKeyId`, `mfaSecretEncrypted`) — columns are nullable and no longer populated; select exclusion remains as defense-in-depth.
 
 #### `GET /api/v1/ops/users/:opsUserId`
 **`ops:read`** — Full profile of a single ops user by ID. Same fields as the list response plus `phone`. Returns `404` if user does not exist.
@@ -956,6 +966,9 @@ Sets `isActive = false` on the `OpsUser` record and appends a `USER_DEACTIVATED`
 
 #### `POST /api/v1/ops/admin-users/:adminUserId/deactivate`
 **`ops:write`** — Deactivate a merchant admin. Body: `{ reason, challengeId, otpCode }` — reason min 10 chars, OTP action `admin-user-deactivate`. Sets `isBanned`, `bannedAt`, `bannedReason` (prefixed `[ops:deactivate]`), revokes all active refresh tokens. Already-deactivated returns `409 CONFLICT`. Re-onboard via merchant admin invite (reactivates same `userId`). Audit log `USER_DEACTIVATED` with `summary.targetType: 'merchant_admin'`. Merchant admins cannot be banned via `/admin/users/:id/ban`; this is the ops-only path.
+
+#### `POST /api/v1/ops/admin-users/:adminUserId/permissions`
+**`ops:write`** — Replace a merchant admin's permission set. Body: `{ permissions[], reason, challengeId, otpCode }`, OTP action `admin-permissions-update`, reason 10 to 500 characters. Only merchant admin permissions are accepted (`ops:*` and `developer:*` → `400`). Takes effect at the admin's next token refresh (within 15 minutes) or sign-in. Audited as `ADMIN_PERMISSIONS_UPDATED` in the same transaction. Returns `{ adminUserId, permissions }`.
 
 ---
 
@@ -1002,7 +1015,10 @@ Used by the storefront banner (`MaintenanceBanner`) and by Nginx as the `auth_re
 #### `GET /api/v1/ops/audit/logs`
 **`ops:read`** — Paginated tamper-evident audit chain. Every ops action (config save, OTP request, invite create/revoke, user deactivate, load-shed change) creates a chained audit entry with a hash linking to the previous entry. Query: `actionStatus`, `actionType` (filter by action type — must be one of the `OpsActionType` enum values below; anything else is a 400 validation error, previously a 500), `opsUserId` (filter by actor), `page`, `limit`. Returns `{ id, requestId, actionType, actionStatus, requestPath, method, summary, createdAt, actor }` per entry, where `actor` is `{ id, name, email }` of the operator who performed the action (or `null`).
 
-Audit action types recorded: `INVITE_CREATED`, `INVITE_CONSUMED`, `INVITE_EXPIRED_CLEANED`, `INVITE_REVOKED`, `OTP_CHALLENGE_REQUESTED`, `OTP_CHALLENGE_VERIFIED`, `OTP_CHALLENGE_FAILED`, `USER_DEACTIVATED`, `OPS_USER_LOGGED_IN`, `OPS_USER_LOGGED_OUT`, `ENV_READ`, `ENV_UPDATE`, `LOAD_SHED_CHANGE`, `CONTAINER_RESTART`.
+Audit action types recorded: `INVITE_CREATED`, `INVITE_CONSUMED`, `INVITE_EXPIRED_CLEANED`, `INVITE_REVOKED`, `OTP_CHALLENGE_REQUESTED`, `OTP_CHALLENGE_VERIFIED`, `OTP_CHALLENGE_FAILED`, `USER_DEACTIVATED`, `OPS_USER_LOGGED_IN`, `OPS_USER_LOGGED_OUT`, `ENV_READ`, `ENV_UPDATE`, `LOAD_SHED_CHANGE`, `CONTAINER_RESTART`, `QUEUE_MUTATION`, `ADMIN_PERMISSIONS_UPDATED`, `IP_ALLOWLIST_VIOLATION`.
+
+#### `GET /api/v1/ops/audit/verify`
+**`ops:read`** — Recomputes the audit hash chain and reports problems. Read-only. Query: `limit` (1 to 10000 newest entries). Returns `{ valid, complete, checkedAt, checkedEntries, totalEntries, legacyEntries, unverifiableEntries, latestHash, issueCount, issues[] }`. What it can and cannot detect: `OPS_CONTROL_PLANE_GUIDE.md` 2.5.
 
 ---
 
@@ -1016,7 +1032,7 @@ Body: `{ delayMinutes, challengeId, otpCode }` — `delayMinutes: 0` = restart i
 Response: `{ jobId, scheduledFor }` — `scheduledFor` is the ISO-8601 wall-clock time the restart will fire.
 
 Key behaviour:
-- **Load-shed auto-toggle:** When `scheduleRestart` is called it immediately sets the Redis load-shed mode to `emergency` (key `ops:load_shed:mode`). This sheds all non-essential traffic while the restart is pending, protecting the database during the drain window. Just before the worker publishes the restart signal it resets the key to `normal` (best-effort) so both containers come back up in normal serving mode.
+- **Checkout pause:** nothing is shed while the restart is only scheduled. When the job fires, the worker sets the durable mode to `emergency` and puts the previous mode back before the restart signal. An operator's own `emergency`/`maintenance` is left alone, and the pause expires by itself if the worker dies.
 - Job is persisted in Redis and **survives ops user logout**. A scheduled restart fires regardless of session state at execution time.
 - When the job fires the worker executes a strict 6-step **graceful drain protocol** in `cart-cleanup.worker.ts → scheduledProcessRestart`:
   1. **Pause `outboxDispatch` queue first** (`Queue.pause()`). The outbox dispatcher is the primary producer of downstream notification / shipping / payment / reconciliation jobs — pausing it first halts the influx of new work into every other queue. Recurring `outbox-dispatch:publish-pending` jobs (scheduled every 10 s in `bullmq.plugin.ts`) stop being claimed.
@@ -1024,7 +1040,7 @@ Key behaviour:
   3. **Pause all other producer queues** (`notification`, `shipping`, `payments`, `reconciliation`, `cartCleanup`, plus inbox/outbox audit queues). `deadLetter` is intentionally **excluded** so retry-replay flows remain available. Per-queue `pause()` failures are non-terminal — they emit a `ProcessRestartQueuePauseFailed` alert and the protocol continues so a single broken queue handle does not block restart.
   4. **Active-count drain** — poll `Queue.getActiveCount()` on every paused queue once per second. Continue until either (a) the sum reaches `0` (all in-flight jobs completed), or (b) `RESTART_QUEUE_DRAIN_TIMEOUT_MS` elapses (default `60000` ms = 60 s). Timeout → `ProcessRestartQueueDrainTimeout` alert is sent with the per-queue active counts at timeout, and the protocol still proceeds (we never block restart on a stuck worker; in-flight work that exceeds the timeout will retry from BullMQ's `attempts` state when containers come back).
   5. **Payment-safe drain** — existing behavior, runs **after** queue drain. Polls `prisma.order.count({ status: 'PENDING_PAYMENT' })` every 5 s until count = 0 or `RESTART_PAYMENT_DRAIN_TIMEOUT_MS` elapses (default `300000` ms = 5 min). Timeout → `ProcessRestartPaymentDrainTimeout` alert; restart proceeds.
-  6. **Resume all queues** before publishing the restart signal. This ensures that when the new containers come back up, the BullMQ queue state in Redis is **not paused** — fresh workers immediately resume normal processing. A `resume()` failure here IS terminal: it emits `ProcessRestartQueueResumeFailed` and aborts the restart (a stuck pause would otherwise silently halt the whole pipeline after rollout). Then send `ProcessRestartAlert` email (best-effort), reset load-shed to `normal`, close all queue registry handles, publish to the `system:restart` Redis pub/sub channel (publish failure → `ProcessRestartPublishFailed` alert), and finally `process.exit(0)`.
+  6. **Resume all queues** before publishing the restart signal. This ensures that when the new containers come back up, the BullMQ queue state in Redis is **not paused** — fresh workers immediately resume normal processing. A `resume()` failure here IS terminal: it emits `ProcessRestartQueueResumeFailed` and aborts the restart (a stuck pause would otherwise silently halt the whole pipeline after rollout). Then send `ProcessRestartAlert` email (best-effort), lift the checkout pause, close all queue registry handles, publish to the `system:restart` Redis pub/sub channel (publish failure → `ProcessRestartPublishFailed` alert), and finally `process.exit(0)`.
   7. **Belt-and-suspenders safety net (added May 26, 2026):** if step 6 succeeds at the application layer but the Redis write is clipped by `process.exit(0)` racing the BullMQ Lua flush (or the resume-failure alert itself enqueues to the now-paused notifications queue and joins the orphans), the new worker process self-heals on boot. Before any `Worker` starts polling, `bootstrapWorkers()` in `queues/workers/index.ts` checks `isPaused()` on every drainable queue (`order-processing`, `notifications`, `shipping`, `inventory-alerts`, `refunds`, `analytics`, `cart-cleanup`, `outbox-dispatch`, `reconciliation`), and resumes any that are paused. Auto-resume failure triggers a terminal `WorkerBootQueueResumeFailed` technical alert. The manual recovery tool `node scripts/resume-paused-queues.js` (shipped inside the workers image) provides an explicit operator entry point for the same recovery during incidents. `dead-letter` is excluded from auto-resume — the drain protocol never pauses it, so any pause there is a deliberate operator action via Bull Board.
 - The **API process** receives the pub/sub message, calls `fastify.close()` + closes subscriber connection, then exits. The **worker process** calls `shutdown()` (closes all BullMQ workers + subscriber connection) and exits. Docker `restart: unless-stopped` brings both containers back up with fresh config.
 - **Feature flag:** `RESTART_PAUSE_AND_DRAIN_QUEUES_ENABLED` (default `true`). Set to `false` to fall back to the legacy payment-only drain (steps 5 + 6 only) — useful for emergency rollback if a queue-handle bug ever blocks scheduled restarts.

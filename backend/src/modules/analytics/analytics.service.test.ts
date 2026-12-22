@@ -62,15 +62,15 @@ describe('AnalyticsService date-window and empty-data behavior', () => {
     expect(result.points).toEqual([]);
   });
 
-  it('buckets revenue correctly at UTC hour boundaries', async () => {
+  it('buckets revenue correctly at hour boundaries in store time', async () => {
     const { service, orderFindManyMock } = createAnalyticsServiceHarness();
     orderFindManyMock.mockResolvedValue([
       {
-        createdAt: new Date('2026-04-26T10:59:59.000Z'),
+        createdAt: new Date('2026-04-26T10:29:59.000Z'),
         total: 1000
       },
       {
-        createdAt: new Date('2026-04-26T11:00:00.000Z'),
+        createdAt: new Date('2026-04-26T10:30:00.000Z'),
         total: 2000
       },
       {
@@ -82,20 +82,20 @@ describe('AnalyticsService date-window and empty-data behavior', () => {
     const result = await service.getRevenue({ granularity: 'hour' });
 
     expect(result.points).toEqual([
-      { bucket: '2026-04-26T10', revenuePaise: 1000, ordersCount: 1 },
-      { bucket: '2026-04-26T11', revenuePaise: 2500, ordersCount: 2 }
+      { bucket: '2026-04-26T15', revenuePaise: 1000, ordersCount: 1 },
+      { bucket: '2026-04-26T16', revenuePaise: 2500, ordersCount: 2 }
     ]);
   });
 
-  it('buckets revenue week granularity using monday UTC start', async () => {
+  it('buckets revenue week granularity from Monday midnight in store time', async () => {
     const { service, orderFindManyMock } = createAnalyticsServiceHarness();
     orderFindManyMock.mockResolvedValue([
       {
-        createdAt: new Date('2026-04-26T12:00:00.000Z'),
+        createdAt: new Date('2026-04-26T18:29:59.000Z'),
         total: 1000
       },
       {
-        createdAt: new Date('2026-04-27T01:00:00.000Z'),
+        createdAt: new Date('2026-04-26T18:30:00.000Z'),
         total: 2000
       }
     ]);

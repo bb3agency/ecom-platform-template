@@ -17,7 +17,7 @@ import { registerOpsRoutes } from './ops.routes';
 const URL = '/api/v1/ops/delivery-mode';
 const BODY = { deliveryEnabled: false, reason: 'Store ships nothing yet', challengeId: 'challenge_1', otpCode: '123456' };
 
-async function buildApp(challengeAction = 'delivery-mode') {
+async function buildApp(challengeAction = 'delivery-mode', options: { auditFails?: boolean } = {}) {
   const state: { row: Record<string, unknown> | null } = { row: null };
   const audit: Array<Record<string, unknown>> = [];
   const orderCount = vi.fn(async (_args: unknown) => 3);
@@ -32,7 +32,7 @@ async function buildApp(challengeAction = 'delivery-mode') {
   };
   const app = Fastify();
   await registerGlobalErrorHandler(app);
-  app.decorate('prisma', {
+  const prisma = {
     deliveryModeState: {
       findUnique: async () => state.row,
       upsert: async (args: { update: Record<string, unknown> }) => {
@@ -42,19 +42,35 @@ async function buildApp(challengeAction = 'delivery-mode') {
     order: { count: orderCount },
     opsOtpChallenge: {
       findUnique: async () => challenge,
-      updateMany: async () => ({ count: 1 })
+      updateMany: async () => ({ count: 1 }),
+      updateManyAndReturn: async () => [{ ...challenge, failedAttempts: 1 }]
     },
     opsAuditLog: {
       findFirst: async () => null,
       create: async (args: { data: Record<string, unknown> }) => {
+        if (options.auditFails) throw new Error('audit table unavailable');
         audit.push(args.data);
       }
+    },
+    // Like Postgres: a failed transaction leaves the row as it was.
+    $transaction: async (run: (tx: unknown) => Promise<unknown>): Promise<unknown> => {
+      const before = state.row;
+      try {
+        return await run({ ...prisma });
+      } catch (error) {
+        state.row = before;
+        throw error;
+      }
     }
-  } as never);
+  };
+  app.decorate('prisma', prisma as never);
   app.decorate('redis', { set: async () => 'OK', eval: async () => 1 } as never);
   await registerOpsRoutes(app);
   return { app, state, audit, orderCount };
 }
+
+// Every case starts the real ops routes, and compiling their schemas can take seconds on a busy machine.
+vi.setConfig({ testTimeout: 30_000 });
 
 describe('ops delivery mode', () => {
   beforeEach(() => {
@@ -127,6 +143,14 @@ describe('ops delivery mode', () => {
     const { app, state } = await buildApp(action);
     const response = await app.inject({ method: 'POST', url: URL, payload });
     expect(response.statusCode).toBe(status);
+    expect(state.row).toBeNull();
+    await app.close();
+  });
+
+  it('changes nothing when the audit entry cannot be written', async () => {
+    const { app, state } = await buildApp('delivery-mode', { auditFails: true });
+    const response = await app.inject({ method: 'POST', url: URL, payload: BODY });
+    expect(response.statusCode).toBeGreaterThanOrEqual(500);
     expect(state.row).toBeNull();
     await app.close();
   });
