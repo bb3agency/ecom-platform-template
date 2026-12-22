@@ -39,7 +39,7 @@ describe('CartService mergeGuestCart coupon preservation', () => {
       usesCount: 0,
       isActive: true,
       validFrom: new Date('2026-01-01T00:00:00.000Z'),
-      validUntil: new Date('2026-12-31T23:59:59.000Z'),
+      validUntil: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
       applicableTo: null
     };
 
@@ -158,7 +158,7 @@ describe('CartService mergeGuestCart coupon preservation', () => {
         usesCount: 0,
         isActive: true,
         validFrom: new Date('2026-01-01T00:00:00.000Z'),
-        validUntil: new Date('2026-12-31T23:59:59.000Z'),
+        validUntil: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
         applicableTo: null
       },
       items: [{ variantId: 'variant_1', quantity: 1, priceSnapshot: 1000 }]
