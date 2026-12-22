@@ -221,9 +221,9 @@ export function AdminLoginForm({ onSuccess, enrollmentHint }: AdminLoginFormProp
       } else if (isApiErrorWithCode(err, "INVALID_CREDENTIALS")) {
         setStep("credentials");
         setOtp("");
-        setError(getAdminLoginErrorMessage(err));
+        setError(getAdminLoginErrorMessage(err, "credentials"));
       } else {
-        setError(getApiErrorMessageWithHint(err) || getAdminLoginErrorMessage(err));
+        setError(getApiErrorMessageWithHint(err));
       }
     }
   });
@@ -258,9 +258,9 @@ export function AdminLoginForm({ onSuccess, enrollmentHint }: AdminLoginFormProp
       } else if (isApiErrorWithCode(err, "INVALID_CREDENTIALS")) {
         setStep("credentials");
         setOtp("");
-        setError(getAdminLoginErrorMessage(err));
+        setError(getAdminLoginErrorMessage(err, "credentials"));
       } else {
-        setError(getApiErrorMessageWithHint(err) || getAdminLoginErrorMessage(err));
+        setError(getApiErrorMessageWithHint(err));
       }
     }
   }
@@ -286,7 +286,7 @@ export function AdminLoginForm({ onSuccess, enrollmentHint }: AdminLoginFormProp
           "This account has been deactivated. Contact your administrator if you believe this is an error."
         );
       } else {
-        setError(getAdminLoginErrorMessage(err));
+        setError(getAdminLoginErrorMessage(err, "otp"));
       }
     }
   }

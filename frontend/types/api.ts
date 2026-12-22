@@ -7,6 +7,8 @@ export interface ApiErrorBody {
     retryable?: boolean;
     remediation?: string;
     attemptsRemaining?: number;
+    /** 429 / load-shed 503: how long to wait before retrying. */
+    retryAfterSeconds?: number | null;
     fields?: Array<{
       field: string;
       rule?: string;

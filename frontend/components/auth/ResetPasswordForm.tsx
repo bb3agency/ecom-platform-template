@@ -6,7 +6,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 import { resetPassword } from "@/lib/auth-api";
-import { getApiErrorMessage } from "@/lib/error-messages";
+import { getResetPasswordErrorMessage } from "@/lib/error-messages";
 import { useAuthStore } from "@/stores/auth";
 import { resetPasswordInputSchema } from "@/lib/validators";
 import { AuthErrorBanner } from "@/components/auth/AuthErrorBanner";
@@ -38,7 +38,7 @@ export function ResetPasswordForm({ token }: ResetPasswordFormProps) {
       }, 2000);
     } catch (err) {
       setSuccessMessage(null);
-      setError(getApiErrorMessage(err));
+      setError(getResetPasswordErrorMessage(err));
     }
   });
 

@@ -12,8 +12,11 @@ export default function GlobalError({ error, reset }: ErrorPageProps) {
         Something went wrong
       </h1>
       <p className="max-w-md text-center text-sm text-muted-foreground">
-        {error.message || "An unexpected error occurred."}
+        An unexpected error occurred. Please try again. If it keeps happening, contact support.
       </p>
+      {error.digest ? (
+        <p className="text-xs text-muted-foreground">Reference: {error.digest}</p>
+      ) : null}
       <button
         type="button"
         onClick={reset}

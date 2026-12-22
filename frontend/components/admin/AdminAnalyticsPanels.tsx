@@ -38,6 +38,7 @@ import {
 } from "@/lib/admin-api";
 import { formatAdminDate, formatPaise } from "@/lib/admin-format";
 import { shippingProviderLabel } from "@/lib/shipping-provider-labels";
+import { parseApiErrorFromResponse } from "@/lib/api";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { useAdminShell } from "@/contexts/admin-shell-context";
@@ -65,7 +66,7 @@ export function AdminAnalyticsPageContent() {
         headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
         credentials: "include",
       });
-      if (!response.ok) throw new Error("Export failed");
+      if (!response.ok) throw await parseApiErrorFromResponse(response, "Export failed");
       const blob = await response.blob();
       const objectUrl = URL.createObjectURL(blob);
       const anchor = document.createElement("a");

@@ -1,4 +1,4 @@
-import { apiClient } from "@/lib/api";
+import { apiClient, parseApiError } from "@/lib/api";
 import { resolveApiBaseUrl } from "@/lib/api-base";
 import { createIdempotencyKey } from "@/lib/idempotency";
 
@@ -74,14 +74,7 @@ export async function uploadGalleryImage(
 
   const body: unknown = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const message =
-      typeof body === "object" &&
-      body !== null &&
-      "error" in body &&
-      typeof (body as { error?: { message?: string } }).error?.message === "string"
-        ? (body as { error: { message: string } }).error.message
-        : "Image upload failed";
-    throw new Error(message);
+    throw parseApiError(body, response.status, "Image upload failed");
   }
 
   const payload =

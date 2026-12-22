@@ -250,7 +250,7 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
         headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
         credentials: "include",
       });
-      if (!response.ok) throw new Error("Export failed");
+      if (!response.ok) throw await parseApiErrorFromResponse(response, "Export failed");
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
@@ -259,7 +259,7 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
       anchor.click();
       setTimeout(() => URL.revokeObjectURL(url), 60_000);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Export failed");
+      toast.error(getApiErrorMessage(err));
     }
   }
 

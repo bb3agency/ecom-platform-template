@@ -57,6 +57,13 @@ describe("admin-form-validation", () => {
     expect(result.fieldErrors).toEqual({ code: "Required" });
   });
 
+  it("keeps crafted conflict explanations but never raw exception text", () => {
+    const conflict = new ApiError("CONFLICT", "A coupon with this code already exists", 409);
+    expect(processAdminFormSubmitError(conflict).message).toBe("A coupon with this code already exists");
+    expect(processAdminFormSubmitError(new TypeError("Failed to fetch")).message).not.toContain("fetch");
+    expect(processAdminFormSubmitError(new Error("boom at x.ts:1")).message).not.toContain("boom");
+  });
+
   it("builds a readable validation summary for multiple fields", () => {
     expect(
       formatAdminValidationSummary({

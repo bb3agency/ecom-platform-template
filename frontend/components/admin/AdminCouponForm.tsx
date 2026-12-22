@@ -21,6 +21,7 @@ import type {
   AdminCreateCouponInput,
   AdminUpdateCouponInput,
 } from "@/lib/admin-api";
+import { getApiErrorMessage } from "@/lib/error-messages";
 import { createIdempotencyKey } from "@/lib/idempotency";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { cn } from "@/lib/utils";
@@ -285,9 +286,7 @@ export function AdminCouponForm({
         onSaved();
       }, 800);
     } catch (err: unknown) {
-      const msg =
-        err instanceof Error ? err.message : "An unexpected error occurred. Please try again.";
-      setSubmitError(msg);
+      setSubmitError(getApiErrorMessage(err));
     } finally {
       setSaving(false);
     }

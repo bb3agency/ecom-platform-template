@@ -1,5 +1,5 @@
 import { ApiError } from "@/lib/api";
-import { getErrorMessage } from "@/lib/error-messages";
+import { getApiErrorMessage, getErrorMessage } from "@/lib/error-messages";
 import { cn } from "@/lib/utils";
 
 export type AdminFieldErrors = Record<string, string>;
@@ -172,24 +172,7 @@ export function processAdminFormSubmitError(error: unknown): {
     };
   }
 
-  if (error instanceof ApiError && error.code === "VALIDATION_ERROR") {
-    const serverMessage = (error.message ?? "").trim();
-    if (
-      serverMessage &&
-      serverMessage !== "Request validation failed" &&
-      serverMessage !== "Internal server error"
-    ) {
-      return { message: serverMessage, fieldErrors: {} };
-    }
-  }
-
-  if (error instanceof Error && error.message.trim()) {
-    return { message: error.message.trim(), fieldErrors: {} };
-  }
-
-  if (error instanceof ApiError) {
-    return { message: getErrorMessage(error.code), fieldErrors: {} };
-  }
-
-  return { message: getErrorMessage("UNKNOWN_ERROR"), fieldErrors: {} };
+  // Keeps crafted CONFLICT / VALIDATION_ERROR explanations; anything that is not an API
+  // answer (offline, a bug) gets generic copy instead of its raw exception text.
+  return { message: getApiErrorMessage(error), fieldErrors: {} };
 }

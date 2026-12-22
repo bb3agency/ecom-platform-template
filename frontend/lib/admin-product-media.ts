@@ -1,3 +1,4 @@
+import { ApiError, parseApiError } from "@/lib/api";
 import { resolveApiBaseUrl } from "@/lib/api-base";
 import type { AdminProductImage } from "@/lib/admin-api";
 import { createIdempotencyKey } from "@/lib/idempotency";
@@ -35,7 +36,7 @@ export async function uploadAdminProductImages(
     throw new Error("NEXT_PUBLIC_API_BASE_URL is not configured.");
   }
   if (files.length === 0) {
-    throw new Error("Select at least one image file.");
+    throw new ApiError("VALIDATION_ERROR", "Select at least one image file.", 400);
   }
 
   const form = new FormData();
@@ -57,14 +58,7 @@ export async function uploadAdminProductImages(
 
   const body: unknown = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const message =
-      typeof body === "object" &&
-      body !== null &&
-      "error" in body &&
-      typeof (body as { error?: { message?: string } }).error?.message === "string"
-        ? (body as { error: { message: string } }).error.message
-        : "Image upload failed";
-    throw new Error(message);
+    throw parseApiError(body, response.status, "Image upload failed");
   }
 
   const parsed = parseUploadResponse(body);
@@ -97,14 +91,7 @@ export async function uploadAdminCategoryImage(
 
   const body: unknown = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const message =
-      typeof body === "object" &&
-      body !== null &&
-      "error" in body &&
-      typeof (body as { error?: { message?: string } }).error?.message === "string"
-        ? (body as { error: { message: string } }).error.message
-        : "Image upload failed";
-    throw new Error(message);
+    throw parseApiError(body, response.status, "Image upload failed");
   }
 
   const payload =
@@ -146,14 +133,7 @@ export async function uploadAdminProductImage(
 
   const body: unknown = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const message =
-      typeof body === "object" &&
-      body !== null &&
-      "error" in body &&
-      typeof (body as { error?: { message?: string } }).error?.message === "string"
-        ? (body as { error: { message: string } }).error.message
-        : "Image upload failed";
-    throw new Error(message);
+    throw parseApiError(body, response.status, "Image upload failed");
   }
 
   const parsed = parseUploadResponse(body);
