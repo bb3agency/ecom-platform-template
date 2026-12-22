@@ -68,6 +68,37 @@ describe('cart-cleanup worker', () => {
     );
   });
 
+  it('alerts when an audit chain is broken and stays quiet when both verify', async () => {
+    vi.stubEnv('JWT_SECRET', 'test-secret');
+    const alert = vi.spyOn(alertModule, 'sendTechnicalFailureAlert').mockResolvedValue({ status: 'sent' } as never);
+    let headMissing = false;
+    const prisma = {
+      auditChainHead: { findUnique: async () => null },
+      auditChainEntry: { findFirst: async () => (headMissing ? { sequence: 4 } : null) }
+    };
+    createCartCleanupWorker({}, { ...workerDeps, prisma: prisma as never });
+
+    await processor?.({ name: 'verify-audit-chains', data: {} });
+    expect(alert).not.toHaveBeenCalled();
+
+    headMissing = true;
+    await processor?.({ name: 'verify-audit-chains', data: {} });
+    expect(alert.mock.calls.map(([input]) => input.errorMessage)).toEqual([
+      expect.stringContaining('"admin" is broken at entry 4'),
+      expect.stringContaining('"analytics-replay" is broken at entry 4')
+    ]);
+    alert.mockRestore();
+    vi.unstubAllEnvs();
+  });
+
+  it('keeps notification acceptance records for longer than a failed job can be replayed', async () => {
+    const deleteMany = vi.fn(async (_args: { where: { acceptedAt: { lt: Date } } }) => ({ count: 0 }));
+    createCartCleanupWorker({}, { ...workerDeps, prisma: { notificationAcceptance: { deleteMany } } as never });
+    await processor?.({ name: 'purge-old-notification-acceptances', data: {} });
+    const cutoff = deleteMany.mock.calls[0]![0].where.acceptedAt.lt.getTime();
+    expect(Date.now() - cutoff).toBeGreaterThan(7 * 24 * 60 * 60 * 1000);
+  });
+
   it('purges expired idempotency records', async () => {
     createCartCleanupWorker({}, workerDeps);
     idempotencyDeleteMany.mockResolvedValue({ count: 5 });
@@ -191,7 +222,6 @@ describe('cart-cleanup worker — scheduled-process-restart', () => {
   const orderCount = vi.fn();
   const publishMock = vi.fn();
   const quitMock = vi.fn();
-  const setMock = vi.fn();
 
   // ── Queue registry mocks ──────────────────────────────────────────────────
   // Captured call order (pause/resume) is asserted by tests below to verify
@@ -253,7 +283,7 @@ describe('cart-cleanup worker — scheduled-process-restart', () => {
     queueMocks as unknown as ReturnType<NonNullable<CartCleanupWorkerDeps['createQueueRegistry']>>;
 
   function makePublisher() {
-    return { publish: publishMock, quit: quitMock, set: setMock };
+    return { publish: publishMock, quit: quitMock };
   }
 
   function MockWorker(_name: string, proc: (job: { name: string; id?: string; data: unknown }) => Promise<void>) {
@@ -281,10 +311,8 @@ describe('cart-cleanup worker — scheduled-process-restart', () => {
     orderCount.mockReset();
     publishMock.mockReset();
     quitMock.mockReset();
-    setMock.mockReset();
     publishMock.mockResolvedValue(1 as unknown);
     quitMock.mockResolvedValue('OK' as unknown);
-    setMock.mockResolvedValue('OK' as unknown);
 
     pauseCallOrder = [];
     resumeCallOrder = [];
@@ -409,25 +437,6 @@ describe('cart-cleanup worker — scheduled-process-restart', () => {
     const parsed = JSON.parse(publishArg ?? '{}') as { jobId: string; requestedBy: string };
     expect(parsed.jobId).toBe('unknown');
     expect(parsed.requestedBy).toBe('unknown');
-  });
-
-  it('resets load-shed mode to normal before publishing restart signal', async () => {
-    orderCount.mockResolvedValue(0);
-    let loadShedResetBeforePublish = false;
-    setMock.mockImplementation(async () => {
-      loadShedResetBeforePublish = true;
-      return 'OK';
-    });
-    publishMock.mockImplementation(async () => {
-      expect(loadShedResetBeforePublish).toBe(true);
-      return 1;
-    });
-
-    createCartCleanupWorker({}, baseWorkerDeps());
-    await processor?.({ name: 'scheduled-process-restart', id: 'job-ls', data: { requestedBy: 'ops-1', scheduledFor: '2026-01-01T00:00:00.000Z' } });
-
-    expect(setMock).toHaveBeenCalledWith('ops:load_shed:mode', 'normal');
-    expect(publishMock).toHaveBeenCalledOnce();
   });
 
   it('sends publish-failure alert and still calls process.exit(0) when publish throws', async () => {

@@ -1834,6 +1834,8 @@ if (!response.success) {
 ```jsonc
 // GET /api/v1/ops/queues             [ops:read]  — Bull Board UI
 // GET /api/v1/ops/queues/dlq/summary [ops:read]  — DLQ summary card
+// GET /api/v1/ops/queues/dlq/entries [ops:read]  — dead-letter jobs and whether each can be replayed
+// POST /api/v1/ops/queues/dlq/entries/:id/replay [ops:write] — run the original job once more
 ```
 
 ---
@@ -2130,7 +2132,7 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | Variable | Required | Example | Notes |
 |----------|----------|---------|-------|
 | `REPLAY_APPROVAL_TOKEN` | **Prod** | `random-token` | Required in production profile for secure replay approval flows. |
-| `REPLAY_AUDIT_RETENTION_DAYS` | No | `90` | Replay audit trail retention in days. NDJSON entries older than this are pruned. Default: `90`. |
+| `REPLAY_AUDIT_RETENTION_DAYS` | No | `90` | Replay audit trail retention in days (Postgres `AuditChainEntry`). Older entries are replaced by a signed checkpoint, so the chain still verifies. Default: `90`. |
 | `OPS_MFA_ENFORCE` | No | `true` | Has no effect; kept for compatibility. Every ops sign-in already needs an emailed code. |
 | `OPS_IP_ALLOWLIST_ENFORCED` | No | `false` | Refuse ops requests from outside each operator's IP allowlist. Read `OPS_CONTROL_PLANE_GUIDE.md` 2.5.1 before enabling. |
 | `OPS_METRICS_ALLOWLIST` | No | `10.0.0.1,10.0.0.2` | IP allowlist for `/metrics` endpoint. |

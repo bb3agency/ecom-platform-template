@@ -964,6 +964,36 @@ model Review {
   @@index([approved])
 }
 
+/// Head of a durable audit hash chain. Updating this row takes its row lock, which is
+/// what serialises appends across API replicas and workers.
+model AuditChainHead {
+  id        String   @id @default(uuid())
+  chain     String   @unique
+  sequence  Int
+  chainHash String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// Entries of the durable audit hash chains (see src/common/audit/audit-chain.ts).
+/// `payload` is TEXT, not JSONB: the hash covers the exact bytes and JSONB reorders keys.
+model AuditChainEntry {
+  id           String   @id @default(uuid())
+  chain        String
+  sequence     Int
+  /// GENESIS | ENTRY | CHECKPOINT
+  kind         String
+  payload      String
+  previousHash String
+  chainHash    String
+  /// Identifies (without revealing) the HMAC key, so a rotated key is reported as such.
+  keyId        String
+  createdAt    DateTime @default(now())
+
+  @@unique([chain, sequence])
+  @@index([chain, createdAt])
+}
+
 model NotificationLog {
   id                String              @id @default(uuid())
   channel           NotificationChannel
@@ -977,6 +1007,22 @@ model NotificationLog {
 
   @@index([channel, status])
   @@index([createdAt])
+}
+
+/// Our own "the provider already accepted this message" record, one row per
+/// queue job + channel. MSG91, Fast2SMS and the Meta WhatsApp Cloud API have no
+/// idempotency key, so a retried job must check here before it sends (and bills) again.
+model NotificationAcceptance {
+  id                String              @id @default(uuid())
+  /// `<jobId>:<job creation ms>:<channel>`. The creation time is part of the key because
+  /// BullMQ's automatic ids restart from 1 after a Redis flush.
+  dedupeKey         String              @unique
+  channel           NotificationChannel
+  provider          String
+  providerMessageId String?
+  acceptedAt        DateTime            @default(now())
+
+  @@index([acceptedAt])
 }
 
 model Invoice {

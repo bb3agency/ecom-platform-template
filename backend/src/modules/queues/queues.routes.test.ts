@@ -34,8 +34,7 @@ describe('registerQueuesRoutes', () => {
     Object.setPrototypeOf(dummyQueue, Queue.prototype);
     const deadLetterQueue = {
       ...dummyQueue,
-      getWaiting: vi.fn().mockResolvedValue([]),
-      getCompleted: vi.fn().mockResolvedValue([])
+      getJobs: vi.fn().mockResolvedValue([])
     };
     Object.setPrototypeOf(deadLetterQueue, Queue.prototype);
 

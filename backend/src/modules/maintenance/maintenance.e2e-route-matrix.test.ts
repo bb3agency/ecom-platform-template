@@ -70,6 +70,18 @@ function buildInMemoryStore() {
           };
         }
         return row;
+      },
+      updateMany: async ({ where, data }) => {
+        if (
+          !row ||
+          row.mode !== where.mode ||
+          row.phase !== where.phase ||
+          row.setAt.getTime() !== where.setAt.getTime()
+        ) {
+          return { count: 0 };
+        }
+        row = { ...row, ...data, updatedAt: new Date() };
+        return { count: 1 };
       }
     }
   };

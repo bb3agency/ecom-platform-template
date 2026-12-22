@@ -309,9 +309,6 @@ export function getApiErrorMessageWithHint(error: unknown): string {
     if (hintKey === "ops_restart_enqueue_failed") {
       return "Unable to schedule restart because the cart-cleanup queue rejected the job. Check workers and Redis health, then retry.";
     }
-    if (hintKey === "ops_restart_load_shed_set_failed") {
-      return "Unable to schedule restart because load-shed state could not be updated. Check Redis health and retry.";
-    }
     if (hintKey === "ops_restart_audit_failed") {
       return "Unable to schedule restart because the audit record could not be written. Check Postgres connectivity and retry.";
     }

@@ -607,7 +607,7 @@ Customer management includes **read** access to profiles and order history, and 
 All require admin JWT + `settings:read` (GET) or `settings:write` (PATCH).
 
 ### `GET /PATCH /api/v1/admin/settings/store`
-Store profile: store name, contact email, support phone, address, logo URL, timezone, currency.
+Store profile: store name, contact email, support phone, address, logo URL, currency. There is no timezone setting: the business day is India Standard Time everywhere.
 
 ### `GET /PATCH /api/v1/admin/settings/shipping`
 Shipping configuration: default courier provider, free shipping threshold (paise), flat rate, COD surcharge.
@@ -712,7 +712,7 @@ All require admin JWT. All pass through `loadShedGuard`. Rate-limited by `adminR
 
 | Route | Permission | What it does |
 |---|---|---|
-| `GET /admin/analytics/revenue` | `analytics:read` | Revenue totals, order counts, refund totals. Query: `from`, `to`, `granularity`. |
+| `GET /admin/analytics/revenue` | `analytics:read` | Revenue totals, order counts, refund totals. Query: `from`, `to`, `granularity`. Buckets are store time (IST); without `from` the range is the last 30 business days, today included. |
 | `GET /admin/analytics/revenue/export` | `analytics:export` | Revenue data as CSV file download. |
 | `GET /admin/analytics/funnel` | `analytics:read` | Checkout funnel drop-off rates (add-to-cart → checkout → payment). |
 | `GET /admin/analytics/category-breakdown` | `analytics:read` | Revenue split by category. |
@@ -788,6 +788,8 @@ There are two ops permission levels: `ops:read` < `ops:write`.
 |---|---|---|
 | `GET /api/v1/ops/queues` | `ops:read` | BullMQ Bull Board UI (embedded in the API server). Shows all queues, job counts, failure details. |
 | `GET /api/v1/ops/queues/dlq/summary` | `ops:read` | Summary card: `{ total: number, bySourceQueue: Record<string, number> }` — breakdown keys are source queue names (not `byQueue`). |
+| `GET /api/v1/ops/queues/dlq/entries?page&limit` | `ops:read` | Jobs that gave up, newest first: `id`, `sourceQueue`, `jobName`, `jobId`, `errorMessage`, `failedAt`, `status` (`REPLAYABLE`, `IN_PROGRESS`, `DONE`, `GONE`, `NOT_ALLOWED`) and a `note` saying why it cannot be replayed. The job data (customer details) is never returned. |
+| `POST /api/v1/ops/queues/dlq/entries/:id/replay` | `ops:write` | Retries the **original** failed job in place, so its job id and every provider idempotency key built from it stay the same. `409` with the reason when the job already completed, is running, is older than 7 days, runs on a schedule, carries an expired one-time code, or is an order refund (use **Retry refund** on the order: it works out what is still owed). Two replays at the same moment run the job once. The audit row is written first; if it cannot be written nothing is replayed. |
 
 ---
 
@@ -816,7 +818,7 @@ Body: `{ email, otp }`. Verifies the 6-digit OTP against the pending challenge. 
 - `generatedAt`
 - `loadShed` — same shape as `GET /ops/load-shed` (`mode`, `phase`, `pendingUntil`, `activatedAt`, `reason`)
 - `config` — `runtimeProfile`, `missingRequiredKeys` (strict/production-like profile only; `[]` in development), `restartPendingKeys` (saved DB-overlay keys whose decrypted value differs from this API process's `process.env`, i.e. waiting for an API/worker restart)
-- `queues` — `items[]` (`name`, `waiting`, `active`, `delayed`, `failed` per BullMQ queue, DLQ excluded), `deadLetterTotal`, `deadLetterBySource[]` (`queue`, `count`; same 500 waiting + 500 completed inspection window as `GET /ops/queues/dlq/summary`). A queue that can't be read reports zeros instead of failing the call.
+- `queues` — `items[]` (`name`, `waiting`, `active`, `delayed`, `failed` per BullMQ queue, DLQ excluded), `deadLetterTotal`, `deadLetterBySource[]` (`queue`, `count`). `deadLetterTotal` is the exact count, or `null` when the queue could not be read. A queue that can't be read reports zeros instead of failing the call.
 - `people` — `operatorsActive`, `operatorsTotal`, `merchantAdminsActive` (role ADMIN, not banned), `merchantAdminsTotal`, `pendingOpsInvites`, `pendingAdminInvites` (status CREATED/EMAIL_SENT and not expired)
 - `audit` — `failedLast24h` (FAILED entries in the last 24 h), `recent[]` (latest 6: `id`, `actionType`, `actionStatus`, `createdAt`, `actor`)
 - `pendingOtpChallenges` — the caller's own unexpired PENDING OTP challenges
@@ -1012,7 +1014,7 @@ Body: `{ delayMinutes, challengeId, otpCode }` — `delayMinutes: 0` = restart i
 Response: `{ jobId, scheduledFor }` — `scheduledFor` is the ISO-8601 wall-clock time the restart will fire.
 
 Key behaviour:
-- **Load-shed auto-toggle:** When `scheduleRestart` is called it immediately sets the Redis load-shed mode to `emergency` (key `ops:load_shed:mode`). This sheds all non-essential traffic while the restart is pending, protecting the database during the drain window. Just before the worker publishes the restart signal it resets the key to `normal` (best-effort) so both containers come back up in normal serving mode.
+- **Checkout pause:** nothing is shed while the restart is only scheduled. When the job fires, the worker sets the durable mode to `emergency` and puts the previous mode back before the restart signal. An operator's own `emergency`/`maintenance` is left alone, and the pause expires by itself if the worker dies.
 - Job is persisted in Redis and **survives ops user logout**. A scheduled restart fires regardless of session state at execution time.
 - When the job fires the worker executes a strict 6-step **graceful drain protocol** in `cart-cleanup.worker.ts → scheduledProcessRestart`:
   1. **Pause `outboxDispatch` queue first** (`Queue.pause()`). The outbox dispatcher is the primary producer of downstream notification / shipping / payment / reconciliation jobs — pausing it first halts the influx of new work into every other queue. Recurring `outbox-dispatch:publish-pending` jobs (scheduled every 10 s in `bullmq.plugin.ts`) stop being claimed.
@@ -1020,7 +1022,7 @@ Key behaviour:
   3. **Pause all other producer queues** (`notification`, `shipping`, `payments`, `reconciliation`, `cartCleanup`, plus inbox/outbox audit queues). `deadLetter` is intentionally **excluded** so retry-replay flows remain available. Per-queue `pause()` failures are non-terminal — they emit a `ProcessRestartQueuePauseFailed` alert and the protocol continues so a single broken queue handle does not block restart.
   4. **Active-count drain** — poll `Queue.getActiveCount()` on every paused queue once per second. Continue until either (a) the sum reaches `0` (all in-flight jobs completed), or (b) `RESTART_QUEUE_DRAIN_TIMEOUT_MS` elapses (default `60000` ms = 60 s). Timeout → `ProcessRestartQueueDrainTimeout` alert is sent with the per-queue active counts at timeout, and the protocol still proceeds (we never block restart on a stuck worker; in-flight work that exceeds the timeout will retry from BullMQ's `attempts` state when containers come back).
   5. **Payment-safe drain** — existing behavior, runs **after** queue drain. Polls `prisma.order.count({ status: 'PENDING_PAYMENT' })` every 5 s until count = 0 or `RESTART_PAYMENT_DRAIN_TIMEOUT_MS` elapses (default `300000` ms = 5 min). Timeout → `ProcessRestartPaymentDrainTimeout` alert; restart proceeds.
-  6. **Resume all queues** before publishing the restart signal. This ensures that when the new containers come back up, the BullMQ queue state in Redis is **not paused** — fresh workers immediately resume normal processing. A `resume()` failure here IS terminal: it emits `ProcessRestartQueueResumeFailed` and aborts the restart (a stuck pause would otherwise silently halt the whole pipeline after rollout). Then send `ProcessRestartAlert` email (best-effort), reset load-shed to `normal`, close all queue registry handles, publish to the `system:restart` Redis pub/sub channel (publish failure → `ProcessRestartPublishFailed` alert), and finally `process.exit(0)`.
+  6. **Resume all queues** before publishing the restart signal. This ensures that when the new containers come back up, the BullMQ queue state in Redis is **not paused** — fresh workers immediately resume normal processing. A `resume()` failure here IS terminal: it emits `ProcessRestartQueueResumeFailed` and aborts the restart (a stuck pause would otherwise silently halt the whole pipeline after rollout). Then send `ProcessRestartAlert` email (best-effort), lift the checkout pause, close all queue registry handles, publish to the `system:restart` Redis pub/sub channel (publish failure → `ProcessRestartPublishFailed` alert), and finally `process.exit(0)`.
   7. **Belt-and-suspenders safety net (added May 26, 2026):** if step 6 succeeds at the application layer but the Redis write is clipped by `process.exit(0)` racing the BullMQ Lua flush (or the resume-failure alert itself enqueues to the now-paused notifications queue and joins the orphans), the new worker process self-heals on boot. Before any `Worker` starts polling, `bootstrapWorkers()` in `queues/workers/index.ts` checks `isPaused()` on every drainable queue (`order-processing`, `notifications`, `shipping`, `inventory-alerts`, `refunds`, `analytics`, `cart-cleanup`, `outbox-dispatch`, `reconciliation`), and resumes any that are paused. Auto-resume failure triggers a terminal `WorkerBootQueueResumeFailed` technical alert. The manual recovery tool `node scripts/resume-paused-queues.js` (shipped inside the workers image) provides an explicit operator entry point for the same recovery during incidents. `dead-letter` is excluded from auto-resume — the drain protocol never pauses it, so any pause there is a deliberate operator action via Bull Board.
 - The **API process** receives the pub/sub message, calls `fastify.close()` + closes subscriber connection, then exits. The **worker process** calls `shutdown()` (closes all BullMQ workers + subscriber connection) and exits. Docker `restart: unless-stopped` brings both containers back up with fresh config.
 - **Feature flag:** `RESTART_PAUSE_AND_DRAIN_QUEUES_ENABLED` (default `true`). Set to `false` to fall back to the legacy payment-only drain (steps 5 + 6 only) — useful for emergency rollback if a queue-handle bug ever blocks scheduled restarts.

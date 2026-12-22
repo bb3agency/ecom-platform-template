@@ -94,8 +94,9 @@ export class SettingsService {
         otpWhatsappEnabled,
         smsProvider: smsProvisioned ? smsProvider : null
       };
-    } catch {
-      // If runtime config resolution fails (e.g. DB not reachable), assume unprovisioned
+    } catch (err) {
+      // Shown as "not set up", which is wrong when the read itself failed, so leave a trace.
+      this.fastify.log.error({ err }, 'Could not read the notification settings; reporting every channel as not set up');
       return {
         emailProvisioned: false,
         smsProvisioned: false,

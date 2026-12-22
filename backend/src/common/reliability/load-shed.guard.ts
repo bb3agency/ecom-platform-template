@@ -8,8 +8,6 @@ import {
   type MaintenanceStateRecord
 } from './maintenance-state';
 
-export const LOAD_SHED_MODE_KEY = 'ops:load_shed:mode';
-
 const NON_CRITICAL_ADMIN_PREFIXES = [
   '/api/v1/admin/analytics',
   '/api/v1/admin/dashboard',
@@ -22,7 +20,14 @@ const NON_CRITICAL_ADMIN_PREFIXES = [
   '/api/v1/admin/categories',
   '/api/v1/admin/orders/export'
 ];
-const REDUCED_MODE_MUTATION_PREFIXES = ['/api/v1/orders', '/api/v1/payments/initiate', '/api/v1/cart'];
+const REDUCED_MODE_MUTATION_PREFIXES = [
+  '/api/v1/orders',
+  '/api/v1/payments/initiate',
+  // Starts every prepaid checkout. confirm-prepaid stays open on purpose: by then the
+  // customer's money is captured and the order must be recorded.
+  '/api/v1/payments/prepare-checkout',
+  '/api/v1/cart'
+];
 
 /**
  * Routes that bypass every load-shed/maintenance check. These are the only
@@ -60,7 +65,8 @@ let cachedAt = 0;
  *   1. `LOAD_SHED_MODE` env var (operator escape hatch — only honored for
  *      legacy values, since `maintenance` is durable and must never be
  *      driven from env to avoid stuck states across pod restarts).
- *   2. The durable `MaintenanceState` row via cache+DB chain.
+ *   2. The durable `MaintenanceState` row, or its last known value when the
+ *      database does not answer.
  *
  * A short in-process memo (5s) prevents per-request DB/Redis chatter on the
  * hot path. The memo here is independent from the one in
@@ -84,8 +90,9 @@ async function resolveLoadShedMode(request: FastifyRequest): Promise<LoadShedMod
   try {
     const state = await readMaintenanceStateFromRequest(request);
     cachedMode = state.mode;
-  } catch {
-    cachedMode = 'normal';
+  } catch (error) {
+    // Keep the mode already in force: a failed read must never end load shedding.
+    request.log?.error({ err: error, mode: cachedMode }, 'Load-shed mode could not be read; keeping the last one');
   }
   cachedAt = now;
   return cachedMode;
@@ -99,41 +106,8 @@ export async function getLoadShedMode(request: FastifyRequest): Promise<LoadShed
 }
 
 /**
- * Sets the load-shed mode via the request-scoped Redis client. Persists to
- * the `LOAD_SHED_MODE_KEY` (kept for backward compatibility with the older
- * Redis-only flow) and refreshes the in-process memo. Note: this does NOT
- * write to the durable Postgres state — callers should use
- * `writeMaintenanceState` (via `OpsService.setLoadShedModeDirect`) for any
- * change that must survive Redis loss.
- */
-export async function setLoadShedMode(
-  request: FastifyRequest,
-  mode: LoadShedModeWithMaintenance
-): Promise<void> {
-  await request.server.redis.set(LOAD_SHED_MODE_KEY, mode);
-  cachedMode = mode;
-  cachedAt = Date.now();
-}
-
-/**
- * Sets the load-shed mode via a raw Redis client (for worker processes and
- * service-layer callers without a `FastifyRequest`). Refreshes the
- * in-process memo. As with `setLoadShedMode`, this does NOT persist to
- * Postgres — `OpsService.setLoadShedModeDirect` and the worker-side
- * `MaintenanceActivationJob` are the only writers of durable state.
- */
-export async function setLoadShedModeViaRedis(
-  redis: { set: (key: string, value: string) => Promise<unknown> },
-  mode: LoadShedModeWithMaintenance
-): Promise<void> {
-  await redis.set(LOAD_SHED_MODE_KEY, mode);
-  cachedMode = mode;
-  cachedAt = Date.now();
-}
-
-/**
  * Forces the next `resolveLoadShedMode` call to bypass the in-process memo
- * and reread from Redis/Postgres. Called from `OpsService` immediately after
+ * and reread the durable state. Called from `OpsService` immediately after
  * a successful `writeMaintenanceState` so the new mode is honoured by the
  * very next request in the same process.
  */
@@ -212,15 +186,13 @@ export async function loadShedGuard(request: FastifyRequest, _reply: FastifyRepl
     return;
   }
 
-  // Maintenance mode short-circuits before the legacy reduced/emergency
-  // checks — its rules are stricter and a stale Redis read for the legacy
-  // key (Redis cache key `ops:load_shed:mode`) might miss the maintenance
-  // state if the row was written via Postgres while the cache is cold.
+  // Maintenance mode short-circuits before the reduced/emergency checks: its
+  // rules are stricter.
   let maintenanceState: MaintenanceStateRecord | null = null;
   try {
     maintenanceState = await readMaintenanceStateFromRequest(request);
-  } catch {
-    maintenanceState = null;
+  } catch (error) {
+    request.log?.error({ err: error }, 'Maintenance state could not be read');
   }
 
   if (maintenanceState) {

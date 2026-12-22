@@ -80,7 +80,7 @@ export async function registerOpsRoutes(fastify: FastifyInstance): Promise<void>
                 additionalProperties: false,
                 required: ['deadLetterTotal', 'deadLetterBySource', 'items'],
                 properties: {
-                  deadLetterTotal: nonNegativeInteger,
+                  deadLetterTotal: { type: ['integer', 'null'], minimum: 0 },
                   deadLetterBySource: {
                     type: 'array',
                     maxItems: 100,

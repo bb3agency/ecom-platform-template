@@ -7,7 +7,18 @@ import { opsAuthGuard } from '@common/guards/ops-auth.guard';
 import { opsPermissionGuard } from '@common/guards/ops-permissions.guard';
 import { routeRateLimitProfiles } from '@common/rate-limit/rate-limit-policies';
 import { OpsService } from '@modules/ops/ops.service';
-import { opsQueuesUiSchema, opsQueuesDlqSummarySchema } from './queues.schemas';
+import { AppError } from '@common/errors/app-error';
+import { ERROR_CODES } from '@common/errors/error-codes';
+import { summarizeDeadLetters, type DeadLetterQueueLike } from '@common/queues/dead-letter';
+import { DeadLetterReplayService } from './dead-letter-replay.service';
+import {
+  opsQueuesDlqEntriesSchema,
+  opsQueuesDlqReplaySchema,
+  opsQueuesDlqSummarySchema,
+  opsQueuesUiSchema
+} from './queues.schemas';
+
+const DLQ_REPLAY_ROUTE = '/api/v1/ops/queues/dlq/entries/:id/replay';
 
 /**
  * HTTP methods Bull Board uses purely to read state (board data, UI assets).
@@ -77,6 +88,11 @@ export async function registerQueuesRoutes(fastify: FastifyInstance): Promise<vo
       if (!isQueueMutationRequest(request)) {
         return;
       }
+      // Audited by its own handler, with the job it replays. `routeOptions.url` is the
+      // matched route pattern, not the raw URL, so it cannot be spoofed.
+      if (request.routeOptions.url === DLQ_REPLAY_ROUTE) {
+        return;
+      }
       const opsUserId = request.opsUser?.id;
       if (!opsUserId) {
         return;
@@ -113,17 +129,63 @@ export async function registerQueuesRoutes(fastify: FastifyInstance): Promise<vo
           return { total: 0, bySourceQueue: {} };
         }
 
-        const waiting = await dlq.getWaiting(0, 500);
-        const completed = await dlq.getCompleted(0, 500);
-        const allJobs = [...waiting, ...completed];
+        return summarizeDeadLetters(dlq as unknown as DeadLetterQueueLike);
+      }
+    });
 
-        const bySourceQueue: Record<string, number> = {};
-        for (const job of allJobs) {
-          const source = (job.data as { sourceQueue?: string })?.sourceQueue ?? 'unknown';
-          bySourceQueue[source] = (bySourceQueue[source] ?? 0) + 1;
+    const deadLetterReplay = new DeadLetterReplayService(
+      fastify.queues as unknown as Readonly<Record<string, Queue | undefined>>
+    );
+
+    secured.get<{ Querystring: { page?: number; limit?: number } }>('/api/v1/ops/queues/dlq/entries', {
+      preHandler: [opsAuthGuard, opsPermissionGuard('ops:read')],
+      schema: opsQueuesDlqEntriesSchema,
+      config: {
+        rateLimit: routeRateLimitProfiles.opsRead
+      },
+      handler: async (request) => {
+        const page = request.query.page ?? 1;
+        const limit = request.query.limit ?? 20;
+        const { items, total } = await deadLetterReplay.list({ page, limit });
+        return { items, page, limit, total };
+      }
+    });
+
+    secured.post<{ Params: { id: string } }>('/api/v1/ops/queues/dlq/entries/:id/replay', {
+      preHandler: [opsAuthGuard, opsPermissionGuard('ops:write')],
+      schema: opsQueuesDlqReplaySchema,
+      config: {
+        rateLimit: routeRateLimitProfiles.opsRead
+      },
+      handler: async (request) => {
+        const opsUserId = request.opsUser?.id;
+        if (!opsUserId) {
+          throw new AppError(ERROR_CODES.UNAUTHORISED, 'Ops session required', 401);
         }
-
-        return { total: allJobs.length, bySourceQueue };
+        const replayed = await deadLetterReplay.replay(request.params.id, async (entry) => {
+          await new OpsService(request.server).recordQueueMutationAudit({
+            opsUserId,
+            actionStatus: 'EXECUTED',
+            requestId: `ops-dlq-replay:${request.id}`,
+            requestIp: request.ip,
+            requestPath: request.url,
+            method: request.method,
+            summary: {
+              surface: 'dead-letter-replay',
+              entryId: request.params.id,
+              sourceQueue: entry.sourceQueue,
+              jobName: entry.jobName,
+              jobId: entry.jobId,
+              failedAt: entry.failedAt
+            }
+          });
+        });
+        return {
+          replayed: true,
+          sourceQueue: replayed.sourceQueue,
+          jobName: replayed.jobName,
+          jobId: replayed.jobId
+        };
       }
     });
 

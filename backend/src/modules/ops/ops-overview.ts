@@ -3,17 +3,12 @@
  * landing screen instead of five) and the per-key `restartPending` flag on
  * `GET /api/v1/ops/config/overview`.
  */
+import { summarizeDeadLetters, type DeadLetterQueueLike } from '@common/queues/dead-letter';
 import { isOpsConfigRuntimeOverlayKey } from './ops-config-contract';
 
-/** How many recent DLQ jobs are inspected (matches GET /ops/queues/dlq/summary). */
-export const OPS_OVERVIEW_DLQ_INSPECTION_LIMIT = 500;
-
 /** Minimal BullMQ surface used here, so tests can pass plain objects. */
-export interface OpsOverviewQueueLike {
+export interface OpsOverviewQueueLike extends DeadLetterQueueLike {
   name: string;
-  getJobCounts(...types: string[]): Promise<Record<string, number>>;
-  getWaiting(start?: number, end?: number): Promise<Array<{ data?: unknown }>>;
-  getCompleted(start?: number, end?: number): Promise<Array<{ data?: unknown }>>;
 }
 
 export interface OpsOverviewQueueCounts {
@@ -25,7 +20,8 @@ export interface OpsOverviewQueueCounts {
 }
 
 export interface OpsOverviewQueueSummary {
-  deadLetterTotal: number;
+  /** Null when the queue could not be read: unknown is not the same as empty. */
+  deadLetterTotal: number | null;
   deadLetterBySource: Array<{ queue: string; count: number }>;
   items: OpsOverviewQueueCounts[];
 }
@@ -92,29 +88,19 @@ export async function summarizeOpsQueues(
   );
 
   const dlq = queues[deadLetterKey];
-  const bySource = new Map<string, number>();
-  let deadLetterTotal = 0;
+  let deadLetterTotal: number | null = 0;
+  let bySourceQueue: Record<string, number> = {};
   if (dlq) {
     try {
-      const [waiting, completed] = await Promise.all([
-        dlq.getWaiting(0, OPS_OVERVIEW_DLQ_INSPECTION_LIMIT),
-        dlq.getCompleted(0, OPS_OVERVIEW_DLQ_INSPECTION_LIMIT)
-      ]);
-      for (const job of [...waiting, ...completed]) {
-        const data = job.data as { sourceQueue?: unknown } | undefined;
-        const source = typeof data?.sourceQueue === 'string' && data.sourceQueue ? data.sourceQueue : 'unknown';
-        bySource.set(source, (bySource.get(source) ?? 0) + 1);
-        deadLetterTotal += 1;
-      }
+      ({ total: deadLetterTotal, bySourceQueue } = await summarizeDeadLetters(dlq));
     } catch {
-      deadLetterTotal = 0;
-      bySource.clear();
+      deadLetterTotal = null;
     }
   }
 
   return {
     deadLetterTotal,
-    deadLetterBySource: [...bySource.entries()]
+    deadLetterBySource: Object.entries(bySourceQueue)
       .map(([queue, count]) => ({ queue, count }))
       .sort((a, b) => b.count - a.count || a.queue.localeCompare(b.queue)),
     items: items.sort((a, b) => a.name.localeCompare(b.name))

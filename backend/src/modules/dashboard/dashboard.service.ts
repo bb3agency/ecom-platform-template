@@ -3,6 +3,7 @@ import { refundOwedWhere } from '@modules/orders/refund-owed';
 import { FastifyInstance } from 'fastify';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { bucketKey, listBucketKeys, startOfBusinessDays } from '@common/time/business-day';
 import {
   DashboardGranularity,
   DashboardKpisQuery,
@@ -76,7 +77,7 @@ export class DashboardService {
 
     const buckets = new Map<string, { ordersCount: number; revenuePaise: number }>();
     for (const order of orders) {
-      const key = this.getBucketKey(order.createdAt, granularity);
+      const key = bucketKey(order.createdAt, granularity);
       const existing = buckets.get(key);
       if (existing) {
         existing.ordersCount += 1;
@@ -88,7 +89,7 @@ export class DashboardService {
 
     // Zero-fill every bucket in the range. Sparse points made charts draw a straight
     // line across quiet days and spaced the x-axis by data, not by time.
-    const keys = this.enumerateBucketKeys(from, to, granularity);
+    const keys = listBucketKeys(from, to, granularity, MAX_CHART_BUCKETS);
     const points = (keys ?? Array.from(buckets.keys()).sort()).map((bucket) => {
       const value = buckets.get(bucket);
       return {
@@ -203,28 +204,6 @@ export class DashboardService {
     return { total, byStatus };
   }
 
-  /** Every bucket key from `from` to `to`, or null when the range would exceed MAX_CHART_BUCKETS. */
-  private enumerateBucketKeys(from: Date, to: Date, granularity: DashboardGranularity): string[] | null {
-    const keys: string[] = [];
-    const cursor = new Date(from);
-    if (granularity === 'hour') {
-      cursor.setUTCMinutes(0, 0, 0);
-    } else {
-      cursor.setUTCHours(0, 0, 0, 0);
-      if (granularity === 'week') {
-        const day = cursor.getUTCDay();
-        cursor.setUTCDate(cursor.getUTCDate() + (day === 0 ? -6 : 1 - day));
-      }
-    }
-    while (cursor <= to) {
-      keys.push(this.getBucketKey(cursor, granularity));
-      if (keys.length > MAX_CHART_BUCKETS) return null;
-      if (granularity === 'hour') cursor.setUTCHours(cursor.getUTCHours() + 1);
-      else cursor.setUTCDate(cursor.getUTCDate() + (granularity === 'week' ? 7 : 1));
-    }
-    return keys;
-  }
-
   async getTopProducts(query: DashboardTopProductsQuery) {
     const limit = Math.min(query.limit ?? 10, 100);
     const { from, to } = this.resolveRange('30d', query.from, query.to);
@@ -290,14 +269,8 @@ export class DashboardService {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Invalid to date', 400);
     }
 
-    const from = new Date(to);
-    if (period === 'today') {
-      from.setHours(0, 0, 0, 0);
-    } else if (period === '7d') {
-      from.setDate(from.getDate() - 7);
-    } else {
-      from.setDate(from.getDate() - 30);
-    }
+    // Whole business days ending with the day of `to`, so every chart bucket is a full day.
+    const from = startOfBusinessDays(to, period === 'today' ? 1 : period === '7d' ? 7 : 30);
 
     if (fromInput) {
       const parsed = new Date(fromInput);
@@ -312,20 +285,4 @@ export class DashboardService {
 
     return { period, from, to };
   }
-
-  private getBucketKey(value: Date, granularity: DashboardGranularity) {
-    if (granularity === 'hour') {
-      return value.toISOString().slice(0, 13);
-    }
-    if (granularity === 'week') {
-      const weekStart = new Date(value);
-      const day = weekStart.getUTCDay();
-      const diff = day === 0 ? -6 : 1 - day;
-      weekStart.setUTCDate(weekStart.getUTCDate() + diff);
-      weekStart.setUTCHours(0, 0, 0, 0);
-      return weekStart.toISOString().slice(0, 10);
-    }
-    return value.toISOString().slice(0, 10);
-  }
 }
-

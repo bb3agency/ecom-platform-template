@@ -2,7 +2,7 @@
  * Durable maintenance/load-shed state access layer.
  *
  * Postgres (`MaintenanceState` singleton row) is the source of truth.
- * Redis is the fast read cache populated from Postgres on miss/boot.
+ * Redis holds a copy that is only read when Postgres does not answer.
  *
  * Mode taxonomy (extends load-shed):
  *   - normal     : full traffic, no degradation.
@@ -22,12 +22,14 @@
  *               for every non-ops, non-health, non-webhook route via the
  *               internal `/maintenance-check` auth_request.
  *
- * The Redis cache is a single JSON blob at `MAINTENANCE_STATE_REDIS_KEY` plus
- * a 5-second in-process memo to keep hot-path reads (load-shed guard,
- * maintenance check) free of network calls in steady state.
+ * A 5-second in-process memo keeps hot-path reads (load-shed guard, rate
+ * limits, maintenance check) free of network calls in steady state.
  */
 
 import type { FastifyRequest } from 'fastify';
+import pino from 'pino';
+
+const log = pino({ name: 'maintenance-state', enabled: process.env.NODE_ENV !== 'test' });
 
 export const LOAD_SHED_MODES = ['normal', 'reduced', 'emergency', 'maintenance'] as const;
 export type LoadShedModeWithMaintenance = (typeof LOAD_SHED_MODES)[number];
@@ -229,6 +231,18 @@ export interface MaintenanceStatePrismaLike {
         setAt: Date;
       };
     }) => Promise<unknown>;
+    updateMany: (args: {
+      where: { singletonKey: string; mode: string; phase: string | null; setAt: Date };
+      data: {
+        mode: string;
+        phase: string | null;
+        pendingUntil: Date | null;
+        activatedAt: Date | null;
+        reason: string | null;
+        setByOpsUserId: string | null;
+        setAt: Date;
+      };
+    }) => Promise<{ count: number }>;
   };
 }
 
@@ -252,6 +266,19 @@ interface ProcessCache {
 
 const PROCESS_CACHE_TTL_MS = 5_000;
 let processCache: ProcessCache | null = null;
+/** Last state read from or written to Postgres by this process. Never expires. */
+let lastDurableState: MaintenanceStateRecord | null = null;
+/** Concurrent readers share one Postgres read instead of queueing one each. */
+let inFlightRead: Promise<MaintenanceStateRecord> | null = null;
+
+/**
+ * The Redis copy is only read when Postgres cannot answer, so it has to outlive an
+ * outage. It is rewritten after every successful Postgres read.
+ */
+const FALLBACK_CACHE_TTL_SECONDS = 24 * 60 * 60;
+
+/** A Postgres that hangs must not hang every request behind the guard. */
+const DURABLE_READ_TIMEOUT_MS = 2_000;
 
 function isMode(value: unknown): value is LoadShedModeWithMaintenance {
   return typeof value === 'string' && (LOAD_SHED_MODES as readonly string[]).includes(value);
@@ -326,7 +353,7 @@ async function readCache(redis: MaintenanceStateRedisLike | null): Promise<Maint
 async function writeCache(redis: MaintenanceStateRedisLike | null, record: MaintenanceStateRecord): Promise<void> {
   if (!redis) return;
   try {
-    await redis.set(MAINTENANCE_STATE_REDIS_KEY, JSON.stringify(record));
+    await redis.set(MAINTENANCE_STATE_REDIS_KEY, JSON.stringify(record), 'EX', FALLBACK_CACHE_TTL_SECONDS);
   } catch {
     // Redis is a soft cache; failures must not break the write — Postgres
     // is already updated by the time we get here.
@@ -340,6 +367,65 @@ async function writeCache(redis: MaintenanceStateRedisLike | null, record: Maint
  */
 export function invalidateMaintenanceProcessCache(): void {
   processCache = null;
+}
+
+/** Test hook: forget everything this process has seen. */
+export function resetMaintenanceStateForTests(): void {
+  processCache = null;
+  lastDurableState = null;
+  inFlightRead = null;
+}
+
+/** Job id of the cutover job that belongs to the pending window opened at `setAt`. */
+export function buildMaintenanceActivationJobId(setAtIso: string): string {
+  return `maintenance-activation-${Date.parse(setAtIso)}`;
+}
+
+/** Marks an 'emergency' row as the temporary shed of a scheduled restart. */
+const RESTART_SHED_MARKER = /\[restart-shed job=([\w-]+) restore=(normal|reduced)\]$/;
+
+export function buildRestartShedReason(jobId: string, restoreMode: 'normal' | 'reduced'): string {
+  return `Checkout paused while the services restart; returns to ${restoreMode} by itself [restart-shed job=${jobId} restore=${restoreMode}]`;
+}
+
+/** The restart that owns this state, or null when it was set by anything else. */
+export function parseRestartShed(
+  record: Pick<MaintenanceStateRecord, 'mode' | 'reason'>
+): { jobId: string; restoreMode: 'normal' | 'reduced' } | null {
+  if (record.mode !== 'emergency') return null;
+  const match = RESTART_SHED_MARKER.exec(record.reason ?? '');
+  return match?.[1] && match[2] ? { jobId: match[1], restoreMode: match[2] as 'normal' | 'reduced' } : null;
+}
+
+/** The state a restart shed gives way to. */
+export function buildRestoredState(
+  restoreMode: 'normal' | 'reduced',
+  nowMs: number
+): MaintenanceStateRecord {
+  const nowIso = new Date(nowMs).toISOString();
+  return {
+    mode: restoreMode,
+    phase: null,
+    pendingUntil: null,
+    activatedAt: null,
+    reason: 'Restored after a scheduled restart',
+    setByOpsUserId: null,
+    setAt: nowIso,
+    updatedAt: nowIso
+  };
+}
+
+/**
+ * Ends a restart shed whose deadline (`pendingUntil`) has passed. The restart job
+ * lifts it itself; this covers the job dying before it could, so a failed restart
+ * can never leave checkout blocked.
+ */
+export function maybeExpireRestartShed(record: MaintenanceStateRecord, nowMs: number): MaintenanceStateRecord {
+  const shed = parseRestartShed(record);
+  if (!shed || !record.pendingUntil) return record;
+  const deadlineMs = Date.parse(record.pendingUntil);
+  if (!Number.isFinite(deadlineMs) || nowMs < deadlineMs) return record;
+  return buildRestoredState(shed.restoreMode, nowMs);
 }
 
 /**
@@ -410,13 +496,15 @@ export function maybeFastPromotePending(
  * Reads the durable state. Resolution order:
  *   1. In-process memo (5s TTL) — keeps load-shed guard's hot path off the
  *      network in steady state.
- *   2. Redis cache (single JSON blob).
- *   3. Postgres `MaintenanceState` singleton row. On miss the default
- *      'normal' state is returned without writing to DB (avoids creating
- *      rows from health-check probes).
+ *   2. Postgres `MaintenanceState` singleton row: the source of truth. No row
+ *      means 'normal', returned without writing to DB (avoids creating rows
+ *      from health-check probes).
+ *   3. Only if Postgres does not answer: the newest of the Redis copy and what
+ *      this process last read from Postgres. A database hiccup therefore never
+ *      ends a maintenance window, and a stale Redis copy never outranks a row.
  *
- * After resolving the record from cache/DB, applies two layered self-heals
- * that promote a stuck `pending` state to `active`:
+ * After resolving the record, applies self-heals: an expired restart shed is
+ * lifted, and a stuck `pending` state is promoted to `active` in two layers:
  *
  *   FAST-PROMOTE (post-2026-05-26): If the optional `verifyActivationJob`
  *     callback is wired and reports the BullMQ job is `'missing'` past a
@@ -432,8 +520,9 @@ export function maybeFastPromotePending(
  *     fallback still applies. This preserves the "system cannot get stuck
  *     in pending" contract even if BullMQ is itself unreachable.
  *
- * Both promotions are persisted back to Redis (and Postgres when reachable)
- * so subsequent readers across the cluster see the same active state.
+ * Heals are persisted to Postgres, then Redis, so readers across the cluster
+ * agree. If Postgres refuses the write, only this process keeps the healed
+ * state; the next successful read decides again.
  */
 export async function readMaintenanceState(opts: {
   prisma: MaintenanceStatePrismaLike;
@@ -490,86 +579,101 @@ export async function readMaintenanceState(opts: {
         // 'present' or 'unknown' — fall through to long-grace check.
       }
     }
-    return maybePromoteOverduePending(record, now, graceMs);
+    return maybeExpireRestartShed(maybePromoteOverduePending(record, now, graceMs), now);
   };
 
-  /**
-   * Single persistence path used by every promotion branch — DB upsert
-   * first (source of truth), best-effort cache write on DB failure.
-   * Updates the in-process memo so this replica converges immediately.
-   */
-  const persistPromotion = async (healed: MaintenanceStateRecord): Promise<void> => {
+  const persistHealed = async (
+    from: MaintenanceStateRecord,
+    healed: MaintenanceStateRecord
+  ): Promise<MaintenanceStateRecord> => {
     try {
-      await writeMaintenanceState({
+      const saved = await transitionMaintenanceState({
         prisma: opts.prisma,
         redis: opts.redis,
-        record: {
-          mode: healed.mode,
-          phase: healed.phase,
-          pendingUntil: healed.pendingUntil,
-          activatedAt: healed.activatedAt,
-          reason: healed.reason,
-          setByOpsUserId: healed.setByOpsUserId,
-          setAt: healed.setAt
-        },
+        from,
+        to: healed,
         now: () => now
       });
-    } catch {
-      // DB write failed — keep in-process + Redis caches healed so this
-      // replica still gates correctly until the DB recovers.
-      await writeCache(opts.redis, healed);
+      if (saved) return saved;
+      // Somebody changed the state since it was read; theirs stands.
+      const newer = await readDurableState(opts.prisma, opts.redis);
+      processCache = { value: newer, storedAt: now };
+      return newer;
+    } catch (error) {
+      // Not written to Redis either: a copy that Postgres never accepted must not
+      // reach other replicas.
+      log.error(
+        { error: errorText(error), mode: healed.mode, phase: healed.phase },
+        'Maintenance state self-heal could not be saved; applying it in this process only'
+      );
     }
     processCache = { value: healed, storedAt: now };
+    return healed;
   };
 
   if (processCache && now - processCache.storedAt < PROCESS_CACHE_TTL_MS) {
-    const healed = await applySelfHeal(processCache.value);
-    if (healed !== processCache.value) {
-      // Fire-and-forget persist so other replicas converge without
-      // blocking this hot-path read.
-      void persistPromotion(healed);
-      // Optimistically update the memo so this same process serves the
-      // healed state on subsequent fast-path reads.
-      processCache = { value: healed, storedAt: now };
-      return healed;
+    const memo = processCache.value;
+    if ((await applySelfHeal(memo)) === memo) {
+      return memo;
     }
-    return processCache.value;
+    // A heal is due. Decide it on a fresh read, never on the memo: an operator may
+    // have left maintenance on another replica in the last few seconds.
   }
 
-  const fromCache = await readCache(opts.redis);
-  if (fromCache) {
-    const healed = await applySelfHeal(fromCache);
-    if (healed !== fromCache) {
-      await persistPromotion(healed);
-      return healed;
-    }
-    processCache = { value: fromCache, storedAt: now };
-    return fromCache;
+  const current = await readDurableState(opts.prisma, opts.redis);
+  const healed = await applySelfHeal(current);
+  if (healed !== current) {
+    return persistHealed(current, healed);
   }
+  processCache = { value: current, storedAt: now };
+  return current;
+}
 
-  let fromDb: MaintenanceStateRecord = DEFAULT_STATE;
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+function readDurableState(
+  prisma: MaintenanceStatePrismaLike,
+  redis: MaintenanceStateRedisLike | null
+): Promise<MaintenanceStateRecord> {
+  inFlightRead ??= resolveDurableState(prisma, redis).finally(() => {
+    inFlightRead = null;
+  });
+  return inFlightRead;
+}
+
+async function resolveDurableState(
+  prisma: MaintenanceStatePrismaLike,
+  redis: MaintenanceStateRedisLike | null
+): Promise<MaintenanceStateRecord> {
+  let timeout: NodeJS.Timeout | undefined;
   try {
-    const row = await opts.prisma.maintenanceState.findUnique({
-      where: { singletonKey: MAINTENANCE_STATE_SINGLETON_KEY }
-    });
-    if (row) {
-      fromDb = rowToRecord(row);
-    }
-  } catch {
-    // Treat DB read failure as "no row" — fall back to defaults so the guard
-    // never crashes the request. The next successful read will repopulate.
-    fromDb = DEFAULT_STATE;
+    const row = await Promise.race([
+      prisma.maintenanceState.findUnique({ where: { singletonKey: MAINTENANCE_STATE_SINGLETON_KEY } }),
+      new Promise<never>((_resolve, reject) => {
+        timeout = setTimeout(
+          () => reject(new Error(`no answer within ${DURABLE_READ_TIMEOUT_MS}ms`)),
+          DURABLE_READ_TIMEOUT_MS
+        );
+      })
+    ]);
+    const record = row ? rowToRecord(row) : DEFAULT_STATE;
+    lastDurableState = record;
+    await writeCache(redis, record);
+    return record;
+  } catch (error) {
+    const cached = await readCache(redis);
+    const known = [cached, lastDurableState].filter((record): record is MaintenanceStateRecord => record !== null);
+    const fallback = known.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0] ?? null;
+    log.error(
+      { error: errorText(error), fallbackMode: fallback?.mode ?? null, fallbackPhase: fallback?.phase ?? null },
+      fallback
+        ? 'Maintenance state could not be read from Postgres; keeping the last known state'
+        : 'Maintenance state could not be read from Postgres and nothing is known yet; assuming normal'
+    );
+    return fallback ?? DEFAULT_STATE;
+  } finally {
+    clearTimeout(timeout);
   }
-
-  const healed = await applySelfHeal(fromDb);
-  if (healed !== fromDb) {
-    await persistPromotion(healed);
-    return healed;
-  }
-
-  await writeCache(opts.redis, fromDb);
-  processCache = { value: fromDb, storedAt: now };
-  return fromDb;
 }
 
 /**
@@ -622,6 +726,56 @@ export async function writeMaintenanceState(opts: {
     updatedAt: updatedAtIso
   };
 
+  lastDurableState = record;
+  await writeCache(opts.redis, record);
+  processCache = { value: record, storedAt: nowMs };
+  return record;
+}
+
+/**
+ * Moves the state on only if nobody has changed it since `from` was read. Everything
+ * that is not an operator's explicit choice (cutover job, self-heals, restart shed) must
+ * use this instead of `writeMaintenanceState`: those decide on a state read earlier,
+ * sometimes minutes earlier, and must not undo what an operator did meanwhile.
+ *
+ * @returns the saved record, or null when the state had already moved on
+ */
+export async function transitionMaintenanceState(opts: {
+  prisma: MaintenanceStatePrismaLike;
+  redis: MaintenanceStateRedisLike | null;
+  from: MaintenanceStateRecord;
+  to: Omit<MaintenanceStateRecord, 'updatedAt'>;
+  now?: () => number;
+}): Promise<MaintenanceStateRecord | null> {
+  const { from, to } = opts;
+  const nowMs = opts.now ? opts.now() : Date.now();
+  const { count } = await opts.prisma.maintenanceState.updateMany({
+    where: {
+      singletonKey: MAINTENANCE_STATE_SINGLETON_KEY,
+      mode: from.mode,
+      phase: from.phase,
+      setAt: new Date(from.setAt)
+    },
+    data: {
+      mode: to.mode,
+      phase: to.phase,
+      pendingUntil: to.pendingUntil ? new Date(to.pendingUntil) : null,
+      activatedAt: to.activatedAt ? new Date(to.activatedAt) : null,
+      reason: to.reason,
+      setByOpsUserId: to.setByOpsUserId,
+      setAt: new Date(to.setAt)
+    }
+  });
+  if (count === 0) {
+    const row = await opts.prisma.maintenanceState.findUnique({
+      where: { singletonKey: MAINTENANCE_STATE_SINGLETON_KEY }
+    });
+    if (row) return null;
+    // The mode was never changed on this deployment, so there is no row to compare.
+    return writeMaintenanceState({ prisma: opts.prisma, redis: opts.redis, record: to, now: () => nowMs });
+  }
+  const record: MaintenanceStateRecord = { ...to, updatedAt: new Date(nowMs).toISOString() };
+  lastDurableState = record;
   await writeCache(opts.redis, record);
   processCache = { value: record, storedAt: nowMs };
   return record;
@@ -665,18 +819,24 @@ export function wrapVerifierWithTimeout(
 
 /**
  * Builds a `VerifyActivationJobExists` callback from a BullMQ-shaped queue
- * accessor. Looks for any `maintenance-activation` job in
- * `delayed`/`active`/`completed`/`failed` whose timestamp is >= the
- * record's `setAt` (i.e. belongs to THIS pending window, not a stale one
- * from a previous maintenance cycle).
+ * accessor. Looks the job up by its deterministic id, then falls back to
+ * scanning every state a live job can be in for a `maintenance-activation`
+ * job whose timestamp is >= the record's `setAt` (i.e. belongs to THIS
+ * pending window, not a stale one from a previous maintenance cycle).
+ *
+ * 'waiting' matters: the cart-cleanup queue is itself paused during drains, and
+ * a cutover job parked there is alive. Reporting it missing would promote
+ * straight to 'active' and skip the queue and payment drain. BullMQ includes
+ * paused jobs when asked for 'waiting' (`sanitizeJobTypes`).
  *
  * The shape is intentionally minimal so the maintenance-state module does
  * NOT depend on `bullmq` directly — keeps it tree-shakeable and lets tests
  * pass in plain mocks.
  */
 export interface MaintenanceActivationQueueLike {
+  getJob?: (jobId: string) => Promise<unknown>;
   getJobs: (
-    types: readonly ('delayed' | 'active' | 'completed' | 'failed' | 'waiting')[],
+    types: readonly ('delayed' | 'active' | 'completed' | 'failed' | 'waiting' | 'prioritized')[],
     start?: number,
     end?: number
   ) => Promise<
@@ -694,10 +854,16 @@ export function buildBullMQActivationVerifier(
   return async (record): Promise<ActivationJobStatus> => {
     const setAtMs = Date.parse(record.setAt);
     if (!Number.isFinite(setAtMs)) return 'unknown';
-    // Scan a small recent window — production cart-cleanup queues hold
-    // a handful of delayed/completed jobs in steady state; 25 is enough
-    // to find this window's maintenance-activation without paging.
-    const jobs = await queue.getJobs(['delayed', 'active', 'completed', 'failed'], 0, 25);
+    if (queue.getJob && (await queue.getJob(buildMaintenanceActivationJobId(record.setAt)))) {
+      return 'present';
+    }
+    // Jobs enqueued by an older release may carry another id. 25 per state is
+    // enough to find a recent one without paging.
+    const jobs = await queue.getJobs(
+      ['waiting', 'delayed', 'active', 'prioritized', 'completed', 'failed'],
+      0,
+      25
+    );
     const match = jobs.find((j) => {
       if (j.name !== 'maintenance-activation') return false;
       const jobTimestamp = j.timestamp ?? j.processedOn ?? 0;

@@ -71,7 +71,15 @@ function buildAttention(overview: OpsOverview, readiness: ReadinessStatus | null
       cta: "Schedule restart",
     });
   }
-  if (queues.deadLetterTotal > 0) {
+  if (queues.deadLetterTotal === null) {
+    items.push({
+      key: "dlq",
+      tone: "warning",
+      text: "The dead-letter queue could not be read, so failed jobs may be missing here.",
+      href: "/ops/queues",
+      cta: "Inspect",
+    });
+  } else if (queues.deadLetterTotal > 0) {
     items.push({
       key: "dlq",
       tone: "warning",
@@ -170,8 +178,12 @@ export function OpsDashboard() {
           },
           {
             label: "Failed background jobs",
-            value: overview ? overview.queues.deadLetterTotal + failedJobs : "—",
-            hint: overview ? `${overview.queues.deadLetterTotal} in dead-letter queue` : undefined,
+            value: overview && overview.queues.deadLetterTotal !== null ? overview.queues.deadLetterTotal + failedJobs : "—",
+            hint: !overview
+              ? undefined
+              : overview.queues.deadLetterTotal === null
+                ? "Dead-letter queue could not be read"
+                : `${overview.queues.deadLetterTotal} in dead-letter queue`,
             href: "/ops/queues",
           },
           {
