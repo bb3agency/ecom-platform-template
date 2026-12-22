@@ -5,25 +5,36 @@ import {
   InitiateRefundResult,
   PaymentProviderAdapter
 } from '@common/interfaces/payment-provider.interface';
+import { PaymentProviderError } from '@common/errors/payment-provider-error';
 
 /**
- * COD (Cash on Delivery) adapter.
- * No online payment order is created — the order is confirmed directly on checkout.
- * Signature verification always returns true (no online sig for COD).
- * Refunds are handled offline / via manual credit note.
+ * PAYMENT_PROVIDER=cod: a store with no payment gateway at all.
+ *
+ * COD orders never pass through this adapter (OrdersService creates them directly), so
+ * every call that reaches it is an online-payment or refund attempt that cannot work. It
+ * refuses each one. It used to pretend instead: any payment signature verified, so an
+ * online checkout could be confirmed as paid without paying, and a refund returned a
+ * made-up reference, so the refund looked sent while the customer got nothing.
+ *
+ * Money collected at the door is paid back by the merchant and recorded through
+ * POST /admin/orders/:id/refund/manual.
  */
 export class CodPaymentAdapter implements PaymentProviderAdapter {
-  async createOrder(input: CreatePaymentOrderInput): Promise<CreatePaymentOrderResult> {
-    return {
-      providerOrderId: `COD-${input.receipt}`,
-      amount: input.amount,
-      currency: input.currency,
-      status: 'cod_pending'
-    };
+  private refuse(reason: string): never {
+    throw new PaymentProviderError({
+      provider: 'cod',
+      httpStatus: 400,
+      providerCode: 'UNSUPPORTED_OPERATION',
+      providerDescription: reason
+    });
+  }
+
+  async createOrder(_input: CreatePaymentOrderInput): Promise<CreatePaymentOrderResult> {
+    return this.refuse('Cash on delivery has no online payment order');
   }
 
   verifyPaymentSignature(_input: { providerOrderId: string; providerPaymentId: string; signature: string }): boolean {
-    return true;
+    return false;
   }
 
   verifyWebhookSignature(_input: { payload: Buffer; signature: string; previousSecret?: string }): boolean {
@@ -31,10 +42,6 @@ export class CodPaymentAdapter implements PaymentProviderAdapter {
   }
 
   async initiateRefund(_input: InitiateRefundInput): Promise<InitiateRefundResult> {
-    return {
-      providerRefundId: `COD-REFUND-${Date.now()}`,
-      status: 'manual_refund_required',
-      amount: _input.amount ?? 0
-    };
+    return this.refuse('Cash on delivery refunds are paid directly to the customer, not through a gateway');
   }
 }

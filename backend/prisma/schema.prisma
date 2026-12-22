@@ -135,6 +135,13 @@ enum IdempotencyStatus {
   FAILED
 }
 
+enum ManualRefundMethod {
+  CASH
+  UPI
+  BANK_TRANSFER
+  OTHER
+}
+
 enum OutboxStatus {
   PENDING
   PUBLISHED
@@ -704,6 +711,7 @@ model Order {
   returnRequests     ReturnRequest[]
   reviews            Review[]
   creditNotes        CreditNote[]
+  manualRefunds      ManualRefund[]
   createdAt          DateTime             @default(now())
   updatedAt          DateTime             @updatedAt
 
@@ -766,11 +774,33 @@ model Payment {
   capturedAt        DateTime?
   refundPendingAmountPaise Int      @default(0)
   refundedAmountPaise Int           @default(0)
+  /// Money recorded as owed back on an order that was NOT cancelled (approved return,
+  /// admin partial refund) and not paid back yet. A cancelled order owes everything
+  /// captured, so its debt is derived instead (src/modules/orders/refund-owed.ts).
+  refundOwedPaise   Int             @default(0)
+  refundOwedSince   DateTime?
   createdAt         DateTime        @default(now())
   updatedAt         DateTime        @updatedAt
 
   @@index([providerOrderId])
   @@index([providerPaymentId])
+}
+
+/// A refund the merchant paid outside the payment gateway (cash, UPI, bank transfer).
+/// Append-only evidence: one row per payout, never updated.
+model ManualRefund {
+  id             String             @id @default(uuid())
+  orderId        String
+  order          Order              @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  amountPaise    Int
+  method         ManualRefundMethod
+  /// UPI/UTR number, receipt number, or who handed over the cash.
+  reference      String
+  adminUserId    String
+  idempotencyKey String             @unique
+  createdAt      DateTime           @default(now())
+
+  @@index([orderId])
 }
 
 model Shipment {
@@ -1034,6 +1064,9 @@ model OutboxMessage {
   attemptCount Int         @default(0)
   publishedAt DateTime?
   lastError   String?
+  /// Dispatch lease. A PENDING row is claimed by setting this into the future; if the
+  /// worker dies the lease expires and the next sweep picks the row up again.
+  lockedUntil DateTime?
   createdAt   DateTime     @default(now())
   updatedAt   DateTime     @updatedAt
 

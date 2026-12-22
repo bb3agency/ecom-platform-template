@@ -105,6 +105,27 @@ describe('OrdersService Razorpay webhook inbox reliability (be-rel-05)', () => {
     process.env.RAZORPAY_WEBHOOK_SECRET = 'rzp-secret';
   });
 
+  it('passes the captured amount, currency and fee from the Razorpay payload to the worker', async () => {
+    const { service, outboxCreate } = createService();
+    const body = Buffer.from(
+      JSON.stringify({
+        event: 'payment.captured',
+        payload: {
+          payment: { entity: { id: 'pay_amt', order_id: 'order_amt', amount: 9000, currency: 'INR', fee: 212 } }
+        }
+      })
+    );
+    const sig = createHmac('sha256', 'rzp-secret').update(body).digest('hex');
+
+    await service.processPaymentWebhook(sig, body, 'evt_amt');
+
+    expect(outboxCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        payload: expect.objectContaining({ capturedAmountPaise: 9000, capturedCurrency: 'INR', capturedFeePaise: 212 })
+      })
+    });
+  });
+
   it('releases the event-id lock when the inbox claim throws, so the provider retry is processed', async () => {
     const { service, redis, inbox, outboxCreate } = createService();
     inbox.create.mockRejectedValueOnce(new Error("Can't reach database server"));

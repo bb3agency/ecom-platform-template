@@ -166,12 +166,13 @@ Admin UI should be served under `/admin/*` in the frontend and call `/api/v1/adm
 | GET | `/api/v1/admin/orders/:id/credit-notes/:creditNoteNumber/pdf` | Credit-note download (`orders:read`) |
 | GET | `/api/v1/admin/orders/:id/invoice.pdf` | Invoice download (generates on demand when missing) |
 | PATCH | `/api/v1/admin/orders/:id/status` | Status update — base guard: `orders:write`; setting status to `REFUNDED` additionally requires `orders:refund` (enforced in handler) |
-| PATCH | `/api/v1/admin/orders/:id/items` | Update order line items (quantities / adjustments) — `orders:write` |
+| PATCH | `/api/v1/admin/orders/:id/items` | Update order line items (quantities / adjustments) — `orders:write`. `409 CONFLICT` when the order changed since it was read (reload and retry), `422 INSUFFICIENT_STOCK` when an increase cannot be covered |
 | POST | `/api/v1/admin/orders/:id/ship` | Manual shipment booking |
 | POST | `/api/v1/admin/orders/:id/schedule-pickup` | Schedule pickup |
 | POST | `/api/v1/admin/orders/:id/print-label` | Print shipping label — requires `orders:read` permission; uses `adminWrite` rate limit + `idempotencyPreHandler` because it mutates `Shipment.labelUrl` and calls an external courier provider |
 | POST | `/api/v1/admin/orders/:id/cancel` | Cancel/refund-sensitive action |
 | POST | `/api/v1/admin/orders/:id/refund/retry` | Retry a refund that is still owed (`orders:refund`) |
+| POST | `/api/v1/admin/orders/:id/refund/manual` | Record a COD refund the merchant paid by hand (`orders:refund`, idempotency key required) |
 | POST | `/api/v1/admin/orders/:id/notifications/retrigger` | Resend order notification. `template` is OPTIONAL — when omitted, the backend derives it from the order's CURRENT status (Resend notification button) |
 | GET | `/api/v1/admin/orders/:id/timeline` | Order status transition timeline |
 | GET | `/api/v1/admin/return-requests` | Return request queue |

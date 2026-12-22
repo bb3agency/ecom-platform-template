@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Banknote, Loader2 } from "lucide-react";
 
+import { AdminOrderManualRefundNotice } from "@/components/admin/AdminOrderManualRefundNotice";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import { Notice } from "@/components/ui/console";
@@ -23,7 +24,7 @@ interface AdminOrderRefundOwedNoticeProps {
 }
 
 /**
- * Shown on a cancelled order whose refund has not reached the customer — most
+ * Shown on an order whose refund has not reached the customer — most
  * often because the Razorpay balance was too low once the payment had been
  * settled to the bank. The backend keeps retrying automatically for 3 days;
  * this lets the merchant see why and retry now (e.g. after adding funds).
@@ -44,6 +45,9 @@ export function AdminOrderRefundOwedNotice({ order, onUpdated }: AdminOrderRefun
   useEffect(() => () => cancelFollowUps.current?.(), []);
 
   if (!owed) return null;
+  if (owed.channel === "MANUAL") {
+    return <AdminOrderManualRefundNotice orderId={order.id} owedPaise={owed.amountPaise} onUpdated={onUpdated} />;
+  }
 
   const canRefund = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.ordersRefund);
   const amount = formatPaise(owed.amountPaise);

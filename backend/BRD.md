@@ -738,7 +738,7 @@ The following features are explicitly not included in v2.0. They are documented 
 | **RTO** | Return to Origin — when the shipping provider is unable to deliver an order and returns it to the seller's pickup address. |
 | **COD** | Cash on Delivery — a payment mode where the customer pays in cash at the time of delivery. The order is confirmed immediately at checkout without an online payment step. |
 | **PaymentMode** | Enum on the Order model: `PREPAID` (online payment via Razorpay) or `COD` (cash on delivery). |
-| **CodPaymentAdapter** | The payment adapter used when `PAYMENT_PROVIDER=cod`. Implements `PaymentProviderAdapter` but skips online payment creation and always returns `true` for signature verification. |
+| **CodPaymentAdapter** | The payment adapter used when `PAYMENT_PROVIDER=cod`. Implements `PaymentProviderAdapter` but refuses online payment orders, payment signatures and refunds, because there is no gateway; COD orders are created without it. |
 | **Cancellation Window** | A configurable time limit (in hours, stored in `StoreSettings.cancellationWindowHours`) within which a customer may cancel their own order. Enforced by `cancelMyOrder` in `OrdersService`. |
 | **ReturnRequest** | A database model representing a customer's post-delivery request to return one or more items. Has a structured status lifecycle: `REQUESTED → APPROVED / REJECTED → COMPLETED`. |
 

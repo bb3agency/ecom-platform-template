@@ -67,7 +67,7 @@ const STATUS_TABS: { value: "" | AdminOrderStatusKey; label: string }[] = [
 ];
 
 const PAYMENT_FILTERS = ["", "PREPAID", "COD"] as const;
-/** "owed" = cancelled orders whose refund never went through (dashboard "Refunds to retry"). */
+/** "owed" = orders whose refund has not reached the customer (dashboard "Refunds to retry"). */
 const REFUND_FILTERS = ["", "owed"] as const;
 /** Same values as the API filter: "false" = placed while delivery was off. */
 const DELIVERY_FILTERS = ["", "true", "false"] as const;
@@ -483,8 +483,8 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
 
       {refundFilter === "owed" && !error ? (
         <div className="border-b border-border p-3 sm:px-5">
-          <Notice tone="warning" title="Cancelled orders whose refund hasn't gone through">
-            A failed refund is retried automatically for up to 3 days. Open an order to see why it failed, or retry it now.
+          <Notice tone="warning" title="Orders whose refund hasn't reached the customer">
+            A failed online refund is retried automatically for up to 3 days. Cash on delivery refunds are paid by you: open the order to record them.
           </Notice>
         </div>
       ) : null}
@@ -544,7 +544,7 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
                 }
                 description={
                   refundFilter === "owed"
-                    ? "Every cancelled prepaid order has been refunded or is with Razorpay."
+                    ? "Every refund has reached the customer or is with Razorpay."
                     : search || paymentFilter || deliveryFilter || status
                     ? "Try another status tab, clear the search, or widen the date range."
                     : "Orders appear here as soon as customers check out."

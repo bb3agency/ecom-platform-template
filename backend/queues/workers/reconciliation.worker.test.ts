@@ -107,7 +107,7 @@ describe('reconciliation worker', () => {
     processor = undefined;
     failedHandler = undefined;
     sendTechnicalFailureAlert.mockReset();
-    process.env.RECONCILIATION_AUTO_HEAL_ISSUES = 'ORDER_SHIPPED_WITHOUT_SHIPMENT,PAYMENT_CAPTURED_ORDER_NOT_CONFIRMED,REFUNDED_STATUS_MISMATCH,STALE_PENDING_PAYMENT';
+    process.env.RECONCILIATION_AUTO_HEAL_ISSUES = 'ORDER_SHIPPED_WITHOUT_SHIPMENT,PAYMENT_CAPTURED_ORDER_NOT_CONFIRMED,REFUNDED_STATUS_MISMATCH,STALE_PENDING_PAYMENT,STALE_PAYMENT_FAILED,CONFIRMED_ORDER_NOT_PROCESSED';
     orders = [];
     issueCreate.mockReset();
     issueFindFirst.mockReset();
@@ -387,6 +387,230 @@ describe('reconciliation worker', () => {
     );
   });
 
+  describe('refunded status mismatch respects the state machine (finding 5)', () => {
+    const refunded = (status: string) => ({
+      id: 'order_x',
+      status,
+      createdAt: new Date(),
+      payment: { status: 'REFUNDED' },
+      shipment: null
+    });
+
+    it.each(['SHIPPED', 'OUT_FOR_DELIVERY'])('never force-writes a %s order to REFUNDED; it stays listed for a person', async (status) => {
+      createReconciliationWorker({} as never, workerDeps);
+      orders = [refunded(status)];
+
+      await processor?.({ name: 'run-order-lifecycle-check' });
+
+      expect(orderUpdateMany).not.toHaveBeenCalled();
+      expect(issueCreate).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          issueType: 'REFUNDED_STATUS_MISMATCH',
+          details: expect.objectContaining({ healPolicy: 'manual_review' })
+        })
+      });
+    });
+
+    it('writes a history row and claims the exact prior status when it heals', async () => {
+      createReconciliationWorker({} as never, workerDeps);
+      orders = [refunded('DELIVERED')];
+      orderFindUnique.mockResolvedValue({
+        id: 'order_x', status: 'DELIVERED', paymentMode: 'PREPAID', items: [], statusHistory: []
+      });
+
+      await processor?.({ name: 'run-order-lifecycle-check' });
+
+      expect(orderUpdateMany).toHaveBeenCalledWith({
+        where: { id: 'order_x', status: 'DELIVERED' },
+        data: { status: 'REFUNDED' }
+      });
+      expect(orderStatusHistoryCreate).toHaveBeenCalledWith({
+        data: expect.objectContaining({ fromStatus: 'DELIVERED', toStatus: 'REFUNDED', triggeredBy: 'RECONCILIATION' })
+      });
+    });
+  });
+
+  describe('stale checkout kill switches are per status (finding 14)', () => {
+    const stale = (status: string) => ({
+      id: `order_${status}`,
+      status,
+      createdAt: new Date(Date.now() - 45 * 60 * 1000),
+      payment: null,
+      shipment: null
+    });
+
+    it.each([
+      ['STALE_PENDING_PAYMENT', 'PENDING_PAYMENT'],
+      ['STALE_PAYMENT_FAILED', 'PAYMENT_FAILED']
+    ])('%s alone cancels only %s orders', async (key, status) => {
+      process.env.RECONCILIATION_AUTO_HEAL_ISSUES = key;
+      createReconciliationWorker({} as never, workerDeps);
+      orders = [stale('PENDING_PAYMENT'), stale('PAYMENT_FAILED')];
+
+      await processor?.({ name: 'run-order-lifecycle-check' });
+
+      expect(orderUpdateMany).toHaveBeenCalledTimes(1);
+      expect(orderUpdateMany).toHaveBeenCalledWith({
+        where: { id: `order_${status}`, status },
+        data: { status: 'CANCELLED' }
+      });
+    });
+
+    it('both are on by default', async () => {
+      delete process.env.RECONCILIATION_AUTO_HEAL_ISSUES;
+      createReconciliationWorker({} as never, workerDeps);
+      orders = [stale('PENDING_PAYMENT'), stale('PAYMENT_FAILED')];
+      await processor?.({ name: 'run-order-lifecycle-check' });
+      expect(orderUpdateMany).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('confirmed but never processed (finding 9)', () => {
+    const born = { fromStatus: null, toStatus: 'CONFIRMED', triggeredBy: 'SYSTEM' };
+    const unprocessed = (over: Record<string, unknown> = {}) => ({
+      id: 'order_u',
+      status: 'CONFIRMED',
+      paymentMode: 'PREPAID',
+      createdAt: new Date(Date.now() - 20 * 60 * 1000),
+      payment: { status: 'CAPTURED' },
+      shipment: null,
+      statusHistory: [born],
+      ...over
+    });
+    const issueTypes = () =>
+      issueCreate.mock.calls.map(([arg]) => (arg as { data: { issueType: string } }).data.issueType);
+
+    it.each([
+      ['PREPAID', 'PREPAID_CONFIRMED', { status: 'CAPTURED' }],
+      ['COD', 'COD_ORDER_CREATED', { status: 'CREATED' }]
+    ])('%s: raises a critical issue and re-queues the side effects as %s', async (paymentMode, triggeredBy, payment) => {
+      createReconciliationWorker({} as never, workerDeps);
+      orders = [unprocessed({ paymentMode, payment })];
+
+      await processor?.({ name: 'run-order-lifecycle-check' });
+
+      expect(issueTypes()).toEqual(['CONFIRMED_ORDER_NOT_PROCESSED']);
+      expect(queueAdd).toHaveBeenCalledWith(
+        'process-order-update',
+        expect.objectContaining({ orderId: 'order_u', toStatus: 'CONFIRMED', triggeredBy }),
+        { jobId: expect.stringMatching(/^reconcile-unprocessed-[^:]+$/) }
+      );
+    });
+
+    it.each([
+      ['processed', { statusHistory: [born, { fromStatus: 'CONFIRMED', toStatus: 'CONFIRMED', triggeredBy: 'PREPAID_CONFIRMED' }] }],
+      ['still inside the grace period', { createdAt: new Date(Date.now() - 5 * 60 * 1000) }],
+      ['confirmed by the old webhook flow', { statusHistory: [{ fromStatus: null, toStatus: 'PENDING_PAYMENT', triggeredBy: 'SYSTEM' }] }]
+    ])('leaves an order alone that is %s, however long it stays CONFIRMED', async (_label, over) => {
+      createReconciliationWorker({} as never, workerDeps);
+      orders = [unprocessed(over)];
+      await processor?.({ name: 'run-order-lifecycle-check' });
+      expect(issueCreate).not.toHaveBeenCalled();
+      expect(queueAdd).not.toHaveBeenCalled();
+    });
+
+    it.each(['PROCESSING', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED'])(
+      'also heals an order that was already moved on to %s',
+      async (status) => {
+        createReconciliationWorker({} as never, workerDeps);
+        orders = [unprocessed({ status, shipment: { id: 'shipment_1', status: 'DELIVERED' } })];
+        await processor?.({ name: 'run-order-lifecycle-check' });
+        expect(issueCreate).toHaveBeenCalledWith({
+          data: expect.objectContaining({
+            issueType: 'CONFIRMED_ORDER_NOT_PROCESSED',
+            details: expect.objectContaining({ orderStatus: status, healPolicy: 'auto_heal_safe' })
+          })
+        });
+        expect(queueAdd).toHaveBeenCalledWith(
+          'process-order-update',
+          expect.objectContaining({ orderId: 'order_u', triggeredBy: 'PREPAID_CONFIRMED' }),
+          expect.anything()
+        );
+      }
+    );
+
+    it.each([
+      ['a prepaid order that is not paid', { status: 'PROCESSING', payment: { status: 'CREATED' } }, 1],
+      ['a cancelled order', { status: 'CANCELLED' }, 0],
+      ['a refunded order', { status: 'REFUNDED', payment: { status: 'REFUNDED' } }, 0]
+    ])('never re-runs %s', async (_label, over, listed) => {
+      createReconciliationWorker({} as never, workerDeps);
+      orders = [unprocessed(over)];
+      await processor?.({ name: 'run-order-lifecycle-check' });
+      expect(issueTypes().filter((type) => type === 'CONFIRMED_ORDER_NOT_PROCESSED')).toHaveLength(listed);
+      expect(queueAdd).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('open issues clear once the order is fixed (finding 16)', () => {
+    const openFor = (issueType: string) =>
+      issueFindMany.mockImplementation(async (args?: unknown) =>
+        (args as { where: { issueType: string } }).where.issueType === issueType
+          ? [
+              { id: 'i1', aggregateRef: `order_fixed:${issueType}` },
+              { id: 'i2', aggregateRef: `order_broken:${issueType}` }
+            ]
+          : []
+      );
+    const old = new Date(Date.now() - 60 * 60 * 1000);
+    const row = (id: string, over: Record<string, unknown>) => ({
+      id,
+      createdAt: old,
+      paymentMode: 'PREPAID',
+      payment: { status: 'CAPTURED' },
+      shipment: null,
+      statusHistory: [],
+      ...over
+    });
+
+    it.each([
+      ['ORDER_CONFIRMED_WITHOUT_CAPTURED_PAYMENT', { status: 'CONFIRMED' }, { status: 'CONFIRMED', payment: { status: 'CREATED' } }],
+      ['SHIPMENT_TERMINAL_STATE_MISMATCH', { status: 'DELIVERED', shipment: { id: 's', status: 'DELIVERED' } }, { status: 'DELIVERED', shipment: { id: 's', status: 'IN_TRANSIT' } }],
+      ['STALE_PENDING_PAYMENT', { status: 'CANCELLED' }, { status: 'PENDING_PAYMENT', payment: null }],
+      ['STALE_PAYMENT_FAILED', { status: 'CONFIRMED' }, { status: 'PAYMENT_FAILED', payment: null }],
+      ['REFUNDED_STATUS_MISMATCH', { status: 'REFUNDED', payment: { status: 'REFUNDED' } }, { status: 'SHIPPED', payment: { status: 'REFUNDED' } }],
+      [
+        'CONFIRMED_ORDER_NOT_PROCESSED',
+        { status: 'CONFIRMED', statusHistory: [{ triggeredBy: 'PREPAID_CONFIRMED', fromStatus: 'CONFIRMED', toStatus: 'CONFIRMED' }] },
+        { status: 'CONFIRMED' }
+      ]
+    ])('%s', async (issueType, fixed, broken) => {
+      createReconciliationWorker({} as never, workerDeps);
+      openFor(issueType);
+      orderFindMany.mockImplementation(async (args?: unknown) =>
+        (args as { where: { id?: unknown } }).where.id ? [row('order_fixed', fixed), row('order_broken', broken)] : []
+      );
+
+      await processor?.({ name: 'run-order-lifecycle-check' });
+
+      expect(issueUpdateMany).toHaveBeenCalledTimes(1);
+      expect(issueUpdateMany).toHaveBeenCalledWith({
+        where: { issueType, isResolved: false, aggregateRef: { in: [`order_fixed:${issueType}`] } },
+        data: { isResolved: true, resolvedAt: expect.any(Date) }
+      });
+    });
+
+    it('does not call a normal COD order critical for having no captured payment', async () => {
+      createReconciliationWorker({} as never, workerDeps);
+      orders = [
+        { id: 'order_cod', status: 'CONFIRMED', paymentMode: 'COD', createdAt: new Date(), payment: { status: 'CREATED' }, shipment: null }
+      ];
+      await processor?.({ name: 'run-order-lifecycle-check' });
+      expect(issueCreate).not.toHaveBeenCalled();
+    });
+
+    it('scans old orders that changed recently, not only recently created ones', async () => {
+      createReconciliationWorker({} as never, workerDeps);
+      await processor?.({ name: 'run-order-lifecycle-check' });
+      const since = { gte: expect.any(Date) };
+      expect(orderFindMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { OR: [{ createdAt: since }, { updatedAt: since }, { payment: { is: { updatedAt: since } } }] }
+        })
+      );
+    });
+  });
+
   describe('be-rel-04: captured-payment auto-heal', () => {
     it('uses the registry defaultJobOptions and an hour-bucketed jobId, and does NOT resolve the issue at enqueue time', async () => {
       createReconciliationWorker({} as never, workerDeps);
@@ -429,7 +653,9 @@ describe('reconciliation worker', () => {
       });
       orderFindMany.mockImplementation(async (args?: unknown) => {
         const where = (args as { where: { id?: { in: string[] } } }).where;
-        return where.id ? [{ id: 'order_healed', status: 'CONFIRMED', payment: { status: 'CAPTURED' }, shipment: null }] : [];
+        return where.id
+          ? [{ id: 'order_healed', status: 'CONFIRMED', createdAt: new Date(), statusHistory: [], payment: { status: 'CAPTURED' }, shipment: null }]
+          : [];
       });
 
       await processor?.({ name: 'run-order-lifecycle-check' });

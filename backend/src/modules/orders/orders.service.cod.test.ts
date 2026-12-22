@@ -89,6 +89,7 @@ describe('OrdersService createOrder — COD', () => {
         })
       },
       orderItem: { create: vi.fn().mockResolvedValue(undefined) },
+      outboxMessage: { create: vi.fn().mockResolvedValue(undefined) },
       orderStatusHistory: { create: vi.fn().mockResolvedValue(undefined), findFirst: vi.fn().mockResolvedValue(null) },
       cartItem: { deleteMany: vi.fn().mockResolvedValue(undefined) },
       payment: { create: vi.fn().mockResolvedValue({ id: 'pay_1' }) }
@@ -135,6 +136,38 @@ describe('OrdersService createOrder — COD', () => {
     expect(tx.payment.create).toHaveBeenCalledOnce();
     const paymentCallArg = tx.payment.create.mock.calls[0]?.[0] as { data: Record<string, unknown> } | undefined;
     expect(paymentCallArg?.data['provider']).toBe('COD');
+  });
+
+  it('queues the COD side effects inside the order transaction, so an order never exists without them', async () => {
+    const tx = buildTx(true);
+    const queues = baseQueues();
+    const build = () =>
+      new OrdersService({
+        prisma: {
+          order: { count: vi.fn().mockResolvedValue(0) },
+          storeSettings: { findUnique: vi.fn().mockResolvedValue({ minOrderValuePaise: 0 }) },
+          address: tx.address,
+          $transaction: vi.fn().mockImplementation(async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx))
+        },
+        log: baseLog(),
+        queues,
+        redis: { set: vi.fn() }
+      } as unknown as FastifyInstance);
+
+    await build().createOrder('user_1', { addressId: 'addr_1', paymentMode: 'COD' });
+    expect(tx.outboxMessage.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        queueName: 'orderProcessing',
+        jobName: 'process-order-update',
+        jobId: 'process-order-update-cod-created-order_1',
+        payload: expect.objectContaining({ orderId: 'order_1', triggeredBy: 'COD_ORDER_CREATED' })
+      })
+    });
+    expect(queues.orderProcessing.add).not.toHaveBeenCalled();
+
+    // A failed outbox write rejects the transaction callback, which is what rolls the order back.
+    tx.outboxMessage.create.mockRejectedValue(new Error('db down'));
+    await expect(build().createOrder('user_1', { addressId: 'addr_1', paymentMode: 'COD' })).rejects.toThrow('db down');
   });
 
   it('finalizes coupon usage in transaction for COD orders with coupon', async () => {

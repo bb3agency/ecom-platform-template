@@ -14,6 +14,7 @@ import { createInvoiceStorageProvider } from '@modules/invoices/invoice-storage-
 import { generateCreditNoteForOrder, type CreditNoteRefund } from '@modules/invoices/generate-credit-note';
 import { generateInvoiceForOrder } from '@modules/invoices/generate-invoice';
 import { finalizeCouponUsageForOrder, releaseCouponUsageForOrder } from '@common/coupons/coupon-usage';
+import { lockOrderRow } from '@common/orders/lock-order-row';
 import { releaseReservationsForOrder } from '@common/orders/release-reservations';
 import {
   applyStockMovements,
@@ -23,6 +24,8 @@ import {
   type StockMovementInput
 } from '@common/inventory/apply-stock-movement';
 import { invalidateProductsListCache } from '@common/cache/products-list-cache';
+import { checkCapturedAmount } from './captured-amount-check';
+import { reportSoldStockShortage } from './sold-stock-shortage';
 
 type OrderStatus =
   | 'PENDING_PAYMENT'
@@ -57,6 +60,22 @@ const PAYMENT_STATUS = {
   PARTIALLY_REFUNDED: 'PARTIALLY_REFUNDED'
 } as const satisfies Record<PaymentStatus, PaymentStatus>;
 
+/**
+ * Triggers of the job that runs the side effects of an order BORN confirmed (COD, or
+ * confirm-prepaid). The history row written under the same trigger is the "done" marker.
+ */
+const BORN_CONFIRMED_TRIGGERS: ReadonlySet<string> = new Set(['COD_ORDER_CREATED', 'PREPAID_CONFIRMED']);
+
+/** Still in the store: a sale that cannot be honoured is cancelled (and refunded). */
+const NOT_YET_SHIPPED_STATUSES: ReadonlySet<string> = new Set([ORDER_STATUS.CONFIRMED, ORDER_STATUS.PROCESSING]);
+
+/** The goods have left the store. The sale is a fact and can no longer be cancelled for stock. */
+const LEFT_THE_STORE_STATUSES: ReadonlySet<string> = new Set([
+  ORDER_STATUS.SHIPPED,
+  ORDER_STATUS.OUT_FOR_DELIVERY,
+  ORDER_STATUS.DELIVERED
+]);
+
 const ANALYTICS_EVENT_TYPE = {
   PURCHASE: 'PURCHASE'
 } as const;
@@ -80,7 +99,14 @@ type OrderProcessingWorkerDeps = {
   redis?: Redis;
 };
 
-type PaymentWebhookJobData = {
+/** payment.captured only: what the gateway says it captured (paise). */
+type CapturedAmountJobData = {
+  capturedAmountPaise?: number;
+  capturedCurrency?: string;
+  capturedFeePaise?: number;
+};
+
+type PaymentWebhookJobData = CapturedAmountJobData & {
   event: string;
   providerOrderId: string;
   providerPaymentId: string;
@@ -132,14 +158,22 @@ export const ORPHAN_CAPTURE_CHECK_JOB = 'orphan-capture-check';
  */
 async function scheduleOrphanCaptureCheck(
   queue: { add: (name: string, data: unknown, opts?: { jobId?: string; delay?: number }) => Promise<unknown> },
-  data: { providerOrderId?: string | null; providerPaymentId?: string | null }
+  data: { providerOrderId?: string | null; providerPaymentId?: string | null } & CapturedAmountJobData
 ): Promise<void> {
   if (!data.providerOrderId || !data.providerPaymentId) {
     return;
   }
   const orphanCheck: OrphanCaptureCheckJobData = {
     providerOrderId: data.providerOrderId,
-    providerPaymentId: data.providerPaymentId
+    providerPaymentId: data.providerPaymentId,
+    // Carried along so the amount is still checked once confirm-prepaid creates the order.
+    ...(data.capturedAmountPaise !== undefined
+      ? {
+          capturedAmountPaise: data.capturedAmountPaise,
+          ...(data.capturedCurrency !== undefined ? { capturedCurrency: data.capturedCurrency } : {}),
+          ...(data.capturedFeePaise !== undefined ? { capturedFeePaise: data.capturedFeePaise } : {})
+        }
+      : {})
   };
   await queue.add(ORPHAN_CAPTURE_CHECK_JOB, orphanCheck, {
     jobId: `orphan-capture-check-${data.providerPaymentId}`,
@@ -150,7 +184,7 @@ export const ORPHAN_CAPTURE_CHECK_DELAY_MS = 45 * 60 * 1000;
 /** Refunds-queue job that refunds a capture with no local order (see refunds.worker.ts). */
 export const REFUND_ORPHAN_CAPTURE_JOB = 'refund-orphan-capture';
 
-type OrphanCaptureCheckJobData = {
+type OrphanCaptureCheckJobData = CapturedAmountJobData & {
   providerOrderId: string;
   providerPaymentId: string;
 };
@@ -362,7 +396,7 @@ export function createOrderProcessingWorker(
       }
 
       if (job.name === ORPHAN_CAPTURE_CHECK_JOB) {
-        await handleOrphanCaptureCheck(prisma, job.data as OrphanCaptureCheckJobData, refundsQueue);
+        await handleOrphanCaptureCheck(prisma, job.data as OrphanCaptureCheckJobData, refundsQueue, alertFn);
         return;
       }
 
@@ -385,6 +419,7 @@ export function createOrderProcessingWorker(
           orderProcessingQueue,
           analyticsQueue,
           refundsQueue,
+          alertFn,
           cacheRedis
         );
         return;
@@ -417,6 +452,7 @@ export function createOrderProcessingWorker(
           orderProcessingQueue,
           `process-order-update:confirmed:${resolvedOrderId}`
         );
+        await verifyCapturedAmount(prisma, data, alertFn);
         return;
       }
 
@@ -455,6 +491,7 @@ export function createOrderProcessingWorker(
           orderProcessingQueue,
           `process-order-update:confirmed:${resolvedOrderId}`
         );
+        await verifyCapturedAmount(prisma, data, alertFn);
         return;
       }
 
@@ -535,7 +572,11 @@ export function createOrderProcessingWorker(
             orderId: order.id,
             reason: 'Retry after the provider failed a refund',
             refundAmountPaise: releasedAmount,
-            initiatedBy: 'PAYMENT_WEBHOOK'
+            initiatedBy: 'PAYMENT_WEBHOOK',
+            // A cancelled order owes its whole balance; any other order only what was recorded.
+            ...(payment.refundOwedPaise > 0 && order.status !== ORDER_STATUS.CANCELLED
+              ? { recordedOwed: true }
+              : {})
           };
           const retryJobId = `initiate-razorpay-refund-${order.id}-provider-failed-${data.providerRefundId ?? Date.now()}`;
           const outboxDelegate = (tx as unknown as { outboxMessage?: Prisma.TransactionClient['outboxMessage'] }).outboxMessage;
@@ -584,6 +625,9 @@ export function createOrderProcessingWorker(
           // concurrently, and absolute writes made each of them overwrite the
           // other (two 500-paise refunds left refundedAmountPaise at 500).
           const releasedPending = Math.min(processedRefundAmount, Math.max(pendingRefundAmount, 0));
+          // The money has moved, so a recorded debt shrinks by it, whoever started the refund
+          // (this platform or the Razorpay Dashboard).
+          const settledOwed = payment.refundOwedPaise > 0 ? Math.min(processedRefundAmount, payment.refundOwedPaise) : 0;
           const updatedPayment = await tx.payment.update({
             where: { id: payment.id },
             data: {
@@ -592,7 +636,8 @@ export function createOrderProcessingWorker(
               refundedAmountPaise: { increment: processedRefundAmount },
               ...(releasedPending > 0
                 ? { refundPendingAmountPaise: { decrement: releasedPending } }
-                : {})
+                : {}),
+              ...(settledOwed > 0 ? { refundOwedPaise: { decrement: settledOwed } } : {})
             }
           });
 
@@ -621,6 +666,9 @@ export function createOrderProcessingWorker(
                 refundPendingAmountPaise: clampedPending
               }
             });
+          }
+          if (settledOwed > 0 && updatedPayment.refundOwedPaise <= 0) {
+            await tx.payment.update({ where: { id: payment.id }, data: { refundOwedSince: null } });
           }
 
           if (isFullyRefunded && order.status !== ORDER_STATUS.REFUNDED && canTransitionOrder(order.status, ORDER_STATUS.REFUNDED)) {
@@ -793,6 +841,46 @@ async function resolveOrderIdFromWebhookData(
   return payment?.orderId ?? null;
 }
 
+/** Has an earlier run already done the side effects of this born-confirmed order? */
+async function sideEffectsAlreadyRan(
+  tx: Prisma.TransactionClient,
+  orderId: string,
+  triggeredBy: string
+): Promise<boolean> {
+  const marker = await tx.orderStatusHistory.findFirst({
+    where: { orderId, triggeredBy },
+    select: { id: true }
+  });
+  return Boolean(marker);
+}
+
+/**
+ * The stock count cannot cover the order. Nothing to do if the recovery cancelled it, or
+ * anyone else did; an order that has left the store is kept and reported to a person.
+ */
+async function reportShortageIfOrderWasKept(
+  prisma: RealPrismaClient,
+  data: ProcessOrderUpdateJobData,
+  alertFn: typeof sendTechnicalFailureAlert,
+  reason: string
+): Promise<void> {
+  const order = await prisma.order.findUnique({
+    where: { id: data.orderId },
+    select: { id: true, orderNumber: true, status: true }
+  });
+  if (!order || !LEFT_THE_STORE_STATUSES.has(order.status)) {
+    return;
+  }
+  await reportSoldStockShortage({
+    prisma,
+    alert: alertFn,
+    orderId: order.id,
+    orderNumber: order.orderNumber,
+    orderStatus: order.status,
+    reason
+  });
+}
+
 async function handleProcessOrderUpdate(
   prisma: RealPrismaClient,
   data: ProcessOrderUpdateJobData,
@@ -800,6 +888,7 @@ async function handleProcessOrderUpdate(
   orderProcessingQueue: OrderProcessingQueue,
   analyticsQueue: AnalyticsQueue,
   refundsQueue: RefundsQueue,
+  alertFn: typeof sendTechnicalFailureAlert,
   cacheRedis: Redis | null = null
 ): Promise<void> {
   if (data.toStatus !== ORDER_STATUS.CONFIRMED) {
@@ -819,6 +908,9 @@ async function handleProcessOrderUpdate(
 
   try {
     await prisma.$transaction(async (tx) => {
+      // Before reading anything: a concurrent copy of this job must see our marker row, and
+      // a concurrent cancel must either see it (and restock) or be seen here (and stop us).
+      await lockOrderRow(tx, data.orderId);
       const order = await tx.order.findUnique({
         where: { id: data.orderId },
         select: {
@@ -855,15 +947,17 @@ async function handleProcessOrderUpdate(
         return;
       }
 
-      const isCodSideEffectsJob =
-        data.triggeredBy === 'COD_ORDER_CREATED' &&
-        order.status === ORDER_STATUS.CONFIRMED;
+      // An admin (or the courier) can move an order on before this job runs: the queue lags,
+      // or the workers restart. The sale still has to be recorded, so any live status after
+      // CONFIRMED counts. The status itself is never touched here.
+      const hasLeftTheStore = LEFT_THE_STORE_STATUSES.has(order.status);
+      const isLiveOrder = NOT_YET_SHIPPED_STATUSES.has(order.status) || hasLeftTheStore;
 
-      // New PREPAID flow (confirmPrepaid): order is already CONFIRMED with coupon finalized.
+      const isCodSideEffectsJob = data.triggeredBy === 'COD_ORDER_CREATED' && isLiveOrder;
+
+      // New PREPAID flow (confirmPrepaid): order was born CONFIRMED with coupon finalized.
       // Skip DB transitions — only run inventory deduction, emails, and invoice.
-      const isPrepaidConfirmedSideEffectsJob =
-        data.triggeredBy === 'PREPAID_CONFIRMED' &&
-        order.status === ORDER_STATUS.CONFIRMED;
+      const isPrepaidConfirmedSideEffectsJob = data.triggeredBy === 'PREPAID_CONFIRMED' && isLiveOrder;
 
       // Old PREPAID flow (webhook-driven): order is awaiting payment or recovering.
       const isPrepaidConfirmationTarget =
@@ -876,27 +970,9 @@ async function handleProcessOrderUpdate(
         return;
       }
 
-      if (isCodSideEffectsJob) {
-        const alreadyProcessed = await tx.orderStatusHistory.findFirst({
-          where: {
-            orderId: order.id,
-            triggeredBy: 'COD_ORDER_CREATED'
-          },
-          select: { id: true }
-        });
-        if (alreadyProcessed) {
-          return;
-        }
-      } else if (isPrepaidConfirmedSideEffectsJob) {
+      if (isCodSideEffectsJob || isPrepaidConfirmedSideEffectsJob) {
         // Idempotency: only run side effects once — check if inventory has already been deducted.
-        const alreadyProcessed = await tx.orderStatusHistory.findFirst({
-          where: {
-            orderId: order.id,
-            triggeredBy: 'PREPAID_CONFIRMED'
-          },
-          select: { id: true }
-        });
-        if (alreadyProcessed) {
+        if (await sideEffectsAlreadyRan(tx, order.id, data.triggeredBy)) {
           return;
         }
       } else {
@@ -969,15 +1045,20 @@ async function handleProcessOrderUpdate(
         }
       }
 
+      // For a born-confirmed order this row is an event, not a status change: both sides
+      // carry the status the order has now.
+      const isSideEffectsJob = isCodSideEffectsJob || isPrepaidConfirmedSideEffectsJob;
+      const note = data.note ?? 'process-order-update';
       await tx.orderStatusHistory.create({
         data: {
           orderId: order.id,
-          fromStatus: (isCodSideEffectsJob || isPrepaidConfirmedSideEffectsJob)
-            ? ORDER_STATUS.CONFIRMED
-            : order.status,
-          toStatus: ORDER_STATUS.CONFIRMED,
+          fromStatus: order.status,
+          toStatus: isSideEffectsJob ? order.status : ORDER_STATUS.CONFIRMED,
           triggeredBy: data.triggeredBy,
-          note: data.note ?? 'process-order-update'
+          note:
+            isSideEffectsJob && order.status !== ORDER_STATUS.CONFIRMED
+              ? `${note} (stock recorded after the order had moved to ${order.status})`
+              : note
         }
       });
 
@@ -989,7 +1070,9 @@ async function handleProcessOrderUpdate(
           userId: order.userId,
           discountAmount: order.discountAmount ?? 0,
           coupons: order.coupons
-        });
+        },
+        // Too late to take the discount back once the goods are gone.
+        { onLimitExceeded: hasLeftTheStore ? 'report' : 'throw' });
       }
 
       orderForSideEffects = {
@@ -1016,9 +1099,12 @@ async function handleProcessOrderUpdate(
         }, {
           // New PREPAID flow: the order was born CONFIRMED (payment already CAPTURED),
           // so recovery must cancel from CONFIRMED — otherwise the paid order is stranded.
-          allowConfirmed: data.triggeredBy === 'PREPAID_CONFIRMED',
+          bornConfirmed: data.triggeredBy === 'PREPAID_CONFIRMED',
           notificationsQueue
         });
+      }
+      if (BORN_CONFIRMED_TRIGGERS.has(data.triggeredBy)) {
+        await reportShortageIfOrderWasKept(prisma, data, alertFn, error.message);
       }
       return;
     }
@@ -1032,7 +1118,7 @@ async function handleProcessOrderUpdate(
           cancelReason: 'Auto-cancelled due to coupon usage limit reached after payment capture',
           refundReason: 'Auto-refund due to coupon usage limit reached after payment capture'
         }, {
-          allowConfirmed: data.triggeredBy === 'PREPAID_CONFIRMED',
+          bornConfirmed: data.triggeredBy === 'PREPAID_CONFIRMED',
           notificationsQueue
         });
       }
@@ -1116,10 +1202,57 @@ async function handleProcessOrderUpdate(
   }, analyticsQueue, `analytics-${ANALYTICS_EVENT_TYPE.PURCHASE}-order-${sideEffectsTarget.id}`);
 }
 
+/**
+ * Compare what the gateway captured with what the order was sold for. Never throws: the
+ * order must be processed either way, and the 30-minute capture reconciliation repeats
+ * the comparison for every recent payment.
+ */
+async function verifyCapturedAmount(
+  prisma: RealPrismaClient,
+  data: { providerOrderId: string; providerPaymentId: string } & CapturedAmountJobData,
+  alertFn: typeof sendTechnicalFailureAlert
+): Promise<void> {
+  if (data.capturedAmountPaise === undefined) {
+    return;
+  }
+  try {
+    const payment = await prisma.payment.findFirst({
+      where: { providerOrderId: data.providerOrderId },
+      select: { orderId: true, amount: true, currency: true, order: { select: { total: true } } }
+    });
+    if (!payment) {
+      return;
+    }
+    await checkCapturedAmount({
+      prisma,
+      alert: alertFn,
+      providerPaymentId: data.providerPaymentId,
+      providerOrderId: data.providerOrderId,
+      captured: {
+        amountPaise: data.capturedAmountPaise,
+        currency: data.capturedCurrency ?? payment.currency,
+        feePaise: data.capturedFeePaise ?? null
+      },
+      recorded: {
+        orderId: payment.orderId,
+        paymentAmountPaise: payment.amount,
+        orderTotalPaise: payment.order.total,
+        currency: payment.currency
+      }
+    });
+  } catch (error) {
+    workerLog.warn(
+      { err: error, providerPaymentId: data.providerPaymentId },
+      'Captured amount check failed; the scheduled capture reconciliation repeats it'
+    );
+  }
+}
+
 async function handleOrphanCaptureCheck(
   prisma: RealPrismaClient,
   data: OrphanCaptureCheckJobData,
-  refundsQueue: RefundsQueue
+  refundsQueue: RefundsQueue,
+  alertFn: typeof sendTechnicalFailureAlert
 ): Promise<void> {
   const payment = await prisma.payment.findFirst({
     where: {
@@ -1129,6 +1262,7 @@ async function handleOrphanCaptureCheck(
   });
   if (payment) {
     // confirm-prepaid (or the old flow) recorded it in the meantime — nothing is orphaned.
+    await verifyCapturedAmount(prisma, data, alertFn);
     return;
   }
 
@@ -1152,6 +1286,7 @@ async function handleCodSideEffectsFailure(
   reason: { cancelReason: string }
 ): Promise<void> {
   const notifyTarget = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+    await lockOrderRow(tx, data.orderId);
     const order = await tx.order.findUnique({
       where: { id: data.orderId },
       select: {
@@ -1165,14 +1300,20 @@ async function handleCodSideEffectsFailure(
         }
       }
     });
-    if (!order || order.status !== ORDER_STATUS.CONFIRMED) {
+    // Not ours to cancel once it has shipped, was cancelled, or another copy of the job
+    // succeeded after this one failed.
+    if (
+      !order ||
+      !NOT_YET_SHIPPED_STATUSES.has(order.status) ||
+      (await sideEffectsAlreadyRan(tx, order.id, data.triggeredBy))
+    ) {
       return null;
     }
 
     const cancelled = await tx.order.updateMany({
       where: {
         id: order.id,
-        status: ORDER_STATUS.CONFIRMED
+        status: order.status
       },
       data: {
         status: ORDER_STATUS.CANCELLED
@@ -1187,7 +1328,7 @@ async function handleCodSideEffectsFailure(
     await tx.orderStatusHistory.create({
       data: {
         orderId: order.id,
-        fromStatus: ORDER_STATUS.CONFIRMED,
+        fromStatus: order.status,
         toStatus: ORDER_STATUS.CANCELLED,
         triggeredBy: 'SYSTEM',
         note: reason.cancelReason
@@ -1226,8 +1367,8 @@ async function handlePostCaptureRecovery(
     refundReason: string;
   },
   options: {
-    /** Also cancel from CONFIRMED (new-flow PREPAID orders are born CONFIRMED + CAPTURED). */
-    allowConfirmed?: boolean;
+    /** New-flow PREPAID order, born CONFIRMED + CAPTURED: cancel it until it has shipped. */
+    bornConfirmed?: boolean;
     notificationsQueue?: NotificationsQueue;
   } = {}
 ): Promise<void> {
@@ -1261,11 +1402,22 @@ async function handlePostCaptureRecovery(
       return null;
     }
 
-    if (options.allowConfirmed && order.status === ORDER_STATUS.CONFIRMED) {
+    if (options.bornConfirmed) {
+      await lockOrderRow(tx, order.id);
+      const current = await tx.order.findUnique({ where: { id: order.id }, select: { status: true } });
+      // Not ours to cancel once it has shipped, was cancelled (whoever did that queued the
+      // refund), or another copy of the job succeeded after this one failed.
+      if (
+        !current ||
+        !NOT_YET_SHIPPED_STATUSES.has(current.status) ||
+        (await sideEffectsAlreadyRan(tx, order.id, 'PREPAID_CONFIRMED'))
+      ) {
+        return null;
+      }
       // The deduction transaction rolled back, so no stock left the shelf and there is
       // nothing to restore. The coupon slot was finalized by confirmPrepaid — give it back.
       const cancelledConfirmed = await tx.order.updateMany({
-        where: { id: order.id, status: ORDER_STATUS.CONFIRMED },
+        where: { id: order.id, status: current.status },
         data: { status: ORDER_STATUS.CANCELLED }
       });
       if (cancelledConfirmed.count === 0) {
@@ -1276,7 +1428,7 @@ async function handlePostCaptureRecovery(
       await tx.orderStatusHistory.create({
         data: {
           orderId: order.id,
-          fromStatus: ORDER_STATUS.CONFIRMED,
+          fromStatus: current.status,
           toStatus: ORDER_STATUS.CANCELLED,
           triggeredBy: 'SYSTEM',
           note: reason.cancelReason

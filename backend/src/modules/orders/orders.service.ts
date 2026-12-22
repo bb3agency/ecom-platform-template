@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual, randomUUID } from 'crypto';
-import { buildRefundOwed, refundOwedWhere } from './refund-owed';
+import { buildRefundOwed, recordRefundOwed, refundOwedWhere } from './refund-owed';
 import { REFUND_NOTE, isMerchantOnlyRefundNote } from '@common/payments/refund-retry-policy';
 import {
   AnalyticsEventType,
@@ -69,7 +69,8 @@ import { isStorefrontCouponsEnabled } from '@common/coupons/coupons-feature';
 import { assertCouponWithinUsageLimits, finalizeCouponUsageForOrder, releaseCouponUsageForOrder, type CouponLimitClient } from '@common/coupons/coupon-usage';
 import { couponScopeCoversLine, parseCouponScope } from '@common/coupons/coupon-scope';
 import { clampStoredCouponPercentage, MAX_COUPON_PERCENTAGE } from '@common/coupons/percentage-cap';
-import { restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
+import { lockOrderRow } from '@common/orders/lock-order-row';
+import { hasOrderStockBeenDeducted, restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
 import {
   applyStockMovements,
   buildStockIdempotencyKey,
@@ -86,6 +87,7 @@ import {
   AdminShipmentListQuery,
   AdminPaymentListQuery,
   CancelOrderInput,
+  RecordManualRefundInput,
   CreateOrderInput,
   InitiatePaymentInput,
   ReturnRequestStatus,
@@ -1139,6 +1141,26 @@ export class OrdersService {
         });
       }
 
+      // COD orders are CONFIRMED immediately, so queue the canonical side-effect handler
+      // (stock deduction, OrderConfirmed message, invoice) in the SAME transaction, exactly
+      // as confirmPrepaid does. Inserted after the commit, one failed write left a real
+      // order that nothing ever processed, while the customer saw an error and re-ordered.
+      if (requestedPaymentMode === 'COD') {
+        await tx.outboxMessage.create({
+          data: {
+            queueName: 'orderProcessing',
+            jobName: 'process-order-update',
+            payload: {
+              orderId: order.id,
+              toStatus: OrderStatus.CONFIRMED,
+              triggeredBy: 'COD_ORDER_CREATED',
+              note: 'COD order placed'
+            } as Prisma.InputJsonValue,
+            jobId: `process-order-update-cod-created-${order.id}`
+          }
+        });
+      }
+
       const finalized = await tx.order.findUniqueOrThrow({
         where: { id: order.id },
         include: {
@@ -1179,23 +1201,6 @@ export class OrdersService {
       throw error;
     });
     recordCheckoutPath('/api/v1/orders', 'success');
-
-    // COD orders are CONFIRMED immediately; enqueue the canonical side-effect handler so
-    // inventory is deducted, OrderConfirmed email is sent, and an invoice is generated —
-    // exactly mirroring the PREPAID worker path.
-    if (createdOrder.paymentMode === 'COD') {
-      await this.enqueueOutboxMessage(
-        'orderProcessing',
-        'process-order-update',
-        {
-          orderId: createdOrder.id,
-          toStatus: OrderStatus.CONFIRMED,
-          triggeredBy: 'COD_ORDER_CREATED',
-          note: 'COD order placed'
-        },
-        `process-order-update:confirmed:${createdOrder.id}`
-      );
-    }
 
     return createdOrder;
   }
@@ -2193,7 +2198,7 @@ export class OrdersService {
 
     // What the customer agreed to and paid for, even if the switch moved since.
     const deliveryEnabled = orderHasDelivery(session);
-
+    let committed = false;
     try {
       const createdOrder = await this.fastify.prisma.$transaction(async (tx) => {
         const effectiveCoupon = session.couponId
@@ -2355,7 +2360,10 @@ export class OrdersService {
                 providerOrderId: input.razorpayOrderId,
                 providerPaymentId: input.razorpayPaymentId
               } as Prisma.InputJsonValue,
-              jobId: `process-order-update-confirmed-${order.id}`
+              // Own id, not the webhook producer's `process-order-update-confirmed-<id>`:
+              // BullMQ drops the second job of a shared id, and a dropped PREPAID_CONFIRMED
+              // means a paid order with no stock deduction, invoice or message.
+              jobId: `process-order-update-prepaid-confirmed-${order.id}`
             }
           });
         }
@@ -2372,6 +2380,8 @@ export class OrdersService {
           }
         });
       });
+
+      committed = true;
 
       // Delete the checkout session only after the order (and its outbox job) committed.
       // Best-effort: the order exists now, and a replay hits the idempotency check above.
@@ -2402,7 +2412,11 @@ export class OrdersService {
       recordCheckoutPath('/api/v1/payments/confirm-prepaid', 'success');
       return this.serializeOrder(createdOrder, { exposeProviderReferences: false, exposeInternalReferences: false });
     } catch (err) {
-      await this.fastify.redis.del(captureKey);
+      // Once the order exists the lock must stay: releasing it would let a second
+      // confirmation that already passed the "existing order" read create another order.
+      if (!committed) {
+        await this.fastify.redis.del(captureKey);
+      }
       throw err;
     }
   }
@@ -2452,6 +2466,9 @@ export class OrdersService {
           entity?: {
             id?: string;
             order_id?: string;
+            amount?: number;
+            currency?: string;
+            fee?: number | null;
           };
         };
         refund?: {
@@ -2512,6 +2529,17 @@ export class OrdersService {
         : null;
     // Lets the credit note credit the goods that came back. Absent for any other refund.
     const returnRequestId = readReturnRequestIdFromRefundNotes(refundEntity?.notes);
+    // What Razorpay says it captured (paise), compared with the order by the worker.
+    // https://razorpay.com/docs/webhooks/payloads/payments/
+    const paymentEntity = parsed.payload?.payment?.entity;
+    const capturedMoney =
+      normalizedEvent === 'payment.captured' && Number.isInteger(paymentEntity?.amount)
+        ? {
+            capturedAmountPaise: paymentEntity?.amount,
+            ...(typeof paymentEntity?.currency === 'string' ? { capturedCurrency: paymentEntity.currency } : {}),
+            ...(typeof paymentEntity?.fee === 'number' ? { capturedFeePaise: paymentEntity.fee } : {})
+          }
+        : {};
     const markerEvent = providerRefundId ? `${normalizedEvent}#${providerRefundId}` : normalizedEvent;
     const normalizedEventId = eventIdHeader?.trim();
     let eventIdKey: string | null = null;
@@ -2552,6 +2580,7 @@ export class OrdersService {
         ...(providerRefundId ? { providerRefundId } : {}),
         ...(refundAmountPaise !== null ? { refundAmountPaise } : {}),
         ...(returnRequestId ? { returnRequestId } : {}),
+        ...capturedMoney,
         payloadMetadata: {
           source: 'razorpay-webhook',
           payloadHash,
@@ -3651,6 +3680,9 @@ export class OrdersService {
     let refundReason = '';
     let refundOrderId: string | null = null;
     let refundSourceStatus: OrderStatus | null = null;
+    // Set when the debt was recorded on the payment (see refund-owed.ts).
+    let recordedRefundPaise: number | null = null;
+    let refundedBeforePaise = 0;
     // Merchant-fulfilled local delivery: manual status changes are the ONLY status driver
     // (no courier webhooks exist), so they must fire the customer notifications the
     // shipping worker would otherwise send.
@@ -3740,7 +3772,7 @@ export class OrdersService {
         if (
           (existing.payment?.status !== PaymentStatus.CAPTURED &&
             existing.payment?.status !== PaymentStatus.PARTIALLY_REFUNDED) ||
-          !existing.payment.providerPaymentId
+          (!existing.payment.providerPaymentId && existing.paymentMode !== 'COD')
         ) {
           throw new AppError(
             ERROR_CODES.INVALID_STATUS_TRANSITION,
@@ -3766,10 +3798,48 @@ export class OrdersService {
             400
           );
         }
-        queuedRefund = true;
+        const refundablePaise =
+          existing.payment.amount -
+          existing.payment.refundedAmountPaise -
+          existing.payment.refundPendingAmountPaise;
+        // A full refund ends the order. Where the state machine cannot reach REFUNDED the
+        // money left while the parcel kept moving and the order stayed SHIPPED for good.
+        // Part refunds are fine at any stage: they do not change the status.
+        if (
+          (input.refundAmountPaise ?? refundablePaise) >= refundablePaise &&
+          !canTransitionOrder(existing.status, OrderStatus.REFUNDED)
+        ) {
+          throw new AppError(
+            ERROR_CODES.INVALID_STATUS_TRANSITION,
+            existing.status === OrderStatus.SHIPPED
+              ? 'This parcel is already on its way. Cancel the order instead: that recalls the parcel, restocks the items and refunds the customer.'
+              : `An order that is ${existing.status.replace(/_/g, ' ').toLowerCase()} cannot be refunded in full. Wait until it is delivered or returned.`,
+            409
+          );
+        }
+
+        let noteAmountPaise = input.refundAmountPaise ?? refundablePaise;
+        if (existing.status !== OrderStatus.CANCELLED) {
+          // One outstanding admin refund at a time: a double-click must not owe the money twice.
+          const recorded = await recordRefundOwed(tx, existing.id, noteAmountPaise, {
+            onlyIfNothingOwed: true
+          });
+          if (!recorded) {
+            throw new AppError(
+              ERROR_CODES.CONFLICT,
+              'Another refund on this order is not finished yet. Wait for it to complete, then try again.',
+              409
+            );
+          }
+          recordedRefundPaise = recorded;
+          noteAmountPaise = recorded;
+        }
+        const paidByHand = !existing.payment.providerPaymentId;
+        queuedRefund = !paidByHand;
         refundReason = input.note?.trim() || 'Order refunded by admin';
         refundOrderId = existing.id;
         refundSourceStatus = existing.status;
+        refundedBeforePaise = existing.payment.refundedAmountPaise;
 
         await tx.orderStatusHistory.create({
           data: {
@@ -3777,7 +3847,9 @@ export class OrdersService {
             fromStatus: existing.status,
             toStatus: existing.status,
             triggeredBy: 'ADMIN',
-            note: `Refund initiated (${input.refundAmountPaise ?? existing.payment.amount} paise)`
+            note: paidByHand
+              ? `${REFUND_NOTE.stillOwed} (${noteAmountPaise} paise) — cash on delivery order. Pay the customer, then record it on the order.${input.note?.trim() ? ` ${input.note.trim()}` : ''}`
+              : `Refund initiated (${noteAmountPaise} paise)`
           }
         });
 
@@ -3851,28 +3923,38 @@ export class OrdersService {
         if (
           input.status === OrderStatus.DELIVERED &&
           existing.paymentMode === 'COD' &&
-          existing.payment &&
-          existing.payment.status !== PaymentStatus.CAPTURED
+          existing.payment
         ) {
-          await tx.payment.update({
-            where: { orderId: existing.id },
+          const collected = await tx.payment.updateMany({
+            // Only a payment that never held money: this must not undo a refund, or
+            // re-date a capture another path has just recorded.
+            where: {
+              orderId: existing.id,
+              status: { in: [PaymentStatus.CREATED, PaymentStatus.FAILED] }
+            },
             data: { status: PaymentStatus.CAPTURED, capturedAt: new Date() }
           });
-          await tx.orderStatusHistory.create({
-            data: {
-              orderId: existing.id,
-              fromStatus: OrderStatus.DELIVERED,
-              toStatus: OrderStatus.DELIVERED,
-              triggeredBy: 'ADMIN',
-              note: 'COD payment marked as collected on local delivery'
-            }
-          });
+          if (collected.count > 0) {
+            await tx.orderStatusHistory.create({
+              data: {
+                orderId: existing.id,
+                fromStatus: OrderStatus.DELIVERED,
+                toStatus: OrderStatus.DELIVERED,
+                triggeredBy: 'ADMIN',
+                note: 'COD payment marked as collected on local delivery'
+              }
+            });
+          }
         }
       }
 
       if (
         input.status === OrderStatus.CANCELLED &&
-        (existing.status === OrderStatus.CONFIRMED || existing.status === OrderStatus.PROCESSING)
+        // Same statuses as adminCancelOrder: the money, the stock and the coupon must come
+        // back whichever of the two controls the admin used.
+        (existing.status === OrderStatus.CONFIRMED ||
+          existing.status === OrderStatus.PROCESSING ||
+          existing.status === OrderStatus.SHIPPED)
       ) {
         const shouldRefund =
           existing.payment?.status === PaymentStatus.CAPTURED ||
@@ -3941,9 +4023,11 @@ export class OrdersService {
           {
             orderId: refundOrderId,
             reason: refundReason,
-            ...(input.refundAmountPaise !== undefined
-              ? { refundAmountPaise: input.refundAmountPaise }
-              : {}),
+            ...(recordedRefundPaise !== null
+              ? { refundAmountPaise: recordedRefundPaise, recordedOwed: true }
+              : input.refundAmountPaise !== undefined
+                ? { refundAmountPaise: input.refundAmountPaise }
+                : {}),
             initiatedBy: 'ADMIN',
             ...(refundSourceStatus ? { sourceStatus: refundSourceStatus } : {})
           },
@@ -3951,7 +4035,9 @@ export class OrdersService {
             'initiate-razorpay-refund',
             refundOrderId,
             refundAmountLabel,
-            String(refundSourceStatus ?? 'na')
+            String(refundSourceStatus ?? 'na'),
+            // A second refund of the same amount, after the first one settled, is a new job.
+            ...(refundedBeforePaise > 0 ? [String(refundedBeforePaise)] : [])
           ].join(':')
         );
       } catch (error) {
@@ -4602,6 +4688,13 @@ export class OrdersService {
     if (!owed) {
       throw new AppError(ERROR_CODES.CONFLICT, 'No refund is owed on this order', 409);
     }
+    if (owed.channel === 'MANUAL') {
+      throw new AppError(
+        ERROR_CODES.CONFLICT,
+        'This was a cash on delivery order, so there is no online payment to refund. Pay the customer, then use "Record refund paid".',
+        409
+      );
+    }
 
     await this.fastify.prisma.orderStatusHistory.create({
       data: {
@@ -4619,11 +4712,152 @@ export class OrdersService {
         orderId: order.id,
         reason: 'Refund retried by admin',
         refundAmountPaise: owed.amountPaise,
-        initiatedBy: 'ADMIN'
+        initiatedBy: 'ADMIN',
+        ...(order.status !== OrderStatus.CANCELLED ? { recordedOwed: true } : {})
       },
       `initiate-razorpay-refund:${order.id}:admin-retry:${randomUUID()}`
     );
     return this.adminGetOrderById(order.id);
+  }
+
+  /**
+   * Record a refund the merchant already paid outside the gateway (cash, UPI, bank
+   * transfer) on a cash on delivery order. Nothing is sent to a provider.
+   *
+   * The payment row is changed by ONE conditional UPDATE that requires the debt to still
+   * cover the amount, so concurrent calls can never record more than is owed. The unique
+   * key on ManualRefund makes a retried request return the first result.
+   *
+   * @throws 409 when less is owed than the amount given, or the order was paid online.
+   */
+  async adminRecordManualRefund(
+    orderId: string,
+    adminUserId: string,
+    input: RecordManualRefundInput,
+    requestKey: string
+  ) {
+    const prisma = this.fastify.prisma;
+    const reference = input.reference.trim();
+    if (!reference) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Enter a payment reference', 400);
+    }
+    const idempotencyKey = `${orderId}:${requestKey}`;
+    const replay = async (): Promise<boolean> => {
+      const previous = await prisma.manualRefund.findUnique({ where: { idempotencyKey } });
+      if (!previous) return false;
+      if (
+        previous.amountPaise !== input.amountPaise ||
+        previous.method !== input.method ||
+        previous.reference !== reference
+      ) {
+        throw new AppError(ERROR_CODES.CONFLICT, 'Idempotency-Key payload mismatch', 409);
+      }
+      return true;
+    };
+    if (await replay()) {
+      return this.adminGetOrderById(orderId);
+    }
+
+    try {
+      await prisma.$transaction(async (tx) => {
+        const order = await tx.order.findUnique({ where: { id: orderId }, include: { payment: true } });
+        if (!order) {
+          throw new AppError(ERROR_CODES.NOT_FOUND, 'Order not found', 404);
+        }
+        if (!order.payment || order.paymentMode !== 'COD' || order.payment.providerPaymentId) {
+          throw new AppError(
+            ERROR_CODES.CONFLICT,
+            'Only cash on delivery orders are refunded by hand. This order was paid online: refund it through the gateway.',
+            409
+          );
+        }
+
+        const record = await tx.manualRefund.create({
+          data: {
+            orderId,
+            amountPaise: input.amountPaise,
+            method: input.method,
+            reference,
+            adminUserId,
+            idempotencyKey
+          }
+        });
+        const paid = await tx.payment.updateMany({
+          where: {
+            id: order.payment.id,
+            providerPaymentId: null,
+            status: { in: [PaymentStatus.CAPTURED, PaymentStatus.PARTIALLY_REFUNDED] },
+            refundOwedPaise: { gte: input.amountPaise }
+          },
+          data: {
+            refundOwedPaise: { decrement: input.amountPaise },
+            refundedAmountPaise: { increment: input.amountPaise }
+          }
+        });
+        if (paid.count === 0) {
+          throw new AppError(
+            ERROR_CODES.CONFLICT,
+            'That is more than is still owed on this order. Reload the order to see the current amount.',
+            409
+          );
+        }
+
+        const payment = await tx.payment.findUniqueOrThrow({ where: { id: order.payment.id } });
+        const isFullyRefunded = payment.refundedAmountPaise >= payment.amount;
+        await tx.payment.update({
+          where: { id: payment.id },
+          data: {
+            status: isFullyRefunded ? PaymentStatus.REFUNDED : PaymentStatus.PARTIALLY_REFUNDED,
+            ...(payment.refundOwedPaise === 0 ? { refundOwedSince: null } : {})
+          }
+        });
+
+        const closesOrder = isFullyRefunded && canTransitionOrder(order.status, OrderStatus.REFUNDED);
+        if (closesOrder) {
+          await this.updateOrderStatusWithCas({
+            tx,
+            orderId,
+            fromStatus: order.status,
+            toStatus: OrderStatus.REFUNDED
+          });
+          await releaseCouponUsageForOrder(tx, orderId);
+        }
+        await tx.orderStatusHistory.create({
+          data: {
+            orderId,
+            fromStatus: order.status,
+            toStatus: closesOrder ? OrderStatus.REFUNDED : order.status,
+            triggeredBy: 'ADMIN',
+            note: `${REFUND_NOTE.paidOutside} (${input.amountPaise} paise) by ${input.method.replace(/_/g, ' ').toLowerCase()} — ref ${reference} [admin:${adminUserId}]`
+          }
+        });
+        await tx.outboxMessage.create({
+          data: {
+            queueName: 'orderProcessing',
+            jobName: 'generate-credit-note',
+            payload: {
+              orderId,
+              reason: `Refund processed (${input.amountPaise} paise)`,
+              refundAmountPaise: input.amountPaise,
+              // Same field the gateway path uses: it is what keeps one note per refund.
+              providerRefundId: `manual-${record.id}`
+            },
+            jobId: `generate-credit-note-${orderId}-manual-${record.id}`
+          }
+        });
+      });
+    } catch (error) {
+      // Two identical requests raced: the loser reports the winner's result.
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002' &&
+        (await replay())
+      ) {
+        return this.adminGetOrderById(orderId);
+      }
+      throw error;
+    }
+    return this.adminGetOrderById(orderId);
   }
 
   async adminCancelOrder(orderId: string, input?: CancelOrderInput) {
@@ -5994,6 +6228,29 @@ export class OrdersService {
           throw new AppError(ERROR_CODES.CONFLICT, 'Return request state changed concurrently', 409);
         }
 
+        // Record the exact debt with the decision. It stays on the payment until the money
+        // has really moved, so a refund that never completes (or a COD one that nobody
+        // pays) is listed as owed instead of being forgotten.
+        if (refundPlan && refundPlan.amountPaise > 0) {
+          const recorded = await recordRefundOwed(tx, returnRequest.orderId, refundPlan.amountPaise);
+          if (recorded === null) {
+            throw new AppError(
+              ERROR_CODES.CONFLICT,
+              'Another refund on this order changed at the same time. Please try again.',
+              409
+            );
+          }
+          if (recorded > 0) {
+            refundPlan = { ...refundPlan, amountPaise: recorded };
+          } else if (refundPlan.kind === 'PROVIDER') {
+            refundPlan = {
+              kind: 'MANUAL',
+              amountPaise: refundPlan.amountPaise,
+              reason: 'the payment has no refundable balance left'
+            };
+          }
+        }
+
         const perVariant = await this.resolveReturnRestockQuantities(tx, returnRequest.items);
         const movements: StockMovementInput[] = [...perVariant.entries()].map(([variantId, quantity]) => ({
           variantId,
@@ -6061,7 +6318,8 @@ export class OrdersService {
               orderId: returnRequest.orderId,
               reason: buildReturnRefundReason(returnRequestId),
               refundAmountPaise: refundPlan.amountPaise,
-              initiatedBy: 'ADMIN'
+              initiatedBy: 'ADMIN',
+              recordedOwed: true
             },
             `initiate-razorpay-refund:return:${returnRequestId}`
           );
@@ -6277,6 +6535,8 @@ export class OrdersService {
         capturedAt: Date | null;
         refundPendingAmountPaise: number;
         refundedAmountPaise: number;
+        refundOwedPaise: number;
+        refundOwedSince: Date | null;
       } | null;
       invoice: {
         invoiceNumber: string;
@@ -6461,7 +6721,7 @@ export class OrdersService {
             refundedAmountPaise: order.payment.refundedAmountPaise
           }
         : null,
-      // Admin-only: a cancelled order whose refund never went through.
+      // Admin-only: money that must go back and has not (refund-owed.ts).
       ...(exposeInternalReferences ? { refundOwed: buildRefundOwed(order) } : {}),
       // The invoice CTA is gated on the invoice RECORD existing — a record is only ever
       // created when invoicing was effectively enabled at generation time (worker gate),
@@ -6887,6 +7147,38 @@ export class OrdersService {
     const actorLabel = await this.resolveAdminActorLabel(adminUserId);
 
     const result = await this.fastify.prisma.$transaction(async (tx) => {
+      // Everything above was checked on a read without a lock. From here on neither the
+      // side-effect job, a status change nor another edit can touch the order; if one got in
+      // between, the admin decided on an order that no longer looks like that.
+      await lockOrderRow(tx, orderId);
+      const current = await tx.order.findUnique({
+        where: { id: orderId },
+        select: {
+          status: true,
+          items: { select: { id: true, quantity: true } },
+          payment: { select: { status: true } }
+        }
+      });
+      const currentQuantities = new Map(current?.items.map((item) => [item.id, item.quantity]));
+      if (
+        !current ||
+        current.status !== order.status ||
+        current.payment?.status !== order.payment?.status ||
+        order.items.some((item) => currentQuantities.get(item.id) !== item.quantity)
+      ) {
+        throw new AppError(
+          ERROR_CODES.CONFLICT,
+          'This order changed while you were editing it. Reload it and try again.',
+          409
+        );
+      }
+
+      // A born-confirmed order gives up its stock in a job that may not have run yet. That job
+      // deducts the quantities it finds, so until then an edit must not move stock as well.
+      const stockDeducted =
+        order.status === OrderStatus.CONFIRMED &&
+        (await hasOrderStockBeenDeducted(tx, { id: orderId, paymentMode: order.paymentMode }));
+
       const updatedItems: Array<{
         id: string;
         quantity: number;
@@ -6898,7 +7190,22 @@ export class OrdersService {
         const newQty = updateMap.get(item.id)!;
         const delta = newQty - item.quantity;
 
-        if (order.status === OrderStatus.CONFIRMED && delta !== 0) {
+        if (order.status === OrderStatus.CONFIRMED && !stockDeducted && delta > 0) {
+          // Refuse now what the job could not deduct: it would cancel the whole order.
+          const shelf = await tx.inventory.findUnique({
+            where: { variantId: item.variantId },
+            select: { quantity: true }
+          });
+          if (!shelf || shelf.quantity < newQty) {
+            throw new AppError(
+              ERROR_CODES.INSUFFICIENT_STOCK,
+              `Insufficient stock for variant ${item.variantId}`,
+              422
+            );
+          }
+        }
+
+        if (stockDeducted && delta !== 0) {
           // A larger line takes more stock off the shelf (negative movement) and a smaller
           // line puts it back. Guard semantics are unchanged; the ledger row is the new part.
           try {

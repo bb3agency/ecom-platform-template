@@ -129,6 +129,125 @@ describe('outbox-dispatch worker', () => {
     );
   });
 
+  it('replay clears the exhausted attempt count and the lease (async 15)', async () => {
+    createOutboxDispatchWorker({} as never, workerDeps);
+    await processor?.({ name: 'replay-dead-letter', data: { outboxMessageId: 'outbox_failed', requestedBy: 'admin_1' } });
+
+    expect(outboxUpdateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'PENDING', attemptCount: 0, lockedUntil: null }) })
+    );
+  });
+
+  describe('claim lease against a stateful table', () => {
+    type Row = {
+      id: string;
+      queueName: string;
+      jobName: string;
+      payload: object;
+      jobId: string | null;
+      status: string;
+      attemptCount: number;
+      lockedUntil: Date | null;
+      createdAt: Date;
+    };
+    type LeaseWhere = { id?: string; status?: string; OR?: Array<{ lockedUntil: null | { lt: Date } }> };
+    let row: Row;
+
+    function matches(where: LeaseWhere): boolean {
+      if (where.id && where.id !== row.id) return false;
+      if (where.status && where.status !== row.status) return false;
+      if (!where.OR) return true;
+      return where.OR.some((c) =>
+        c.lockedUntil === null ? row.lockedUntil === null : row.lockedUntil !== null && row.lockedUntil < c.lockedUntil.lt
+      );
+    }
+    function apply(data: Record<string, unknown>) {
+      const { attemptCount, ...rest } = data;
+      Object.assign(row, rest);
+      if (attemptCount && typeof attemptCount === 'object') row.attemptCount += 1;
+      else if (typeof attemptCount === 'number') row.attemptCount = attemptCount;
+    }
+
+    /** Both sweeps read the row before either claims it. */
+    function start(overrides: Partial<Row> = {}, reads = 1) {
+      row = {
+        id: 'ob_1', queueName: 'refunds', jobName: 'initiate-razorpay-refund', payload: { orderId: 'o1' },
+        jobId: null, status: 'PENDING', attemptCount: 0, lockedUntil: null, createdAt: new Date(), ...overrides
+      };
+      let seen = 0;
+      let release: () => void = () => undefined;
+      const allRead = new Promise<void>((resolve) => { release = resolve; });
+      const prisma = {
+        outboxMessage: {
+          findMany: vi.fn(async (args: { where: LeaseWhere }) => {
+            const found = matches(args.where) ? [{ ...row }] : [];
+            seen += 1;
+            if (seen >= reads) release();
+            await allRead;
+            return found;
+          }),
+          update: vi.fn(async (args: { data: Record<string, unknown> }) => apply(args.data)),
+          updateMany: vi.fn(async (args: { where: LeaseWhere; data: Record<string, unknown> }) => {
+            if (!matches(args.where)) return { count: 0 };
+            apply(args.data);
+            return { count: 1 };
+          }),
+          count: vi.fn(async () => 0)
+        }
+      };
+      createOutboxDispatchWorker({} as never, {
+        Worker: MockWorker as unknown as OutboxDispatchWorkerType,
+        prisma: prisma as unknown as NonNullable<OutboxDispatchDeps['prisma']>,
+        createQueueRegistry: mockCreateQueueRegistry as unknown as OutboxDispatchQueueRegistryFactory
+      });
+      return prisma;
+    }
+
+    it('two overlapping sweeps publish a row once', async () => {
+      start({}, 2);
+      await Promise.all([
+        processor?.({ name: 'publish-pending', data: {} }),
+        processor?.({ name: 'publish-pending', data: {} })
+      ]);
+
+      expect(queueAdd).toHaveBeenCalledTimes(1);
+      expect(row).toMatchObject({ status: 'PUBLISHED', attemptCount: 1, lockedUntil: null });
+    });
+
+    it('leaves a row alone while another worker holds it, and recovers it once that lease expires', async () => {
+      start({ lockedUntil: new Date(Date.now() + 60_000), attemptCount: 1 });
+      await processor?.({ name: 'publish-pending', data: {} });
+      expect(queueAdd).not.toHaveBeenCalled();
+
+      // The worker that claimed it died: nothing ever cleared the lease.
+      row.lockedUntil = new Date(Date.now() - 1);
+      await processor?.({ name: 'publish-pending', data: {} });
+      expect(queueAdd).toHaveBeenCalledTimes(1);
+      expect(row.status).toBe('PUBLISHED');
+    });
+
+    it('releases the lease on a failed publish so the next sweep retries at once', async () => {
+      start();
+      queueAdd.mockRejectedValueOnce(new Error('redis down'));
+      await processor?.({ name: 'publish-pending', data: {} });
+      expect(row).toMatchObject({ status: 'PENDING', attemptCount: 1, lockedUntil: null });
+    });
+
+    it('gives a row without a jobId a stable one, so a re-publish after a crash is deduplicated', async () => {
+      start();
+      await processor?.({ name: 'publish-pending', data: {} });
+      expect(queueAdd).toHaveBeenCalledWith('initiate-razorpay-refund', { orderId: 'o1' }, { jobId: 'outbox-ob_1' });
+    });
+
+    it('a failed PUBLISHED write after a successful enqueue is not counted as a failed publish', async () => {
+      const prisma = start({ attemptCount: 4 });
+      prisma.outboxMessage.update.mockRejectedValueOnce(new Error('db blip'));
+      await processor?.({ name: 'publish-pending', data: {} });
+      expect(row.status).toBe('PENDING');
+      expect(row.lockedUntil).not.toBeNull();
+    });
+  });
+
   it('marks notification outbox message as FAILED after terminal publish error', async () => {
     createOutboxDispatchWorker({} as never, workerDeps);
     pending = [
@@ -146,9 +265,10 @@ describe('outbox-dispatch worker', () => {
 
     await processor?.({ name: 'publish-pending', data: {} });
 
-    expect(outboxUpdate).toHaveBeenCalledWith(
+    // Guarded on PENDING so a worker that outlived its lease cannot un-publish the row.
+    expect(outboxUpdateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { id: 'outbox_terminal_1' },
+        where: { id: 'outbox_terminal_1', status: 'PENDING' },
         data: expect.objectContaining({
           status: 'FAILED',
           lastError: 'redis publish failed'

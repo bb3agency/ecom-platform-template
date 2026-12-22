@@ -78,7 +78,26 @@ function buildReturnHarness(opts: {
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       findUnique: vi.fn().mockResolvedValue({ quantity: 5, lowStockThreshold: 0, lowStockAlerted: false })
     },
-    inventoryAdjustment: { create: vi.fn().mockResolvedValue({ id: 'adj_1' }) }
+    inventoryAdjustment: { create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
+    // The debt is recorded from a fresh read of the payment inside the transaction.
+    payment: {
+      findUnique: vi.fn(async () =>
+        opts.payment === null
+          ? null
+          : {
+              id: 'pay_row',
+              refundOwedPaise: 0,
+              ...(opts.payment ?? {
+                status: PaymentStatus.CAPTURED,
+                providerPaymentId: 'pay_1',
+                amount: 32000,
+                refundedAmountPaise: 0,
+                refundPendingAmountPaise: 0
+              })
+            }
+      ),
+      updateMany: vi.fn().mockResolvedValue({ count: 1 })
+    }
   };
 
   const fastify = {
@@ -408,9 +427,10 @@ function buildItemEditHarness(payment: { id: string; status: PaymentStatus; amou
         totalPrice: data.totalPrice
       }))
     },
-    order: { update: orderUpdate },
+    $queryRaw: vi.fn().mockResolvedValue([]),
+    order: { findUnique: vi.fn().mockResolvedValue(order), update: orderUpdate },
     payment: { updateMany: paymentUpdateMany },
-    orderStatusHistory: { create: historyCreate },
+    orderStatusHistory: { create: historyCreate, findFirst: vi.fn().mockResolvedValue({ id: 'hist_deducted' }) },
     inventory: {
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       findUnique: vi.fn().mockResolvedValue({ quantity: 9, lowStockThreshold: 0, lowStockAlerted: false })
