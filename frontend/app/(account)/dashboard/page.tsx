@@ -50,13 +50,13 @@ export default function AccountDashboardPage() {
       href: "/orders",
       icon: Package,
       label: "My Orders",
-      description: "Track and manage your purchases",
+      description: "View and manage your purchases",
     },
     {
       href: "/addresses",
       icon: MapPin,
       label: "Addresses",
-      description: "Manage your delivery addresses",
+      description: "Manage your saved addresses",
     },
     {
       href: "/settings",
@@ -146,7 +146,7 @@ export default function AccountDashboardPage() {
           </Link>
         </div>
         <p className="mt-3 text-sm text-[#767676]">
-          Check the status of recent orders, manage returns, and discover similar products.
+          Check the status of recent orders and discover similar products.
         </p>
         <Link
           href="/orders"

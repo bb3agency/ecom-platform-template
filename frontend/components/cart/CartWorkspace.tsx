@@ -16,7 +16,7 @@ import { getCartLineImageAlt, getCartLineImageUrl, getCartLineProductName } from
 import { useStoreConfig } from "@/components/providers/StoreConfigProvider";
 
 export function CartWorkspace() {
-  const { couponsEnabled, minOrderValuePaise, configAvailable } = useStoreConfig();
+  const { couponsEnabled, minOrderValuePaise, configAvailable, deliveryEnabled } = useStoreConfig();
   useCartSync({ resyncKey: couponsEnabled });
   const cart = useCartStore((s) => s.cart);
   const items = useCartStore((s) => s.items);
@@ -353,10 +353,12 @@ export function CartWorkspace() {
                 </div>
               )}
 
-              <div className="flex items-center justify-between">
-                <span className="font-medium text-[#767676]">Shipping</span>
-                <span className="text-xs font-semibold text-[#999]">Calculated at checkout</span>
-              </div>
+              {deliveryEnabled && (
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-[#767676]">Shipping</span>
+                  <span className="text-xs font-semibold text-[#999]">Calculated at checkout</span>
+                </div>
+              )}
 
               {effectiveMinOrderPaise > 0 && (
                 <div className="flex items-center justify-between border-t border-dashed border-[#f0ece8] pt-3">
@@ -413,11 +415,15 @@ export function CartWorkspace() {
         </div>
 
         {/* Trust badges */}
-        <div className="grid grid-cols-3 gap-2">
+        <div className={deliveryEnabled ? "grid grid-cols-3 gap-2" : "grid grid-cols-1 gap-2"}>
           {[
             { emoji: "🌿", label: "Naturally Grown" },
-            { emoji: "🚚", label: "Fast Delivery" },
-            { emoji: "↩️", label: "Easy Returns" },
+            ...(deliveryEnabled
+              ? [
+                  { emoji: "🚚", label: "Fast Delivery" },
+                  { emoji: "↩️", label: "Easy Returns" },
+                ]
+              : []),
           ].map(({ emoji, label }) => (
             <div key={label} className="flex flex-col items-center gap-1 rounded-xl bg-white px-2 py-3 text-center ring-1 ring-black/[0.04]">
               <span className="text-lg" aria-hidden>{emoji}</span>

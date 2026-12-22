@@ -12,30 +12,40 @@ interface Faq {
 
 interface FaqSectionProps {
   isCodEnabled?: boolean;
+  /** Live delivery switch; off, no answer may mention shipping or delivery. */
+  deliveryEnabled?: boolean;
 }
 
-function buildFaqs(isCodEnabled: boolean): Faq[] {
+function buildFaqs(isCodEnabled: boolean, deliveryEnabled: boolean): Faq[] {
   return [
     {
       q: 'What does "chemical free" actually mean here?',
-      a: "Our partner farmers don't use synthetic pesticides, herbicides, or fertilizers. Soil is enriched with cow-based manure and crop rotation. Each batch is screened for 300+ pesticide residues by NABL-accredited labs before shipping. We can share the reports on request.",
+      a: "Our partner farmers don't use synthetic pesticides, herbicides, or fertilizers. Soil is enriched with cow-based manure and crop rotation. Each batch is screened for 300+ pesticide residues by NABL-accredited labs before it reaches you. We can share the reports on request.",
     },
-    {
-      q: "Do you offer Cash on Delivery?",
-      a: isCodEnabled
-        ? "Yes — COD is available when enabled for your delivery pincode. You'll see the option at checkout if your address qualifies. Prepaid orders (UPI, cards, wallets) are accepted everywhere we ship."
-        : "Cash on Delivery is currently unavailable. Prepaid orders (UPI, cards, wallets) are accepted everywhere we ship.",
-    },
+    deliveryEnabled
+      ? {
+          q: "Do you offer Cash on Delivery?",
+          a: isCodEnabled
+            ? "Yes — COD is available when enabled for your delivery pincode. You'll see the option at checkout if your address qualifies. Prepaid orders (UPI, cards, wallets) are accepted everywhere we ship."
+            : "Cash on Delivery is currently unavailable. Prepaid orders (UPI, cards, wallets) are accepted everywhere we ship.",
+        }
+      : {
+          q: "How do I pay, and how do I get my order?",
+          a: "You pay online with UPI, card or wallet, and your order is confirmed straight away. Delivery is arranged outside this website. If you have a question about your order, message us.",
+        },
     {
       q: "What if I'm not satisfied with my order?",
-      a: "If something arrives spoiled, damaged, or below the quality you expected, message us with a photo within 24 hours of delivery and we'll refund or replace it — no long forms, no back-and-forth.",
+      a: `If something arrives spoiled, damaged, or below the quality you expected, message us with a photo within 24 hours of ${deliveryEnabled ? "delivery" : "receiving it"} and we'll refund or replace it — no long forms, no back-and-forth.`,
     },
   ];
 }
 
-export function FaqSection({ isCodEnabled = false }: FaqSectionProps) {
+export function FaqSection({ isCodEnabled = false, deliveryEnabled = true }: FaqSectionProps) {
   const [openIndex, setOpenIndex] = useState<number | null>(0);
-  const faqs = useMemo(() => buildFaqs(isCodEnabled), [isCodEnabled]);
+  const faqs = useMemo(
+    () => buildFaqs(isCodEnabled, deliveryEnabled),
+    [isCodEnabled, deliveryEnabled],
+  );
 
   return (
     <section className="bg-white">

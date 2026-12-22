@@ -23,6 +23,7 @@ import {
   type OrderSummary,
   type OrderLineItem,
 } from "@/lib/orders-api";
+import { canRequestOrderReturn, isDeliveryOrder } from "@/lib/delivery-mode";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { formatPrice } from "@/lib/format-price";
 import { formatPaymentModeLabel } from "@/lib/format-payment-mode";
@@ -284,8 +285,9 @@ export default function AccountOrderDetailPage() {
   const latestReturn = returnRequests[0] ?? null;
   const hasOpenReturn =
     latestReturn !== null && ["REQUESTED", "APPROVED", "PICKED_UP"].includes(latestReturn.status);
-  const canRequestReturn =
-    returnsEnabled && order.status === "DELIVERED" && !hasOpenReturn;
+  // The order's own flag, not the live store switch: it was fixed when the order was placed.
+  const deliveredByStore = isDeliveryOrder(order);
+  const canRequestReturn = canRequestOrderReturn(order, returnsEnabled) && !hasOpenReturn;
 
   return (
     <section className="flex flex-col gap-4 sm:gap-5">
@@ -355,6 +357,13 @@ export default function AccountOrderDetailPage() {
             )}
           </div>
         </div>
+
+        {!deliveredByStore && order.status === "CONFIRMED" && (
+          <div className="mt-4 rounded-xl border border-[#dbe8d8] bg-[#eff5ee] px-3.5 py-2.5 text-sm text-[#23403d]">
+            Your order is confirmed and paid. Delivery is arranged outside this website, so there is no
+            tracking here.
+          </div>
+        )}
 
         {canRetry && (
           <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-sm text-amber-800">
@@ -458,12 +467,15 @@ export default function AccountOrderDetailPage() {
               <span className="font-medium text-[#00aa63]">-{formatPrice(order.discountAmount)}</span>
             </div>
           )}
-          <div className="flex items-center justify-between gap-3">
-            <span className="text-[#767676]">Shipping</span>
-            <span className="font-medium text-[#23403d]">
-              {order.shippingCharge > 0 ? formatPrice(order.shippingCharge) : "Free"}
-            </span>
-          </div>
+          {/* Absent, not "Free", when the store does not deliver this order. */}
+          {deliveredByStore && (
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-[#767676]">Shipping</span>
+              <span className="font-medium text-[#23403d]">
+                {order.shippingCharge > 0 ? formatPrice(order.shippingCharge) : "Free"}
+              </span>
+            </div>
+          )}
           <div className="mt-1 flex items-center justify-between gap-3 border-t border-[#efe8e4] pt-2.5">
             <span className="font-heading text-base font-bold text-[#23403d]">Total</span>
             <span className="font-heading text-base font-bold text-[#ec6e55]">
@@ -475,7 +487,10 @@ export default function AccountOrderDetailPage() {
 
       {/* ── Shipping address ───────────────────────────────────────────── */}
       {addr ? (
-        <DetailCard icon={<MapPin className="size-4" aria-hidden />} title="Shipping Address">
+        <DetailCard
+          icon={<MapPin className="size-4" aria-hidden />}
+          title={deliveredByStore ? "Shipping Address" : "Billing Address"}
+        >
           <address className="text-sm not-italic leading-relaxed text-[#767676]">
             <p className="font-bold text-[#23403d]">{addr.fullName}</p>
             <p>{addr.phone}</p>
@@ -490,7 +505,11 @@ export default function AccountOrderDetailPage() {
         </DetailCard>
       ) : null}
 
-      <OrderReviewPrompt orderId={order.id} orderStatus={order.status} />
+      <OrderReviewPrompt
+        orderId={order.id}
+        orderStatus={order.status}
+        deliveryEnabled={order.deliveryEnabled}
+      />
 
       {/* Existing return request status — visible whatever the toggle says. */}
       {latestReturn ? (
@@ -633,7 +652,7 @@ export default function AccountOrderDetailPage() {
       )}
 
       {/* ── Local delivery (no courier/AWB ever exists for these orders) ── */}
-      {order.isLocalDelivery && !order.shipment?.awb && (
+      {deliveredByStore && order.isLocalDelivery && !order.shipment?.awb && (
         <DetailCard icon={<Truck className="size-4" aria-hidden />} title="Delivery">
           <p className="text-sm text-[#767676]">
             This order is delivered directly by the store — no courier tracking number is

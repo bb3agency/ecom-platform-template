@@ -66,8 +66,8 @@ export function ProductReviewsSection({ productSlug }: ProductReviewsSectionProp
           Customer Reviews
         </h2>
         <p className="text-sm text-[#767676]">
-          No approved reviews yet. Purchasers can leave feedback after delivery;
-          approved reviews appear here automatically.
+          No approved reviews yet. Customers can review what they bought from their
+          order page; approved reviews appear here automatically.
         </p>
       </section>
     );

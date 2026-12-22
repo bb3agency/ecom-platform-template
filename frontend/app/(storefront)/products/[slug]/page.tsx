@@ -208,8 +208,12 @@ export default async function ProductDetailPage({ params }: ProductDetailPagePro
             <div className="mt-2 grid grid-cols-2 gap-3 rounded-[20px] bg-[#faf3ef] p-4 sm:gap-4 sm:p-5">
               {[
                 { icon: Leaf, text: "Naturally Grown" },
-                { icon: Truck, text: "Free Delivery" },
-                { icon: RotateCcw, text: "Easy Returns" },
+                ...(storeConfig.deliveryEnabled
+                  ? [
+                      { icon: Truck, text: "Free Delivery" },
+                      { icon: RotateCcw, text: "Easy Returns" },
+                    ]
+                  : []),
                 { icon: ShieldCheck, text: "Secure Pay" },
               ].map(({ icon: Icon, text }) => (
                 <div key={text} className="flex items-center gap-2 sm:gap-3">
