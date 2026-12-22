@@ -1,6 +1,7 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { lockOrderRow } from '@common/orders/lock-order-row';
 import { orderHasDelivery } from '@common/reliability/delivery-mode';
 import { type InvoiceStorageAdapter } from '@common/interfaces/invoice-storage.interface';
 import { renderInvoicePdfBuffer, type InvoicePdfPayload } from '@modules/invoices/invoice-renderer';
@@ -33,9 +34,10 @@ import { resolvePickupPincode } from '@common/shipping/resolve-pickup-pincode';
  * `Invoice` row, and `Invoice.orderId` is unique, so a concurrent duplicate run
  * fails the insert instead of double-issuing an invoice number for the order.
  * The invoice NUMBER is SEQUENTIAL (`INV-<year>-<seq>`, see
- * computeNextSequentialInvoiceNumber) and allocated exactly once, inside the same
- * transaction that creates the row — regeneration/self-heal reuses the stored
- * number, so re-rendering never consumes a serial and never leaves a gap.
+ * computeNextSequentialInvoiceNumber) and allocated inside the same transaction that
+ * creates the row — regeneration/self-heal reuses the stored number, so re-rendering
+ * never consumes a serial and never leaves a gap. Only an order that changes before
+ * dispatch gets a new number (see replaceOutdatedInvoice).
  */
 
 export type ShippingAddress = {
@@ -757,11 +759,22 @@ export function isUniqueConstraintViolation(error: unknown): boolean {
   );
 }
 
+/** `OUT_OF_DATE`: the invoice bills other lines than the order has, and may no longer be replaced. */
+export type InvoiceOutcome = 'CURRENT' | 'OUT_OF_DATE';
+
+/**
+ * Make sure the order has an invoice that bills what the order says. Issues a missing one, and
+ * replaces one whose order was changed before dispatch (see replaceOutdatedInvoice).
+ *
+ * @param options.orderEdited the order's items were changed. Only needed for an invoice issued
+ *   before snapshots existed, whose lines cannot be compared.
+ */
 export async function generateInvoiceForOrder(
   prisma: PrismaClient,
   orderId: string,
-  invoiceStorageAdapter: InvoiceStorageAdapter
-): Promise<void> {
+  invoiceStorageAdapter: InvoiceStorageAdapter,
+  options: { orderEdited?: boolean } = {}
+): Promise<InvoiceOutcome> {
   // NOT gated on the GST flag — every order gets a document. With GST off it renders as
   // a plain "INVOICE" with no tax columns (see SellerProfile.gstBillingEnabled).
   const sellerProfile = await resolveSellerProfileOrThrow(prisma);
@@ -777,7 +790,16 @@ export async function generateInvoiceForOrder(
   for (let attempt = 1; attempt <= MAX_ALLOCATION_ATTEMPTS; attempt += 1) {
     try {
       await generateInvoiceForOrderOnce(prisma, orderId, invoiceStorageAdapter, sellerProfile, invoiceLogo);
-      return;
+      const { outcome, pdfMissing } = await replaceOutdatedInvoice(
+        prisma,
+        orderId,
+        sellerProfile,
+        options.orderEdited === true
+      );
+      if (pdfMissing) {
+        await regenerateInvoicePdfForOrder(prisma, orderId, invoiceStorageAdapter);
+      }
+      return outcome;
     } catch (error) {
       if (isUniqueConstraintViolation(error) && attempt < MAX_ALLOCATION_ATTEMPTS) {
         continue;
@@ -785,6 +807,99 @@ export async function generateInvoiceForOrder(
       throw error;
     }
   }
+  return 'CURRENT';
+}
+
+/**
+ * Replace the invoice of an order that was changed before dispatch.
+ *
+ * A number identifies one document (CGST Rule 46(b): consecutive, unique for the financial
+ * year), so other contents need another number. The government's e-invoice FAQ says so for
+ * e-invoices: cancel the original in full, issue a new one under a new number, never reuse the
+ * old. The same is done here; GSTR-1 table 13 reports how many numbers of a series were
+ * cancelled. A credit note (CGST Act s.34) corrects a supply that was made, and here nothing has
+ * been supplied yet.
+ *   https://cbic-gst.gov.in/gst-invoice-rules.html
+ *   https://taxguru.in/goods-and-service-tax/faqs-e-invoicing-gst.html
+ *   https://tutorial.gst.gov.in/userguide/returns/Creation_of_Outward_Supplies_Return_in_GSTR-1.htm
+ *
+ * The cancelled invoice is kept in `CancelledInvoice` with its number, date, contents and PDF.
+ * The row is written under the order's lock, so neither a dispatch nor another edit can get in
+ * between; its PDF follows after the commit.
+ *
+ * @returns `pdfMissing` when the invoice has no PDF yet: replaced just now, or by an earlier run
+ *   that stopped before the file was stored.
+ */
+async function replaceOutdatedInvoice(
+  prisma: PrismaClient,
+  orderId: string,
+  sellerProfile: SellerProfile,
+  orderEdited: boolean
+): Promise<{ outcome: InvoiceOutcome; pdfMissing: boolean }> {
+  const isOutdated = (order: InvoicedOrder & { total: number }) => {
+    const snapshot = readInvoiceSnapshot(order.invoice?.documentSnapshot);
+    return snapshot
+      ? !snapshotMatchesOrder(snapshot, order) || snapshot.document.totalPaise !== order.total
+      : orderEdited && Boolean(order.invoice);
+  };
+  const include = {
+    ...INVOICE_ORDER_INCLUDE,
+    invoice: { include: { creditNotes: { select: { id: true }, take: 1 } } },
+    shipment: { select: { status: true, awbNumber: true } }
+  } as const;
+  const current = await prisma.order.findUnique({ where: { id: orderId }, include });
+  if (!current || !isOutdated(current)) {
+    return { outcome: 'CURRENT', pdfMissing: current?.invoice?.pdfUrl === '' };
+  }
+
+  return prisma.$transaction(async (tx) => {
+    await lockOrderRow(tx, orderId);
+    const order = await tx.order.findUnique({ where: { id: orderId }, include });
+    if (!order?.invoice || !isOutdated(order)) {
+      return { outcome: 'CURRENT', pdfMissing: false }; // Another run replaced it and stores its PDF.
+    }
+    const { invoice, shipment } = order;
+    if (!isInvoiceEligibleOrderStatus(order.status)) {
+      return { outcome: 'CURRENT', pdfMissing: false }; // Cancelled meanwhile: nothing left to bill.
+    }
+    // A booked parcel may have been collected before the courier tells us, so it counts as sent.
+    const dispatched =
+      !(order.status === 'CONFIRMED' || order.status === 'PROCESSING') ||
+      (shipment?.status !== 'CANCELLED' && Boolean(shipment?.awbNumber));
+    if (dispatched || invoice.creditNotes.length > 0 || invoice.irnNumber) {
+      return { outcome: 'OUT_OF_DATE', pdfMissing: false };
+    }
+
+    const invoiceNumber = await computeNextSequentialInvoiceNumber(tx);
+    const issuedAt = new Date();
+    const snapshot = buildInvoiceSnapshot(order, sellerProfile, invoiceNumber, issuedAt, { reconstructed: false });
+    await tx.invoice.update({
+      where: { id: invoice.id },
+      data: { invoiceNumber, issuedAt, pdfUrl: '', documentSnapshot: snapshot as unknown as Prisma.InputJsonValue }
+    });
+    await tx.cancelledInvoice.create({
+      data: {
+        orderId,
+        invoiceNumber: invoice.invoiceNumber,
+        replacedByInvoiceNumber: invoiceNumber,
+        pdfUrl: invoice.pdfUrl,
+        issuedAt: invoice.issuedAt,
+        ...(invoice.documentSnapshot === null
+          ? {}
+          : { documentSnapshot: invoice.documentSnapshot as Prisma.InputJsonValue })
+      }
+    });
+    await tx.orderStatusHistory.create({
+      data: {
+        orderId,
+        fromStatus: order.status,
+        toStatus: order.status,
+        triggeredBy: 'SYSTEM',
+        note: `Invoice ${invoice.invoiceNumber} cancelled before dispatch because the order was changed. Replaced by invoice ${invoiceNumber}`
+      }
+    });
+    return { outcome: 'CURRENT', pdfMissing: true };
+  });
 }
 
 async function generateInvoiceForOrderOnce(

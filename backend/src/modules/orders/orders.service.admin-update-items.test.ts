@@ -53,10 +53,12 @@ function makeFastify(
     );
   const orderUpdate = vi.fn().mockResolvedValue(order);
   const historyCreate = vi.fn().mockResolvedValue({});
+  const outboxCreate = vi.fn().mockResolvedValue({});
 
   return {
     lock,
     lockedFindUnique,
+    outboxCreate,
     prisma: {
       order: {
         findUnique: vi.fn().mockResolvedValue(order),
@@ -81,7 +83,9 @@ function makeFastify(
           $queryRaw: lock,
           orderItem: { update: orderItemUpdate },
           order: { findUnique: lockedFindUnique, update: orderUpdate },
-          orderStatusHistory: { create: historyCreate, findFirst: historyFindFirst }
+          orderStatusHistory: { create: historyCreate, findFirst: historyFindFirst },
+          // Only reachable through the transaction: the invoice job commits with the edit.
+          outboxMessage: { create: outboxCreate }
         })
       )
     },
@@ -90,6 +94,7 @@ function makeFastify(
   } as unknown as FastifyInstance & {
     lock: typeof lock;
     lockedFindUnique: typeof lockedFindUnique;
+    outboxCreate: typeof outboxCreate;
     prisma: {
       order: { update: typeof orderUpdate };
       inventory: { updateMany: typeof inventoryUpdateMany };
@@ -318,6 +323,28 @@ describe('OrdersService adminUpdateOrderItems', () => {
       expect(fastify.prisma.inventory.updateMany).not.toHaveBeenCalled();
       expect(fastify.prisma.order.update).not.toHaveBeenCalled();
     });
+  });
+
+  it.each([
+    ['CONFIRMED', 1, true],
+    ['CONFIRMED', 2, false], // nothing changed
+    ['PENDING_PAYMENT', 1, false] // not invoiced yet
+  ])('queues the invoice replacement with the edit (%s, 2 to %i: %s)', async (status, quantity, queued) => {
+    const fastify = makeFastify({
+      id: 'order_1',
+      status,
+      subtotal: 20000,
+      shippingCharge: 0,
+      discountAmount: 0,
+      items: [{ id: 'item_1', variantId: 'variant_1', quantity: 2, unitPrice: 10000, totalPrice: 20000 }]
+    });
+    await new OrdersService(fastify).adminUpdateOrderItems('admin_1', 'order_1', [{ orderItemId: 'item_1', quantity }]);
+
+    expect(fastify.outboxCreate.mock.calls).toEqual(
+      queued
+        ? [[{ data: { queueName: 'orderProcessing', jobName: 'generate-invoice', payload: { orderId: 'order_1', orderEdited: true } } }]]
+        : []
+    );
   });
 
   it('works with PENDING_PAYMENT status without inventory changes', async () => {

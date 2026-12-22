@@ -280,6 +280,53 @@ export async function generateCreditNoteForOrder(
   }
 }
 
+/** How credit notes were recorded before the `CreditNote` table was used: `CREDIT_NOTE|{json}`. */
+const LEGACY_NOTE_PREFIX = 'CREDIT_NOTE|';
+
+/**
+ * Copy credit notes that exist only as order history rows into `CreditNote`. The migration does
+ * the same, but the previous release's workers keep running, and may issue notes, until the
+ * deploy stops them after it. Same values as the migration, safe to repeat: the workers run it
+ * for every order when they start, and issuing a note runs it for that order.
+ *
+ * @returns how many notes were copied.
+ */
+export async function adoptLegacyCreditNotes(prisma: PrismaClient, orderId?: string): Promise<number> {
+  const rows = await prisma.orderStatusHistory.findMany({
+    where: { note: { startsWith: LEGACY_NOTE_PREFIX }, ...(orderId ? { orderId } : {}) },
+    select: {
+      id: true,
+      orderId: true,
+      note: true,
+      createdAt: true,
+      order: { select: { invoice: { select: { id: true, invoiceNumber: true, pdfUrl: true } } } }
+    },
+    orderBy: { createdAt: 'asc' }
+  });
+  const data = rows.flatMap(({ id, orderId: noteOrderId, note, createdAt, order }) => {
+    const field = (name: string) => new RegExp(`"${name}":"([\\w-]+)"`).exec(note ?? '')?.[1];
+    const creditNoteNumber = field('creditNoteNumber');
+    const amountPaise = /Refund processed \((\d{1,9}) paise\)/.exec(note ?? '')?.[1];
+    const invoice = order.invoice;
+    // Only what was recorded is copied. A row that lacks any of it is left alone.
+    if (!creditNoteNumber || !amountPaise || !invoice || invoice.invoiceNumber !== field('originalInvoiceNumber')) {
+      return [];
+    }
+    return {
+      id,
+      invoiceId: invoice.id,
+      orderId: noteOrderId,
+      creditNoteNumber,
+      amountPaise: Number(amountPaise),
+      reason: 'Refund processed',
+      pdfUrl: invoice.pdfUrl.replace(/[^/]+$/, `${creditNoteNumber}.pdf`),
+      issuedAt: createdAt,
+      refundKey: field('providerRefundId') ?? null
+    };
+  });
+  return data.length === 0 ? 0 : (await prisma.creditNote.createMany({ data, skipDuplicates: true })).count;
+}
+
 async function issueCreditNote(
   prisma: PrismaClient,
   refund: CreditNoteRefund,
@@ -287,7 +334,11 @@ async function issueCreditNote(
   storage: InvoiceStorageAdapter
 ): Promise<StoredCreditNote | null> {
   const findExisting = () => prisma.creditNote.findUnique({ where: { refundKey }, select: STORED_NOTE_SELECT });
-  const existing = await findExisting();
+  let existing = await findExisting();
+  // The previous release may have issued this very note before it was stopped mid-job.
+  if (!existing && (await adoptLegacyCreditNotes(prisma, refund.orderId)) > 0) {
+    existing = await findExisting();
+  }
   if (existing) {
     return existing;
   }

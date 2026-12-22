@@ -27,6 +27,7 @@ import { createReconciliationWorker } from './reconciliation.worker';
 import { createDeadLetterWorker } from './dead-letter.worker';
 import { attachWorkerLogging } from './worker-logging';
 import { sendTechnicalFailureAlert } from '../../src/modules/notifications/notification-failure-alert';
+import { adoptLegacyCreditNotes } from '../../src/modules/invoices/generate-credit-note';
 import { SYSTEM_RESTART_CHANNEL } from '../../src/common/restart/system-restart';
 
 dotenv.config();
@@ -348,6 +349,28 @@ async function bootstrapWorkers(): Promise<void> {
       failureStage: 'CORE_LOGIC',
       domain: 'workers',
       component: 'worker-boot-queue-recovery'
+    });
+  }
+
+  // The deploy migrates while the previous workers still run, so a credit note they issued after
+  // the migration is only in the order history. They are stopped by now: copy those over.
+  try {
+    const adopted = await adoptLegacyCreditNotes(prismaClient);
+    if (adopted > 0) {
+      logger.info({ adopted }, 'Copied credit notes issued by the previous release into the credit note table');
+    }
+  } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    logger.error({ err: errorMessage }, 'Copying credit notes of the previous release failed; retried at the next start');
+    void sendTechnicalFailureAlert({
+      prisma: prismaClient,
+      template: 'LegacyCreditNoteCatchUp',
+      channel: 'UNKNOWN',
+      recipient: 'worker-runtime',
+      errorMessage,
+      failureStage: 'CORE_LOGIC',
+      domain: 'workers',
+      component: 'legacy-credit-note-catch-up'
     });
   }
 
