@@ -1,7 +1,7 @@
 import { invalidateMaintenanceProcessCache } from '@common/reliability/maintenance-state';
 import crypto from 'crypto';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
@@ -1963,7 +1963,7 @@ describe('OpsService OTP use, targets and audit', () => {
     // BullMQ keeps the first job of an id and ignores later ones.
     const jobs = new Map<string, { data: { scheduledFor: string } }>();
     const queue = (fastify as unknown as {
-      queues: { cartCleanup: { add: ReturnType<typeof vi.fn>; getJob: ReturnType<typeof vi.fn> } };
+      queues: { cartCleanup: Record<'add' | 'getJob', Mock<(...args: never[]) => Promise<unknown>>> };
     }).queues.cartCleanup;
     queue.add.mockImplementation(async (_name: string, data: { scheduledFor: string }, options: { jobId: string }) => {
       if (!jobs.has(options.jobId)) jobs.set(options.jobId, { data });

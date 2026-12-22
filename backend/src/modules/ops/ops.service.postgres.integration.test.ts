@@ -144,9 +144,9 @@ describe.skipIf(!databaseUrl)('OpsService against Postgres', () => {
       service.verifyEmailOtp({ opsUserId, challengeId: challenge.id, code, expectedAction: 'system-restart', ...meta });
 
     const wrong = await Promise.allSettled(['000001', '000002', '000003', '000004', '000005'].map(attempt));
-    expect(wrong.map((result) => (result as PromiseRejectedResult).reason)).toEqual(
-      wrong.map(() => expect.objectContaining({ statusCode: 401 }))
-    );
+    for (const result of wrong) {
+      expect(result).toMatchObject({ status: 'rejected', reason: { statusCode: 401 } });
+    }
 
     expect(await prisma.opsOtpChallenge.findUniqueOrThrow({ where: { id: challenge.id } })).toMatchObject({
       status: 'FAILED',
