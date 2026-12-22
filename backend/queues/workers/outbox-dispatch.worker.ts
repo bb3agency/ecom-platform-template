@@ -6,6 +6,15 @@ import { sendTechnicalFailureAlert, type TechnicalFailureChannel } from '@module
 
 const MAX_OUTBOX_ATTEMPTS = 5;
 
+/**
+ * How long a claimed row is hidden from other sweeps. The claim used to match
+ * `status: 'PENDING'` and leave the row PENDING, so two overlapping sweeps both "claimed"
+ * and both published it. The lease makes the claim exclusive, and because it expires, a
+ * row whose worker died mid-publish is simply picked up again.
+ * Far longer than one queue.add; rows are claimed one at a time, right before publishing.
+ */
+export const OUTBOX_CLAIM_LEASE_MS = 5 * 60 * 1000;
+
 function mapChannelFromJob(jobName: string): TechnicalFailureChannel {
   if (jobName === 'send-email') {
     return 'EMAIL';
@@ -47,6 +56,11 @@ function resolveTemplate(payload: unknown): string {
   return typeof template === 'string' && template.trim() ? template : 'UnknownTemplate';
 }
 
+/** Rows nobody holds: never claimed, or claimed by a worker whose lease ran out. */
+function unleased(now: Date) {
+  return { OR: [{ lockedUntil: null }, { lockedUntil: { lt: now } }] };
+}
+
 type OutboxDispatchWorkerDeps = {
   PrismaClient?: typeof RealPrismaClient;
   /** Shared process-wide client (workers/index.ts) — avoids one connection pool per worker. */
@@ -77,6 +91,10 @@ export function createOutboxDispatchWorker(
           where: { id: replayId, status: 'FAILED' },
           data: {
             status: 'PENDING',
+            // A replay is a fresh start: keeping the exhausted count sent the row straight
+            // back to the dead letter after a single hiccup.
+            attemptCount: 0,
+            lockedUntil: null,
             lastError: `Replay requested by ${requestedBy} at ${new Date().toISOString()}`
           }
         });
@@ -87,7 +105,7 @@ export function createOutboxDispatchWorker(
       const registry = createRegistry(connection);
       try {
         const pending = await prisma.outboxMessage.findMany({
-          where: { status: 'PENDING' },
+          where: { status: 'PENDING', ...unleased(new Date()) },
           orderBy: { createdAt: 'asc' },
           take: 50
         });
@@ -103,16 +121,20 @@ export function createOutboxDispatchWorker(
         }
 
         for (const item of pending) {
+          let enqueued = false;
           try {
+            const claimedAt = new Date();
             const claimResult = await prisma.outboxMessage.updateMany({
               where: {
                 id: item.id,
-                status: 'PENDING'
+                status: 'PENDING',
+                ...unleased(claimedAt)
               },
               data: {
                 attemptCount: {
                   increment: 1
-                }
+                },
+                lockedUntil: new Date(claimedAt.getTime() + OUTBOX_CLAIM_LEASE_MS)
               }
             });
             if (claimResult.count === 0) {
@@ -125,6 +147,7 @@ export function createOutboxDispatchWorker(
                 where: { id: item.id },
                 data: {
                   status: 'FAILED',
+                  lockedUntil: null,
                   lastError: `Unknown queue: ${item.queueName}`
                 }
               });
@@ -153,22 +176,35 @@ export function createOutboxDispatchWorker(
             // failed EVERY dispatch attempt and dead-lettered silently — cancels never
             // reached the provider and OrderShipped mails never sent. Sanitize here so
             // existing rows and dead-letter replays relay cleanly too.
-            const safeJobId = item.jobId ? item.jobId.replace(/:/g, '-') : undefined;
-            await queue.add(item.jobName, item.payload as object, safeJobId ? { jobId: safeJobId } : undefined);
+            // Rows without an id get a stable one, so a row re-published after a crash
+            // between queue.add and the PUBLISHED write is deduplicated by BullMQ.
+            const safeJobId = item.jobId ? item.jobId.replace(/:/g, '-') : `outbox-${item.id}`;
+            await queue.add(item.jobName, item.payload as object, { jobId: safeJobId });
+            enqueued = true;
             await prisma.outboxMessage.update({
               where: { id: item.id },
               data: {
                 status: 'PUBLISHED',
                 publishedAt: new Date(),
+                lockedUntil: null,
                 lastError: null
               }
             });
           } catch (error) {
+            if (enqueued) {
+              // The job is on its queue; only the bookkeeping write failed. Not a failed
+              // attempt: the lease expires and the next sweep re-adds the same jobId (a
+              // no-op) and marks the row.
+              continue;
+            }
             const nextStatus = item.attemptCount + 1 >= MAX_OUTBOX_ATTEMPTS ? 'FAILED' : 'PENDING';
-            await prisma.outboxMessage.update({
-              where: { id: item.id },
+            // Guarded: if this worker outlived its lease and another one published the row,
+            // a late failure must not drag it back.
+            await prisma.outboxMessage.updateMany({
+              where: { id: item.id, status: 'PENDING' },
               data: {
                 status: nextStatus,
+                lockedUntil: null,
                 lastError: error instanceof Error ? error.message : 'Unknown outbox dispatch error'
               }
             });
