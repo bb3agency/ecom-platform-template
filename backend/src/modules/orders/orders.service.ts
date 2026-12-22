@@ -2469,6 +2469,7 @@ export class OrdersService {
             amount?: number;
             currency?: string;
             fee?: number | null;
+            amount_refunded?: number | null;
           };
         };
         refund?: {
@@ -2540,6 +2541,15 @@ export class OrdersService {
             ...(typeof paymentEntity?.fee === 'number' ? { capturedFeePaise: paymentEntity.fee } : {})
           }
         : {};
+    // `amount_refunded` is the payment's running total. The worker closes a duplicate or
+    // orphan capture issue only once all of that payment went back.
+    // https://razorpay.com/docs/webhooks/payloads/refunds/
+    const paymentFullyRefunded =
+      normalizedEvent === 'refund.processed' &&
+      typeof paymentEntity?.amount === 'number' &&
+      typeof paymentEntity.amount_refunded === 'number' &&
+      paymentEntity.amount > 0 &&
+      paymentEntity.amount_refunded >= paymentEntity.amount;
     const markerEvent = providerRefundId ? `${normalizedEvent}#${providerRefundId}` : normalizedEvent;
     const normalizedEventId = eventIdHeader?.trim();
     let eventIdKey: string | null = null;
@@ -2580,6 +2590,7 @@ export class OrdersService {
         ...(providerRefundId ? { providerRefundId } : {}),
         ...(refundAmountPaise !== null ? { refundAmountPaise } : {}),
         ...(returnRequestId ? { returnRequestId } : {}),
+        ...(paymentFullyRefunded ? { paymentFullyRefunded } : {}),
         ...capturedMoney,
         payloadMetadata: {
           source: 'razorpay-webhook',

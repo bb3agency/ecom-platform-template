@@ -28,6 +28,11 @@ describe("describeHistoryEvent", () => {
       label: "Refund paid by hand",
       note: "Refund paid outside the gateway (₹5) by upi — ref UTR1",
     });
+    expect(row("Duplicate payment refund processed (500 paise) — payment pay_2, ref rfnd_2.")).toMatchObject({
+      kind: "refund-done",
+      label: "Duplicate payment refunded",
+    });
+    expect(row("Duplicate payment refund failed at provider (500 paise)").kind).toBe("refund-failed");
     expect(row("Refund retry requested (500 paise) [admin:abc-123]")).toMatchObject({
       kind: "refund-retry",
       note: "Refund retry requested (₹5)",

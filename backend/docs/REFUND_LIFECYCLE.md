@@ -158,6 +158,7 @@ Refund rows are **events, not status changes**: `fromStatus = toStatus = the ord
 | `Refund retry requested` | Refund retried |
 | `Refund paid outside the gateway` | Refund paid by hand |
 | `Partial refund processed` | Partial refund |
+| `Duplicate payment refund processed` / `… failed at provider` | Duplicate payment refunded / refund failed (this order's own payment did not move, see §7) |
 | `Refund initiated` (pre-0.4.0) | Refund attempted (it does **not** prove the money moved) |
 | `Refund processed` (status change → REFUNDED) | Refunded |
 
@@ -170,6 +171,7 @@ Refund rows are **events, not status changes**: `fromStatus = toStatus = the ord
 Required: `payment.captured`, `payment.failed`, `refund.processed`, **`refund.failed`**. Optional: `payment.authorized` (no-op).
 
 - `refund.*` payloads carry `payload.refund.entity`; its `id` and `amount` are forwarded to the worker.
+- **Which payment was refunded matters.** One Razorpay order can hold two captures. When the webhook's payment id is not the one stored on `Payment.providerPaymentId`, the order, its coupon, its debt and its credit notes stay untouched: the refund is noted on the order. If the payment entity's `amount_refunded` shows it went back in full, the open `RAZORPAY_DUPLICATE_CAPTURE` / `RAZORPAY_ORPHAN_CAPTURE` issue for it is closed.
 - Redis/inbox dedupe for `refund.*` is keyed by **event + refund id**, so a failed refund followed by a retried one on the same payment are both processed.
 - If the API dies between claiming the inbox row and writing the outbox row, the row stays `PROCESSING` and the provider's retry is acked as a duplicate. The `reclaim-stuck-webhook-inbox` sweep (reconciliation queue, every 5 min) re-drives rows stuck longer than `WEBHOOK_INBOX_RECLAIM_AFTER_MINUTES` (default 10) from the `redriveSpec` stored at claim time. The outbox `jobId` is per event (`payment-webhook-<hash(event#refundId:paymentId)>`), so a re-drive never double-enqueues. After `WEBHOOK_INBOX_RECLAIM_MAX_ATTEMPTS` (default 3) the row goes `FAILED` with an alert.
 
@@ -208,7 +210,7 @@ Two paths catch these.
 
 **Wrong amount captured.** Razorpay's `payment.captured` payload (`payload.payment.entity.amount`, paise) and the scheduled reconciliation are both compared with `Payment.amount` and `Order.total`. A difference raises one critical `CAPTURED_AMOUNT_MISMATCH` issue and one alert. The captured payment and the order are kept: compare them in the Razorpay Dashboard, then refund or collect the difference. Exactly "order + reported gateway fee" is not flagged.
 
-Issue resolution: `RAZORPAY_CAPTURE_WEBHOOK_MISSING` resolves only when the local `Payment` now carries that capture (leaving the window is not a fix). Orphan and duplicate issues resolve when a **complete** (non-truncated) scan no longer sees them (refunded, recorded after all, or older than the window).
+Issue resolution: `RAZORPAY_CAPTURE_WEBHOOK_MISSING` resolves only when the local `Payment` now carries that capture (leaving the window is not a fix). Orphan and duplicate issues resolve on the `refund.processed` webhook that returns the whole payment (§7), or when a **complete** (non-truncated) scan no longer sees them (refunded, recorded after all, or older than the window).
 
 Controls:
 - `RAZORPAY_RECONCILE_ENABLED` (Ops UI → Config, restart to apply). Default `true`, and only ever active when `PAYMENT_PROVIDER=razorpay`. `false` removes the schedule; the worker also re-checks at run time.

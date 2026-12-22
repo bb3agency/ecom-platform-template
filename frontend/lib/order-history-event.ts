@@ -30,6 +30,8 @@ const REFUND_RULES: Array<{ test: RegExp; kind: HistoryEventKind; label: string 
   { test: /^Refund still owed/, kind: "refund-owed", label: "Refund still owed" },
   { test: /^Refund retry requested/, kind: "refund-retry", label: "Refund retried" },
   { test: /^Refund paid outside the gateway/, kind: "refund-done", label: "Refund paid by hand" },
+  { test: /^Duplicate payment refund failed/, kind: "refund-failed", label: "Duplicate payment refund failed" },
+  { test: /^Duplicate payment refund/, kind: "refund-done", label: "Duplicate payment refunded" },
   { test: /^Partial refund processed/, kind: "refund-done", label: "Partial refund" },
   // Written by older backends once per ATTEMPT, before the provider answered —
   // so it does not prove the money moved.

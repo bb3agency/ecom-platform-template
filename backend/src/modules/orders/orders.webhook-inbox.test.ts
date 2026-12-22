@@ -203,6 +203,28 @@ describe('OrdersService Razorpay webhook inbox reliability (be-rel-05)', () => {
     });
   });
 
+  it.each([
+    [500000, 500000, true],
+    [500000, 190000, undefined],
+    [undefined, undefined, undefined]
+  ])('says whether a payment of %s with %s refunded is fully refunded', async (amount, amountRefunded, expected) => {
+    const { service, outboxCreate } = createService();
+    const refundPayload = Buffer.from(
+      JSON.stringify({
+        event: 'refund.processed',
+        payload: {
+          payment: { entity: { id: 'pay_1', order_id: 'order_1', amount, amount_refunded: amountRefunded } },
+          refund: { entity: { id: 'rfnd_1', amount: 190000 } }
+        }
+      })
+    );
+    const refundSignature = createHmac('sha256', 'rzp-secret').update(refundPayload).digest('hex');
+    await service.processPaymentWebhook(refundSignature, refundPayload, 'evt_refund_full');
+
+    const [args] = outboxCreate.mock.calls[0] as unknown as [{ data: { payload: { paymentFullyRefunded?: boolean } } }];
+    expect(args.data.payload.paymentFullyRefunded).toBe(expected);
+  });
+
   it('still acknowledges true duplicates without re-enqueueing', async () => {
     const { service, outboxCreate } = createService();
 
