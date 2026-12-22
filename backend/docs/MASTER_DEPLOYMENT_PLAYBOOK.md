@@ -2132,7 +2132,7 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | Variable | Required | Example | Notes |
 |----------|----------|---------|-------|
 | `REPLAY_APPROVAL_TOKEN` | **Prod** | `random-token` | Required in production profile for secure replay approval flows. |
-| `REPLAY_AUDIT_RETENTION_DAYS` | No | `90` | Replay audit trail retention in days. NDJSON entries older than this are pruned. Default: `90`. |
+| `REPLAY_AUDIT_RETENTION_DAYS` | No | `90` | Replay audit trail retention in days (Postgres `AuditChainEntry`). Older entries are replaced by a signed checkpoint, so the chain still verifies. Default: `90`. |
 | `OPS_MFA_ENFORCE` | No | `true` | Require MFA for ops control plane access. Default: `true`. |
 | `OPS_METRICS_ALLOWLIST` | No | `10.0.0.1,10.0.0.2` | IP allowlist for `/metrics` endpoint. |
 | `OPS_METRICS_TOKEN` | **Prod** | `metrics-bearer-token` | Bearer token protecting metrics scrape endpoint. |

@@ -437,7 +437,7 @@ These are stored AES-256-GCM encrypted in the `OpsConfigSecret` table and applie
 - **Rotation:** Update via Ops UI, restart, communicate new token to whoever runs replays.
 
 **`REPLAY_AUDIT_RETENTION_DAYS`**
-- **What:** Number of days to retain replay audit NDJSON log files on disk.
+- **What:** Number of days to keep replay audit entries in Postgres (`AuditChainEntry`). Older entries are replaced by a signed checkpoint, so the chain still verifies. NDJSON files written by older versions are kept as they are.
 - **Default:** `30`.
 
 **`INVOICE_STORAGE_ROOT`**

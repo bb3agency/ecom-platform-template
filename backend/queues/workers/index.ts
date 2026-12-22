@@ -205,7 +205,9 @@ async function bootstrapWorkers(): Promise<void> {
   const logger = pino();
   // Advisory only (production): the worker process shares one pool across all workers.
   warnIfDatabasePoolUnsized(logger, 'workers');
-  logger.info({
+  // Saved settings that did not reach this process are worth a warning, not a line nobody reads.
+  const overlayIncomplete = overlayReport.failedKeys.length > 0 || overlayReport.skippedUnknownKeys.length > 0;
+  logger[overlayIncomplete ? 'warn' : 'info']({
     appliedKeys: overlayReport.appliedKeys,
     skippedBootstrapKeys: overlayReport.skippedBootstrapKeys,
     skippedUnknownKeys: overlayReport.skippedUnknownKeys,
