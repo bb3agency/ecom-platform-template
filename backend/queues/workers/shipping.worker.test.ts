@@ -308,6 +308,56 @@ describe('shipping worker error and retry behavior', () => {
     expect(state.tx.shipment.create).not.toHaveBeenCalled();
   });
 
+  // The worker has no live switch to look at (this fake client would throw if it tried), so
+  // turning delivery off cannot strand an order that was placed while it was on.
+  it('ships, delivers and captures COD for an order placed with delivery', async () => {
+    boot();
+    const order = {
+      id: 'order_old',
+      orderNumber: 'ORD-OLD',
+      total: 50000,
+      status: 'CONFIRMED',
+      paymentMode: 'COD',
+      deliveryEnabled: true,
+      shippingAddress: {
+        fullName: 'COD Buyer',
+        phone: '8888888888',
+        line1: 'COD Street',
+        city: 'Chennai',
+        state: 'Tamil Nadu',
+        pincode: '600001'
+      },
+      payment: { status: 'CREATED', capturedAt: null },
+      user: { email: 'cod@example.com', phone: null },
+      shipment: null,
+      items: [{ variantId: 'variant_1', quantity: 1, productName: 'Test Product', sku: 'SKU-1', unitPrice: 50000 }]
+    };
+    state.tx.order.findUnique.mockResolvedValue(order);
+    state.tx.productVariant.findMany.mockResolvedValue([
+      { id: 'variant_1', weight: 400, product: { attributes: { hsnCode: '6109' } } }
+    ]);
+    state.createShipment.mockResolvedValue({ awbNumber: 'AWB-OLD', trackingUrl: null, providerPayload: {} });
+    await state.processor?.({ name: 'create-shipment', data: { orderId: 'order_old' } });
+    expect(state.createShipment).toHaveBeenCalledTimes(1);
+
+    state.tx.shipment.findFirst.mockResolvedValue({
+      id: 'shipment_old',
+      awbNumber: 'AWB-OLD',
+      status: 'OUT_FOR_DELIVERY',
+      order: { ...order, status: 'OUT_FOR_DELIVERY' }
+    });
+    await state.processor?.({
+      name: 'update-shipment-status',
+      data: { awb: 'AWB-OLD', status: 'Delivered', description: '', location: null, occurredAt: new Date().toISOString() }
+    });
+    expect(state.tx.payment.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orderId: 'order_old' },
+        data: expect.objectContaining({ status: 'CAPTURED' })
+      })
+    );
+  });
+
   it('a stray courier event never moves an order placed without delivery', async () => {
     boot();
     state.tx.shipment.findFirst.mockResolvedValue({
