@@ -16,7 +16,7 @@ import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
-import { useAuthStore } from "@/stores/auth";
+import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import {
@@ -45,7 +45,7 @@ function toDateInputValue(iso: string | null): string {
 
 export function AdminGalleryManager() {
   const { adminUser } = useAdminAuth();
-  const accessToken = useAuthStore((st) => st.accessToken);
+  const api = useAuthenticatedApi();
   const canWrite = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.settingsWrite);
 
   const [images, setImages] = useState<GalleryImage[]>([]);
@@ -59,13 +59,12 @@ export function AdminGalleryManager() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
-    if (!accessToken) return;
     setLoading(true);
     setError(null);
     try {
       const [items, isEnabled] = await Promise.all([
-        fetchAdminGallery(accessToken),
-        fetchGalleryEnabled(accessToken),
+        fetchAdminGallery(api),
+        fetchGalleryEnabled(api),
       ]);
       setImages(items);
       setEnabled(isEnabled);
@@ -74,18 +73,18 @@ export function AdminGalleryManager() {
     } finally {
       setLoading(false);
     }
-  }, [accessToken]);
+  }, [api]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
   const handleToggleEnabled = async () => {
-    if (!accessToken || savingToggle) return;
+    if (savingToggle) return;
     setSavingToggle(true);
     setError(null);
     try {
-      const next = await setGalleryEnabled(accessToken, !enabled);
+      const next = await setGalleryEnabled(api, !enabled);
       setEnabled(next);
     } catch (err) {
       setError(getApiErrorMessage(err));
@@ -95,12 +94,12 @@ export function AdminGalleryManager() {
   };
 
   const handleUpload = async (files: FileList | null) => {
-    if (!accessToken || !files || files.length === 0) return;
+    if (!files || files.length === 0) return;
     setUploading(true);
     setError(null);
     try {
       for (const file of Array.from(files)) {
-        const created = await uploadGalleryImage(accessToken, file, { altText: "" });
+        const created = await uploadGalleryImage(api, file, { altText: "" });
         setImages((prev) => [...prev, created]);
       }
     } catch (err) {
@@ -112,11 +111,10 @@ export function AdminGalleryManager() {
   };
 
   const patchImage = async (id: string, patch: Parameters<typeof updateGalleryImage>[2]) => {
-    if (!accessToken) return;
     setBusyId(id);
     setError(null);
     try {
-      const updated = await updateGalleryImage(accessToken, id, patch);
+      const updated = await updateGalleryImage(api, id, patch);
       setImages((prev) => prev.map((img) => (img.id === id ? updated : img)));
     } catch (err) {
       setError(getApiErrorMessage(err));
@@ -126,7 +124,6 @@ export function AdminGalleryManager() {
   };
 
   const handleDelete = async (id: string) => {
-    if (!accessToken) return;
     const ok = await confirm({
       title: "Delete Image?",
       description: "The image will be permanently removed from the gallery. This cannot be undone.",
@@ -136,7 +133,7 @@ export function AdminGalleryManager() {
     setBusyId(id);
     setError(null);
     try {
-      await deleteGalleryImage(accessToken, id);
+      await deleteGalleryImage(api, id);
       setImages((prev) => prev.filter((img) => img.id !== id));
     } catch (err) {
       setError(getApiErrorMessage(err));
@@ -146,7 +143,6 @@ export function AdminGalleryManager() {
   };
 
   const handleMove = async (index: number, direction: -1 | 1) => {
-    if (!accessToken) return;
     const target = index + direction;
     if (target < 0 || target >= images.length) return;
     const reordered = [...images];
@@ -155,7 +151,7 @@ export function AdminGalleryManager() {
     setImages(reordered);
     try {
       const saved = await reorderGallery(
-        accessToken,
+        api,
         reordered.map((img) => img.id),
       );
       setImages(saved);

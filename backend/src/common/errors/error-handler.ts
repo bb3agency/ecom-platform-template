@@ -1,6 +1,7 @@
 import { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { AppError } from './app-error';
 import { ERROR_CODES } from './error-codes';
+import { STATE_CONFLICT_HINT } from './request-in-progress';
 import { recordCheckoutPath } from '@common/observability/metrics';
 import { redactSensitiveData } from '@common/security/redaction';
 import { sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
@@ -217,7 +218,9 @@ export async function registerGlobalErrorHandler(fastify: FastifyInstance): Prom
             statusCode: error.statusCode,
             details: redactSensitiveData({
               kind: (error.details?.kind as string | undefined) ?? 'business_rule',
-              hintKey: (error.details?.hintKey as string | undefined) ?? 'request_failed',
+              hintKey:
+                (error.details?.hintKey as string | undefined) ??
+                (error.code === ERROR_CODES.CONFLICT ? STATE_CONFLICT_HINT : 'request_failed'),
               retryable: Boolean(error.statusCode >= 500 || error.statusCode === 429),
               retryAfterSeconds: typeof error.details?.retryAfterSeconds === 'number' ? error.details.retryAfterSeconds : undefined,
               remediation: error.statusCode >= 500 ? 'Retry later or contact support.' : 'Review request and try again.',
