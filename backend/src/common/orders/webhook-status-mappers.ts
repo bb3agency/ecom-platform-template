@@ -79,6 +79,14 @@ export function mapPaymentEventToStatuses(event: string): {
   return null;
 }
 
+/**
+ * Maps a courier status to our shipment status. `null` means "this does not tell us a
+ * shipment status": the event is still recorded, but nothing is changed.
+ *
+ * CANCELLED and DELIVERED move money (full refund + restock; COD marked collected), so
+ * only a completed cancellation or a completed full delivery may map to them. Statuses
+ * that need a person to decide are described in common/shipping/shipment-review.ts.
+ */
 export function mapShipmentWebhookStatus(status: string): ShipmentStatus | null {
   const normalized = status.trim().toUpperCase().replace(/\s+/g, '_');
 
@@ -99,10 +107,12 @@ export function mapShipmentWebhookStatus(status: string): ShipmentStatus | null 
   if (normalized === 'CC') return SHIPMENT_STATUS.FAILED_DELIVERY;  // Call Center (post-NDR follow-up)
   if (normalized === 'RTO') return SHIPMENT_STATUS.RTO_INITIATED;
   if (normalized === 'RTD') return SHIPMENT_STATUS.RTO_DELIVERED;
-  if (normalized === 'RT') return SHIPMENT_STATUS.RTO_DELIVERED;    // Returned (RVP/reverse shipment)
+  // "RT" is Delhivery's StatusType for the whole return LEG (RT + In Transit / Pending /
+  // Dispatched): the parcel is on its way back, not back. Arrival is reported as
+  // StatusType "DL" + Status "RTO" (see common/shipping/delhivery-status.ts).
+  if (normalized === 'RT') return SHIPMENT_STATUS.RTO_INITIATED;
   if (normalized === 'CN') return SHIPMENT_STATUS.CANCELLED;        // Cancelled
   if (normalized === 'REV') return SHIPMENT_STATUS.IN_TRANSIT; // reverse pickup in transit
-  if (normalized === 'EXP') return SHIPMENT_STATUS.CANCELLED; // shipment expired without pickup
   if (normalized === 'MIS') return SHIPMENT_STATUS.IN_TRANSIT; // Misrouted — still in transit
 
   // Delhivery + Shiprocket shared human-readable mappings
@@ -128,6 +138,9 @@ export function mapShipmentWebhookStatus(status: string): ShipmentStatus | null 
     normalized === 'PICKUP_BOOKED' ||
     normalized === 'PICKUP_RESCHEDULED' ||
     normalized === 'PICKUP_EXCEPTION' ||
+    // "Created when there is an error on the pickup schedule" (Shiprocket status 13):
+    // the AWB is still live, only the collection failed.
+    normalized === 'PICKUP_ERROR' ||
     normalized === 'OUT_FOR_PICKUP'
   ) {
     return SHIPMENT_STATUS.BOOKED;
@@ -148,9 +161,7 @@ export function mapShipmentWebhookStatus(status: string): ShipmentStatus | null 
   if (normalized === 'OUT_FOR_DELIVERY') return SHIPMENT_STATUS.OUT_FOR_DELIVERY;
   if (
     normalized === 'DELIVERED' ||
-    normalized === 'SHIPMENT_DELIVERED' ||
-    normalized === 'PARTIAL_DELIVERED' ||
-    normalized === 'PARTIALLY_DELIVERED'
+    normalized === 'SHIPMENT_DELIVERED'
   ) return SHIPMENT_STATUS.DELIVERED;
   if (
     normalized === 'FAILED_DELIVERY' ||
@@ -166,6 +177,7 @@ export function mapShipmentWebhookStatus(status: string): ShipmentStatus | null 
     normalized === 'RTO-INITIATED' ||
     normalized === 'RETURN_INITIATED' ||
     normalized === 'RTO_IN_TRANSIT' ||
+    normalized === 'RTO_IN_INTRANSIT' ||
     normalized === 'RTO_NDR' ||
     normalized === 'RTO_OFD' ||
     normalized === 'RTO_OUT_FOR_DELIVERY'
@@ -179,15 +191,10 @@ export function mapShipmentWebhookStatus(status: string): ShipmentStatus | null 
   if (
     normalized === 'CANCELLED' ||
     normalized === 'CANCELED' ||
-    normalized === 'CANCELLATION_REQUESTED' ||
-    normalized === 'AWB_CANCELLATION_REQUESTED' ||
     normalized === 'SHIPMENT_CANCELLED' ||
     normalized === 'SHIPMENT_CANCELED' ||
     normalized === 'CANCELLED_BEFORE_DISPATCHED' ||
-    normalized === 'CANCEL' ||
-    normalized === 'PICKUP_CANCELLED' ||
-    normalized === 'PICKUP_CANCELED' ||
-    normalized === 'PICKUP_ERROR'
+    normalized === 'CANCEL'
   ) {
     return SHIPMENT_STATUS.CANCELLED;
   }

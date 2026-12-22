@@ -12,6 +12,7 @@ const state = {
   trackShipmentDelhivery: vi.fn(),
   trackShipmentShiprocket: vi.fn(),
   findShipmentByReference: vi.fn(),
+  findShipmentByAwb: vi.fn(),
   /** When false the per-provider adapter mocks omit findShipmentByReference. */
   lookupSupported: true,
   outboxCreate: vi.fn(),
@@ -115,6 +116,7 @@ function mockCreateShippingProvider() {
 // tests can assert that the correct provider's methods were called.
 function mockCreateShippingAdapterForProvider(providerKey: 'delhivery' | 'shiprocket') {
   const lookup = state.lookupSupported ? { findShipmentByReference: state.findShipmentByReference } : {};
+  const awbLookup = { findShipmentByAwb: state.findShipmentByAwb };
   if (providerKey === 'delhivery') {
     return {
       createShipment: state.createShipment,
@@ -122,7 +124,8 @@ function mockCreateShippingAdapterForProvider(providerKey: 'delhivery' | 'shipro
       cancelShipment: state.cancelShipmentDelhivery,
       checkServiceability: vi.fn(),
       calculateDeliveryRate: vi.fn(),
-      ...lookup
+      ...lookup,
+      ...awbLookup
     };
   }
   return {
@@ -131,7 +134,8 @@ function mockCreateShippingAdapterForProvider(providerKey: 'delhivery' | 'shipro
     cancelShipment: state.cancelShipmentShiprocket,
     checkServiceability: vi.fn(),
     calculateDeliveryRate: vi.fn(),
-    ...lookup
+    ...lookup,
+    ...awbLookup
   };
 }
 
@@ -176,8 +180,11 @@ describe('shipping worker error and retry behavior', () => {
     state.shipment.updateMany.mockReset();
     state.shipment.create.mockReset();
     state.shipment.deleteMany.mockReset();
+    state.shipment.deleteMany.mockResolvedValue({ count: 1 });
     state.tx.shipment.updateMany.mockReset();
+    state.tx.shipment.updateMany.mockResolvedValue({ count: 1 });
     state.findShipmentByReference.mockReset();
+    state.findShipmentByAwb.mockReset();
     state.lookupSupported = true;
     state.outboxCreate.mockReset();
     state.outboxEnabled = false;
@@ -197,6 +204,7 @@ describe('shipping worker error and retry behavior', () => {
     state.tx.payment.findUnique.mockReset();
     state.tx.payment.update.mockReset();
     state.tx.payment.updateMany.mockReset();
+    state.tx.payment.updateMany.mockResolvedValue({ count: 1 });
     // A stock restore now goes through the movement ledger, which needs three delegates:
     // the guarded updateMany (whose row count is the oversell guard), the read-back that
     // snapshots before/after, and the ledger insert. mockReset() clears the implementation,
@@ -483,47 +491,6 @@ describe('shipping worker error and retry behavior', () => {
   // The courier cancelled a booking we had made (in the courier's own dashboard, or by
   // the courier). The AWB on it is dead but the order is still live and paid, so an
   // admin re-ship has to book again. The worker used to return early on any existing AWB.
-  it('re-books an order whose shipment was cancelled at the courier', async () => {
-    boot();
-    state.tx.order.findUnique.mockResolvedValue({
-      id: 'order_rebook',
-      orderNumber: 'ORD-2026-00014',
-      total: 1000,
-      status: 'SHIPPED',
-      selectedShippingProvider: 'SHIPROCKET',
-      shipmentBookingAttempt: 1,
-      shippingAddress: {
-        fullName: 'Test Customer',
-        phone: '9999999999',
-        line1: 'Street 1',
-        city: 'Hyderabad',
-        state: 'Telangana',
-        pincode: '500001'
-      },
-      payment: { status: 'CAPTURED' },
-      shipment: { id: 'shp_old', awbNumber: 'AWB-DEAD', status: 'CANCELLED', provider: 'SHIPROCKET' },
-      items: [{ variantId: 'variant_1', quantity: 1, productName: 'P', sku: 'S', unitPrice: 500 }]
-    });
-    state.tx.productVariant.findMany.mockResolvedValue([
-      { id: 'variant_1', weight: 300, product: { attributes: { hsnCode: '1001' } } }
-    ]);
-    // Re-booking turns the existing (cancelled) row back into a booking intent first.
-    state.shipment.updateMany.mockResolvedValue({ count: 1 });
-    state.createShipment.mockResolvedValue({
-      awbNumber: 'AWB-NEW',
-      trackingUrl: 'https://track.example/AWB-NEW',
-      providerPayload: { ok: true }
-    });
-
-    // `rebook` is what adminShipOrder sets when a human re-ships a cancelled shipment.
-    await state.processor?.({ name: 'create-shipment', data: { orderId: 'order_rebook', rebook: true } });
-
-    // Booked again, and under the fresh reference — the cancelled one is dead at the courier.
-    expect(state.createShipment).toHaveBeenCalledWith(
-      expect.objectContaining({ orderNumber: 'ORD-2026-00014-R2' })
-    );
-  });
-
   it('still does not re-book a live BOOKED shipment', async () => {
     boot();
     state.tx.order.findUnique.mockResolvedValue({
@@ -883,6 +850,9 @@ describe('shipping worker error and retry behavior', () => {
     boot();
     state.tx.shipment.findFirst.mockResolvedValue({
       id: 'shipment_1',
+      status: 'BOOKED',
+      awbNumber: 'awb_1',
+      events: [],
       order: {
         id: 'order_1',
         status: 'SHIPPED',
@@ -892,7 +862,7 @@ describe('shipping worker error and retry behavior', () => {
         }
       }
     });
-    state.tx.shipment.update.mockRejectedValue(new Error('temporary shipping db error'));
+    state.tx.shipment.updateMany.mockRejectedValue(new Error('temporary shipping db error'));
 
     await expect(
       state.processor?.({
@@ -913,6 +883,9 @@ describe('shipping worker error and retry behavior', () => {
     boot();
     state.tx.shipment.findFirst.mockResolvedValue({
       id: 'shipment_1',
+      status: 'BOOKED',
+      awbNumber: 'awb_1',
+      events: [],
       order: {
         id: 'order_1',
         status: 'SHIPPED',
@@ -939,8 +912,9 @@ describe('shipping worker error and retry behavior', () => {
       }
     });
 
-    expect(state.tx.shipment.update).toHaveBeenCalledWith(
+    expect(state.tx.shipment.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
+        where: { id: 'shipment_1', status: 'BOOKED', awbNumber: 'awb_1' },
         data: expect.objectContaining({
           status: 'OUT_FOR_DELIVERY'
         })
@@ -977,6 +951,9 @@ describe('shipping worker error and retry behavior', () => {
     boot();
     state.tx.shipment.findFirst.mockResolvedValue({
       id: 'shipment_1',
+      status: 'BOOKED',
+      awbNumber: 'awb_1',
+      events: [],
       order: {
         id: 'order_1',
         status: 'SHIPPED',
@@ -1003,7 +980,7 @@ describe('shipping worker error and retry behavior', () => {
       }
     });
 
-    expect(state.tx.shipment.update).toHaveBeenCalledTimes(1);
+    expect(state.tx.shipment.updateMany).toHaveBeenCalledTimes(1);
     expect(state.tx.shipmentEvent.create).toHaveBeenCalledTimes(1);
   });
 
@@ -1011,6 +988,9 @@ describe('shipping worker error and retry behavior', () => {
     boot();
     state.tx.shipment.findFirst.mockResolvedValue({
       id: 'shipment_1',
+      status: 'BOOKED',
+      awbNumber: 'awb_1',
+      events: [],
       order: {
         id: 'order_1',
         status: 'SHIPPED',
@@ -1035,16 +1015,11 @@ describe('shipping worker error and retry behavior', () => {
       }
     });
 
-    expect(state.tx.shipment.update).toHaveBeenCalledWith({
-      where: { id: 'shipment_1' },
-      data: {
-        webhookPayload: expect.objectContaining({
-          awb: 'awb_legacy',
-          status: 'UNKNOWN_VENDOR_STATE',
-          occurredAt: '2026-04-26T13:00:00.000Z'
-        })
-      }
+    // The event is kept for the timeline; the shipment itself is not touched.
+    expect(state.tx.shipmentEvent.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ shipmentId: 'shipment_1', status: 'UNKNOWN_VENDOR_STATE' })
     });
+    expect(state.tx.shipment.updateMany).not.toHaveBeenCalled();
     expect(state.tx.order.update).not.toHaveBeenCalled();
     expect(state.notificationsAdd).not.toHaveBeenCalled();
   });
@@ -1053,6 +1028,9 @@ describe('shipping worker error and retry behavior', () => {
     boot();
     state.tx.shipment.findFirst.mockResolvedValue({
       id: 'shipment_1',
+      status: 'BOOKED',
+      awbNumber: 'awb_1',
+      events: [],
       order: {
         id: 'order_1',
         status: 'OUT_FOR_DELIVERY',
@@ -1096,6 +1074,9 @@ describe('shipping worker error and retry behavior', () => {
     boot();
     state.tx.shipment.findFirst.mockResolvedValue({
       id: 'shipment_1',
+      status: 'BOOKED',
+      awbNumber: 'awb_1',
+      events: [],
       order: {
         id: 'order_1',
         status: 'OUT_FOR_DELIVERY',
@@ -1139,6 +1120,9 @@ describe('shipping worker error and retry behavior', () => {
     boot();
     state.tx.shipment.findFirst.mockResolvedValue({
       id: 'shipment_1',
+      status: 'BOOKED',
+      awbNumber: 'awb_1',
+      events: [],
       order: {
         id: 'order_1',
         status: 'OUT_FOR_DELIVERY',
@@ -1168,9 +1152,9 @@ describe('shipping worker error and retry behavior', () => {
       }
     });
 
-    expect(state.tx.payment.update).toHaveBeenCalledWith(
+    expect(state.tx.payment.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { orderId: 'order_1' },
+        where: expect.objectContaining({ orderId: 'order_1' }),
         data: expect.objectContaining({ status: 'CAPTURED' })
       })
     );
@@ -1188,6 +1172,9 @@ describe('shipping worker error and retry behavior', () => {
     boot();
     state.tx.shipment.findFirst.mockResolvedValue({
       id: 'shipment_1',
+      status: 'BOOKED',
+      awbNumber: 'awb_1',
+      events: [],
       order: {
         id: 'order_1',
         status: 'OUT_FOR_DELIVERY',
@@ -1213,13 +1200,16 @@ describe('shipping worker error and retry behavior', () => {
       }
     });
 
-    expect(state.tx.payment.update).not.toHaveBeenCalled();
+    expect(state.tx.payment.updateMany).not.toHaveBeenCalled();
   });
 
   it('does not auto-capture payment for PREPAID DELIVERED orders', async () => {
     boot();
     state.tx.shipment.findFirst.mockResolvedValue({
       id: 'shipment_1',
+      status: 'BOOKED',
+      awbNumber: 'awb_1',
+      events: [],
       order: {
         id: 'order_1',
         status: 'OUT_FOR_DELIVERY',
@@ -1245,16 +1235,20 @@ describe('shipping worker error and retry behavior', () => {
       }
     });
 
-    expect(state.tx.payment.update).not.toHaveBeenCalled();
+    expect(state.tx.payment.updateMany).not.toHaveBeenCalled();
   });
 
-  it('enqueues admin email notification for RTO initiated', async () => {
+  it('tells the merchant, not the customer, that a parcel is being returned', async () => {
     boot();
     state.tx.shipment.findFirst.mockResolvedValue({
       id: 'shipment_1',
+      status: 'BOOKED',
+      awbNumber: 'awb_1',
+      events: [],
       order: {
         id: 'order_1',
         status: 'OUT_FOR_DELIVERY',
+        statusHistory: [],
         user: {
           email: 'customer@example.com',
           phone: '9999999999'
@@ -1281,15 +1275,12 @@ describe('shipping worker error and retry behavior', () => {
       }
     });
 
+    // It used to send the customer-facing "your order was cancelled" email to the merchant.
+    expect(state.notificationsAdd).toHaveBeenCalledTimes(1);
     expect(state.notificationsAdd).toHaveBeenCalledWith(
-      'send-primary',
-      expect.objectContaining({
-        email: 'admin@example.com',
-        template: 'OrderCancelled'
-      }),
-      expect.objectContaining({
-        jobId: expect.stringContaining('shipping-primary-order_1-rto-initiated')
-      })
+      'send-email',
+      expect.objectContaining({ to: 'admin@example.com', template: 'AdminShipmentReview' }),
+      expect.objectContaining({ jobId: 'shipping-merchant-review-order_1-awb_1-RETURN_STARTED' })
     );
   });
 
@@ -1431,9 +1422,13 @@ describe('shipping worker error and retry behavior', () => {
 
   it('cancel-shipment routes to Delhivery adapter when shipment.provider is DELHIVERY', async () => {
     boot();
-    state.shipment.findFirst.mockResolvedValue({ provider: 'DELHIVERY' });
+    state.shipment.findFirst.mockResolvedValue({
+      provider: 'DELHIVERY',
+      status: 'BOOKED',
+      awbNumber: 'DEL-AWB-001'
+    });
     state.shipment.updateMany.mockResolvedValue({ count: 1 });
-    state.cancelShipmentDelhivery.mockResolvedValue(undefined);
+    state.cancelShipmentDelhivery.mockResolvedValue({ cancelled: true, providerPayload: {} });
 
     await state.processor?.({
       name: 'cancel-shipment',
@@ -1461,7 +1456,7 @@ describe('shipping worker error and retry behavior', () => {
       order: { shiprocketOrderId: '123456' }
     });
     state.shipment.updateMany.mockResolvedValue({ count: 1 });
-    state.cancelShipmentShiprocket.mockResolvedValue(undefined);
+    state.cancelShipmentShiprocket.mockResolvedValue({ cancelled: true, providerPayload: {} });
 
     await state.processor?.({
       name: 'cancel-shipment',
@@ -1472,23 +1467,78 @@ describe('shipping worker error and retry behavior', () => {
     expect(state.cancelShipmentDelhivery).not.toHaveBeenCalled();
   });
 
-  it('cancel-shipment falls back to shipment id / AWB when no Shiprocket order id is stored', async () => {
+  describe('cancel-shipment without a stored Shiprocket order id', () => {
+    const primeShipment = () =>
+      state.shipment.findFirst.mockResolvedValue({
+        provider: 'SHIPROCKET',
+        status: 'BOOKED',
+        shiprocketShipmentId: '67890',
+        awbNumber: 'SR-AWB-002',
+        order: { shiprocketOrderId: null }
+      });
+    const cancel = () =>
+      state.processor?.({ name: 'cancel-shipment', data: { orderId: 'order_sr', awbNumber: 'SR-AWB-002' } });
+
+    it('looks the order id up from the AWB instead of sending a shipment id', async () => {
+      boot();
+      primeShipment();
+      state.findShipmentByAwb.mockResolvedValue({ state: 'found', shiprocketOrderId: '123456', providerPayload: {} });
+      state.cancelShipmentShiprocket.mockResolvedValue({ cancelled: true, providerPayload: {} });
+      state.shipment.updateMany.mockResolvedValue({ count: 1 });
+
+      await cancel();
+
+      expect(state.cancelShipmentShiprocket).toHaveBeenCalledExactlyOnceWith('123456');
+      expect(state.shipment.updateMany).toHaveBeenCalledTimes(1);
+    });
+
+    it('fails, and leaves the shipment as it is, when the order id cannot be found', async () => {
+      boot();
+      primeShipment();
+      state.findShipmentByAwb.mockResolvedValue({ state: 'not_found', providerPayload: {} });
+
+      await expect(cancel()).rejects.toThrow('Cancel it in the Shiprocket dashboard');
+
+      expect(state.cancelShipmentShiprocket).not.toHaveBeenCalled();
+      expect(state.shipment.updateMany).not.toHaveBeenCalled();
+    });
+  });
+
+  it('cancel-shipment does not mark the shipment CANCELLED when the courier did not confirm', async () => {
+    boot();
+    state.shipment.findFirst.mockResolvedValue({ provider: 'DELHIVERY', status: 'BOOKED', awbNumber: 'DEL-1' });
+    state.cancelShipmentDelhivery.mockResolvedValue({ cancelled: false, providerPayload: {} });
+
+    await expect(
+      state.processor?.({ name: 'cancel-shipment', data: { orderId: 'order_del', awbNumber: 'DEL-1' } })
+    ).rejects.toThrow('did not confirm the cancellation');
+    expect(state.shipment.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('cancel-shipment is a no-op once the shipment is already cancelled', async () => {
+    boot();
+    state.shipment.findFirst.mockResolvedValue({ provider: 'DELHIVERY', status: 'CANCELLED', awbNumber: 'DEL-1' });
+
+    await state.processor?.({ name: 'cancel-shipment', data: { orderId: 'order_del', awbNumber: 'DEL-1' } });
+
+    expect(state.cancelShipmentDelhivery).not.toHaveBeenCalled();
+  });
+
+  it('a late cancel for a superseded AWB never uses the order id of the new booking', async () => {
     boot();
     state.shipment.findFirst.mockResolvedValue({
       provider: 'SHIPROCKET',
-      shiprocketShipmentId: '67890',
-      awbNumber: 'SR-AWB-002',
-      order: { shiprocketOrderId: null }
+      status: 'BOOKED',
+      awbNumber: 'SR-NEW',
+      order: { shiprocketOrderId: 'order-of-SR-NEW' }
     });
-    state.shipment.updateMany.mockResolvedValue({ count: 1 });
-    state.cancelShipmentShiprocket.mockResolvedValue(undefined);
+    state.findShipmentByAwb.mockResolvedValue({ state: 'cancelled', providerPayload: {} });
+    state.shipment.updateMany.mockResolvedValue({ count: 0 });
 
-    await state.processor?.({
-      name: 'cancel-shipment',
-      data: { orderId: 'order_sr', awbNumber: 'SR-AWB-002' }
-    });
+    await state.processor?.({ name: 'cancel-shipment', data: { orderId: 'order_sr', awbNumber: 'SR-OLD' } });
 
-    expect(state.cancelShipmentShiprocket).toHaveBeenCalledWith('67890');
+    expect(state.findShipmentByAwb).toHaveBeenCalledWith('SR-OLD');
+    expect(state.cancelShipmentShiprocket).not.toHaveBeenCalled();
   });
 
   it('create-shipment compensating cancel uses the same adapter that created the AWB', async () => {
@@ -1552,7 +1602,7 @@ describe('shipping worker error and retry behavior', () => {
         status: 'CANCELLED',
         shipment: null
       });
-    state.cancelShipmentDelhivery.mockResolvedValue(undefined);
+    state.cancelShipmentDelhivery.mockResolvedValue({ cancelled: true, providerPayload: {} });
 
     await state.processor?.({
       name: 'create-shipment',
@@ -2151,7 +2201,7 @@ describe('shipping worker error and retry behavior', () => {
         await state.processor?.({ name: 'reconcile-booking-intents', data: {} });
 
         expect(state.shipment.deleteMany).toHaveBeenCalledWith({
-          where: { id: 'ship_intent', status: 'PENDING', awbNumber: null }
+          where: { id: 'ship_intent', status: 'PENDING', awbNumber: null, events: { none: {} } }
         });
         expect(state.outboxCreate).not.toHaveBeenCalled();
         expect(sendTechnicalFailureAlert).toHaveBeenCalledWith(

@@ -1,3 +1,5 @@
+import { resolveDelhiveryStatus } from './delhivery-status';
+
 export type NormalizedShippingWebhookPayload = {
   awb: string;
   status: string;
@@ -174,16 +176,13 @@ export function normalizeShippingWebhookPayload(raw: unknown): NormalizedShippin
   const latestScan = readLatestScan(body);
   // 'Waybill' (capital W) and 'AWB' (uppercase) are used by Delhivery Push API
   const awbRaw = readFirstString(body, ['awb', 'awb_code', 'AWB', 'Waybill', 'waybill', 'tracking_number']);
-  // 'StatusType' (short code e.g. "DL", "OFD") is preferred over human-readable 'Status' for Delhivery
-  const status = readFirstString(body, [
-    'status',
-    'StatusType',
-    'Status',
-    'current_status',
-    'shipment_status',
-    'currentStatus',
-    'shipmentStatus'
-  ]) ?? (latestScan ? readFirstString(latestScan, ['sr-status-label', 'status']) : null);
+  // Delhivery's `Status` and `StatusType` only mean something together: "DL" alone covers both
+  // "delivered to the customer" and "returned to the seller".
+  const status =
+    readFirstString(body, ['status']) ??
+    resolveDelhiveryStatus(readString(body.Status), readString(body.StatusType)) ??
+    readFirstString(body, ['current_status', 'shipment_status', 'currentStatus', 'shipmentStatus']) ??
+    (latestScan ? readFirstString(latestScan, ['sr-status-label', 'status']) : null);
 
   if (!status) {
     return null;

@@ -8,6 +8,18 @@ describe('renderNotificationEmail', () => {
     expect(rendered.html).toContain('Order Confirmed');
   });
 
+  it('renders AdminShipmentReview with what happened and what to do', async () => {
+    const rendered = await renderNotificationEmail('AdminShipmentReview', {
+      orderNumber: 'ORD-9',
+      awb: 'AWB-9',
+      headline: 'Only part of the parcel was delivered',
+      detail: 'No cash was recorded as collected.'
+    });
+    expect(rendered.subject).toBe('ORD-9: Only part of the parcel was delivered');
+    expect(rendered.html).toContain('No cash was recorded as collected.');
+    expect(rendered.html).toContain('AWB-9');
+  });
+
   it('rejects unsupported template names', async () => {
     await expect(
       renderNotificationEmail('UnknownTemplate', {

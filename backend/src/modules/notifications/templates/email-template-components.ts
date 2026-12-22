@@ -854,3 +854,29 @@ export function AdminLocalOrderEmail(input: {
     )
   );
 }
+
+/**
+ * Sent to the store contact when the courier reports something a person has to decide on
+ * (partial delivery, lost parcel, parcel returned). See common/shipping/shipment-review.ts.
+ */
+export function AdminShipmentReviewEmail(input: {
+  orderRef: string;
+  awb: string;
+  headline: string;
+  detail: string;
+}): ReactElement {
+  return Wrapper(
+    StatusBadge('Your decision needed', B.warningAmber, B.warningBg),
+    Heading(input.headline),
+    Body(input.detail),
+    InfoBox(
+      el('table', { width: '100%', cellPadding: 0, cellSpacing: 0 },
+        el('tbody', null,
+          InfoRow('Order ID', input.orderRef),
+          InfoRow('AWB', input.awb)
+        )
+      ),
+      B.warningBg, B.warningBorder
+    )
+  );
+}

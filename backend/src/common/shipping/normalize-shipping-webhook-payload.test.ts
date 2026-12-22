@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { mapShipmentWebhookStatus } from '@common/orders/webhook-status-mappers';
 import { normalizeShippingWebhookPayload, readStrictDelhiveryOccurredAt } from './normalize-shipping-webhook-payload';
 
 describe('normalize-shipping-webhook-payload', () => {
@@ -126,7 +127,7 @@ describe('normalize-shipping-webhook-payload', () => {
     ]);
     expect(result).toMatchObject({
       awb: '1234567890123',
-      status: 'DL',
+      status: 'Delivered',
       location: 'Bangalore'
     });
     expect(result?.occurredAt).toBeDefined();
@@ -142,6 +143,21 @@ describe('normalize-shipping-webhook-payload', () => {
       }
     ]);
     expect(result).toMatchObject({ awb: '9999999', status: 'OFD' });
+  });
+
+  it('reports a Delhivery parcel returned to the seller as RTO, not as a delivery', () => {
+    const push = (StatusType: string, Status: string) =>
+      normalizeShippingWebhookPayload({
+        Shipment: {
+          AWB: '1234567890123',
+          ReferenceNo: 'ORDER-123',
+          Status: { Status, StatusType, StatusDateTime: '2026-06-12T14:30:00', Instructions: 'scan' }
+        }
+      })?.status;
+    expect(mapShipmentWebhookStatus(push('DL', 'RTO') ?? '')).toBe('RTO_DELIVERED');
+    expect(mapShipmentWebhookStatus(push('DL', 'Delivered') ?? '')).toBe('DELIVERED');
+    expect(mapShipmentWebhookStatus(push('RT', 'In Transit') ?? '')).toBe('RTO_INITIATED');
+    expect(mapShipmentWebhookStatus(push('UD', 'Dispatched') ?? '')).toBe('OUT_FOR_DELIVERY');
   });
 
   it('returns null for empty Delhivery array', () => {

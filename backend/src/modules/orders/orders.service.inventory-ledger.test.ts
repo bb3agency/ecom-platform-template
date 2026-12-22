@@ -184,7 +184,7 @@ describe('OrdersService adminSyncShipmentStatus cancel race', () => {
         create: historyCreate,
         findFirst: vi.fn().mockResolvedValue(null)
       },
-      shipment: { update: vi.fn().mockResolvedValue(undefined) },
+      shipment: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
       shipmentEvent: { createMany: vi.fn().mockResolvedValue({ count: 0 }) },
       order: { updateMany: orderUpdateMany },
       payment: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
