@@ -83,6 +83,9 @@ export const config = {
    * `/api/*` stays matched so the existing `X-Robots-Tag` behaviour is unchanged.
    */
   matcher: [
+    // The basic-auth gate must see EVERY /ops request. The prefetch exemption below is
+    // decided by request headers, which any client can send.
+    "/ops/:path*",
     {
       source:
         "/((?!_next/static|_next/image|favicon.ico|icon.png|apple-icon.png|sitemap.xml|robots.txt).*)",
