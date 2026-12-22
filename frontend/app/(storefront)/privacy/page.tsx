@@ -1,6 +1,7 @@
 import Link from "next/link";
-import { ChevronRight, Eye, Database, Share2, Cookie, Lock, UserCheck, Mail } from "lucide-react";
+import { ChevronRight, Eye, Database, Share2, Cookie, Lock, UserCheck, Mail, type LucideIcon } from "lucide-react";
 import { APP_NAME } from "@/lib/constants";
+import { getPublicStoreConfig } from "@/lib/storefront-settings";
 
 export const metadata = {
   title: `Privacy Policy — ${APP_NAME}`,
@@ -8,24 +9,38 @@ export const metadata = {
     "How Raghava Organics collects, uses, stores, and protects your personal information when you shop for chemical-free produce.",
 };
 
-const SECTIONS = [
+interface PolicySection {
+  icon: LucideIcon;
+  title: string;
+  content: string;
+  /** Shown instead of `content` while delivery is switched off. */
+  contentNoDelivery?: string;
+}
+
+const SECTIONS: PolicySection[] = [
   {
     icon: Eye,
     title: "1. Information We Collect",
     content:
       "We collect information you provide directly: name, email address, mobile number, and delivery address when you register or place an order. We also automatically collect technical data such as IP address, device type, and browsing behaviour via cookies to improve site performance.",
+    contentNoDelivery:
+      "We collect information you provide directly: name, email address, mobile number, and billing address when you register or place an order. We also automatically collect technical data such as IP address, device type, and browsing behaviour via cookies to improve site performance.",
   },
   {
     icon: Database,
     title: "2. How We Use Your Information",
     content:
       "Your information is used to: process and deliver your orders; send order confirmations, shipping updates, and OTP messages; provide customer support; and personalise your shopping experience. We do not use your data for automated profiling or make decisions with legal effect without human review.",
+    contentNoDelivery:
+      "Your information is used to: process your orders and prepare invoices; contact you about your order; send order confirmations and OTP messages; provide customer support; and personalise your shopping experience. We do not use your data for automated profiling or make decisions with legal effect without human review.",
   },
   {
     icon: Share2,
     title: "3. Data Sharing",
     content:
       "We share your delivery address and contact number with our courier partners (Delhivery, Shiprocket, or equivalent) solely to fulfil your delivery. We share payment details with Razorpay for transaction processing. We do not sell your personal data to third parties, ever.",
+    contentNoDelivery:
+      "We share payment details with Razorpay for transaction processing. This website does not send your address to courier partners for new orders. If we arrange delivery with you separately, we share your address and contact number only with whoever delivers your order. For orders placed while we offered delivery here, we share these details with our courier partners (Delhivery, Shiprocket, or equivalent) solely to fulfil the delivery. We do not sell your personal data to third parties, ever.",
   },
   {
     icon: Cookie,
@@ -44,6 +59,8 @@ const SECTIONS = [
     title: "6. Your Rights",
     content:
       "Under applicable Indian data protection law, you have the right to access, correct, or delete the personal data we hold about you. You can update your name, phone number, and delivery addresses directly from your account settings. To request a full data export or account deletion, contact us at hello@raghavaorganics.com.",
+    contentNoDelivery:
+      "Under applicable Indian data protection law, you have the right to access, correct, or delete the personal data we hold about you. You can update your name, phone number, and saved addresses directly from your account settings. To request a full data export or account deletion, contact us at hello@raghavaorganics.com.",
   },
   {
     icon: Mail,
@@ -53,7 +70,8 @@ const SECTIONS = [
   },
 ];
 
-export default function PrivacyPage() {
+export default async function PrivacyPage() {
+  const { deliveryEnabled } = await getPublicStoreConfig();
   return (
     <div className="flex flex-col bg-[#eff5ee] min-h-screen pb-16">
       {/* ── Page Header Banner ──────────────────────────────────────────── */}
@@ -76,7 +94,7 @@ export default function PrivacyPage() {
             <span className="text-[#ec6e55]">Privacy Policy</span>
           </nav>
           <p className="mt-3 text-xs font-medium text-[#23403d]/60">
-            Last updated: June 2026
+            Last updated: {deliveryEnabled ? "June 2026" : "December 2026"}
           </p>
         </div>
         <div
@@ -93,7 +111,7 @@ export default function PrivacyPage() {
       <section className="mx-auto w-full max-w-[1440px] px-4 pt-8 sm:pt-12 lg:px-8">
         <div className="rounded-[20px] bg-white p-6 shadow-sm sm:p-8 lg:p-12">
           <div className="grid gap-8">
-            {SECTIONS.map(({ icon: Icon, title, content }) => (
+            {SECTIONS.map(({ icon: Icon, title, content, contentNoDelivery }) => (
               <div key={title} className="flex gap-4 sm:gap-6">
                 <div className="flex size-10 shrink-0 items-center justify-center rounded-full bg-[#eff5ee] mt-0.5">
                   <Icon className="size-5 text-[#ec6e55]" aria-hidden />
@@ -102,7 +120,9 @@ export default function PrivacyPage() {
                   <h2 className="mb-2 font-heading text-lg font-bold text-[#23403d]">
                     {title}
                   </h2>
-                  <p className="text-sm leading-relaxed text-[#767676]">{content}</p>
+                  <p className="text-sm leading-relaxed text-[#767676]">
+                    {deliveryEnabled ? content : (contentNoDelivery ?? content)}
+                  </p>
                 </div>
               </div>
             ))}
@@ -124,7 +144,7 @@ export default function PrivacyPage() {
               </Link>{" "}
               and{" "}
               <Link href="/returns" className="font-bold text-[#ec6e55] hover:underline">
-                Return Policy
+                {deliveryEnabled ? "Return Policy" : "Refund Policy"}
               </Link>
               .
             </p>
