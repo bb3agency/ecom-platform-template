@@ -106,6 +106,28 @@ describe('OrdersService adminSchedulePickup', () => {
     );
   });
 
+  it('tells Delhivery how many parcels are waiting at the warehouse', async () => {
+    vi.stubEnv('DELHIVERY_API_KEY', 'k');
+    vi.stubEnv('DELHIVERY_PICKUP_LOCATION', 'Home');
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ pickup_id: 1, success: true })
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const fastify = buildFastify({ provider: 'DELHIVERY' });
+    const waiting = { provider: 'DELHIVERY', status: 'BOOKED', awbNumber: { not: null } };
+    const count = vi.fn(async ({ where }: { where: unknown }) =>
+      JSON.stringify(where) === JSON.stringify(waiting) ? 4 : 0
+    );
+    Object.assign(fastify.prisma.shipment, { count });
+
+    await new OrdersService(fastify).adminSchedulePickup('order_1');
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toMatchObject({ expected_package_count: 4 });
+  });
+
   it('throws 404 when shipment not found', async () => {
     const fastify = buildFastify();
     (fastify.prisma.shipment.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(null);

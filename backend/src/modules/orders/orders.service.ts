@@ -3828,7 +3828,8 @@ export class OrdersService {
       awbNumber: existing.shipment?.awbNumber ?? null,
       hasCompleteShippingAddress: this.hasCompleteShippingAddress(existing.shippingAddress),
       hasItems: existing.items.length > 0,
-      pickupPincodeConfigured: Boolean(pickupPincode)
+      pickupPincodeConfigured: Boolean(pickupPincode),
+      selectedShippingProvider: existing.selectedShippingProvider
     });
     if (!shipState.canShipNow) {
       throw new AppError(
@@ -3925,7 +3926,9 @@ export class OrdersService {
         422
       );
     }
-    if (existing.shipment?.awbNumber) {
+    // A booking the courier cancelled leaves its dead AWB behind. That is the very case this
+    // action exists for, so only a live AWB blocks it.
+    if (existing.shipment?.awbNumber && existing.shipment.status !== ShipmentStatus.CANCELLED) {
       throw new AppError(
         ERROR_CODES.VALIDATION_ERROR,
         `This order already has AWB ${existing.shipment.awbNumber}.`,
@@ -4000,19 +4003,31 @@ export class OrdersService {
           status: ShipmentStatus.BOOKED,
           awbNumber,
           trackingUrl,
-          ...(providerShipmentId ? { shiprocketShipmentId: providerShipmentId } : {})
+          // Nothing of an earlier booking may be printed, picked up or cancelled for this one.
+          labelUrl: null,
+          pickupScheduledDate: null,
+          estimatedDelivery: null,
+          shiprocketShipmentId: providerShipmentId
         }
       });
 
+      if (existing.status !== OrderStatus.SHIPPED) {
+        await this.updateOrderStatusWithCas({
+          tx,
+          orderId: existing.id,
+          fromStatus: existing.status,
+          toStatus: OrderStatus.SHIPPED
+        });
+      }
       await tx.order.update({
         where: { id: existing.id },
         data: {
-          ...(existing.status === OrderStatus.SHIPPED ? {} : { status: OrderStatus.SHIPPED }),
           // The order is genuinely booked now, so any recorded booking failure is history.
           shipmentBookingError: null,
           shipmentBookingFailedAt: null,
-          // Needed by any later cancel, which Shiprocket keys by ORDER id.
-          ...(providerOrderId ? { shiprocketOrderId: providerOrderId } : {})
+          // Needed by any later cancel, which Shiprocket keys by ORDER id. Null when unknown:
+          // the cancel then looks it up from the AWB.
+          shiprocketOrderId: providerOrderId
         } as Record<string, unknown>
       });
 
@@ -4158,7 +4173,15 @@ export class OrdersService {
       if (!provider?.schedulePickup) {
         throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Delhivery adapter is not configured', 501);
       }
-      result = await provider.schedulePickup(shipmentExt.awbNumber ?? '');
+      // One Delhivery request covers the whole warehouse, so announce every parcel waiting there.
+      const expectedPackageCount = await this.fastify.prisma.shipment.count({
+        where: {
+          provider: ShippingProvider.DELHIVERY,
+          status: ShipmentStatus.BOOKED,
+          awbNumber: { not: null }
+        }
+      });
+      result = await provider.schedulePickup(shipmentExt.awbNumber ?? '', { expectedPackageCount });
     } else {
       // Shiprocket (and legacy single-provider) path
       const shiprocketShipmentId = await this.resolveShiprocketShipmentId({
@@ -4929,7 +4952,9 @@ export class OrdersService {
     if (!awbNumber) {
       return;
     }
-    if (shipment?.status === 'CANCELLED' || shipment?.status === 'DELIVERED') {
+    // Nothing left to cancel at the courier. The RTO cases matter: "parcel came back, cancel the
+    // order to refund it" is the normal way to close them, and the courier would only refuse.
+    if (['CANCELLED', 'DELIVERED', 'RTO_INITIATED', 'RTO_DELIVERED'].includes(shipment?.status ?? '')) {
       return;
     }
 
@@ -4937,8 +4962,10 @@ export class OrdersService {
       await this.enqueueOutboxMessage(
         'shipping',
         'cancel-shipment',
-        { orderId, awbNumber },
-        `cancel-shipment:${orderId}`
+        // No fixed job id: BullMQ drops a second add with the id of a completed (24 h) or failed
+        // (7 d) job, so a cancel after an earlier failure, or of a re-shipped parcel, never
+        // reached the courier. The worker skips an AWB that is already cancelled.
+        { orderId, awbNumber }
       );
     } catch (error) {
       await sendTechnicalFailureAlert({
