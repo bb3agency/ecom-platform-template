@@ -1,14 +1,20 @@
 import { PaymentProviderAdapter } from '@common/interfaces/payment-provider.interface';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
-import { isPaymentProviderRejection } from '@common/errors/payment-provider-error';
+import { PaymentProviderError, isPaymentProviderRejection } from '@common/errors/payment-provider-error';
 import { CodPaymentAdapter } from './adapters/cod-payment.adapter';
 import { NoopPaymentAdapter } from './adapters/noop-payment.adapter';
 import { RazorpayAdapter } from './adapters/razorpay.adapter';
 
+/**
+ * Exactly one provider serves a deployment, chosen by PAYMENT_PROVIDER. There is no
+ * failover: Razorpay is the only real gateway implemented, `cod` has no gateway and
+ * `noop` is a local simulation. PAYMENT_PROVIDER_FAILOVER_ENABLED was retired because it
+ * was read and never acted on.
+ */
 export type PaymentProviderRuntime = {
   provider: 'razorpay' | 'noop' | 'cod' | 'unconfigured';
-  failoverEnabled: boolean;
+  /** Enforced by CircuitBreakerPaymentAdapter, not informational. */
   capabilities: {
     supportsOrderCreation: boolean;
     supportsRefunds: boolean;
@@ -41,10 +47,6 @@ class MissingConfigPaymentAdapter implements PaymentProviderAdapter {
   }
 }
 
-function parseBooleanFlag(value: string | undefined): boolean {
-  return value === '1' || value === 'true';
-}
-
 // IN-PROCESS CIRCUIT BREAKER — REPLICA ISOLATION NOTE:
 // `CircuitBreakerPaymentAdapter` holds all state (`failures`, `openUntil`) in instance-local memory.
 // Each process/worker replica maintains its own independent CB state; there is no shared Redis or
@@ -66,11 +68,15 @@ class CircuitBreakerPaymentAdapter implements PaymentProviderAdapter {
 
   readonly listCapturedPayments?: PaymentProviderAdapter['listCapturedPayments'];
 
+  private readonly delegate: PaymentProviderAdapter;
+
   constructor(
-    private readonly delegate: PaymentProviderAdapter,
+    private readonly runtime: PaymentProviderRuntime,
     private readonly failureThreshold = 5,
     private readonly cooldownMs = 30_000
   ) {
+    const delegate = runtime.adapter;
+    this.delegate = delegate;
     // Only expose the lookup when the wrapped adapter supports it — a missing
     // capability must not masquerade as a definite "no such refund".
     const lookup = delegate.findRefundByReceipt?.bind(delegate);
@@ -96,6 +102,23 @@ class CircuitBreakerPaymentAdapter implements PaymentProviderAdapter {
     }
   }
 
+  /**
+   * Refuse an operation the configured provider does not have, as a business refusal: it
+   * must not look like an outage (no breaker trip, no fast retries) and must never look
+   * like a success. An unconfigured provider is left to its own, more specific error.
+   */
+  private assertSupported(capability: 'supportsOrderCreation' | 'supportsRefunds', reason: string): void {
+    if (this.runtime.provider === 'unconfigured' || this.runtime.capabilities[capability]) {
+      return;
+    }
+    throw new PaymentProviderError({
+      provider: this.runtime.provider,
+      httpStatus: 400,
+      providerCode: 'UNSUPPORTED_OPERATION',
+      providerDescription: reason
+    });
+  }
+
   private recordSuccess(): void {
     this.failures = 0;
     this.openUntil = 0;
@@ -110,6 +133,10 @@ class CircuitBreakerPaymentAdapter implements PaymentProviderAdapter {
   }
 
   async createOrder(input: Parameters<PaymentProviderAdapter['createOrder']>[0]) {
+    this.assertSupported(
+      'supportsOrderCreation',
+      `Online payment is not available: the configured payment provider (${this.runtime.provider}) has no gateway`
+    );
     this.assertClosed();
     try {
       const result = await this.delegate.createOrder(input);
@@ -134,6 +161,10 @@ class CircuitBreakerPaymentAdapter implements PaymentProviderAdapter {
   }
 
   async initiateRefund(input: Parameters<PaymentProviderAdapter['initiateRefund']>[0]) {
+    this.assertSupported(
+      'supportsRefunds',
+      `The configured payment provider (${this.runtime.provider}) cannot send refunds; pay the customer back directly`
+    );
     this.assertClosed();
     try {
       const result = await this.delegate.initiateRefund(input);
@@ -156,12 +187,10 @@ export function resolvePaymentProviderRuntime(runtimeConfig: NodeJS.ProcessEnv =
   const testDefault = isTest && !runtimeConfig.RAZORPAY_WEBHOOK_SECRET ? 'noop' : 'razorpay';
   const primary = explicitProvider && explicitProvider.length > 0 ? explicitProvider : testDefault;
   const testImplicitRazorpay = isTest && !explicitProvider;
-  const failoverEnabled = parseBooleanFlag(runtimeConfig.PAYMENT_PROVIDER_FAILOVER_ENABLED);
 
   if (!explicitProvider && !isTest) {
     return {
       provider: 'unconfigured',
-      failoverEnabled,
       capabilities: {
         supportsOrderCreation: false,
         supportsRefunds: false,
@@ -176,9 +205,9 @@ export function resolvePaymentProviderRuntime(runtimeConfig: NodeJS.ProcessEnv =
   if (primary === 'noop') {
     return {
       provider: 'noop',
-      failoverEnabled,
       capabilities: {
-        supportsOrderCreation: false,
+        // Simulated locally so a dev checkout can start.
+        supportsOrderCreation: true,
         supportsRefunds: false,
         supportsWebhookVerification: false
       },
@@ -188,9 +217,8 @@ export function resolvePaymentProviderRuntime(runtimeConfig: NodeJS.ProcessEnv =
   if (primary === 'cod') {
     return {
       provider: 'cod',
-      failoverEnabled: false,
       capabilities: {
-        supportsOrderCreation: true,
+        supportsOrderCreation: false,
         supportsRefunds: false,
         supportsWebhookVerification: false
       },
@@ -200,7 +228,6 @@ export function resolvePaymentProviderRuntime(runtimeConfig: NodeJS.ProcessEnv =
   if (primary !== 'razorpay') {
     return {
       provider: 'unconfigured',
-      failoverEnabled,
       capabilities: {
         supportsOrderCreation: false,
         supportsRefunds: false,
@@ -222,7 +249,6 @@ export function resolvePaymentProviderRuntime(runtimeConfig: NodeJS.ProcessEnv =
     if (!webhookSecret) missing.push('RAZORPAY_WEBHOOK_SECRET');
     return {
       provider: 'unconfigured',
-      failoverEnabled,
       capabilities: {
         supportsOrderCreation: false,
         supportsRefunds: false,
@@ -236,7 +262,6 @@ export function resolvePaymentProviderRuntime(runtimeConfig: NodeJS.ProcessEnv =
 
   return {
     provider: 'razorpay',
-    failoverEnabled,
     capabilities: {
       supportsOrderCreation: true,
       supportsRefunds: true,
@@ -254,5 +279,5 @@ export function resolvePaymentProviderRuntime(runtimeConfig: NodeJS.ProcessEnv =
 export function createPaymentProvider(runtimeConfig: NodeJS.ProcessEnv = process.env): PaymentProviderAdapter {
   const failureThreshold = Number(runtimeConfig.PAYMENT_CB_FAILURE_THRESHOLD ?? 5);
   const cooldownMs = Number(runtimeConfig.PAYMENT_CB_COOLDOWN_MS ?? 30_000);
-  return new CircuitBreakerPaymentAdapter(resolvePaymentProviderRuntime(runtimeConfig).adapter, failureThreshold, cooldownMs);
+  return new CircuitBreakerPaymentAdapter(resolvePaymentProviderRuntime(runtimeConfig), failureThreshold, cooldownMs);
 }

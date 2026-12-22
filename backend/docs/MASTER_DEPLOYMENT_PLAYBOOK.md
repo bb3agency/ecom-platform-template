@@ -2027,7 +2027,6 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | Variable | Required | Example | Notes |
 |----------|----------|---------|-------|
 | `PAYMENT_PROVIDER` | No | `razorpay` | Default: `razorpay`. Supported: `razorpay`, `cod`, `noop` (dev only). Unrecognised values are rejected at startup. Use `cod` only for COD-only stores; normally leave as `razorpay` and enable COD via admin settings (`isCodEnabled`). |
-| `PAYMENT_PROVIDER_FAILOVER_ENABLED` | No | `false` | Enable failover to secondary provider. Default: `false`. |
 | `PAYMENT_CB_FAILURE_THRESHOLD` | No | `5` | Circuit breaker: failures before opening. Default: `5`. |
 | `PAYMENT_CB_COOLDOWN_MS` | No | `30000` | Circuit breaker: cooldown before retry. Default: `30000`. |
 | `RAZORPAY_KEY_ID` | When `PAYMENT_PROVIDER=razorpay` | `rzp_live_XXXXX` | **Use `rzp_test_*` for dev, `rzp_live_*` for production.** Not required when `PAYMENT_PROVIDER=cod`. |

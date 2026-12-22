@@ -141,7 +141,7 @@ Required: `payment.captured`, `payment.failed`, `refund.processed`, **`refund.fa
 - **Alert email "Refund for order … failed":** nothing to do if you are happy to wait. It retries for 3 days on its own.
 - **Alert email "still owed after 3 days":** a person must act, as above.
 - **To prove a refund went through:** the Razorpay Dashboard → Refunds, or the order turning **Refunded** (from `refund.processed`).
-- **Local/dev:** `PAYMENT_PROVIDER=noop` refuses every refund with a 503. That exercises the failure path end to end: 3 fast attempts, then the slow schedule.
+- **Local/dev:** `PAYMENT_PROVIDER=noop` cannot send refunds (`supportsRefunds: false`), so every refund is refused and goes straight to the slow schedule, the same path as a Razorpay refusal.
 
 ## 9. Captures the platform never recorded (orphans and missed webhooks)
 

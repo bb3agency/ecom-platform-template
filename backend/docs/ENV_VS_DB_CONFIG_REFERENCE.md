@@ -301,8 +301,9 @@ These are stored AES-256-GCM encrypted in the `OpsConfigSecret` table and applie
 - **What:** Scheduled Razorpay capture reconciliation (`reconciliation:razorpay-capture-reconcile`, every 30 min). Pages Razorpay's captured payments for the last 48 h and heals captures whose `payment.captured` webhook never arrived (or refunds orphan captures our checkout created). See `REFUND_LIFECYCLE.md` §9.
 - **Default:** `true` — but only ever active when `PAYMENT_PROVIDER=razorpay`. `false`/`0` removes the job schedule on the next API restart (the worker also re-checks per run). DB overlay, restart to apply.
 
-**`PAYMENT_PROVIDER_FAILOVER_ENABLED`**, **`PAYMENT_CB_FAILURE_THRESHOLD`**, **`PAYMENT_CB_COOLDOWN_MS`**
+**`PAYMENT_CB_FAILURE_THRESHOLD`**, **`PAYMENT_CB_COOLDOWN_MS`**
 - **What:** Circuit-breaker controls for the payment provider. If the provider fails `THRESHOLD` times, it trips open and returns errors immediately for `COOLDOWN_MS` milliseconds before retrying.
+- **Retired:** `PAYMENT_PROVIDER_FAILOVER_ENABLED` never did anything and has been removed. Razorpay is the only payment gateway implemented, so there is nothing to fail over to. A value still stored in Ops config is ignored.
 
 ---
 

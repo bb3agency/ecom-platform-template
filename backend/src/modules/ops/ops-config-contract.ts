@@ -84,7 +84,6 @@ export const OPS_CONFIG_OVERVIEW_GROUPS: Array<{
     label: 'Payments',
     items: [
       { key: 'PAYMENT_PROVIDER', mutableViaOps: true, requiresRestart: true },
-      { key: 'PAYMENT_PROVIDER_FAILOVER_ENABLED', mutableViaOps: true, requiresRestart: true },
       { key: 'PAYMENT_CB_FAILURE_THRESHOLD', mutableViaOps: true, requiresRestart: true },
       { key: 'PAYMENT_CB_COOLDOWN_MS', mutableViaOps: true, requiresRestart: true },
       { key: 'RAZORPAY_KEY_ID', mutableViaOps: true, requiresRestart: true },
