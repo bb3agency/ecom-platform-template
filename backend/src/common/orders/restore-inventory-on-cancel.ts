@@ -14,7 +14,7 @@ type CancelInventoryOrder = {
   id: string;
   paymentMode: string | null;
   items: Array<{ variantId: string; quantity: number }>;
-  /** Full rows (with from/to status) let the decision skip the DB lookups. */
+  /** Full rows (with from/to status) let the decision skip most DB lookups. */
   statusHistory?: Array<{ triggeredBy: string | null; fromStatus?: string | null; toStatus?: string | null }>;
 };
 
@@ -66,7 +66,12 @@ export async function shouldRestoreInventoryOnCancel(
     if (order.statusHistory.some((entry) => entry.triggeredBy === PREPAID_INVENTORY_DEDUCTED_TRIGGER)) {
       return true;
     }
-    return !order.statusHistory.some((entry) => entry.fromStatus === null && entry.toStatus === 'CONFIRMED');
+    if (!order.statusHistory.some((entry) => entry.fromStatus === null && entry.toStatus === 'CONFIRMED')) {
+      return true;
+    }
+    // Born CONFIRMED and no marker in the list. The caller read that list before its status
+    // CAS, so the deduction may have committed in between: only the database can say no.
+    return hasHistoryTrigger(tx, order, PREPAID_INVENTORY_DEDUCTED_TRIGGER);
   }
 
   if (await hasHistoryTrigger(tx, order, PREPAID_INVENTORY_DEDUCTED_TRIGGER)) {
