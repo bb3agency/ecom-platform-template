@@ -9,6 +9,7 @@ import { parseAccessTokenClaims } from "@/lib/jwt-utils";
 import { LogOut, RefreshCw, Timer } from "lucide-react";
 import { useIdleTimeout } from "@/hooks/use-idle-timeout";
 import { useToastStore } from "@/stores/toast";
+import { CssVarBox } from "@/components/ui/CssVarBox";
 
 const WARNING_AFTER_MS = 25 * 60 * 1000; // 25 minutes
 const LOGOUT_AFTER_WARNING_MS = 5 * 60 * 1000; // 5 minutes
@@ -118,9 +119,9 @@ export function AdminIdleTimeoutModal() {
 
         {/* Countdown progress bar. */}
         <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-muted">
-          <div
-            className="h-full rounded-full bg-warning transition-[width] duration-1000 ease-linear"
-            style={{ width: `${progressPct}%` }}
+          <CssVarBox
+            className="var-width h-full rounded-full bg-warning transition-[width] duration-1000 ease-linear"
+            vars={{ "--var-width": `${progressPct}%` }}
           />
         </div>
 

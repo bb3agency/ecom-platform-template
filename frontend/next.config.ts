@@ -88,56 +88,18 @@ const allowedDevOrigins = getAllowedDevOrigins();
 const isProd = process.env.NODE_ENV === "production";
 
 /**
- * Production API origin used in CSP connect-src.
- * Falls back to same-origin proxy pattern when not set.
- */
-const apiPublicOrigin = process.env.NEXT_PUBLIC_API_BASE_URL
-  ? new URL(process.env.NEXT_PUBLIC_API_BASE_URL).origin
-  : "";
-
-/**
- * Security headers applied to every route in production.
+ * Non-CSP security headers, applied to every route.
  *
- * CSP policy:
- *  - No unsafe-eval in production (blocks code injection via eval); dev only,
- *    to support the Next.js dev runtime / React Refresh
- *  - upgrade-insecure-requests only in production (localhost dev is http)
- *  - script-src: self + Razorpay checkout script
- *  - frame-src: self + Razorpay checkout iframe
- *  - connect-src: self + API origin + Razorpay
- *  - img-src: self + https (CDN images) + data: (base64 previews) + blob: (canvas/object URLs)
- *  - style-src: self + unsafe-inline (required by Tailwind runtime in some configs)
- *
- * Adjust connect-src when adding analytics or other third-party APIs.
+ * The Content-Security-Policy is NOT here: it carries a fresh nonce per request
+ * so `script-src` needs no `'unsafe-inline'`, which a static header cannot
+ * express. It is built in `proxy.ts` via `lib/csp.ts` — add third-party origins
+ * there, not here.
  */
 function buildSecurityHeaders(): Array<{ key: string; value: string }> {
-  const connectSrc = [
-    "'self'",
-    apiPublicOrigin || "'self'",
-    "https://api.razorpay.com",
-    "https://lumberjack.razorpay.com",
-    "https://cloudflareinsights.com",
-  ]
-    .filter(Boolean)
-    .join(" ");
-
-  const csp = [
-    "default-src 'self'",
-    `connect-src ${connectSrc}`,
-    `script-src 'self' 'unsafe-inline'${isProd ? "" : " 'unsafe-eval'"} https://checkout.razorpay.com https://cdn.razorpay.com https://static.cloudflareinsights.com https://challenges.cloudflare.com`,
-    "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' https: data: blob:",
-    "font-src 'self' data:",
-    "frame-src 'self' https://checkout.razorpay.com https://api.razorpay.com https://challenges.cloudflare.com",
-    "worker-src 'self' blob:",
-    "manifest-src 'self'",
-    "base-uri 'self'",
-    "form-action 'self'",
-    ...(isProd ? ["upgrade-insecure-requests"] : []),
-  ].join("; ");
-
   return [
-    { key: "Content-Security-Policy", value: csp },
+    // No Content-Security-Policy here — see the note above. Two CSP headers on
+    // one response are intersected by the browser into a policy neither layer
+    // intended.
     // Prevent clickjacking
     { key: "X-Frame-Options", value: "DENY" },
     // Prevent MIME-type sniffing
@@ -147,7 +109,11 @@ function buildSecurityHeaders(): Array<{ key: string; value: string }> {
     // Limit browser feature access
     {
       key: "Permissions-Policy",
-      value: "camera=(), microphone=(), geolocation=(), payment=(self https://checkout.razorpay.com)",
+      // Origins in a Permissions-Policy allowlist must be QUOTED. Unquoted, the
+      // whole `payment` item is rejected by the browser ("Invalid allowlist
+      // item"), which drops the directive and can restrict Razorpay's
+      // payment-request path in production.
+      value: 'camera=(), microphone=(), geolocation=(), payment=(self "https://checkout.razorpay.com")',
     },
     // HSTS — only in production; 1 year + includeSubDomains
     ...(isProd

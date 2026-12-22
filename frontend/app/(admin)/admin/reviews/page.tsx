@@ -28,6 +28,7 @@ import {
   type DateRange,
 } from "@/components/admin/AdminDateRangePicker";
 import { AdminPageHeader } from "@/components/admin/AdminPageHeader";
+import { CssVarBox } from "@/components/ui/CssVarBox";
 
 // ── shared helpers ──────────────────────────────────────────────────────────
 
@@ -361,9 +362,9 @@ function AdminReviewsRatingOverview({
                 >
                   <span className="w-12">{stars} Stars</span>
                   <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
-                    <div
-                      className="h-full rounded-full bg-success"
-                      style={{ width: `${percent}%` }}
+                    <CssVarBox
+                      className="var-width h-full rounded-full bg-success"
+                      vars={{ "--var-width": `${percent}%` }}
                     />
                   </div>
                   <span className="w-8 text-right">{count}</span>

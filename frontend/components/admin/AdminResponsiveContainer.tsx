@@ -3,6 +3,7 @@
 import { useEffect, useState, type ReactElement } from "react";
 import { ResponsiveContainer } from "recharts";
 import { cn } from "@/lib/utils";
+import { CssVarBox } from "@/components/ui/CssVarBox";
 
 interface AdminResponsiveContainerProps {
   height: number | `${number}%`;
@@ -30,11 +31,11 @@ export function AdminResponsiveContainer({
   }, []);
 
   return (
-    <div
-      className={cn("min-w-0", className)}
-      style={{
-        height,
-        width: typeof width === "number" ? width : "100%",
+    <CssVarBox
+      className={cn("var-box min-w-0", className)}
+      vars={{
+        "--var-height": typeof height === "number" ? `${height}px` : height,
+        "--var-width": typeof width === "number" ? `${width}px` : "100%",
       }}
     >
       {ready ? (
@@ -42,6 +43,6 @@ export function AdminResponsiveContainer({
           {children}
         </ResponsiveContainer>
       ) : null}
-    </div>
+    </CssVarBox>
   );
 }

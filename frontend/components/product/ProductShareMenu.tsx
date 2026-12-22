@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Share2, Copy, Check, X } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { CssVarSpan } from "@/components/ui/CssVarBox";
 
 interface ProductShareMenuProps {
   productName: string;
@@ -138,12 +139,12 @@ export function ProductShareMenu({ productName, productUrl }: ProductShareMenuPr
                 className="flex flex-col items-center gap-1.5 rounded-xl p-2.5 transition-colors hover:bg-[#f7f7f7]"
                 aria-label={`Share on ${channel.label}`}
               >
-                <span
-                  className="flex size-10 items-center justify-center rounded-full text-white"
-                  style={{ backgroundColor: channel.color }}
+                <CssVarSpan
+                  className="var-bg flex size-10 items-center justify-center rounded-full text-white"
+                  vars={{ "--var-bg": channel.color }}
                 >
                   {channel.icon}
-                </span>
+                </CssVarSpan>
                 <span className="text-center text-[9px] font-semibold leading-tight text-[#555]">
                   {channel.label}
                 </span>

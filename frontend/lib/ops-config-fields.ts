@@ -61,7 +61,21 @@ const BOOLEAN_KEYS = new Set([
   "SHIPPING_PROVIDER_FAILOVER_ENABLED",
 ]);
 
-/** Secret-classified keys never have their stored value loaded into the page. */
+/**
+ * Classifies a config key as a secret.
+ *
+ * This controls PRESENTATION ONLY — how the ops config screen labels and renders
+ * the field. It does NOT withhold the value: `buildOpsConfigFields()` below sets
+ * `storedPlaintext` from `storedItem.plaintextValue` for every field, secret or
+ * not, because the backend deliberately serves decrypted values to an
+ * authenticated `ops:read` session so an operator can verify a key they are
+ * about to rotate without a round trip through the database. Ops access is
+ * already gated by Basic Auth, an OTP login, and a 24-hour session; the decision
+ * to show the real value to that operator is the owner's standing policy, not an
+ * oversight. Anything that must never leave the server belongs in the
+ * bootstrap-only set (`DATABASE_URL`, `OPS_DB_ENCRYPTION_KEY`), which is never
+ * stored in `OpsConfigSecret` at all.
+ */
 export function isSecretKey(key: string): boolean {
   if (
     key.endsWith("_KEY_ID") ||

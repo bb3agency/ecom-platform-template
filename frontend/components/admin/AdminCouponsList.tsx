@@ -53,6 +53,7 @@ import {
   ScrollText,
   Ticket,
 } from "lucide-react";
+import { CssVarBox } from "@/components/ui/CssVarBox";
 
 const PAGE_SIZE = 50;
 
@@ -487,8 +488,8 @@ export function AdminCouponsList({
                           </span>
                           {coupon.maxUsesTotal ? (
                             <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                              <div
-                                className={`h-full rounded-full ${
+                              <CssVarBox
+                                className={`var-width h-full rounded-full ${
  (coupon.usesCount ?? 0) / coupon.maxUsesTotal >
                                   0.9
                                     ? "bg-destructive"
@@ -498,8 +499,8 @@ export function AdminCouponsList({
                                       ? "bg-warning"
                                       : "bg-primary"
                                 }`}
-                                style={{
-                                  width: `${Math.min(
+                                vars={{
+                                  "--var-width": `${Math.min(
                                     100,
                                     Math.round(
                                       ((coupon.usesCount ?? 0) /

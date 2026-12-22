@@ -216,3 +216,49 @@ body:has(.console-theme.ops-console) {
     padding-bottom: 5.5rem;
   }
 }
+
+/*
+ * CSP-safe dynamic values.
+ *
+ * Production ships `style-src 'self'` with no `'unsafe-inline'` (lib/csp.ts), so
+ * inline `style="…"` attributes are dropped by the browser. Anything whose value
+ * is computed at runtime — progress widths, portal anchors, chart box sizes —
+ * sets a custom property through `hooks/use-css-vars.ts` (CSSOM, not an
+ * attribute) and wears one of the classes below.
+ *
+ * These are plain classes, not Tailwind `@utility` rules, so they win over
+ * Tailwind's layered utilities regardless of stylesheet order. Imported from the
+ * root layout, so they apply to the storefront as well as the consoles.
+ */
+.var-width { width: var(--var-width, 0%); }
+.var-box { height: var(--var-height, auto); width: var(--var-width, 100%); }
+.var-bg { background-color: var(--var-bg, transparent); }
+.var-anchor { top: var(--var-top, 0); left: var(--var-left, 0); }
+.var-transform-origin { transform-origin: var(--var-transform-origin, center center); }
+
+/*
+ * `scrollbar-none` arrives from shadcn/tailwind.css as `scrollbar-width: none`
+ * alone, which is why the admin filter rails carried a redundant inline
+ * `style={{ scrollbarWidth: "none" }}` next to the class and nothing hid the
+ * WebKit scrollbar. The CSP blocks that attribute, so the gap is closed here
+ * instead: same declaration plus the legacy-Edge and WebKit rules.
+ */
+.scrollbar-none {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+/*
+ * `next/image` emits `style="color:transparent"` on every <img> so the alt text
+ * stays invisible until the bitmap paints. `style-src 'self'` refuses that
+ * attribute — but only its DECLARATIONS; the attribute itself is still in the
+ * DOM, so an attribute selector can restate exactly what Next intended. Without
+ * this, alt text flashes in body colour on every image load and stays visible on
+ * broken images.
+ */
+img[style="color:transparent"] {
+  color: transparent;
+}

@@ -41,6 +41,7 @@ import { shippingProviderLabel } from "@/lib/shipping-provider-labels";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { useAdminShell } from "@/contexts/admin-shell-context";
+import { CssVarBox } from "@/components/ui/CssVarBox";
 
 export function AdminAnalyticsPageContent() {
   const [range, setRange] = useState<DateRange>(defaultDateRange);
@@ -319,9 +320,9 @@ function AdminFunnelPanel({ from, to }: { from: string; to: string }) {
                 </div>
                 {/* Progress bar */}
                 <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
-                  <div
-                    className={`h-2 rounded-full transition-all duration-500 ${barColor}`}
-                    style={{ width: `${Math.max(barWidth, barWidth > 0 ? 2 : 0)}%` }}
+                  <CssVarBox
+                    className={`var-width h-2 rounded-full transition-all duration-500 ${barColor}`}
+                    vars={{ "--var-width": `${Math.max(barWidth, barWidth > 0 ? 2 : 0)}%` }}
                   />
                 </div>
               </div>

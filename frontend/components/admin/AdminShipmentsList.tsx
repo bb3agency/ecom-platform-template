@@ -38,6 +38,7 @@ import {
 } from "lucide-react";
 import { PieChart, Pie, Cell, Tooltip } from "recharts";
 import { AdminResponsiveContainer } from "@/components/admin/AdminResponsiveContainer";
+import { CssVarBox } from "@/components/ui/CssVarBox";
 
 const PAGE_SIZE = 8;
 const COLORS = ["#10b981", "#f59e0b", "#3b82f6", "#ef4444", "#a1a1aa"];
@@ -759,9 +760,9 @@ export function AdminShipmentsList({
                     className="flex items-center justify-between text-xs"
                   >
                     <div className="flex items-center gap-2">
-                      <div
-                        className="h-2 w-2 rounded-full"
-                        style={{ backgroundColor: COLORS[i] }}
+                      <CssVarBox
+                        className="var-bg h-2 w-2 rounded-full"
+                        vars={{ "--var-bg": COLORS[i] }}
                       />
                       <span className="text-muted-foreground">{item.name}</span>
                     </div>

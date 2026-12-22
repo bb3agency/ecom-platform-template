@@ -57,6 +57,20 @@ export function AdminRowActionsMenu({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
+  /**
+   * Position the portalled menu through CSS custom properties rather than an
+   * inline `style` attribute — production CSP is `style-src 'self'`, which drops
+   * style attributes (see `hooks/use-css-vars.ts`). `.var-anchor` reads these.
+   */
+  useEffect(() => {
+    const element = menuRef.current;
+    if (!element || !menuStyle) {
+      return;
+    }
+    element.style.setProperty("--var-top", `${menuStyle.top}px`);
+    element.style.setProperty("--var-left", `${menuStyle.left}px`);
+  }, [menuStyle]);
+
   function closeMenu() {
     setOpen(false);
     setMenuStyle(null);
@@ -128,8 +142,7 @@ export function AdminRowActionsMenu({
           <div
             ref={menuRef}
             role="menu"
-            className="fixed z-[100] min-w-44 overflow-hidden rounded-lg border border-border/50 bg-card p-1 shadow-lg"
-            style={{ top: menuStyle.top, left: menuStyle.left }}
+            className="var-anchor fixed z-[100] min-w-44 overflow-hidden rounded-lg border border-border/50 bg-card p-1 shadow-lg"
           >
             {storefrontUrl ? (
               <>

@@ -340,22 +340,68 @@ export default function ProductCard(props: any) { ... }
 
 **⚠️ CRITICAL:** CSP is enforced in `frontend/next.config.ts` in the `buildSecurityHeaders()` function. Every third-party service (payment gateway, analytics, CAPTCHA, CDN) requires explicit CSP allowlisting OR the browser silently blocks it.
 
-**Current CSP Configuration (frontend/next.config.ts):**
+**Current CSP Configuration (frontend/lib/csp.ts, applied per request by frontend/proxy.ts):**
+
+Since frontend-core 0.6.1 the CSP is **nonce-based and built per request** — it is NOT a static
+header in `next.config.ts` any more (a static header cannot carry a fresh nonce). `next.config.ts`
+emits every other security header and deliberately **no** CSP; two CSP headers on one response are
+intersected by the browser into a policy neither layer intended.
 
 ```javascript
-// script-src: Controls which scripts can execute.
-// NOTE: 'unsafe-eval' is added in DEVELOPMENT ONLY (Next.js dev runtime / React Refresh) — never in production.
-// upgrade-insecure-requests is emitted in PRODUCTION ONLY (localhost dev is http).
-`script-src 'self' 'unsafe-inline'${isProd ? "" : " 'unsafe-eval'"} https://checkout.razorpay.com https://cdn.razorpay.com https://static.cloudflareinsights.com https://challenges.cloudflare.com`
+// script-src: NO 'unsafe-inline' in production. Next.js emits ~15 inline bootstrap /
+// flight-payload scripts per document; the per-request nonce is what keeps hydration
+// alive without the blanket allowance. 'unsafe-eval' is DEVELOPMENT ONLY.
+`script-src 'self' 'nonce-${nonce}'${isProd ? "" : " 'unsafe-eval'"} https://checkout.razorpay.com https://cdn.razorpay.com https://static.cloudflareinsights.com https://challenges.cloudflare.com`
+
+// style-src: NO 'unsafe-inline' in production. Production HTML contains zero inline
+// <style> elements. This also blocks inline style="…" ATTRIBUTES (nonces do not apply
+// to attributes) — dynamic widths/positions go through hooks/use-css-vars.ts instead.
+`style-src 'self'${isProd ? "" : " 'unsafe-inline'"}`
 
 // frame-src: Controls which iframes can load
 "frame-src 'self' https://checkout.razorpay.com https://api.razorpay.com https://challenges.cloudflare.com"
 
 // connect-src: Controls fetch/WebSocket/etc to external services
-"connect-src 'self' https://api.razorpay.com https://lumberjack.razorpay.com https://cloudflareinsights.com"
+"connect-src 'self' <api origin> https://api.razorpay.com https://lumberjack.razorpay.com https://cloudflareinsights.com"
 
-// Full policy with all directives in next.config.ts
+// Full policy with all directives in frontend/lib/csp.ts
 ```
+
+> **No `'strict-dynamic'`.** It makes CSP3 browsers ignore the host allowlist above, which would
+> break the Cloudflare Insights beacon (injected by Cloudflare's edge, so it has no trust to
+> inherit). Keeping the allowlist is the deliberate trade.
+>
+> **One policy, strict, for every route — by default and by construction.** `lib/csp.ts` has no
+> permissive branch: a new route cannot land on a weaker policy because no weaker policy exists.
+> Do not add a per-path exemption without reading the analysis below.
+>
+> **Cost of the nonce: every route is dynamically rendered.** A nonce exists only once a request
+> does, so prerendered HTML cannot carry one. `app/layout.tsx` calls `await connection()` to force
+> this. Removing that call without restoring `'unsafe-inline'` ships a storefront that loads and
+> never hydrates. Static generation and ISR are unavailable while this policy is in force.
+>
+> **Why not a per-path split (evaluated and rejected, Dec 2026).** A second, static-friendly policy
+> for pages that are pure build-time content was specced and measured. Applying the rule *"strict if
+> it renders backend- or user-authored content, handles money, or is authenticated"* to the 51
+> routes that were prerendered at 0.6.0 leaves exactly **four** on the permissive side —
+> `/privacy`, `/terms`, `/returns`, `/shipping`. Everything with real LCP value renders backend
+> content and goes strict either way: `/` fetches categories + featured products, `/about` fetches
+> store config, and `/products`, `/products/[slug]`, `/categories/[slug]`, `/search` were already
+> dynamic before the CSP work. Four pieces of legal boilerplate do not justify a permanent second
+> policy whose misclassification failure mode is a **security** regression that is **invisible in
+> dev** (dev keeps `'unsafe-inline'`). If you revisit this, the change is in the `proxy.ts` matcher,
+> and the permissive set must stay an explicit allowlist with strict as the fallthrough.
+>
+> **JSON-LD is safe under this policy** — verified in-browser, not assumed. `script-src` governs
+> executable scripts only; an inline `<script type="application/ld+json">` raises no violation and
+> stays parseable, so `components/shared/JsonLd.tsx` needs no nonce. (It escapes `< > &` in the
+> serialised payload regardless, which is what actually stops merchant content becoming markup.)
+>
+> **Inline `style` attributes are now a CSP violation.** The customer-facing theme
+> (`app/(storefront)`, `app/(account)`, `components/{product,layout,storefront,marketing}`) is
+> per-client and is NOT core-synced — each client must audit their own theme for `style={{…}}`
+> and convert it (see `hooks/use-css-vars.ts` + the `.var-*` classes in
+> `components/ui/console-theme.css`).
 
 **Currently Allowed Third-Party Services:**
 | Service | Purpose | CSP Directives | Status |
@@ -381,7 +427,7 @@ export default function ProductCard(props: any) { ... }
    # Then: npm run build && npm run start
    ```
 
-3. **Add the domain to frontend/next.config.ts**:
+3. **Add the domain to frontend/lib/csp.ts** (`SCRIPT_ORIGINS` / `FRAME_ORIGINS` / `CONNECT_ORIGINS`):
    ```typescript
    // Example: Adding Google Analytics
    const connectSrc = [
@@ -403,7 +449,7 @@ export default function ProductCard(props: any) { ... }
 
 4. **Commit with CSP domain additions** (separate commit):
    ```bash
-   git add frontend/next.config.ts
+   git add frontend/lib/csp.ts
    git commit -m "fix(csp): allow [Service Name] domains for [Feature Name]"
    ```
 
@@ -426,6 +472,7 @@ Always check the **Network** tab (for failed resource loads) and **Console** tab
 
 **Rules:**
 - ❌ Never use `unsafe-eval` **in production** (code injection risk) — it is enabled in **dev only** for the Next.js dev runtime / React Refresh
+- ❌ Never reintroduce `'unsafe-inline'` to production `script-src` or `style-src` — that was the Dec 2026 CRITICAL finding on a site that takes card payments
 - ❌ Never use wildcard `*` in production CSP
 - ✅ Keep domains specific and minimal
 - ✅ Always test locally AND on VPS before assuming "it works"
@@ -444,7 +491,11 @@ After a production incident where CSP blocking React hydration scripts made the 
 ### XSS Prevention When Rendering Backend Content
 - **ALWAYS sanitize** user-generated content (reviews, product descriptions) before rendering
 - Use `dangerouslySetInnerHTML` ONLY with DOMPurify or similar sanitization
-- Backend already has `additionalProperties: false` on all schemas — leverage this, but still validate on frontend
+- Backend already has `additionalProperties: false` on all schemas — leverage this, but still validate on frontend.
+  **Know what it actually does for *extra* fields:** Fastify's default `removeAdditional` is on and this app
+  registers no custom Ajv options, so an undeclared property is silently **stripped**, not rejected with a 400.
+  It is a sanitiser, not a rejecter — never rely on getting an error back when you send an unknown field.
+  (Declared fields that fail their own constraints still produce a `VALIDATION_ERROR` as normal.)
 
 ### API Client Security Patterns
 Create a centralized API client (`lib/api.ts`) with these mandatory features:
@@ -945,7 +996,16 @@ const needsApproval = permissions.includes('OPS_APPROVE');  // NEVER DO THIS
 
 ### Secret Masking Rules
 
-**Rule 4.5.13: Never show plaintext secrets in UI — always mask**
+**Rule 4.5.13: Mask secrets in UI — with one deliberate, owner-approved exception**
+
+> **Exception (confirmed Dec 2026): the Ops config screen.** `GET /ops/config/stored` returns
+> `plaintextValue` for every key, secret-classified ones included, and the ops UI loads it into
+> the field. This is deliberate policy, not a defect — `ops.service.ts` states it explicitly:
+> *"it no longer gates plaintext disclosure over the wire"*. `inputKind: 'secret'` controls
+> rendering (password input + reveal toggle), not disclosure. Consequence to be aware of: the
+> plaintext is in the RSC payload and the DOM, so it is readable from devtools and by anything
+> with script execution on that page. Everywhere OUTSIDE the ops config screen, the rule below
+> applies unchanged.
 ```typescript
 // ✅ CORRECT — show masked values
 function ConfigValue({ value, isSecret }) {
@@ -955,7 +1015,7 @@ function ConfigValue({ value, isSecret }) {
   return <code>{value}</code>;
 }
 
-// For ops config — always masked
+// Outside the ops config screen (see the exception above) — always masked
 function OpsConfigRow({ configKey }) {
   return (
     <tr>
@@ -1028,7 +1088,7 @@ Before shipping any auth/ops/admin feature:
 - [ ] No inline scripts (CSP compliance)
 - [ ] Error branching uses `error.code` not `error.message`
 - [ ] Generic error messages shown to users (no stack traces)
-- [ ] Secrets masked in UI (••••••••)
+- [ ] Secrets masked in UI (••••••••) — except the ops config screen, see Rule 4.5.13
 - [ ] Permission-based UI hide/disable implemented
 - [ ] No webhook calls from browser code
 

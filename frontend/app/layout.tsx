@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { connection } from "next/server";
 import { interFont } from "@/lib/fonts";
 import { APP_NAME, BRAND_LOGO_SRC } from "@/lib/constants";
 import { getSiteUrl } from "@/lib/seo";
@@ -33,11 +34,29 @@ export const metadata: Metadata = {
   },
 };
 
-export default function RootLayout({
+/**
+ * Forces dynamic rendering for every route in the app.
+ *
+ * REQUIRED by the nonce-based CSP (`lib/csp.ts` + `proxy.ts`). A fresh nonce
+ * exists only once a request does, so a prerendered document's inline
+ * bootstrap scripts carry no nonce and `script-src` blocks them — the page
+ * ships, loads, and never hydrates. Removing this line without also restoring
+ * `'unsafe-inline'` to `script-src` produces a silently dead storefront.
+ *
+ * Cost, measured against the 0.6.0 build: ~50 routes that were prerendered
+ * (`/`, `/about`, `/cart`, the whole admin + ops console, the CMS pages) are
+ * now server-rendered per request, and ISR on the 1-minute storefront pages is
+ * gone. Backend fetches on those pages were already `no-store`, so the data
+ * freshness is unchanged; what is lost is the prerendered HTML shell and CDN
+ * edge caching of the document.
+ */
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  await connection();
+
   return (
     <html
       lang="en"
@@ -55,10 +74,11 @@ export default function RootLayout({
       */}
       <body className="min-h-full flex flex-col font-sans overflow-x-clip" suppressHydrationWarning>
         {/*
-          Global maintenance banner. Self-hides on /ops/* routes (operators
-          already see the load-shed panel) and on `normal|reduced|emergency`
-          modes. Polls every 60s in steady state, escalates to 5s when a
-          maintenance window is pending so the countdown stays accurate.
+          Global maintenance banner. Self-hides on /ops/* and /admin/* routes
+          (operators already see the load-shed panel) and on
+          `normal|reduced|emergency` modes. Polls every 10s in steady state,
+          escalates to 5s when a maintenance window is pending so the countdown
+          stays accurate.
         */}
         <MaintenanceBanner />
         {children}

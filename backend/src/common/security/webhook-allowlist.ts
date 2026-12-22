@@ -1,8 +1,19 @@
 import * as ipaddr from 'ipaddr.js';
 
+/**
+ * True for any runtime profile that is not local development or automated test.
+ * Shared with the shipping-webhook verifier so "is this production-like?" is decided
+ * in exactly one place.
+ *
+ * @param env - Resolved NODE_ENV value (ops-config overlay first, then process.env).
+ */
+export function isProductionLikeEnv(env: string | undefined): boolean {
+  const normalized = (env ?? 'development').trim().toLowerCase();
+  return normalized !== 'development' && normalized !== 'test';
+}
+
 function isProductionLikeRuntime(): boolean {
-  const env = (process.env.NODE_ENV ?? 'development').trim().toLowerCase();
-  return env !== 'development' && env !== 'test';
+  return isProductionLikeEnv(process.env.NODE_ENV);
 }
 
 type ParsedAllowRule =
@@ -69,8 +80,25 @@ export function webhookAllowlistEnvKeyForProvider(providerName: string): string 
   return `${providerName.toUpperCase().replace(/\s+/g, '_')}_WEBHOOK_ALLOWLIST_CIDR`;
 }
 
+/**
+ * True when allowlist rules exist, i.e. the allowlist is actually enforcing something.
+ * An empty rule list means "allowlist disabled", NOT "deny" — callers that describe the
+ * allowlist to operators must use this instead of implying an empty list protects anything.
+ */
+export function isWebhookAllowlistEnforced(rules: ParsedAllowRule[]): boolean {
+  return rules.length > 0;
+}
+
+/**
+ * Checks a client IP against the parsed allowlist.
+ *
+ * NOTE ON EMPTY RULES: with no rules this returns true — the allowlist is *disabled*, not a
+ * deny-all. It is therefore never a compensating control for missing webhook authentication;
+ * every webhook route must authenticate the request on its own (signature or provider token).
+ */
 export function isIpAllowlisted(clientIp: string, rules: ParsedAllowRule[]): boolean {
   if (rules.length === 0) {
+    // Allowlist disabled. Authentication is enforced by the route/verifier, not here.
     return true;
   }
   if (!ipaddr.isValid(clientIp)) {

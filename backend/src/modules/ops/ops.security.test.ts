@@ -13,6 +13,7 @@
 
 import crypto from 'crypto';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { hasOpsPermission, normalizeStoredOpsPermissions } from '@common/auth/ops-permissions';
 import { testDataFactory } from './__fixtures__/ops-test-data';
 
 describe('Ops Module Security Tests', () => {
@@ -286,23 +287,25 @@ describe('Ops Module Security Tests', () => {
       // In real guard: would throw AppError(FORBIDDEN, ...)
     });
 
-    it('always enforces mandatory ops permissions (both OPS_READ and OPS_WRITE)', () => {
-      // Simulate mandatory permission enforcement
-      const enforceMandatoryOpsPermissions = (current: string[]) => {
-        const set = new Set(current);
-        set.add('OPS_READ');
-        set.add('OPS_WRITE');
-        return [...set];
-      };
+    it('does not widen a stored permission set (the two-permission model is real)', () => {
+      // Historical behaviour (fixed): `enforceMandatoryOpsPermissions` added
+      // both OPS_READ and OPS_WRITE to every set before filtering, so every
+      // valid ops session passed `opsPermissionGuard('ops:write')` and login
+      // wrote the widened set back to the OpsUser row. The intent encoded by
+      // the original test — "an ops session always resolves to a usable
+      // permission set" — is preserved by the read-only fallback below; what
+      // changed is that the fallback is READ, never WRITE.
+      expect(normalizeStoredOpsPermissions(['OPS_READ'])).toEqual(['OPS_READ']);
+      expect(hasOpsPermission(normalizeStoredOpsPermissions(['OPS_READ']), 'ops:write')).toBe(false);
 
-      const result = enforceMandatoryOpsPermissions([]);
-      expect(result).toContain('OPS_READ');
-      expect(result).toContain('OPS_WRITE');
+      // Empty / unrecognised sets stay usable but read-only — nobody is locked
+      // out of the ops console, and nobody is silently upgraded to write.
+      expect(normalizeStoredOpsPermissions([])).toEqual(['OPS_READ']);
+      expect(normalizeStoredOpsPermissions(['OTHER_PERMISSION'])).toEqual(['OPS_READ']);
+      expect(hasOpsPermission(normalizeStoredOpsPermissions([]), 'ops:write')).toBe(false);
 
-      const result2 = enforceMandatoryOpsPermissions(['OTHER_PERMISSION']);
-      expect(result2).toContain('OPS_READ');
-      expect(result2).toContain('OPS_WRITE');
-      expect(result2).toContain('OTHER_PERMISSION');
+      // A genuine write grant is still honoured.
+      expect(hasOpsPermission(normalizeStoredOpsPermissions(['OPS_WRITE']), 'ops:write')).toBe(true);
     });
   });
 
@@ -348,21 +351,29 @@ describe('Ops Module Security Tests', () => {
 
   // ============================================================================
   // SECRET HANDLING IN RESPONSES
+  // (Ops console receives plaintext secret values by deliberate policy; these
+  //  tests cover masking of the `maskedValue` field and audit-summary redaction.)
   // ============================================================================
 
   describe('Secret Handling in Responses', () => {
-    it('never exposes plaintext secrets in API responses', () => {
+    it('masks the maskedValue field (plaintextValue is returned deliberately)', () => {
+      // POLICY: the ops config response carries BOTH `maskedValue` and
+      // `plaintextValue` for every stored secret. Returning plaintext to the
+      // platform-operator console is a deliberate owner decision — see the
+      // SECURITY POSTURE doc block on `OpsService.getStoredConfigSecrets()`.
+      // The generic "never show plaintext secrets in admin UI" rule targets
+      // merchant-admin and customer surfaces, not /ops. What this test pins is
+      // only that `maskedValue` really is masked, so consumers that choose the
+      // masked form (list views, audit summaries) get a masked value.
       const response = {
         key: 'RAZORPAY_KEY_ID',
-        maskedValue: 'rz****id', // Masked, not plaintext
+        maskedValue: 'rz****id',
         requiresRestart: true
       };
 
       expect(response.maskedValue).not.toContain('test');
       expect(response.maskedValue).not.toContain('live');
       expect(response.maskedValue).toBe('rz****id');
-
-      // Should not be plaintext like: rz_live_abc123def456
     });
 
     it('never includes secrets in audit log summary', () => {

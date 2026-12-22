@@ -20,7 +20,8 @@ export const OPS_AUDIT_ACTION_TYPES = [
   'OTP_CHALLENGE_FAILED',
   'USER_DEACTIVATED',
   'OPS_USER_LOGGED_IN',
-  'OPS_USER_LOGGED_OUT'
+  'OPS_USER_LOGGED_OUT',
+  'QUEUE_MUTATION'
 ] as const;
 
 export type OpsAuditActionType = (typeof OPS_AUDIT_ACTION_TYPES)[number];

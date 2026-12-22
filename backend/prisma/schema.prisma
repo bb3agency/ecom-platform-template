@@ -171,6 +171,7 @@ enum OpsActionType {
   USER_DEACTIVATED
   OPS_USER_LOGGED_IN
   OPS_USER_LOGGED_OUT
+  QUEUE_MUTATION
 }
 
 enum OpsActionStatus {
