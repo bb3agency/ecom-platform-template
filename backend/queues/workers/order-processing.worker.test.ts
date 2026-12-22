@@ -5,7 +5,7 @@ let failedHandler: ((job: unknown, error: Error) => void) | undefined;
 const state = {
   processor: undefined as undefined | ((job: { name: string; data: unknown }) => Promise<void>),
   notificationsAdd: vi.fn(),
-  // Top-level prisma (outside $transaction) — admin new-order fan-out reads these.
+  // Top-level prisma, outside $transaction.
   topOrderFindUnique: vi.fn(),
   adminFindMany: vi.fn(),
   paymentFindFirst: vi.fn(),
@@ -42,6 +42,9 @@ const state = {
       create: vi.fn().mockResolvedValue(undefined),
       findMany: vi.fn().mockResolvedValue([]),
       delete: vi.fn().mockResolvedValue(undefined)
+    },
+    user: {
+      findMany: (args: unknown): Promise<unknown> => state.adminFindMany(args) as Promise<unknown>
     },
     cart: {
       findFirst: vi.fn().mockResolvedValue({ id: 'cart_1' })
@@ -320,7 +323,10 @@ describe('order-processing worker error and retry behavior', () => {
       status: 'PENDING_PAYMENT',
       discountAmount: 0,
       coupons: [],
-      user: { email: 'customer@example.com', phone: '9999999999' },
+      total: 45000,
+      paymentMode: 'PREPAID',
+      shippingAddress: { fullName: 'Dhanush Ram' },
+      user: { firstName: 'Dhanush', lastName: 'Ram', email: 'customer@example.com', phone: '9999999999' },
       items: [{ variantId: 'variant_1', quantity: 1 }],
       payment: { id: 'payment_1', status: 'CREATED' }
     });
@@ -328,15 +334,6 @@ describe('order-processing worker error and retry behavior', () => {
     state.tx.inventory.updateMany.mockResolvedValue({ count: 1 });
     state.tx.payment.update.mockResolvedValue(undefined);
     state.tx.orderStatusHistory.create.mockResolvedValue(undefined);
-    // Order details for the admin alert payload (top-level read, outside tx).
-    state.topOrderFindUnique.mockResolvedValue({
-      id: 'order_1',
-      orderNumber: 'ORD-2026-00001',
-      total: 45000,
-      paymentMode: 'PREPAID',
-      shippingAddress: { fullName: 'Dhanush Ram' },
-      user: { firstName: 'Dhanush', lastName: 'Ram', email: 'customer@example.com' }
-    });
     // Two opted-in admins with different channels; a third opted out is not returned.
     state.adminFindMany.mockResolvedValue([
       { id: 'admin_1', email: 'a1@example.com', phone: '9888800001', orderNotificationChannels: ['EMAIL', 'WHATSAPP'] },
@@ -668,6 +665,97 @@ describe('order-processing worker error and retry behavior', () => {
 
     expect(state.tx.inventory.updateMany).not.toHaveBeenCalled();
     expect(state.notificationsAdd).not.toHaveBeenCalledWith('generate-invoice', expect.anything(), expect.anything());
+  });
+
+  // Queued after the commit, a crash in between lost them for good: the marker row was
+  // already there, so every retry said "done".
+  describe('the queued side effects belong to the stock transaction', () => {
+    type OutboxRow = { queueName: string; jobName: string; jobId: string };
+    const txWithOutbox = state.tx as typeof state.tx & { outboxMessage?: { create: ReturnType<typeof vi.fn> } };
+    const useOutbox = () => {
+      const create = vi.fn(async (_args: { data: OutboxRow }) => ({ id: 'outbox_1' }));
+      txWithOutbox.outboxMessage = { create };
+      return create;
+    };
+    const useOrder = (paymentMode: 'COD' | 'PREPAID', inStock = true) => {
+      const payment = { id: 'payment_o', orderId: 'order_o', status: paymentMode === 'COD' ? 'CREATED' : 'CAPTURED' };
+      state.tx.order.findUnique.mockResolvedValue({
+        id: 'order_o',
+        orderNumber: 'ORD-O',
+        userId: 'user_1',
+        status: 'CONFIRMED',
+        discountAmount: 0,
+        coupons: [],
+        total: 10000,
+        paymentMode,
+        shippingAddress: {},
+        user: { email: 'customer@example.com', phone: null },
+        items: [{ variantId: 'variant_1', quantity: 1 }],
+        payment
+      });
+      state.tx.payment.findFirst.mockResolvedValue(payment);
+      state.tx.order.updateMany.mockResolvedValue({ count: 1 });
+      state.tx.orderStatusHistory.findFirst.mockResolvedValue(null);
+      state.tx.inventory.updateMany.mockResolvedValue({ count: inStock ? 1 : 0 });
+      state.adminFindMany.mockResolvedValue([
+        { id: 'admin_1', email: 'a1@example.com', phone: null, orderNotificationChannels: ['EMAIL'] }
+      ]);
+    };
+    const run = (triggeredBy: string) =>
+      state.processor?.({
+        name: 'process-order-update',
+        data: { orderId: 'order_o', toStatus: 'CONFIRMED', triggeredBy, providerPaymentId: 'pay_o' }
+      });
+
+    afterEach(() => {
+      delete txWithOutbox.outboxMessage;
+    });
+
+    it('writes every job as an outbox row through the transaction client', async () => {
+      boot();
+      useOrder('COD');
+      const create = useOutbox();
+      await run('COD_ORDER_CREATED');
+      expect(create.mock.calls.map(([{ data }]) => [data.queueName, data.jobName, data.jobId])).toEqual([
+        ['notifications', 'send-primary', 'notifications-primary-order_o-OrderConfirmed'],
+        ['notifications', 'send-email', 'admin-new-order-email-order_o-admin_1'],
+        ['orderProcessing', 'generate-invoice', 'generate-invoice-order_o'],
+        ['analytics', 'record-event', 'analytics-PURCHASE-order-order_o']
+      ]);
+      expect(state.notificationsAdd).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['COD', 'COD_ORDER_CREATED', [['notifications', 'send-primary']]],
+      ['PREPAID', 'PREPAID_CONFIRMED', [['notifications', 'send-primary'], ['refunds', 'initiate-razorpay-refund']]]
+    ] as const)('%s: an auto-cancel queues its message and refund with the cancellation', async (mode, trigger, jobs) => {
+      boot();
+      useOrder(mode, false);
+      const create = useOutbox();
+      await run(trigger);
+      expect(create.mock.calls.map(([{ data }]) => [data.queueName, data.jobName])).toEqual(jobs);
+      expect(state.notificationsAdd).not.toHaveBeenCalled();
+    });
+
+    it('fails the job when a row cannot be written, so the transaction rolls back and is retried', async () => {
+      boot();
+      useOrder('COD');
+      useOutbox().mockRejectedValueOnce(new Error('connection lost'));
+      await expect(run('COD_ORDER_CREATED')).rejects.toThrow('connection lost');
+    });
+
+    it('an admin alert that cannot be built does not stop the sale', async () => {
+      boot();
+      useOrder('COD');
+      const create = useOutbox();
+      state.adminFindMany.mockResolvedValue([{ id: 'admin_1', email: 'a1@example.com', orderNotificationChannels: 5 }]);
+      await run('COD_ORDER_CREATED');
+      expect(create.mock.calls.map(([{ data }]) => data.jobName)).toEqual([
+        'send-primary',
+        'generate-invoice',
+        'record-event'
+      ]);
+    });
   });
 
   describe('born-confirmed order that moved on before its side effects ran', () => {
