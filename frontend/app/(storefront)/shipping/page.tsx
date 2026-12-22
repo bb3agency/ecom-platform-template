@@ -121,7 +121,7 @@ export default async function ShippingPolicyPage() {
 
           <div className="mt-10 rounded-[16px] border border-[#e3ebe1] bg-[#faf9f7] p-5 sm:p-6">
             <p className="text-sm font-medium text-[#767676]">
-              <strong className="text-[#23403d]">Questions about your delivery?</strong>{" "}
+              <strong className="text-[#23403d]">Questions about your {deliveryEnabled ? "delivery" : "order"}?</strong>{" "}
               Contact us at{" "}
               <a
                 href="mailto:hello@raghavaorganics.com"
