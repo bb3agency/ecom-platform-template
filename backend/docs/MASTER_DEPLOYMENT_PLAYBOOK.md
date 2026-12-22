@@ -1995,6 +1995,7 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | `API_PREFIX` | No | `/api/v1` | Route prefix for all API endpoints. Default: `/api/v1`. |
 | `LOG_LEVEL` | No | `info` | Pino log level: `fatal`, `error`, `warn`, `info`, `debug`, `trace`. |
 | `CART_RESERVATION_TTL_MINUTES` | No | `20` | How long a hot-SKU reservation holds stock. Default: `20`. |
+| `CART_RESERVATION_MAX_HOLD_MINUTES` | No | `120` | Ceiling on renewing one stock hold, counted from when it was first taken. Every cart touch renews the hold for another TTL until then. Default: `120`; values below the TTL are treated as the TTL. |
 | `LOAD_SHED_MODE` | No | `normal` | Load-shed override: `normal`, `reduced`, `emergency`. Redis override takes precedence. Default: `normal`. |
 | `ENABLE_VERBOSE_VALIDATION_ERRORS` | No | `false` | Verbose Ajv validation errors (dev only). **Must be `false` in production.** |
 

@@ -54,6 +54,16 @@ function isConfigNotReadyRejection(result: PromiseSettledResult<unknown>): boole
 const GUEST_CART_TTL_DAYS = 30;
 const GUEST_COUPON_USAGE_TTL_SECONDS = 365 * 24 * 60 * 60;
 const CART_RESERVATION_TTL_MINUTES = Number(process.env.CART_RESERVATION_TTL_MINUTES ?? 20);
+/**
+ * Longest a cart may keep renewing one hold, counted from when the hold was first taken.
+ * Every cart touch pushes the expiry forward, so without a ceiling a shopper (or script)
+ * that re-quantifies a line every few minutes would keep the last units off sale for ever.
+ * Never shorter than one TTL.
+ */
+const CART_RESERVATION_MAX_HOLD_MINUTES = Math.max(
+  Number(process.env.CART_RESERVATION_MAX_HOLD_MINUTES ?? 120) || 120,
+  CART_RESERVATION_TTL_MINUTES
+);
 const HOT_SKU_VARIANT_IDS = new Set(
   (process.env.HOT_SKU_VARIANT_IDS ?? '')
     .split(',')
@@ -105,37 +115,19 @@ export class CartService {
     tx: Prisma.TransactionClient,
     input: { itemId: string; expectedQuantity: number; nextQuantity: number }
   ): Promise<void> {
-    const cartItemDelegate = tx.cartItem as unknown as {
-      updateMany?: (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => Promise<{ count: number }>;
-      update: (args: { where: { id: string }; data: Record<string, unknown> }) => Promise<unknown>;
-    };
-    const preferUpdateForMock =
-      typeof cartItemDelegate.update === 'function' &&
-      'mock' in (cartItemDelegate.update as unknown as Record<string, unknown>);
-
-    if (cartItemDelegate.updateMany && !preferUpdateForMock) {
-      const updateResult = await cartItemDelegate.updateMany({
-        where: {
-          id: input.itemId,
-          quantity: input.expectedQuantity
-        },
-        data: {
-          quantity: input.nextQuantity
-        }
-      });
-
-      if (updateResult.count === 0) {
-        throw new AppError(ERROR_CODES.CONFLICT, 'Cart item changed concurrently. Please retry.', 409);
-      }
-      return;
-    }
-
-    await cartItemDelegate.update({
-      where: { id: input.itemId },
+    const updateResult = await tx.cartItem.updateMany({
+      where: {
+        id: input.itemId,
+        quantity: input.expectedQuantity
+      },
       data: {
         quantity: input.nextQuantity
       }
     });
+
+    if (updateResult.count === 0) {
+      throw new AppError(ERROR_CODES.CONFLICT, 'Cart item changed concurrently. Please retry.', 409);
+    }
   }
 
   async getCart(userId: string | undefined, sessionToken: string | undefined) {
@@ -293,6 +285,7 @@ export class CartService {
       }
       await this.upsertReservation(cart.id, variant.id, requestedQuantity, tx);
       await this.extendCartReservationWindow(cart.id, tx);
+      await this.restoreLapsedReservations(cart.id, tx);
     });
 
     const updated = await this.getCartWithItems(cart.id);
@@ -334,6 +327,7 @@ export class CartService {
       });
       await this.upsertReservation(cart.id, item.variant.id, input.quantity, tx);
       await this.extendCartReservationWindow(cart.id, tx);
+      await this.restoreLapsedReservations(cart.id, tx);
     });
 
     const updated = await this.getCartWithItems(cart.id);
@@ -361,6 +355,7 @@ export class CartService {
         });
       }
       await this.extendCartReservationWindow(cart.id, tx);
+      await this.restoreLapsedReservations(cart.id, tx);
     });
     const updated = await this.getCartWithItems(cart.id);
     await this.enqueueAnalyticsEvent(
@@ -449,39 +444,45 @@ export class CartService {
         const existing = await tx.cartItem.findFirst({
           where: { cartId: userCart.id, variantId: guestItem.variantId }
         });
+        const wantedQuantity = (existing?.quantity ?? 0) + guestItem.quantity;
+        // The guest cart is this same shopper: its own hold on the item being merged is not
+        // someone else's stock, so both carts are excluded from the "reserved elsewhere" sum.
+        const available = await this.resolveAvailableInventory(guestItem.variantId, userCart.id, tx, guestCart.id);
+        // A short line is merged at what is in stock instead of throwing. This runs at sign-in:
+        // an exception rolls back every line, and the shopper finds an empty cart. A line with
+        // nothing available keeps the guest quantity, and checkout names it as out of stock.
+        const mergedQuantity =
+          available > 0
+            ? Math.max(Math.min(wantedQuantity, available), existing?.quantity ?? 0)
+            : (existing?.quantity ?? guestItem.quantity);
         if (existing) {
-          const mergedQuantity = existing.quantity + guestItem.quantity;
-          const available = await this.resolveAvailableInventory(guestItem.variantId, userCart.id, tx);
-          this.assertInventory(available, mergedQuantity);
-          await this.updateCartItemQuantityWithCas(tx, {
-            itemId: existing.id,
-            expectedQuantity: existing.quantity,
-            nextQuantity: mergedQuantity
-          });
-          await this.upsertReservation(
-            userCart.id,
-            guestItem.variantId,
-            mergedQuantity,
-            tx,
-            guestReservation?.expiresAt ?? this.buildReservationExpiryDate()
-          );
+          if (mergedQuantity !== existing.quantity) {
+            await this.updateCartItemQuantityWithCas(tx, {
+              itemId: existing.id,
+              expectedQuantity: existing.quantity,
+              nextQuantity: mergedQuantity
+            });
+          }
         } else {
-          const available = await this.resolveAvailableInventory(guestItem.variantId, userCart.id, tx);
-          this.assertInventory(available, guestItem.quantity);
           await tx.cartItem.create({
             data: {
               cartId: userCart.id,
               variantId: guestItem.variantId,
-              quantity: guestItem.quantity,
+              quantity: mergedQuantity,
               priceSnapshot: guestItem.priceSnapshot
             }
           });
+        }
+        const heldQuantity = Math.min(mergedQuantity, available);
+        if (heldQuantity > 0) {
           await this.upsertReservation(
             userCart.id,
             guestItem.variantId,
-            guestItem.quantity,
+            heldQuantity,
             tx,
-            guestReservation?.expiresAt ?? this.buildReservationExpiryDate()
+            guestReservation
+              ? { expiresAt: guestReservation.expiresAt, heldSince: guestReservation.createdAt }
+              : undefined
           );
         }
       }
@@ -503,6 +504,7 @@ export class CartService {
 
       await tx.cart.delete({ where: { id: guestCart.id } });
       await this.extendCartReservationWindow(userCart.id, tx);
+      await this.restoreLapsedReservations(userCart.id, tx);
       const merged = await this.getCartWithItems(userCart.id, tx);
       return {
         cart: await this.serializeCartForClient(merged, false, tx),
@@ -1601,7 +1603,9 @@ export class CartService {
   private async resolveAvailableInventory(
     variantId: string,
     currentCartId: string,
-    tx?: Prisma.TransactionClient
+    tx?: Prisma.TransactionClient,
+    /** Another cart of the same shopper (the guest cart during a sign-in merge). */
+    alsoOwnCartId?: string
   ): Promise<number> {
     const client = tx ?? this.fastify.prisma;
     const inventoryDelegate = (client as unknown as { inventory?: Prisma.TransactionClient['inventory'] }).inventory;
@@ -1620,7 +1624,7 @@ export class CartService {
     const reservedByOtherCarts = await reservationDelegate.aggregate({
       where: {
         variantId,
-        cartId: { not: currentCartId },
+        cartId: alsoOwnCartId ? { notIn: [currentCartId, alsoOwnCartId] } : { not: currentCartId },
         expiresAt: { gt: new Date() }
       },
       _sum: { quantity: true }
@@ -1629,12 +1633,30 @@ export class CartService {
     return Math.max((inventory?.quantity ?? 0) - reservedQuantity, 0);
   }
 
+  /**
+   * True when a hold taken at `heldSince` cannot be renewed for another full TTL without
+   * passing CART_RESERVATION_MAX_HOLD_MINUTES. Such a hold runs out where it is; once the
+   * minute-by-minute sweep has removed the lapsed row, the cart may take a new hold if the
+   * stock is still there.
+   */
+  private isReservationHoldCapped(heldSince: Date): boolean {
+    return heldSince.getTime() <= this.reservationRenewalCutoff().getTime();
+  }
+
+  /** Holds first taken at or before this moment are at their ceiling. */
+  private reservationRenewalCutoff(): Date {
+    return new Date(
+      Date.now() + (CART_RESERVATION_TTL_MINUTES - CART_RESERVATION_MAX_HOLD_MINUTES) * 60 * 1000
+    );
+  }
+
   private async upsertReservation(
     cartId: string,
     variantId: string,
     quantity: number,
     tx?: Prisma.TransactionClient,
-    expiresAt?: Date
+    /** Carries a hold over from another cart (sign-in merge) with its age, so moving it is not a renewal. */
+    carriedHold?: { expiresAt: Date; heldSince: Date }
   ): Promise<void> {
     const client = tx ?? this.fastify.prisma;
     const reservationDelegate = (client as unknown as { cartReservation?: Prisma.TransactionClient['cartReservation'] })
@@ -1642,23 +1664,31 @@ export class CartService {
     if (!reservationDelegate) {
       return;
     }
+    const where = { cartId_variantId: { cartId, variantId } };
+    const current = await reservationDelegate.findUnique({
+      where,
+      select: { expiresAt: true, createdAt: true }
+    });
+    const now = new Date();
+    const expiresAt = carriedHold?.expiresAt ?? this.buildReservationExpiryDate();
+    let window: { expiresAt?: Date; createdAt?: Date } = { expiresAt };
+    if (current && this.isReservationHoldCapped(current.createdAt)) {
+      // Changing the quantity must not renew a hold that has reached its ceiling.
+      window = {};
+    } else if (current && current.expiresAt <= now) {
+      // The previous hold lapsed while the cart was idle: this is a new one.
+      window = { expiresAt, createdAt: now };
+    }
     await reservationDelegate.upsert({
-      where: {
-        cartId_variantId: {
-          cartId,
-          variantId
-        }
-      },
+      where,
       create: {
         cartId,
         variantId,
         quantity,
-        expiresAt: expiresAt ?? this.buildReservationExpiryDate()
+        expiresAt,
+        ...(carriedHold ? { createdAt: carriedHold.heldSince } : {})
       },
-      update: {
-        quantity,
-        expiresAt: expiresAt ?? this.buildReservationExpiryDate()
-      }
+      update: { quantity, ...window }
     });
   }
 
@@ -1669,15 +1699,51 @@ export class CartService {
     if (!reservationDelegate) {
       return;
     }
+    const expiresAt = this.buildReservationExpiryDate();
     await reservationDelegate.updateMany({
       where: {
         cartId,
-        expiresAt: { gt: new Date() }
+        // Live holds only, and never backwards: checkout grants a longer window than the cart.
+        expiresAt: { gt: new Date(), lt: expiresAt },
+        createdAt: { gt: this.reservationRenewalCutoff() }
       },
-      data: {
-        expiresAt: this.buildReservationExpiryDate()
-      }
+      data: { expiresAt }
     });
+  }
+
+  /**
+   * Take the hold again for cart lines whose reservation lapsed while the cart sat idle.
+   * Extending only touches holds that are still alive, so without this one idle period left
+   * the rest of the cart unprotected for good. Each line takes what is available now (other
+   * carts may have claimed the stock since); a line that finds nothing simply stays unheld.
+   */
+  private async restoreLapsedReservations(cartId: string, tx: Prisma.TransactionClient): Promise<void> {
+    const reservationDelegate = (tx as unknown as { cartReservation?: Prisma.TransactionClient['cartReservation'] })
+      .cartReservation;
+    if (!reservationDelegate) {
+      return;
+    }
+    const items = await tx.cartItem.findMany({
+      where: { cartId },
+      select: { variantId: true, quantity: true }
+    });
+    const reservations = await reservationDelegate.findMany({
+      where: { cartId },
+      select: { variantId: true, expiresAt: true, createdAt: true }
+    });
+    const now = new Date();
+    const holdByVariant = new Map(reservations.map((reservation) => [reservation.variantId, reservation]));
+    for (const item of items) {
+      const hold = holdByVariant.get(item.variantId);
+      if (hold && (hold.expiresAt > now || this.isReservationHoldCapped(hold.createdAt))) {
+        continue;
+      }
+      const available = await this.resolveAvailableInventory(item.variantId, cartId, tx);
+      const quantity = Math.min(item.quantity, available);
+      if (quantity > 0) {
+        await this.upsertReservation(cartId, item.variantId, quantity, tx);
+      }
+    }
   }
 
   private resolveCouponEligibleSubtotal(

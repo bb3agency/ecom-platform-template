@@ -4,7 +4,7 @@ import { CartService } from './cart.service';
 
 describe('CartService price snapshot behavior', () => {
   it('keeps existing priceSnapshot unchanged when adding quantity to existing item', async () => {
-    const cartItemUpdate = vi.fn().mockResolvedValue(undefined);
+    const cartItemUpdateMany = vi.fn().mockResolvedValue({ count: 1 });
     const fastify = {
       prisma: {
         storeSettings: {
@@ -32,7 +32,7 @@ describe('CartService price snapshot behavior', () => {
             quantity: 1,
             priceSnapshot: 5000
           }),
-          update: cartItemUpdate
+          updateMany: cartItemUpdateMany
         },
         productVariant: {
           findFirst: vi.fn().mockResolvedValue({
@@ -55,14 +55,14 @@ describe('CartService price snapshot behavior', () => {
     const service = new CartService(fastify);
     await service.addItem('user_1', undefined, { variantId: 'variant_1', quantity: 2 });
 
-    expect(cartItemUpdate).toHaveBeenCalledWith({
-      where: { id: 'item_1' },
+    expect(cartItemUpdateMany).toHaveBeenCalledWith({
+      where: { id: 'item_1', quantity: 1 },
       data: { quantity: 3 }
     });
   });
 
   it('keeps existing priceSnapshot unchanged when updating quantity', async () => {
-    const cartItemUpdate = vi.fn().mockResolvedValue(undefined);
+    const cartItemUpdateMany = vi.fn().mockResolvedValue({ count: 1 });
     const fastify = {
       prisma: {
         storeSettings: {
@@ -96,7 +96,7 @@ describe('CartService price snapshot behavior', () => {
               product: { id: 'product_1', isActive: true }
             }
           }),
-          update: cartItemUpdate
+          updateMany: cartItemUpdateMany
         }
       }
     } as unknown as FastifyInstance;
@@ -104,8 +104,8 @@ describe('CartService price snapshot behavior', () => {
     const service = new CartService(fastify);
     await service.updateItem('user_1', undefined, 'item_1', { quantity: 4 });
 
-    expect(cartItemUpdate).toHaveBeenCalledWith({
-      where: { id: 'item_1' },
+    expect(cartItemUpdateMany).toHaveBeenCalledWith({
+      where: { id: 'item_1', quantity: 1 },
       data: { quantity: 4 }
     });
   });
