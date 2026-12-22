@@ -1337,6 +1337,7 @@ All core documentation synchronized with final security model:
 - `docs/CLIENT_VPS_SETUP_GUIDE.md` §11: Added maintenance page deployment instructions as a sub-bullet of the nginx setup step.
 
 *Invariants established:*
+- **Superseded (Dec 2026):** the two load-shed rules below shed checkout for up to 24 hours before a scheduled restart, and only in Redis. The worker now sheds in the durable `MaintenanceState` when the job fires and lifts it before the signal; see `OPS_CONTROL_PLANE_GUIDE.md`.
 - `scheduleRestart` MUST call `setLoadShedModeViaRedis(redis, 'emergency')` before enqueue. If Redis set fails, alert is sent but the job is still enqueued.
 - The `scheduled-process-restart` worker handler MUST call `publisher.set(LOAD_SHED_MODE_KEY, 'normal')` before `publishRestartSignal()`. Failure is swallowed — it must never block the restart.
 - `/etc/nginx/maintenance/maintenance.html` MUST be deployed on every VPS before nginx is enabled. The `nginx/maintenance.html` source file is the single source of truth.

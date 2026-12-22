@@ -1,10 +1,10 @@
+import { invalidateMaintenanceProcessCache } from '@common/reliability/maintenance-state';
 import crypto from 'crypto';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ERROR_CODES } from '@common/errors/error-codes';
 import * as alertModule from '@modules/notifications/notification-failure-alert';
-import { LOAD_SHED_MODE_KEY } from '@common/reliability/load-shed.guard';
 import { encryptOpsConfigValue, maskSecretValue } from '@common/security/ops-config-crypto';
 import { OpsService } from './ops.service';
 
@@ -115,7 +115,8 @@ function createOpsServiceHarness() {
       // initialises from the legacy 'normal' default.
       maintenanceState: {
         findUnique: vi.fn(async () => null),
-        upsert: vi.fn(async () => ({}))
+        upsert: vi.fn(async () => ({})),
+        updateMany: vi.fn(async () => ({ count: 1 }))
       }
     },
     redis: {
@@ -131,7 +132,8 @@ function createOpsServiceHarness() {
         add: vi.fn(async () => undefined)
       },
       cartCleanup: {
-        add: vi.fn(async () => undefined)
+        add: vi.fn(async () => undefined),
+        remove: vi.fn(async () => 1)
       }
     },
     log: {
@@ -960,9 +962,16 @@ describe('OpsService failcase coverage', () => {
     expect(cartCleanupAdd).toHaveBeenCalledWith(
       'scheduled-process-restart',
       expect.objectContaining({ requestedBy: 'ops_1' }),
-      expect.objectContaining({ delay: 5 * 60_000 })
+      // One attempt: BullMQ retrying this job would restart the platform again.
+      expect.objectContaining({ delay: 5 * 60_000, attempts: 1 })
     );
-    expect(mocks.redisSet).toHaveBeenCalledWith(LOAD_SHED_MODE_KEY, 'emergency');
+    // Nothing is shed while the restart is only scheduled; it can be a day away.
+    expect(mocks.redisSet).not.toHaveBeenCalledWith('ops:load_shed:mode', expect.anything());
+    const { maintenanceState } = (fastify as unknown as {
+      prisma: { maintenanceState: { upsert: ReturnType<typeof vi.fn>; updateMany: ReturnType<typeof vi.fn> } };
+    }).prisma;
+    expect(maintenanceState.upsert).not.toHaveBeenCalled();
+    expect(maintenanceState.updateMany).not.toHaveBeenCalled();
     expect(mocks.opsAuditLogCreate).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({ actionType: 'CONTAINER_RESTART' })
@@ -970,7 +979,7 @@ describe('OpsService failcase coverage', () => {
     );
   });
 
-  it('scheduleRestart wraps enqueue failure in structured AppError and rolls back load-shed', async () => {
+  it('scheduleRestart wraps enqueue failure in structured AppError', async () => {
     const { service, fastify, mocks } = createOpsServiceHarness();
     const cartCleanupAdd = (fastify as unknown as { queues: { cartCleanup: { add: ReturnType<typeof vi.fn> } } }).queues.cartCleanup.add;
     cartCleanupAdd.mockRejectedValueOnce(new Error('Redis ECONNREFUSED'));
@@ -984,7 +993,6 @@ describe('OpsService failcase coverage', () => {
       failedAttempts: 0
     });
     mocks.opsOtpChallengeUpdateMany.mockResolvedValueOnce({ count: 1 });
-    mocks.redisGet.mockResolvedValueOnce('normal');
 
     const alertSpy = vi.spyOn(alertModule, 'sendTechnicalFailureAlert').mockResolvedValue(undefined);
     afterEach(() => vi.restoreAllMocks());
@@ -1008,8 +1016,6 @@ describe('OpsService failcase coverage', () => {
       })
     });
 
-    expect(mocks.redisSet).toHaveBeenCalledWith(LOAD_SHED_MODE_KEY, 'emergency');
-    expect(mocks.redisSet).toHaveBeenCalledWith(LOAD_SHED_MODE_KEY, 'normal');
     expect(alertSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         failureStage: 'QUEUE_ENQUEUE',
@@ -1475,6 +1481,50 @@ describe('OpsService failcase coverage', () => {
 
     // No activation job enqueued when exiting maintenance.
     expect(cartCleanupAdd).not.toHaveBeenCalled();
+  });
+
+  it('removes the cutover job of the pending window it cancels', async () => {
+    invalidateMaintenanceProcessCache();
+    const { service, mocks, fastify } = createOpsServiceHarness();
+    mocks.opsOtpChallengeFindUnique.mockResolvedValueOnce({
+      id: 'challenge_3',
+      opsUserId: 'ops_1',
+      action: 'load-shed-change',
+      codeHash: hashOtp('345678'),
+      status: 'PENDING',
+      expiresAt: new Date(Date.now() + 60000),
+      failedAttempts: 0
+    });
+    mocks.opsOtpChallengeUpdateMany.mockResolvedValueOnce({ count: 1 });
+    const setAt = new Date();
+    const harness = fastify as unknown as {
+      prisma: { maintenanceState: { findUnique: ReturnType<typeof vi.fn> } };
+      queues: { cartCleanup: { remove: ReturnType<typeof vi.fn> } };
+    };
+    harness.prisma.maintenanceState.findUnique.mockResolvedValueOnce({
+      mode: 'maintenance',
+      phase: 'pending',
+      pendingUntil: new Date(setAt.getTime() + 120_000),
+      activatedAt: null,
+      reason: 'planned',
+      setByOpsUserId: 'ops_1',
+      setAt,
+      updatedAt: setAt
+    });
+
+    await service.setLoadShedModeDirect({
+      request: { id: 'req_4', server: { redis: { set: mocks.redisSet } } } as unknown as import('fastify').FastifyRequest,
+      requesterId: 'ops_1',
+      mode: 'normal',
+      reason: 'Cancelled',
+      challengeId: 'challenge_3',
+      otpCode: '345678',
+      requestIp: '127.0.0.1',
+      requestPath: '/api/v1/ops/load-shed',
+      method: 'POST'
+    });
+
+    expect(harness.queues.cartCleanup.remove).toHaveBeenCalledWith(`maintenance-activation-${setAt.getTime()}`);
   });
 
   it('getLoadShedStatus returns full snapshot (mode + phase + pendingUntil)', async () => {

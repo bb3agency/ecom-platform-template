@@ -5,11 +5,10 @@ import {
   getLoadShedMode,
   invalidateLoadShedProcessCache,
   loadShedGuard,
-  setLoadShedMode,
   shouldBlockForMaintenance
 } from './load-shed.guard';
 import {
-  invalidateMaintenanceProcessCache,
+  resetMaintenanceStateForTests,
   MAINTENANCE_STATE_REDIS_KEY,
   type MaintenanceStateRecord
 } from './maintenance-state';
@@ -34,7 +33,6 @@ type MockRequest = {
 function buildRequest(
   route: string,
   method = 'GET',
-  modeFromRedis: string | null = 'normal',
   maintenanceStateRecord: MaintenanceStateRecord | null = null
 ): MockRequest {
   const redis = {
@@ -42,7 +40,7 @@ function buildRequest(
       if (key === MAINTENANCE_STATE_REDIS_KEY && maintenanceStateRecord) {
         return JSON.stringify(maintenanceStateRecord);
       }
-      return modeFromRedis;
+      return null;
     }),
     set: vi.fn(async () => 'OK')
   };
@@ -54,7 +52,15 @@ function buildRequest(
       redis,
       prisma: {
         maintenanceState: {
-          findUnique: vi.fn(async () => null)
+          findUnique: vi.fn(async () =>
+            maintenanceStateRecord && {
+              ...maintenanceStateRecord,
+              pendingUntil: maintenanceStateRecord.pendingUntil ? new Date(maintenanceStateRecord.pendingUntil) : null,
+              activatedAt: maintenanceStateRecord.activatedAt ? new Date(maintenanceStateRecord.activatedAt) : null,
+              setAt: new Date(maintenanceStateRecord.setAt),
+              updatedAt: new Date(maintenanceStateRecord.updatedAt)
+            }
+          )
         }
       }
     }
@@ -73,19 +79,17 @@ const NORMAL_STATE: MaintenanceStateRecord = {
 };
 
 describe('load shed guard', () => {
-  beforeEach(async () => {
+  beforeEach(() => {
     vi.unstubAllEnvs();
     invalidateLoadShedProcessCache();
-    invalidateMaintenanceProcessCache();
-    const request = buildRequest('/api/v1/health');
-    await setLoadShedMode(request as never, 'normal');
+    resetMaintenanceStateForTests();
   });
 
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     invalidateLoadShedProcessCache();
-    invalidateMaintenanceProcessCache();
+    resetMaintenanceStateForTests();
   });
 
   it('allows always-allowed routes in emergency mode', async () => {
@@ -114,14 +118,26 @@ describe('load shed guard', () => {
     await expect(loadShedGuard(request as never, {} as never)).rejects.toBeInstanceOf(AppError);
   });
 
-  it('reads and updates load shed mode via helpers', async () => {
-    const request = buildRequest('/api/v1/admin/orders', 'GET', 'reduced');
+  it('sheds by the durable mode and starts no new payment while doing so', async () => {
+    const emergency = { ...NORMAL_STATE, mode: 'emergency' as const };
+    const guard = (route: string) =>
+      loadShedGuard(buildRequest(route, 'POST', emergency) as never, {} as never);
 
-    await setLoadShedMode(request as never, 'reduced');
-    const mode = await getLoadShedMode(request as never);
+    expect(await getLoadShedMode(buildRequest('/api/v1/cart', 'GET', emergency) as never)).toBe('emergency');
+    await expect(guard('/api/v1/payments/prepare-checkout')).rejects.toBeInstanceOf(AppError);
+    // Money may already be captured here, so the order must still be recorded.
+    await expect(guard('/api/v1/payments/confirm-prepaid')).resolves.toBeUndefined();
+  });
 
-    expect(mode).toBe('reduced');
-    expect(request.server.redis.set).toHaveBeenCalledWith('ops:load_shed:mode', 'reduced');
+  it('keeps shedding when the state cannot be read any more', async () => {
+    const start = Date.now();
+    await getLoadShedMode(buildRequest('/x', 'GET', { ...NORMAL_STATE, mode: 'emergency' }) as never);
+    vi.spyOn(Date, 'now').mockReturnValue(start + 60_000);
+    const request = buildRequest('/api/v1/orders', 'POST');
+    request.server.prisma.maintenanceState.findUnique.mockRejectedValue(new Error('db down'));
+    request.server.redis.get.mockRejectedValue(new Error('redis down'));
+
+    await expect(loadShedGuard(request as never, {} as never)).rejects.toBeInstanceOf(AppError);
   });
 
   describe('maintenance mode', () => {
@@ -143,66 +159,66 @@ describe('load shed guard', () => {
     };
 
     it('blocks storefront catalogue when maintenance is active', async () => {
-      const request = buildRequest('/api/v1/products/list', 'GET', null, activeState);
+      const request = buildRequest('/api/v1/products/list', 'GET', activeState);
       invalidateLoadShedProcessCache();
-      invalidateMaintenanceProcessCache();
+      resetMaintenanceStateForTests();
 
       await expect(loadShedGuard(request as never, {} as never)).rejects.toBeInstanceOf(AppError);
     });
 
     it('allows ops routes when maintenance is active', async () => {
-      const request = buildRequest('/api/v1/ops/load-shed', 'GET', null, activeState);
+      const request = buildRequest('/api/v1/ops/load-shed', 'GET', activeState);
       invalidateLoadShedProcessCache();
-      invalidateMaintenanceProcessCache();
+      resetMaintenanceStateForTests();
 
       await expect(loadShedGuard(request as never, {} as never)).resolves.toBeUndefined();
     });
 
     it('allows /api/v1/maintenance/status when active so banner can poll', async () => {
-      const request = buildRequest('/api/v1/maintenance/status', 'GET', null, activeState);
+      const request = buildRequest('/api/v1/maintenance/status', 'GET', activeState);
       invalidateLoadShedProcessCache();
-      invalidateMaintenanceProcessCache();
+      resetMaintenanceStateForTests();
 
       await expect(loadShedGuard(request as never, {} as never)).resolves.toBeUndefined();
     });
 
     it('allows webhooks during maintenance so providers can settle', async () => {
-      const request = buildRequest('/api/v1/payments/webhook', 'POST', null, activeState);
+      const request = buildRequest('/api/v1/payments/webhook', 'POST', activeState);
       invalidateLoadShedProcessCache();
-      invalidateMaintenanceProcessCache();
+      resetMaintenanceStateForTests();
 
       await expect(loadShedGuard(request as never, {} as never)).resolves.toBeUndefined();
     });
 
     it('blocks new checkout mutations during pending phase', async () => {
-      const request = buildRequest('/api/v1/orders', 'POST', null, pendingState);
+      const request = buildRequest('/api/v1/orders', 'POST', pendingState);
       invalidateLoadShedProcessCache();
-      invalidateMaintenanceProcessCache();
+      resetMaintenanceStateForTests();
 
       await expect(loadShedGuard(request as never, {} as never)).rejects.toBeInstanceOf(AppError);
     });
 
     it('keeps payment verify reachable during pending so in-flight payments settle', async () => {
-      const request = buildRequest('/api/v1/payments/verify', 'POST', null, pendingState);
+      const request = buildRequest('/api/v1/payments/verify', 'POST', pendingState);
       invalidateLoadShedProcessCache();
-      invalidateMaintenanceProcessCache();
+      resetMaintenanceStateForTests();
 
       await expect(loadShedGuard(request as never, {} as never)).resolves.toBeUndefined();
     });
 
     it('keeps payment retry reachable during pending so in-flight payments settle', async () => {
-      const request = buildRequest('/api/v1/payments/retry', 'POST', null, pendingState);
+      const request = buildRequest('/api/v1/payments/retry', 'POST', pendingState);
       invalidateLoadShedProcessCache();
-      invalidateMaintenanceProcessCache();
+      resetMaintenanceStateForTests();
 
       await expect(loadShedGuard(request as never, {} as never)).resolves.toBeUndefined();
     });
 
     it('allows storefront reads during pending phase', async () => {
       // Pending = warning banner phase, the storefront still serves.
-      const request = buildRequest('/api/v1/products/list', 'GET', null, pendingState);
+      const request = buildRequest('/api/v1/products/list', 'GET', pendingState);
       invalidateLoadShedProcessCache();
-      invalidateMaintenanceProcessCache();
+      resetMaintenanceStateForTests();
 
       await expect(loadShedGuard(request as never, {} as never)).resolves.toBeUndefined();
     });

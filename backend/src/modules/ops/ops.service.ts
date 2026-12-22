@@ -5,8 +5,9 @@ import { normalizeStoredOpsPermissions } from '@common/auth/ops-permissions';
 import { assertTurnstileToken } from '@common/auth/turnstile-verify';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
-import { invalidateLoadShedProcessCache, LOAD_SHED_MODE_KEY, setLoadShedMode, setLoadShedModeViaRedis } from '@common/reliability/load-shed.guard';
+import { invalidateLoadShedProcessCache } from '@common/reliability/load-shed.guard';
 import {
+  buildMaintenanceActivationJobId,
   DEFAULT_MAINTENANCE_PENDING_WINDOW_MS,
   invalidateMaintenanceProcessCache,
   readMaintenanceState,
@@ -2174,7 +2175,7 @@ export class OpsService {
           setByOpsUserId: input.requesterId,
           setAt: nowIso
         };
-        activationJobId = `maintenance-activation-${nowMs}`;
+        activationJobId = buildMaintenanceActivationJobId(nowIso);
       }
     } else {
       // Exiting maintenance (or staying in normal/reduced/emergency). Clear
@@ -2191,19 +2192,26 @@ export class OpsService {
       };
     }
 
-    // Persist to Postgres first (source of truth), then refresh Redis cache
-    // + in-process memo. We deliberately keep the legacy Redis-only key
-    // (`ops:load_shed:mode`) in sync via `setLoadShedMode` so any code path
-    // still consulting it directly sees a consistent mode string.
+    // Persist to Postgres first (source of truth), then refresh the Redis
+    // fallback copy + in-process memo.
     await writeMaintenanceState({ prisma, redis, record: nextRecord, now: () => nowMs });
-    try {
-      await setLoadShedMode(input.request, nextRecord.mode);
-    } catch {
-      // Best-effort — the durable write already succeeded. The mode is
-      // resolved from the maintenance state cache on the next request.
-    }
     invalidateLoadShedProcessCache();
     invalidateMaintenanceProcessCache();
+
+    // The cutover job of a pending window that this change just ended must not cut
+    // over the next one early. The worker also ignores a job whose window is over, so
+    // a failed removal is harmless.
+    if (previous.mode === 'maintenance' && previous.phase === 'pending') {
+      const staleJobId = buildMaintenanceActivationJobId(previous.setAt);
+      try {
+        await this.fastify.queues?.cartCleanup?.remove(staleJobId);
+      } catch (removeErr) {
+        this.fastify.log.warn(
+          { err: removeErr, jobId: staleJobId },
+          '[setLoadShedModeDirect] stale maintenance-activation job could not be removed; the worker will ignore it'
+        );
+      }
+    }
 
     // For maintenance transitions that need an activation job, enqueue it
     // after the durable write succeeds. The worker drains queues + payments
@@ -2747,6 +2755,8 @@ export class OpsService {
    * delayMinutes=0 means "restart now" (fires as soon as the job is picked up).
    * Any positive value delays the job by that many minutes.
    * The job persists in Redis — it survives the ops user logging out.
+   * Nothing is shed while the restart is only scheduled (up to 24 hours): the worker
+   * pauses checkout when the job fires and lifts it before the restart signal.
    * PM2 / Docker restarts the process after process.exit(0).
    */
   async scheduleRestart(input: {
@@ -2795,55 +2805,6 @@ export class OpsService {
       );
     }
 
-    // Snapshot the current load-shed mode so we can roll back if a downstream
-    // step (audit write, enqueue) fails after we flip to 'emergency'.
-    let previousModeRaw: string | null = null;
-    try {
-      const raw = await Promise.resolve(this.fastify.redis.get(LOAD_SHED_MODE_KEY));
-      previousModeRaw = typeof raw === 'string' ? raw : null;
-    } catch {
-      previousModeRaw = null;
-    }
-    const normalizedPrevious = previousModeRaw?.trim().toLowerCase();
-    const previousMode: LoadShedMode =
-      normalizedPrevious === 'reduced' || normalizedPrevious === 'emergency' ? normalizedPrevious : 'normal';
-
-    // Set load-shed to emergency immediately so checkout mutations receive a
-    // clean 503 ("Emergency degraded mode") rather than a connection-refused 502
-    // during the Fastify drain window when the container restarts.
-    try {
-      await setLoadShedModeViaRedis(this.fastify.redis, 'emergency');
-    } catch (loadShedErr) {
-      this.fastify.log.error(
-        { err: loadShedErr, opsUserId: input.opsUserId, jobId },
-        '[scheduleRestart] failed to set load-shed mode to emergency'
-      );
-      void sendTechnicalFailureAlert({
-        prisma: this.fastify.prisma,
-        template: 'ScheduledRestartLoadShed',
-        channel: 'UNKNOWN',
-        recipient: input.opsUserId,
-        errorMessage: loadShedErr instanceof Error ? loadShedErr.message : 'Unable to set load-shed mode to emergency',
-        failureStage: 'CORE_LOGIC',
-        domain: 'ops',
-        component: 'scheduleRestart',
-        jobId
-      });
-      throw new AppError(
-        ERROR_CODES.INTERNAL_ERROR,
-        'Unable to schedule restart right now because load-shed state could not be updated.',
-        503,
-        {
-          kind: 'transient',
-          hintKey: 'ops_restart_load_shed_set_failed',
-          retryable: true,
-          retryAfterSeconds: 2,
-          remediation:
-            'Check Redis connectivity (docker compose ps redis) and retry. If issue persists, restart backend/workers and verify /health.'
-        }
-      );
-    }
-
     // Audit intent BEFORE enqueue — if the queue call fails, the audit record still proves
     // the restart was requested. The cart-cleanup worker handles 'scheduled-process-restart'.
     try {
@@ -2862,14 +2823,6 @@ export class OpsService {
         { err: auditErr, opsUserId: input.opsUserId, jobId },
         '[scheduleRestart] appendAuditLog (REQUESTED) failed'
       );
-      try {
-        await setLoadShedModeViaRedis(this.fastify.redis, previousMode);
-      } catch (rollbackErr) {
-        this.fastify.log.error(
-          { err: rollbackErr, opsUserId: input.opsUserId, jobId, previousMode },
-          '[scheduleRestart] failed to roll back load-shed after audit failure'
-        );
-      }
       if (auditErr instanceof AppError) {
         throw auditErr;
       }
@@ -2892,21 +2845,14 @@ export class OpsService {
       await cartCleanupQueue.add(
         'scheduled-process-restart',
         { requestedBy: input.opsUserId, scheduledFor },
-        { jobId, delay: delayMs }
+        // One attempt: a retry would restart the platform a second time.
+        { jobId, delay: delayMs, attempts: 1 }
       );
     } catch (enqueueErr) {
       this.fastify.log.error(
         { err: enqueueErr, opsUserId: input.opsUserId, jobId },
         '[scheduleRestart] cart-cleanup queue.add(scheduled-process-restart) failed'
       );
-      try {
-        await setLoadShedModeViaRedis(this.fastify.redis, previousMode);
-      } catch (rollbackErr) {
-        this.fastify.log.error(
-          { err: rollbackErr, opsUserId: input.opsUserId, jobId, previousMode },
-          '[scheduleRestart] failed to roll back load-shed after enqueue failure'
-        );
-      }
       void sendTechnicalFailureAlert({
         prisma: this.fastify.prisma,
         template: 'ScheduledRestartEnqueue',

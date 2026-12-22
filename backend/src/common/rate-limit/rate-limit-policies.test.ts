@@ -10,7 +10,9 @@ type MockRequest = {
   server: {
     redis: {
       get: ReturnType<typeof vi.fn>;
+      set: ReturnType<typeof vi.fn>;
     };
+    prisma: { maintenanceState: { findUnique: ReturnType<typeof vi.fn> } };
   };
 };
 
@@ -20,7 +22,7 @@ function buildRequest(args: {
   ip?: string;
   headers?: Record<string, string | undefined>;
   body?: unknown;
-  redisMode?: string | null;
+  durableMode?: string;
 }): MockRequest {
   return {
     url: args.url,
@@ -31,7 +33,27 @@ function buildRequest(args: {
     body: args.body,
     server: {
       redis: {
-        get: vi.fn(async () => args.redisMode ?? 'normal')
+        // A stale leftover of the old Redis-only mode key; must be ignored.
+        get: vi.fn(async (key: string) => (key === 'ops:load_shed:mode' ? 'normal' : null)),
+        set: vi.fn(async () => 'OK')
+      },
+      prisma: {
+        maintenanceState: {
+          findUnique: vi.fn(async () =>
+            args.durableMode
+              ? {
+                  mode: args.durableMode,
+                  phase: null,
+                  pendingUntil: null,
+                  activatedAt: null,
+                  reason: null,
+                  setByOpsUserId: null,
+                  setAt: new Date(),
+                  updatedAt: new Date()
+                }
+              : null
+          )
+        }
       }
     }
   };
@@ -156,5 +178,11 @@ describe('rate-limit policies', () => {
     // 30% of the admin class limit (180/min since the console-starvation fix).
     expect(adminMax).toBe(54);
     expect(checkoutMax).toBe(30);
+  });
+
+  it('tightens limits by the durable mode, not by the old Redis key', async () => {
+    const { resolveRateLimitMax } = await import('./rate-limit-policies');
+    const request = buildRequest({ url: '/api/v1/admin/users', durableMode: 'emergency' });
+    expect(await resolveRateLimitMax(request as never)).toBe(54);
   });
 });
