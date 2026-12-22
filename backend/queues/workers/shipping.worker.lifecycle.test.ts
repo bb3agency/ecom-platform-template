@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ShippingProviderAdapter } from '@common/interfaces/shipping-provider.interface';
+import { bookingContentKey } from '@common/shipping/booking-intent';
 import { createShippingWorker } from './shipping.worker';
 
 /**
@@ -27,7 +28,13 @@ function matches(row: Row, where: Row): boolean {
   });
 }
 
-function createStore(seed: { order?: Row; shipment?: Row; payment?: Row }) {
+function createStore(seed: {
+  order?: Row;
+  shipment?: Row;
+  payment?: Row;
+  /** Runs when a job takes the order's row lock: what another writer committed just before. */
+  beforeLock?: (db: { order: Row }) => void;
+}) {
   const db = {
     order: {
       id: 'o1',
@@ -138,6 +145,10 @@ function createStore(seed: { order?: Row; shipment?: Row; payment?: Row }) {
       findUnique: async () => ({ quantity: 10, lowStockThreshold: 1, lowStockAlerted: false })
     },
     inventoryAdjustment: { create: async () => undefined },
+    $queryRaw: async () => {
+      seed.beforeLock?.(live);
+      return [];
+    },
     $transaction: async <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => {
       const snapshot = structuredClone(live);
       try {
@@ -272,6 +283,78 @@ describe('re-shipping after the courier cancelled the booking', () => {
 
     expect(adapter.createShipment).not.toHaveBeenCalled();
     expect(store.state().shipment).toMatchObject({ status: 'BOOKED', awbNumber: 'AWB-REAL' });
+  });
+});
+
+describe('a Shiprocket order that never got its AWB', () => {
+  const line = { variantId: 'v1', quantity: 1, totalPrice: 50000 };
+  const interrupted = (sent: { total: number } | null, beforeLock?: (db: { order: Row }) => void) =>
+    createStore({
+      order: { status: 'CONFIRMED', paymentMode: 'COD', total: 50000 },
+      payment: { status: 'CREATED' },
+      shipment: {
+        status: 'PENDING',
+        awbNumber: null,
+        webhookPayload: {
+          bookingIntent: {
+            clientReference: 'ORD-1',
+            startedAt: '2026-12-01T00:00:00.000Z',
+            sweepRequeues: 0,
+            ...(sent ? { contentKey: bookingContentKey({ total: sent.total, paymentMode: 'COD', items: [line] }) } : {})
+          }
+        }
+      },
+      ...(beforeLock ? { beforeLock } : {})
+    });
+  beforeEach(() => {
+    adapter.findShipmentByReference.mockResolvedValue({
+      state: 'found',
+      shiprocketOrderId: 'SR-OLD',
+      shiprocketShipmentId: 'SH-OLD',
+      providerPayload: {}
+    });
+    adapter.createShipment.mockResolvedValue({ awbNumber: 'AWB-NEW', shiprocketOrderId: 'SR-X', providerPayload: {} });
+    adapter.cancelShipment.mockResolvedValue({ cancelled: true, providerPayload: {} });
+  });
+
+  it('is resumed while it still collects the right amount', async () => {
+    await boot(interrupted({ total: 50000 }))('create-shipment', { orderId: 'o1' });
+    expect(adapter.cancelShipment).not.toHaveBeenCalled();
+    expect(adapter.createShipment).toHaveBeenCalledWith(
+      expect.objectContaining({
+        orderNumber: 'ORD-1',
+        existingProviderOrder: { shiprocketOrderId: 'SR-OLD', shiprocketShipmentId: 'SH-OLD' }
+      })
+    );
+  });
+
+  it.each([
+    ['was made for another total', { total: 90000 }],
+    ['has no record of what it was made for', null]
+  ])('is cancelled and booked anew when it %s', async (_label, sent) => {
+    const store = interrupted(sent);
+    await boot(store)('create-shipment', { orderId: 'o1' });
+
+    expect(adapter.cancelShipment).toHaveBeenCalledExactlyOnceWith('SR-OLD');
+    const [booked] = adapter.createShipment.mock.calls[0] as [Row];
+    expect(booked).toMatchObject({ orderNumber: 'ORD-1-R2', amountRupees: 500, paymentMode: 'COD' });
+    expect(booked).not.toHaveProperty('existingProviderOrder');
+    expect(store.state().shipment).toMatchObject({ status: 'BOOKED', awbNumber: 'AWB-NEW' });
+  });
+
+  it('books nothing while Shiprocket has not confirmed that the outdated order is cancelled', async () => {
+    const store = interrupted({ total: 90000 });
+    adapter.cancelShipment.mockRejectedValue(new Error('still active'));
+    await expect(boot(store)('create-shipment', { orderId: 'o1' })).rejects.toThrow('still active');
+    expect(adapter.createShipment).not.toHaveBeenCalled();
+  });
+
+  it('does not tell the courier an amount the admin changed a moment ago', async () => {
+    const store = interrupted({ total: 50000 }, (db) => {
+      db.order.total = 30000;
+    });
+    await expect(boot(store)('create-shipment', { orderId: 'o1' })).rejects.toThrow('was edited');
+    expect(adapter.createShipment).not.toHaveBeenCalled();
   });
 });
 

@@ -7165,9 +7165,19 @@ export class OrdersService {
         select: {
           status: true,
           items: { select: { id: true, quantity: true } },
-          payment: { select: { status: true } }
+          payment: { select: { status: true } },
+          shipment: { select: { status: true } }
         }
       });
+      // The courier was already told the items and the cash to collect. The booking job takes the
+      // same row lock before it records its intent, so it cannot start behind this check.
+      if (current?.shipment && current.shipment.status !== ShipmentStatus.CANCELLED) {
+        throw new AppError(
+          ERROR_CODES.CONFLICT,
+          'A courier shipment has already been started for this order, so its items can no longer be changed. Cancel the order and place a corrected one.',
+          409
+        );
+      }
       const currentQuantities = new Map(current?.items.map((item) => [item.id, item.quantity]));
       if (
         !current ||

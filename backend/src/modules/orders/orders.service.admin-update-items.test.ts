@@ -337,4 +337,39 @@ describe('OrdersService adminUpdateOrderItems', () => {
     expect(result.total).toBe(15000);
     expect(fastify.prisma.inventory.updateMany).not.toHaveBeenCalled();
   });
+
+  describe('once a courier shipment exists', () => {
+    const cod = {
+      id: 'order_1',
+      status: 'CONFIRMED',
+      paymentMode: 'COD',
+      total: 10000,
+      subtotal: 10000,
+      shippingCharge: 0,
+      discountAmount: 0,
+      items: [{ id: 'item_1', variantId: 'variant_1', quantity: 1, unitPrice: 10000, totalPrice: 10000 }],
+      payment: { id: 'pay_1', status: 'CREATED', amount: 10000 }
+    };
+    const edit = (shipment: { status: string } | null) => {
+      // The booking is seen under the row lock only: it was recorded after the first read.
+      const fastify = makeFastify(cod, { lockedOrder: { ...cod, shipment } });
+      const result = new OrdersService(fastify).adminUpdateOrderItems('admin_1', 'order_1', [
+        { orderItemId: 'item_1', quantity: 2 }
+      ]);
+      return { fastify, result };
+    };
+
+    it.each(['PENDING', 'BOOKED'])('refuses the edit while the shipment is %s', async (status) => {
+      const { fastify, result } = edit({ status });
+      await expect(result).rejects.toMatchObject({
+        statusCode: 409,
+        message: expect.stringContaining('courier shipment has already been started')
+      });
+      expect(fastify.prisma.order.update).not.toHaveBeenCalled();
+    });
+
+    it.each([null, { status: 'CANCELLED' }])('allows it when nothing is booked (%o)', async (shipment) => {
+      await expect(edit(shipment).result).resolves.toMatchObject({ total: 20000 });
+    });
+  });
 });
