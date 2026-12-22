@@ -36,9 +36,10 @@ Client-specific VPS bash steps live under `docs/clients/<client-id>/scripts/` (n
 | `ops:config-contract-proposal` | `ops-config-contract-proposal.js` | Propose new Ops config keys |
 | `parity:scorecard` | `parity-scorecard.js` | Reliability artifact scorecard |
 | `check:token-contract` | `check-token-contract.sh` | Fails if `frontend/app/globals.css` is missing any token in `frontend/design-tokens.contract.json` (needs `jq`). See `docs/PLATFORM_VERSIONING_AND_SYNC_GUIDE.md` §5 |
-| `check:core-drift` | `check-core-drift.sh` | Fails if client core files (per root `core-manifest.json`) diverge from the pinned `template` tag (needs `jq` + a `template` git remote). See guide §7 |
+| `check:core-drift` | `check-core-drift.sh` | Fails if client core files (per each pinned tag's `core-manifest.json`) diverge from the pinned `template` tag (needs `jq` + a `template` git remote). Runs `check:core-manifest` first. See guide §7 |
+| `check:core-manifest` | `check-core-manifest.mjs` | Fails if any `core-manifest.json` include matches no tracked file (core code moved without the manifest) |
 | `check:core-purity` | `check-core-purity.mjs` | **Anti-contamination guard.** Fails if any CORE file contains a client identifier from `core-purity-denylist.txt` (skips tests + the client's own `core-purity-allow.txt`). Keeps brand/copy in the design layer (`constants.ts`/`content.ts`). Wired into `ci:reliability-gates`. See guide §7.1 |
-| `sync:core` | `sync-core.mjs` | Pulls core files for a release tag into this repo (`git checkout <tag> -- <core paths>`, design/client/approved-divergence excluded) + bumps `PLATFORM_VERSION`. Used by the `core-sync` workflow; runnable manually. See guide §9, §12 |
+| `sync:core` | `sync-core.mjs` | Three-way merges a release tag's core files into this repo (paths from the tag's manifest; design/client/approved-divergence excluded) + bumps `PLATFORM_VERSION`. Used by the `core-sync` workflow; runnable manually. See guide §9, §12 |
 
 ---
 

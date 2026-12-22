@@ -45,8 +45,10 @@
       "frontend/types/**",
       "frontend/app/**/page.tsx",
       "frontend/app/**/layout.tsx",
+      "frontend/app/**/loading.tsx",
+      "frontend/app/error.tsx",
       "frontend/next.config.ts",
-      "frontend/middleware.ts",
+      "frontend/proxy.ts",
       "frontend/design-tokens.contract.json"
     ],
     "exclude": [
@@ -66,6 +68,8 @@
       "frontend/components/cart/CartDropdown.tsx",
       "frontend/app/(storefront)/layout.tsx",
       "frontend/app/(storefront)/page.tsx",
+      "frontend/app/(storefront)/loading.tsx",
+      "frontend/app/(storefront)/checkout/loading.tsx",
       "frontend/app/(storefront)/products/**",
       "frontend/app/(storefront)/categories/**",
       "frontend/app/(storefront)/search/**",

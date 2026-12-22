@@ -12,6 +12,25 @@ Each entry MUST carry the **Propagation** block.
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-22
+
+### Security
+- **The `/ops` basic-auth gate could be skipped with a request header (introduced in 0.6.1).** The `proxy.ts` matcher exempted any request carrying `purpose: prefetch` or `next-router-prefetch`, which any client can send, so `/ops` pages were served without the prompt. The ops API still required a real ops session. `/ops` is now always matched. Test: `lib/proxy-ops-gate.test.ts`.
+
+### Fixed
+- **The strict CSP broke every server-rendered `next/image fill` image in production.** Next emits its positioning as an inline style, the policy refuses it, and hydration does not re-apply it. Measured in Chrome on a production build: home 0/19 images laid out correctly before, 19/19 after; search 0/8 to 8/8; product 14/18 to 18/18. The styles are restated in `components/ui/console-theme.css`, along with framer-motion's initial opacity, Base UI's hidden inputs and Razorpay's injected rules. The policy itself is unchanged. Guard: `lib/csp-guard.test.ts`.
+
+### Changed
+- `proxy.ts`, `app/**/loading.tsx` and `app/error.tsx` are now core and sync to clients (theme routes stay excluded).
+
+**Propagation:**
+- Severity: **CRITICAL** - Layers: frontend core (proxy, console-theme.css, manifest)
+- Migration: NO - Flag: none - Breaking: NO for client code.
+- **Requires backend-core 0.6.3 to be merged in the client first**, then dispatch this sync. Check that the PR contains `frontend/proxy.ts`; if it does not, do not merge it: the store would have no CSP.
+- **ACTION REQUIRED PER CLIENT BEFORE MERGING:** the storefront theme is not synced, and inline `style=` in it is refused in production only. Convert each client's theme styles first and check a production build, not `next dev`.
+- Supersedes 0.6.1. Do not merge a 0.6.1 sync PR.
+- Rollback: revert together with 0.6.1.
+
 ## [0.6.1] - 2026-12-22
 
 ### Fixed
