@@ -320,11 +320,13 @@ export interface AdminOrderDetailFull {
     refundedAmountPaise: number;
   } | null;
   /**
-   * Cancelled order whose refund has not gone back to the customer (nothing
-   * refunded, nothing with the provider). Null when no refund is owed.
+   * Money that must go back to the customer and has not: a cancelled order, an
+   * approved return or an admin refund. Null when no refund is owed.
    */
   refundOwed?: {
     amountPaise: number;
+    /** MANUAL = cash on delivery: the merchant pays, then records it. Absent on older backends. */
+    channel?: "GATEWAY" | "MANUAL";
     /** Still on the automatic retry schedule (up to 3 days after the first failure). */
     autoRetrying: boolean;
     lastError: string | null;

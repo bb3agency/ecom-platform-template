@@ -88,7 +88,16 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
         idempotencyKey: createIdempotencyKey(),
         body: JSON.stringify({ status, ...(note.trim() ? { note: note.trim() } : {}) }),
       });
-      toast.success(`Order marked ${status === "OUT_FOR_DELIVERY" ? "out for delivery" : status.toLowerCase().replaceAll("_", " ")}.`);
+      if (status === "REFUNDED") {
+        // The status changes only once the money has really gone back.
+        toast.success(
+          order.paymentMode === "COD"
+            ? "Refund added. Pay the customer, then record it at the top of this page."
+            : "Refund requested. The order updates once Razorpay confirms it.",
+        );
+      } else {
+        toast.success(`Order marked ${status === "OUT_FOR_DELIVERY" ? "out for delivery" : status.toLowerCase().replaceAll("_", " ")}.`);
+      }
       setPending(null);
       setNote("");
       onUpdated?.();
@@ -196,7 +205,13 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
         <div className="mt-4 flex flex-col gap-3 rounded-lg border border-border bg-muted/40 p-3">
           <p className="text-sm text-foreground">
             <span className="font-medium">{MOVE_VERB[pending] ?? "Update status"}?</span>{" "}
-            <span className="text-muted-foreground">The customer will be notified.</span>
+            <span className="text-muted-foreground">
+              {pending !== "REFUNDED"
+                ? "The customer will be notified."
+                : order.paymentMode === "COD"
+                  ? "You will need to pay the customer yourself."
+                  : "The full amount goes back to the customer through Razorpay."}
+            </span>
           </p>
           <Textarea
             value={note}
