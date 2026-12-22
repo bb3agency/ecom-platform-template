@@ -111,7 +111,9 @@ Plus a 10-minute grace period after the cancel, so the normal refund job (which 
 | `refund.failed` / provider refusal | unchanged: still owed |
 | Admin records a COD refund (§5) | − the amount paid |
 
-It is listed when nothing is in flight and the debt is older than 10 minutes. **COD debts (`providerPaymentId` null) are listed at once**, because only a person can pay them. Existing rows start at 0: nothing recorded whether past COD returns were already paid by hand.
+It is listed when nothing is in flight and the debt is older than 10 minutes. **COD debts (`providerPaymentId` null) are listed at once**, because only a person can pay them. Existing rows start at 0, because nothing recorded whether past COD returns were already paid by hand. The exception is a refund that was with Razorpay when the migration ran: that amount is recorded as owed, so its later `refund.processed` settles itself and not a newer debt.
+
+The migration runs shortly before the new workers start. If Razorpay confirms such a refund in that gap, the old worker does not lower the recorded debt. After this release, check any entry under **refunds still owed** that dates from the deploy in the Razorpay Dashboard before retrying it.
 
 A **full** refund of a `SHIPPED` or `OUT_FOR_DELIVERY` order is refused with 409, because those orders cannot become `REFUNDED`: cancel a shipped order instead. Part refunds are allowed at any stage.
 
