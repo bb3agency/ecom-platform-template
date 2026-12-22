@@ -14,7 +14,9 @@ import {
   getApiErrorMessageWithHint,
   isApiErrorWithCode,
 } from "@/lib/error-messages";
+import { createCountdown } from "@/lib/countdown";
 import { isCompleteOtpCode, normalizeOtpCodeInput } from "@/lib/otp-code";
+import { getServerClockOffsetMs } from "@/lib/server-clock";
 import { emailSchema, otpSchema, passwordSchema } from "@/lib/validators";
 import { AuthErrorBanner } from "@/components/auth/AuthErrorBanner";
 import { TurnstileChallenge } from "@/components/auth/TurnstileChallenge";
@@ -94,6 +96,8 @@ export function AdminLoginForm({ onSuccess, enrollmentHint }: AdminLoginFormProp
   const [expiresAt, setExpiresAt] = useState<string | null>(null);
   const [otpChannel, setOtpChannel] = useState<"sms" | "whatsapp" | "email">("email");
   const [showPassword, setShowPassword] = useState(false);
+  /** Codes sent so far: each new one restarts the resend cooldown. */
+  const [codesSent, setCodesSent] = useState(0);
   const [resendCooldown, setResendCooldown] = useState(0);
   const [otpRemainingSec, setOtpRemainingSec] = useState(0);
   /** Bump to remount Turnstile (tokens are single-use; widget unmount clears state). */
@@ -162,35 +166,29 @@ export function AdminLoginForm({ onSuccess, enrollmentHint }: AdminLoginFormProp
     setTurnstileWidgetKey((k) => k + 1);
   }, []);
 
-  const startResendCooldown = useCallback(() => {
-    setResendCooldown(RESEND_COOLDOWN_SEC);
-    const interval = window.setInterval(() => {
-      setResendCooldown((prev) => {
-        if (prev <= 1) {
-          window.clearInterval(interval);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-  }, []);
+  // One timer per countdown, restarted when a new code is sent and stopped on unmount.
+  useEffect(() => {
+    if (!expiresAt) return;
+    const countdown = createCountdown(setOtpRemainingSec);
+    const expiryMs = new Date(expiresAt).getTime();
+    countdown.start(expiryMs);
+    let cancelled = false;
+    // Then line it up with the server clock, so a wrong device clock can't expire a fresh code.
+    void getServerClockOffsetMs().then((offsetMs) => {
+      if (!cancelled) countdown.start(expiryMs - offsetMs);
+    });
+    return () => {
+      cancelled = true;
+      countdown.stop();
+    };
+  }, [expiresAt]);
 
-  const startOtpCountdown = useCallback((expiryIso: string) => {
-    const expiryMs = new Date(expiryIso).getTime();
-    const nowMs = Date.now();
-    const remaining = Math.max(0, Math.ceil((expiryMs - nowMs) / 1000));
-    setOtpRemainingSec(remaining);
-
-    const interval = window.setInterval(() => {
-      setOtpRemainingSec((prev) => {
-        if (prev <= 1) {
-          window.clearInterval(interval);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-  }, []);
+  useEffect(() => {
+    if (codesSent === 0) return;
+    const countdown = createCountdown(setResendCooldown);
+    countdown.start(Date.now() + RESEND_COOLDOWN_SEC * 1000);
+    return countdown.stop;
+  }, [codesSent]);
 
   const handleRequestOtp = credentialsForm.handleSubmit(async (values) => {
     if (turnstileMisconfigured) {
@@ -209,8 +207,7 @@ export function AdminLoginForm({ onSuccess, enrollmentHint }: AdminLoginFormProp
       setExpiresAt(response.expiresAt);
       applyDevOtpHint(response.devOtp);
       setStep("otp");
-      startResendCooldown();
-      startOtpCountdown(response.expiresAt);
+      setCodesSent((n) => n + 1);
     } catch (err) {
       if (isApiErrorWithCode(err, "UNAUTHORISED")) {
         setStep("credentials");
@@ -246,8 +243,7 @@ export function AdminLoginForm({ onSuccess, enrollmentHint }: AdminLoginFormProp
       setExpiresAt(response.expiresAt);
       applyDevOtpHint(response.devOtp);
       bumpTurnstileWidget();
-      startResendCooldown();
-      startOtpCountdown(response.expiresAt);
+      setCodesSent((n) => n + 1);
     } catch (err) {
       if (isApiErrorWithCode(err, "UNAUTHORISED")) {
         setStep("credentials");
