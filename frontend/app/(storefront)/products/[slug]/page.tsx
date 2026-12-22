@@ -182,7 +182,9 @@ export default async function ProductDetailPage({ params }: ProductDetailPagePro
                 {productBuyable ? (
                   <>
                     <span className="inline-block size-2 rounded-full bg-[#00aa63]" aria-hidden />
-                    <span className="text-[#00aa63]">In stock, ready to ship</span>
+                    <span className="text-[#00aa63]">
+                      {storeConfig.deliveryEnabled ? "In stock, ready to ship" : "In stock"}
+                    </span>
                   </>
                 ) : (
                   <>

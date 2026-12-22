@@ -112,8 +112,10 @@ export default async function AboutPage() {
                   </p>
                   <p>
                     Every batch is lab-tested for <strong className="text-[#23403d]">300+ pesticide residues</strong> before
-                    it leaves the farm. If it does not pass, it does not ship — period. Orders
-                    are harvested and dispatched within 48 hours for peak freshness.
+                    it leaves the farm. If it does not pass, we do not sell it.
+                    {storeConfig.deliveryEnabled
+                      ? " Orders are harvested and dispatched within 48 hours for peak freshness."
+                      : ""}
                   </p>
                 </div>
               </div>
