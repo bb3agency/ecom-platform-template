@@ -126,6 +126,18 @@ describe('notifications worker', () => {
       expect(name === 'send-sms' ? sendSmsSpy : sendWhatsappSpy).toHaveBeenCalledTimes(1);
     });
 
+    it('names an unnamed store in words a customer can read, never a config marker', async () => {
+      findStoreSettings.mockResolvedValue({ notifySmsEnabled: true, notifyWhatsappEnabled: true, storeName: ' ' });
+      const data = { phone: '9876543210', template: 'OrderConfirmed', data: { orderId: '1' } };
+      await run(primary({ id: '51', name: 'send-sms', data }));
+      await run(primary({ id: '52', name: 'send-whatsapp', data }));
+      for (const spy of [sendSmsSpy, sendWhatsappSpy]) {
+        expect(spy).toHaveBeenCalledWith(
+          expect.objectContaining({ data: expect.objectContaining({ storeName: 'Our Store' }) })
+        );
+      }
+    });
+
     it('sends only the channels the first run did not get to', async () => {
       (sendSmsSpy as import('vitest').Mock).mockRejectedValueOnce(new Error('down'));
       await run(primary());

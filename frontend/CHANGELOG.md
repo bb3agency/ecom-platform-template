@@ -12,6 +12,17 @@ Each entry MUST carry the **Propagation** block.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-22
+
+### Fixed
+- Admin > Settings > Store: **the store name can be entered and saved.** It was shown as read-only from the deployment settings while emails, messages and invoices read a saved value that no screen could set. The deployed name is suggested until one is saved.
+
+**Propagation:**
+- Severity: **MEDIUM** - Layers: frontend core (admin settings)
+- Migration: NO - Flag: none - Breaking: NO.
+- Theme files: none.
+- Rollback: revert the commit.
+
 ## [0.9.0] - 2026-12-22
 
 ### Added

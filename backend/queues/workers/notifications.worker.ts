@@ -302,14 +302,14 @@ export function createNotificationsWorker(
         smsTemplates: true
       }
     });
-    const storeName = (settings?.storeName ?? '').trim();
 
     return {
       emailEnabled: settings?.notifyEmailEnabled ?? envFlags.email,
       smsEnabled: settings?.notifySmsEnabled ?? envFlags.sms,
       whatsappEnabled: settings?.notifyWhatsappEnabled ?? envFlags.whatsapp,
       primaryChannels: normalizePrimaryChannels(settings?.primaryNotificationChannels),
-      storeName: storeName.length > 0 ? storeName : '[MISSING_CONFIG:StoreSettings.storeName]',
+      // Blank is fine: the SMS and WhatsApp registries fall back to a neutral name customers can read.
+      storeName: settings?.storeName ?? null,
       smsTemplates: SmsTemplateRegistry.normalizeTemplateOverrides(settings?.smsTemplates)
     };
   }

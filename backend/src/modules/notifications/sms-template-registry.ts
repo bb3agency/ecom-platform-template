@@ -1,8 +1,8 @@
+import { DEFAULT_STORE_NAME } from '@common/store/store-identity';
 /**
  * Maps abstract template names to human-readable SMS message text
  * with simple {{variable}} substitution.
  */
-const DEFAULT_STORE_NAME = 'Our Store';
 
 type TemplateData = Record<string, unknown>;
 

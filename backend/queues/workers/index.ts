@@ -10,7 +10,7 @@ import {
   waitForRedisReady
 } from '@common/redis/redis-connection';
 import { validateBootstrapEnv } from '@config/app.config';
-import { refreshFeatureFlags, featureFlags } from '@config/feature-flags';
+import { refreshFeatureFlags } from '@config/feature-flags';
 import prismaClient from '../../src/database/prisma.service';
 import { warnIfDatabasePoolUnsized } from '../../src/config/database-pool';
 import { applyOpsConfigRuntimeOverlay, type OpsConfigRuntimePrismaLike } from '../../src/modules/ops/ops-config-runtime';
@@ -26,7 +26,11 @@ import { createOutboxDispatchWorker } from './outbox-dispatch.worker';
 import { createReconciliationWorker } from './reconciliation.worker';
 import { createDeadLetterWorker } from './dead-letter.worker';
 import { attachWorkerLogging } from './worker-logging';
-import { sendTechnicalFailureAlert } from '../../src/modules/notifications/notification-failure-alert';
+import {
+  sendStoreSetupReminder,
+  sendTechnicalFailureAlert
+} from '../../src/modules/notifications/notification-failure-alert';
+import { findMissingStoreDetails } from '../../src/common/store/store-identity';
 import { adoptLegacyCreditNotes } from '../../src/modules/invoices/generate-credit-note';
 import { SYSTEM_RESTART_CHANNEL } from '../../src/common/restart/system-restart';
 
@@ -153,37 +157,20 @@ async function bootstrapWorkers(): Promise<void> {
   refreshFeatureFlags();
   validateWorkerEnv();
 
-  // Validate required DB-backed StoreSettings metadata (no fallback)
+  // Tell the merchant which store details are still blank. The store runs without them.
   try {
     const settings = await prismaClient.storeSettings.findUnique({
       where: { singletonKey: 'default' },
-      select: { storeName: true, websiteUrl: true, sellerLegalName: true, sellerAddress: true, sellerState: true, gstin: true }
+      select: {
+        storeName: true,
+        sellerLegalName: true,
+        sellerAddress: true,
+        sellerState: true
+      }
     });
-    const missing: string[] = [];
-    if (!settings?.storeName || settings.storeName.trim().length === 0) {
-      missing.push('StoreSettings.storeName');
-    }
-    if (!settings?.websiteUrl || settings.websiteUrl.trim().length === 0) {
-      missing.push('StoreSettings.websiteUrl');
-    }
-    // If GST invoicing feature is enabled, ensure seller fields exist in DB.
-    if (featureFlags.gstInvoicing) {
-      if (!settings?.sellerLegalName || settings.sellerLegalName.trim().length === 0) missing.push('StoreSettings.sellerLegalName');
-      if (!settings?.sellerAddress || settings.sellerAddress.trim().length === 0) missing.push('StoreSettings.sellerAddress');
-      if (!settings?.sellerState || settings.sellerState.trim().length === 0) missing.push('StoreSettings.sellerState');
-      if (!settings?.gstin || settings.gstin.trim().length === 0) missing.push('StoreSettings.gstin');
-    }
+    const missing = findMissingStoreDetails(settings);
     if (missing.length > 0) {
-      void sendTechnicalFailureAlert({
-        prisma: prismaClient,
-        template: 'ConfigurationMissing',
-        channel: 'UNKNOWN',
-        recipient: 'worker-runtime',
-        errorMessage: `Missing required DB-backed configuration: ${missing.join(', ')}`,
-        failureStage: 'CORE_LOGIC',
-        domain: 'workers',
-        component: 'startup-config-check'
-      });
+      void sendStoreSetupReminder({ prisma: prismaClient, missing });
     }
   } catch (err) {
     void sendTechnicalFailureAlert({
