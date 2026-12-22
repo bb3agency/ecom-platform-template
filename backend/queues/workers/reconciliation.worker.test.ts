@@ -487,11 +487,35 @@ describe('reconciliation worker', () => {
       expect(queueAdd).not.toHaveBeenCalled();
     });
 
-    it('lists, but does not re-run, an order an admin already moved on', async () => {
+    it.each(['PROCESSING', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED'])(
+      'also heals an order that was already moved on to %s',
+      async (status) => {
+        createReconciliationWorker({} as never, workerDeps);
+        orders = [unprocessed({ status, shipment: { id: 'shipment_1', status: 'DELIVERED' } })];
+        await processor?.({ name: 'run-order-lifecycle-check' });
+        expect(issueCreate).toHaveBeenCalledWith({
+          data: expect.objectContaining({
+            issueType: 'CONFIRMED_ORDER_NOT_PROCESSED',
+            details: expect.objectContaining({ orderStatus: status, healPolicy: 'auto_heal_safe' })
+          })
+        });
+        expect(queueAdd).toHaveBeenCalledWith(
+          'process-order-update',
+          expect.objectContaining({ orderId: 'order_u', triggeredBy: 'PREPAID_CONFIRMED' }),
+          expect.anything()
+        );
+      }
+    );
+
+    it.each([
+      ['a prepaid order that is not paid', { status: 'PROCESSING', payment: { status: 'CREATED' } }, 1],
+      ['a cancelled order', { status: 'CANCELLED' }, 0],
+      ['a refunded order', { status: 'REFUNDED', payment: { status: 'REFUNDED' } }, 0]
+    ])('never re-runs %s', async (_label, over, listed) => {
       createReconciliationWorker({} as never, workerDeps);
-      orders = [unprocessed({ status: 'PROCESSING' })];
+      orders = [unprocessed(over)];
       await processor?.({ name: 'run-order-lifecycle-check' });
-      expect(issueTypes()).toEqual(['CONFIRMED_ORDER_NOT_PROCESSED']);
+      expect(issueTypes().filter((type) => type === 'CONFIRMED_ORDER_NOT_PROCESSED')).toHaveLength(listed);
       expect(queueAdd).not.toHaveBeenCalled();
     });
   });

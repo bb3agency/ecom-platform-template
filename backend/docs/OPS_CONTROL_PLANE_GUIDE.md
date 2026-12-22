@@ -915,7 +915,8 @@ Order lifecycle check (hourly, rows keyed `<orderId>:<type>`). Every type now cl
 
 | Issue type | Default action | Notes |
 |---|---|---|
-| `CONFIRMED_ORDER_NOT_PROCESSED` | auto-heal (re-queues `process-order-update`) while the order is `CONFIRMED`, else manual review | Confirmed over 15 min ago but stock deduction, invoice and messages never ran |
+| `CONFIRMED_ORDER_NOT_PROCESSED` | auto-heal (re-queues `process-order-update`) in any live status, also after the order moved to `PROCESSING` … `DELIVERED`; manual review only for a prepaid order that is not paid | Confirmed over 15 min ago but stock deduction, invoice and messages never ran. The heal never changes the order status. If the stock is short, a `CONFIRMED` / `PROCESSING` order is cancelled (and refunded); a later one is kept, see the next row |
+| `SOLD_STOCK_NOT_DEDUCTED` | none — correct the stock count | The order already left the store (`SHIPPED` or later) but the stock count is too low to record its sale. Raised once per order with alert `SoldStockNotDeducted`. After the count is corrected the hourly check finishes the order (up to 7 days after it was placed) and closes the issue |
 | `REFUNDED_STATUS_MISMATCH` | auto-heal only where the order state machine allows `REFUNDED`; writes a history row | `SHIPPED` / `OUT_FOR_DELIVERY` stay listed for manual review |
 | `ORDER_CONFIRMED_WITHOUT_CAPTURED_PAYMENT` | none — manual review | Prepaid orders only; COD is collected on delivery |
 

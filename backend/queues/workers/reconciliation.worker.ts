@@ -24,6 +24,7 @@ import {
 } from '../../src/common/reliability/webhook-inbox-reclaim';
 import { defaultJobOptions } from '../queue-registry';
 import { RAZORPAY_RECONCILE_ISSUE, runRazorpayCaptureReconcile } from './razorpay-capture-reconcile';
+import { SOLD_STOCK_NOT_DEDUCTED_ISSUE } from './sold-stock-shortage';
 
 const STALE_PENDING_PAYMENT_MS = 30 * 60 * 1000;
 /** Scan orders that were created, changed, or had their payment change within this window. */
@@ -137,13 +138,16 @@ function isConfirmedButUnprocessed(order: IssueCheckOrder, nowMs: number): boole
   );
 }
 
-/** process-order-update only runs the side effects of an order that is still CONFIRMED and paid (or COD). */
+/**
+ * process-order-update runs the side effects of any live order, however far it has moved on
+ * (`isConfirmedButUnprocessed` already leaves out the cancelled and refunded ones). A prepaid
+ * order must also be paid.
+ */
 function canHealUnprocessed(order: IssueCheckOrder): boolean {
   return (
-    order.status === OrderStatus.CONFIRMED &&
-    (order.paymentMode === PaymentMode.COD ||
-      order.payment?.status === PaymentStatus.CAPTURED ||
-      order.payment?.status === PaymentStatus.PARTIALLY_REFUNDED)
+    order.paymentMode === PaymentMode.COD ||
+    order.payment?.status === PaymentStatus.CAPTURED ||
+    order.payment?.status === PaymentStatus.PARTIALLY_REFUNDED
   );
 }
 
@@ -322,7 +326,7 @@ export function createReconciliationWorker(
        * order, so cost does not grow with lifetime order volume.
        */
       const resolveClearedIssues = async (
-        issueType: LifecycleIssueType,
+        issueType: LifecycleIssueType | typeof SOLD_STOCK_NOT_DEDUCTED_ISSUE,
         isStillBroken: (order: IssueCheckOrder) => boolean
       ): Promise<void> => {
         let issueCursor: string | undefined;
@@ -655,14 +659,16 @@ export function createReconciliationWorker(
           );
         }
         // Leaving the detection window is not a fix: only the worker's own history row, or
-        // the order ending, closes this one.
-        await resolveClearedIssues(
-          'CONFIRMED_ORDER_NOT_PROCESSED',
-          (order) =>
-            order.status !== OrderStatus.CANCELLED &&
-            order.status !== OrderStatus.REFUNDED &&
-            !order.statusHistory.some((entry) => SIDE_EFFECTS_DONE_TRIGGERS.has(entry.triggeredBy))
-        );
+        // the order ending, closes these.
+        for (const issueType of ['CONFIRMED_ORDER_NOT_PROCESSED', SOLD_STOCK_NOT_DEDUCTED_ISSUE] as const) {
+          await resolveClearedIssues(
+            issueType,
+            (order) =>
+              order.status !== OrderStatus.CANCELLED &&
+              order.status !== OrderStatus.REFUNDED &&
+              !order.statusHistory.some((entry) => SIDE_EFFECTS_DONE_TRIGGERS.has(entry.triggeredBy))
+          );
+        }
       } finally {
         await healQueue.current?.close();
       }
