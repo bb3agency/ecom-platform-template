@@ -5914,81 +5914,85 @@ export class OrdersService {
       );
     }
 
-    const order = await this.fastify.prisma.order.findFirst({
-      where: { id: orderId, userId },
-      include: { items: true, payment: true }
-    });
-    if (!order) {
-      throw new AppError(ERROR_CODES.NOT_FOUND, 'Order not found', 404);
-    }
-    this.assertOrderHasDelivery(
-      order,
-      'Return requests are not available for this order. Please contact the store for help.'
-    );
-    if (order.status !== OrderStatus.DELIVERED) {
-      throw new AppError(
-        ERROR_CODES.INVALID_STATUS_TRANSITION,
-        'Return requests can only be created for delivered orders',
-        409
-      );
-    }
-
-    // One open return per order: block a new request while an earlier one is still in flight
-    // (REQUESTED/APPROVED/PICKED_UP). A REJECTED request may be retried; REFUNDED is settled —
-    // a second return for other items is legitimate only after the first fully closes.
-    const openReturn = await this.fastify.prisma.returnRequest.findFirst({
-      where: { orderId, status: { in: ['REQUESTED', 'APPROVED', 'PICKED_UP'] } },
-      select: { id: true, status: true }
-    });
-    if (openReturn) {
-      throw new AppError(
-        ERROR_CODES.CONFLICT,
-        'A return request for this order is already in progress. You can track it from the order page.',
-        409
-      );
-    }
-
-    // Units that already came back and were refunded cannot be returned a second time.
-    const settledReturns = await this.fastify.prisma.returnRequest.findMany({
-      where: { orderId, status: 'REFUNDED' },
-      select: { items: true }
-    });
-    const returnable = new Map(order.items.map((item) => [item.id, item.quantity]));
-    for (const { items } of settledReturns) {
-      for (const [orderItemId, units] of readReturnedQuantities(items)) {
-        returnable.set(orderItemId, (returnable.get(orderItemId) ?? 0) - units);
+    const returnRequest = await this.fastify.prisma.$transaction(async (tx) => {
+      // One at a time per order: two simultaneous requests would both see no earlier return.
+      await lockOrderRow(tx, orderId);
+      const order = await tx.order.findFirst({
+        where: { id: orderId, userId },
+        include: { items: true, payment: true }
+      });
+      if (!order) {
+        throw new AppError(ERROR_CODES.NOT_FOUND, 'Order not found', 404);
       }
-    }
-
-    for (const reqItem of input.items) {
-      const orderItem = order.items.find((oi) => oi.id === reqItem.orderItemId);
-      if (!orderItem) {
+      this.assertOrderHasDelivery(
+        order,
+        'Return requests are not available for this order. Please contact the store for help.'
+      );
+      if (order.status !== OrderStatus.DELIVERED) {
         throw new AppError(
-          ERROR_CODES.NOT_FOUND,
-          `Order item ${reqItem.orderItemId} not found`,
-          404
+          ERROR_CODES.INVALID_STATUS_TRANSITION,
+          'Return requests can only be created for delivered orders',
+          409
         );
       }
-      const left = (returnable.get(orderItem.id) ?? 0) - reqItem.quantity;
-      returnable.set(orderItem.id, left);
-      if (reqItem.quantity <= 0 || left < 0) {
+
+      // One open return per order: block a new request while an earlier one is still in flight
+      // (REQUESTED/APPROVED/PICKED_UP). A REJECTED request may be retried; REFUNDED is settled —
+      // a second return for other items is legitimate only after the first fully closes.
+      const openReturn = await tx.returnRequest.findFirst({
+        where: { orderId, status: { in: ['REQUESTED', 'APPROVED', 'PICKED_UP'] } },
+        select: { id: true, status: true }
+      });
+      if (openReturn) {
         throw new AppError(
-          ERROR_CODES.VALIDATION_ERROR,
-          `Invalid return quantity for item ${reqItem.orderItemId}`,
-          400
+          ERROR_CODES.CONFLICT,
+          'A return request for this order is already in progress. You can track it from the order page.',
+          409
         );
       }
-    }
 
-    const returnRequest = (await this.fastify.prisma.returnRequest.create({
-      data: {
-        orderId,
-        userId,
-        items: input.items,
-        reason: input.reason,
-        status: 'REQUESTED'
+      // Units that already came back and were refunded cannot be returned a second time.
+      const settledReturns = await tx.returnRequest.findMany({
+        where: { orderId, status: 'REFUNDED' },
+        select: { items: true }
+      });
+      const returnable = new Map(order.items.map((item) => [item.id, item.quantity]));
+      for (const { items } of settledReturns) {
+        for (const [orderItemId, units] of readReturnedQuantities(items)) {
+          returnable.set(orderItemId, (returnable.get(orderItemId) ?? 0) - units);
+        }
       }
-    })) as { id: string; orderId: string; status: string; reason: string; createdAt: Date };
+
+      for (const reqItem of input.items) {
+        const orderItem = order.items.find((oi) => oi.id === reqItem.orderItemId);
+        if (!orderItem) {
+          throw new AppError(
+            ERROR_CODES.NOT_FOUND,
+            `Order item ${reqItem.orderItemId} not found`,
+            404
+          );
+        }
+        const left = (returnable.get(orderItem.id) ?? 0) - reqItem.quantity;
+        returnable.set(orderItem.id, left);
+        if (reqItem.quantity <= 0 || left < 0) {
+          throw new AppError(
+            ERROR_CODES.VALIDATION_ERROR,
+            `Invalid return quantity for item ${reqItem.orderItemId}`,
+            400
+          );
+        }
+      }
+
+      return (await tx.returnRequest.create({
+        data: {
+          orderId,
+          userId,
+          items: input.items,
+          reason: input.reason,
+          status: 'REQUESTED'
+        }
+      })) as { id: string; orderId: string; status: string; reason: string; createdAt: Date };
+    });
 
     return {
       id: returnRequest.id,

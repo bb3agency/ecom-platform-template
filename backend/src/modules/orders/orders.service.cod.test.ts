@@ -502,6 +502,12 @@ describe('OrdersService retryPayment', () => {
 describe('OrdersService createReturnRequest', () => {
   beforeEach(() => vi.clearAllMocks());
 
+  /** The same client inside the transaction; `onLock` is what another request committed first. */
+  const inTx = <T extends object>(db: T, onLock: () => void = () => undefined) => {
+    const tx = { ...db, $queryRaw: vi.fn(async () => (onLock(), [])) };
+    return { ...tx, $transaction: vi.fn(async (fn: (arg: typeof tx) => Promise<unknown>) => fn(tx)) };
+  };
+
   const deliveredOrder = {
     id: 'order_1',
     userId: 'user_1',
@@ -515,7 +521,7 @@ describe('OrdersService createReturnRequest', () => {
 
   it('throws INVALID_STATUS_TRANSITION for non-DELIVERED orders', async () => {
     const fastify = {
-      prisma: {
+      prisma: inTx({
         order: {
           findFirst: vi.fn().mockResolvedValue({ ...deliveredOrder, status: OrderStatus.CONFIRMED })
         },
@@ -524,7 +530,7 @@ describe('OrdersService createReturnRequest', () => {
           findFirst: vi.fn().mockResolvedValue(null),
           findMany: vi.fn().mockResolvedValue([])
         }
-      },
+      }),
       log: baseLog(),
       queues: baseQueues(),
       redis: { set: vi.fn() }
@@ -538,7 +544,7 @@ describe('OrdersService createReturnRequest', () => {
   it('throws VALIDATION_ERROR for quantity exceeding ordered amount', async () => {
     const returnRequestCreate = vi.fn();
     const fastify = {
-      prisma: {
+      prisma: inTx({
         order: { findFirst: vi.fn().mockResolvedValue(deliveredOrder) },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ returnsEnabled: true }) },
         returnRequest: {
@@ -546,7 +552,7 @@ describe('OrdersService createReturnRequest', () => {
           findFirst: vi.fn().mockResolvedValue(null),
           findMany: vi.fn().mockResolvedValue([])
         }
-      },
+      }),
       log: baseLog(),
       queues: baseQueues(),
       redis: { set: vi.fn() }
@@ -561,7 +567,7 @@ describe('OrdersService createReturnRequest', () => {
   it('refuses units of an item that already came back and were refunded', async () => {
     const returnRequestCreate = vi.fn().mockResolvedValue({ id: 'rr_2', createdAt: new Date() });
     const fastify = {
-      prisma: {
+      prisma: inTx({
         order: { findFirst: vi.fn().mockResolvedValue(deliveredOrder) },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ returnsEnabled: true }) },
         returnRequest: {
@@ -569,7 +575,7 @@ describe('OrdersService createReturnRequest', () => {
           findFirst: vi.fn().mockResolvedValue(null),
           findMany: vi.fn().mockResolvedValue([{ items: [{ orderItemId: 'oi_1', quantity: 1 }] }])
         }
-      },
+      }),
       log: baseLog(),
       queues: baseQueues(),
       redis: { set: vi.fn() }
@@ -583,16 +589,47 @@ describe('OrdersService createReturnRequest', () => {
     await expect(request(1)).resolves.toMatchObject({ id: 'rr_2' });
   });
 
+  it('of two requests at the same moment, only the first is accepted', async () => {
+    const returnRequestCreate = vi.fn();
+    let open: { id: string; status: string } | null = null;
+    const fastify = {
+      prisma: inTx(
+        {
+          order: { findFirst: vi.fn().mockResolvedValue(deliveredOrder) },
+          storeSettings: { findUnique: vi.fn().mockResolvedValue({ returnsEnabled: true }) },
+          returnRequest: {
+            create: returnRequestCreate,
+            findFirst: vi.fn(async () => open),
+            findMany: vi.fn().mockResolvedValue([])
+          }
+        },
+        () => {
+          open = { id: 'rr_first', status: 'REQUESTED' };
+        }
+      ),
+      log: baseLog(),
+      queues: baseQueues(),
+      redis: { set: vi.fn() }
+    } as unknown as FastifyInstance;
+    await expect(
+      new OrdersService(fastify).createReturnRequest('user_1', 'order_1', {
+        items: [{ orderItemId: 'oi_1', quantity: 2 }],
+        reason: 'damaged'
+      })
+    ).rejects.toMatchObject({ code: 'CONFLICT', statusCode: 409 });
+    expect(returnRequestCreate).not.toHaveBeenCalled();
+  });
+
   it('throws NOT_FOUND for unknown orderItemId', async () => {
     const fastify = {
-      prisma: {
+      prisma: inTx({
         order: { findFirst: vi.fn().mockResolvedValue(deliveredOrder) },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ returnsEnabled: true }) },
         returnRequest: {
           findFirst: vi.fn().mockResolvedValue(null),
           findMany: vi.fn().mockResolvedValue([])
         }
-      },
+      }),
       log: baseLog(),
       queues: baseQueues(),
       redis: { set: vi.fn() }
@@ -612,7 +649,7 @@ describe('OrdersService createReturnRequest', () => {
       createdAt: new Date()
     });
     const fastify = {
-      prisma: {
+      prisma: inTx({
         order: { findFirst: vi.fn().mockResolvedValue(deliveredOrder) },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ returnsEnabled: true }) },
         returnRequest: {
@@ -620,7 +657,7 @@ describe('OrdersService createReturnRequest', () => {
           findFirst: vi.fn().mockResolvedValue(null),
           findMany: vi.fn().mockResolvedValue([])
         }
-      },
+      }),
       log: baseLog(),
       queues: baseQueues(),
       redis: { set: vi.fn() }
@@ -638,7 +675,7 @@ describe('OrdersService createReturnRequest', () => {
   it('rejects new requests when the merchant has disabled returns', async () => {
     const returnRequestCreate = vi.fn();
     const fastify = {
-      prisma: {
+      prisma: inTx({
         order: { findFirst: vi.fn().mockResolvedValue(deliveredOrder) },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ returnsEnabled: false }) },
         returnRequest: {
@@ -646,7 +683,7 @@ describe('OrdersService createReturnRequest', () => {
           findFirst: vi.fn().mockResolvedValue(null),
           findMany: vi.fn().mockResolvedValue([])
         }
-      },
+      }),
       log: baseLog(),
       queues: baseQueues(),
       redis: { set: vi.fn() }
@@ -664,14 +701,14 @@ describe('OrdersService createReturnRequest', () => {
   it('throws 409 CONFLICT when an open return already exists for the order', async () => {
     const returnRequestCreate = vi.fn();
     const fastify = {
-      prisma: {
+      prisma: inTx({
         order: { findFirst: vi.fn().mockResolvedValue(deliveredOrder) },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ returnsEnabled: true }) },
         returnRequest: {
           create: returnRequestCreate,
           findFirst: vi.fn().mockResolvedValue({ id: 'rr_open', status: 'REQUESTED' })
         }
-      },
+      }),
       log: baseLog(),
       queues: baseQueues(),
       redis: { set: vi.fn() }
