@@ -58,6 +58,7 @@ import {
 import { readCreditNotePdf } from '@modules/invoices/generate-credit-note';
 import {
   RETURN_PRICING_SELECT,
+  findReturnPaidBy,
   priceReturn,
   readReturnedQuantities,
   withReturnRefunds,
@@ -4842,6 +4843,12 @@ export class OrdersService {
             note: `${REFUND_NOTE.paidOutside} (${input.amountPaise} paise) by ${input.method.replace(/_/g, ' ').toLowerCase()} — ref ${reference} [admin:${adminUserId}]`
           }
         });
+        // A note for a return credits the returned items at their own tax rate.
+        const refundedReturns = await tx.returnRequest.findMany({
+          where: { orderId, status: 'REFUNDED' },
+          select: { id: true, items: true }
+        });
+        const returnRequestId = findReturnPaidBy(input, payment, refundedReturns);
         await tx.outboxMessage.create({
           data: {
             queueName: 'orderProcessing',
@@ -4850,6 +4857,7 @@ export class OrdersService {
               orderId,
               reason: `Refund processed (${input.amountPaise} paise)`,
               refundAmountPaise: input.amountPaise,
+              ...(returnRequestId ? { returnRequestId } : {}),
               // Same field the gateway path uses: it is what keeps one note per refund.
               providerRefundId: `manual-${record.id}`
             },

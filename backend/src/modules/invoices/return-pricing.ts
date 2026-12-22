@@ -70,6 +70,27 @@ export function priceReturn(order: ReturnPricingOrder, returnRequestId: string, 
   });
 }
 
+/**
+ * The return a refund paid by hand was for, or null when that is not certain. It is certain when
+ * the payment settled everything owed, all money that ever went back was for returns, and only
+ * one return was priced at this amount.
+ */
+export function findReturnPaidBy(
+  refund: { amountPaise: number },
+  payment: { refundOwedPaise: number; refundedAmountPaise: number },
+  refundedReturns: Array<{ id: string; items: unknown }>
+): string | null {
+  const priced = refundedReturns.map(({ id, items }) => ({
+    id,
+    totalPaise: [...readReturnRefunds(items).values()].reduce((total, paise) => total + paise, 0)
+  }));
+  const returnedPaise = priced.reduce((total, { totalPaise }) => total + totalPaise, 0);
+  const matches = priced.filter(({ totalPaise }) => totalPaise === refund.amountPaise);
+  return payment.refundOwedPaise === 0 && payment.refundedAmountPaise === returnedPaise && matches.length === 1
+    ? matches[0]!.id
+    : null;
+}
+
 /** The stored items of a return with the price of each line added to its first entry. */
 export function withReturnRefunds(rawItems: unknown, priced: PricedReturnItem[]): Prisma.InputJsonValue {
   const open = new Map(priced.map((item) => [item.orderItemId, item.refundPaise]));
