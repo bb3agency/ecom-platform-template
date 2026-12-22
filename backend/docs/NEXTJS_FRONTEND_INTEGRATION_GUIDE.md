@@ -30,8 +30,11 @@ Public, no auth. Returns only customer-safe fields:
 | `couponsEnabled` | Backend `FEATURE_COUPONS_ENABLED` | Cart coupon UI, PDP promos |
 | `reviewsEnabled` | DB `StoreSettings` (merchant toggle, Admin → Settings) | PDP reviews, homepage testimonials |
 | `returnsEnabled` | DB `StoreSettings` (merchant toggle, Admin → Settings) | Show/hide the return-request CTA on delivered orders (server also enforces) |
+| `deliveryEnabled` | Ops delivery switch | `false`: prepaid only, hide every shipping line, pincode gate and tracking promise (absent, never "Free"). Backend also sends `isCodEnabled`/`returnsEnabled` as `false`. If config cannot be loaded, assume **`true`** |
 | `wishlistEnabled` | Backend `FEATURE_WISHLIST_ENABLED` | Wishlist buttons |
 | `gstInvoicingEnabled` | Backend `FEATURE_GST_INVOICING_ENABLED` | Admin GST field visibility (also fetched client-side in admin panels) |
+
+For an existing order always use **`order.deliveryEnabled`** (on every order list and detail response), never this live flag: an order placed before the flip still ships, tracks and can be returned.
 
 **This repo wiring:**
 - RSC: `getPublicStoreConfig()` in `lib/storefront-settings.ts` with `next: { revalidate: 60 }`.
@@ -275,6 +278,7 @@ Use this matrix for both storefront and admin/ops frontend clients:
 | 409 | `CONFLICT`, `INVALID_STATUS_TRANSITION`, `INSUFFICIENT_STOCK` | Refresh relevant state and show actionable conflict message. |
 | 409 | `CONFLICT` (identity boundary) | For admin/ops/customer signup/invite flows, show hard-stop "email already used in another account domain" guidance. |
 | 409 | `PRICE_CHANGED` | `POST /orders` / `POST /payments/prepare-checkout` only (backend-core 0.5.0). The cart is already re-priced; `error.details.items[] = { variantId, previousPricePaise, currentPricePaise }`. Reload cart + delivery quote, show a clear "prices changed" message and the new total; next submit uses a new idempotency key. Do not retry automatically (§6.3). |
+| 409 | `DELIVERY_DISABLED` | COD chosen while delivery is off: reload store config and offer online payment. On an order action: the order was placed without delivery, so hide that action. |
 | 422 | `PINCODE_NOT_SERVICEABLE` | Block checkout continuation for that address and prompt alternate pincode/address. |
 | 429 | `RATE_LIMIT_EXCEEDED` | Show retry/backoff messaging; disable repeat actions for cooldown window. |
 | 500/502/503 | `INTERNAL_ERROR` and upstream failures | Show generic retry-safe error, record telemetry, and provide support escalation path. |
@@ -386,12 +390,13 @@ All privileged ops mutations require a second-factor OTP challenge:
 | `POST /ops/system/restart` | system-restart | ✅ Yes |
 | `POST /ops/users/:id/deactivate` | user-deactivate | ✅ Yes |
 | `POST /ops/invites/:id/revoke` | invite-revoke | ✅ Yes |
+| `POST /ops/delivery-mode` | delivery-mode | ✅ Yes |
 
 **OTP Challenge Pattern for Critical Operations:**
 ```typescript
 // 1. Request OTP challenge for specific action (body field is `action`, not actionType)
 const { challengeId } = await api.post('/ops/otp/request', {
-  action: 'system-restart'  // config-save | load-shed-change | user-deactivate | invite-revoke
+  action: 'system-restart'  // config-save | load-shed-change | user-deactivate | invite-revoke | delivery-mode
 });
 // OTP is sent to ops user's email
 
@@ -456,6 +461,7 @@ Use the following backend routes when building a dedicated ops frontend (or ops 
 - `POST /ops/invites/cleanup-expired` — cleanup expired unconsumed invites
 - `GET /ops/load-shed` — fetch current runtime load-shed mode
 - `POST /ops/load-shed` — apply load-shed mode change immediately (requires OTP `challengeId` + `otpCode`, returns `{ mode, updated: true }`)
+- `GET /ops/delivery-mode` / `POST /ops/delivery-mode` — read or flip the delivery switch (OTP action `delivery-mode`; show `openDeliveryOrders` before confirming)
 - `POST /ops/invites/:inviteId/revoke` — revoke pending invite (requires OTP `challengeId` + `otpCode`)
 - `POST /ops/users/:opsUserId/deactivate` — deactivate ops user account (requires OTP `challengeId` + `otpCode`)
 - `GET /ops/audit/logs` — paginated operational audit timeline for UI history views
@@ -561,6 +567,7 @@ When `FEATURE_REVIEWS_ENABLED=false`, `/reviews/recent` and `/reviews/product/:s
 - `GET /orders/:id/invoice.pdf` — authenticated customer invoice PDF download (attachment response)
 - `POST /orders/:id/cancel` — **customer:** only from `CONFIRMED` or `PROCESSING`; enforces `cancellationWindowHours` from store settings; enqueues shipment cancel when AWB exists
 - `POST /orders/:id/return-requests` — create return request for `DELIVERED` orders; body: `{ items: [{ orderItemId, quantity, reason? }], reason }`
+  Refused with `409 DELIVERY_DISABLED` when `order.deliveryEnabled` is `false`.
 - `GET /shipping/track/:awb` — tracking for **customer-owned** orders only
 
 Invoice response contract notes:
@@ -1041,12 +1048,13 @@ This pattern applies to **all** authenticated client-component fetches: addresse
 | `POST /ops/users/:id/deactivate` | Before deactivating ops user | `user-deactivate` |
 | `POST /ops/admin-users/:id/deactivate` | Before deactivating merchant admin | `admin-user-deactivate` |
 | `POST /ops/invites/:id/revoke` | Before revoking invite | `invite-revoke` |
+| `POST /ops/delivery-mode` | Before turning delivery on or off | `delivery-mode` |
 
 **OTP Request Pattern:**
 ```typescript
 // Step 1: Request challenge
 const { challengeId } = await api.post('/ops/otp/request', {
-  action: 'system-restart' // Must match the operation (config-save | load-shed-change | user-deactivate | invite-revoke)
+  action: 'system-restart' // Must match the operation (config-save | load-shed-change | user-deactivate | invite-revoke | delivery-mode)
 });
 
 // Step 2: User receives OTP via email (10 min expiry, 3 max attempts per challenge)

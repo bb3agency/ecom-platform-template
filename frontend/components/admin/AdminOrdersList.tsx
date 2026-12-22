@@ -39,12 +39,14 @@ import type { AdminListFilterSpecs, AdminListQuery } from "@/lib/admin-list";
 import { getBrowserApiBaseUrl, resolveApiBaseUrl } from "@/lib/api-base";
 import { resolveDownloadFilename } from "@/lib/download-filename";
 import { parseApiErrorFromResponse } from "@/lib/api";
+import { DELIVERY_OFF_ORDER_SHORT, isDeliveryOrder } from "@/lib/delivery-mode";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { isInvoiceEligibleOrderStatus } from "@/lib/order-status-ui";
 import { toast } from "@/lib/toast";
 import { useAuthStore } from "@/stores/auth";
 import { useAdminShell } from "@/contexts/admin-shell-context";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
+import { useAdminDelivery } from "@/contexts/admin-delivery-context";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { cn } from "@/lib/utils";
 
@@ -67,14 +69,24 @@ const STATUS_TABS: { value: "" | AdminOrderStatusKey; label: string }[] = [
 const PAYMENT_FILTERS = ["", "PREPAID", "COD"] as const;
 /** "owed" = cancelled orders whose refund never went through (dashboard "Refunds to retry"). */
 const REFUND_FILTERS = ["", "owed"] as const;
+/** Same values as the API filter: "false" = placed while delivery was off. */
+const DELIVERY_FILTERS = ["", "true", "false"] as const;
 const SORTS = ["newest", "oldest"] as const;
 
-type OrderListFilters = { status: string; payment: string; refund: string; sort: string; search: string };
+type OrderListFilters = {
+  status: string;
+  payment: string;
+  refund: string;
+  delivery: string;
+  sort: string;
+  search: string;
+};
 
 const ORDER_LIST_FILTERS: AdminListFilterSpecs<OrderListFilters> = {
   status: { defaultValue: "", allowed: ORDER_FILTER_STATUSES },
   payment: { defaultValue: "", allowed: PAYMENT_FILTERS },
   refund: { defaultValue: "", allowed: REFUND_FILTERS },
+  delivery: { defaultValue: "", allowed: DELIVERY_FILTERS, param: "deliveryEnabled" },
   sort: { defaultValue: "newest", allowed: SORTS },
   search: { defaultValue: "", param: false },
 };
@@ -111,6 +123,7 @@ function paymentDisplay(order: AdminOrderListItem): { label: string; tone: Admin
 }
 
 function deliveryDisplay(order: AdminOrderListItem): { label: string; tone: AdminDotTone } | null {
+  if (!isDeliveryOrder(order)) return { label: DELIVERY_OFF_ORDER_SHORT, tone: "neutral" };
   if (order.isLocalDelivery) return { label: "Local delivery", tone: "brand" };
   if (!order.shipmentStatus) return null;
   const s = order.shipmentStatus;
@@ -133,6 +146,7 @@ interface AdminOrdersListProps {
 export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
   const api = useAuthenticatedApi();
   const { registerExportHandler } = useAdminShell();
+  const { deliveryEnabled } = useAdminDelivery();
   const { adminUser } = useAdminAuth();
   const canExport = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.ordersExport);
   const accessToken = useAuthStore((s) => s.accessToken);
@@ -157,6 +171,7 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
           search: filters.search || undefined,
           paymentMode: filters.payment || undefined,
           refund: filters.refund || undefined,
+          deliveryEnabled: filters.delivery || undefined,
           sort: filters.sort,
           from: fromISO,
           to: toISO,
@@ -170,7 +185,9 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
     refreshScopes: ["orders", "dashboard"],
     resetKey: `${fromDate}|${toDate}`,
   });
-  const { status, search, payment: paymentFilter, refund: refundFilter } = filters;
+  const { status, search, payment: paymentFilter, refund: refundFilter, delivery: deliveryFilter } = filters;
+  // Only useful once the store has orders of both kinds.
+  const showDeliveryFilter = !deliveryEnabled || deliveryFilter !== "";
 
   // `searchInput` is the live field; `search` is what the fetch uses. It is committed
   // after a 400ms pause so typing doesn't refetch (and dim the table) on every keystroke.
@@ -270,7 +287,7 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [registerExportHandler, exportFrom, exportTo, status, search, paymentFilter, accessToken, canExport]);
 
-  const filtersActive = Boolean(search || paymentFilter || refundFilter || filters.sort !== "newest");
+  const filtersActive = Boolean(search || paymentFilter || refundFilter || deliveryFilter || filters.sort !== "newest");
 
   const columns: DataColumn<AdminOrderListItem>[] = [
     {
@@ -302,7 +319,7 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
       header: "Status",
       hideOnMobile: true,
       cell: (o) => {
-        const d = orderStatusDisplay(o.status);
+        const d = orderStatusDisplay(o.status, o);
         return <StatusDot tone={d.tone}>{d.label}</StatusDot>;
       },
     },
@@ -376,7 +393,7 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
                 active ? "font-medium text-foreground" : "text-muted-foreground hover:text-foreground",
               )}
             >
-              {tab.label}
+              {tab.value === "CONFIRMED" && !deliveryEnabled ? "Confirmed" : tab.label}
               {count !== null ? (
                 <span
                   className={cn(
@@ -413,7 +430,7 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
                 size="lg"
                 onClick={() => {
                   setSearchInput("");
-                  setFilters({ search: "", payment: "", refund: "", sort: "newest" });
+                  setFilters({ search: "", payment: "", refund: "", delivery: "", sort: "newest" });
                 }}
               >
                 Clear
@@ -440,6 +457,18 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
               { value: "owed", label: "Refund still owed" },
             ]}
           />
+          {showDeliveryFilter ? (
+            <FilterSelect
+              label="Delivery"
+              value={deliveryFilter}
+              onChange={(v) => setFilter("delivery", v)}
+              options={[
+                { value: "", label: "Any delivery" },
+                { value: "true", label: "Delivered by this store" },
+                { value: "false", label: DELIVERY_OFF_ORDER_SHORT },
+              ]}
+            />
+          ) : null}
           <FilterSelect
             label="Sort"
             value={filters.sort}
@@ -483,7 +512,7 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
             loading={loading}
             caption="Orders"
             mobileTitle={(o) => {
-              const d = orderStatusDisplay(o.status);
+              const d = orderStatusDisplay(o.status, o);
               const pay = paymentDisplay(o);
               return (
                 <div className="flex min-w-0 items-start justify-between gap-3">
@@ -509,14 +538,14 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
                 headline={
                   refundFilter === "owed"
                     ? "No refunds owed"
-                    : search || paymentFilter || status
+                    : search || paymentFilter || deliveryFilter || status
                       ? "No orders match these filters"
                       : "No orders in this period"
                 }
                 description={
                   refundFilter === "owed"
                     ? "Every cancelled prepaid order has been refunded or is with Razorpay."
-                    : search || paymentFilter || status
+                    : search || paymentFilter || deliveryFilter || status
                     ? "Try another status tab, clear the search, or widen the date range."
                     : "Orders appear here as soon as customers check out."
                 }

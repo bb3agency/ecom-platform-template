@@ -12,6 +12,7 @@ import {
   type AdminOrderLineItem,
 } from "@/lib/admin-api";
 import { formatPaise } from "@/lib/admin-format";
+import { isDeliveryOrder } from "@/lib/delivery-mode";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { toast } from "@/lib/toast";
 import { createIdempotencyKey } from "@/lib/idempotency";
@@ -199,10 +200,13 @@ export function AdminOrderItemsPanel({ orderId, onUpdated }: AdminOrderItemsPane
                 <dd className="tabular">−{formatPaise(order.discountAmount)}</dd>
               </div>
             ) : null}
-            <div className="flex items-center justify-between">
-              <dt className="text-muted-foreground">Shipping</dt>
-              <dd className="tabular">{order.shippingCharge > 0 ? formatPaise(order.shippingCharge) : "Free"}</dd>
-            </div>
+            {/* Absent, not "Free", when this store does not deliver the order. */}
+            {isDeliveryOrder(order) ? (
+              <div className="flex items-center justify-between">
+                <dt className="text-muted-foreground">Shipping</dt>
+                <dd className="tabular">{order.shippingCharge > 0 ? formatPaise(order.shippingCharge) : "Free"}</dd>
+              </div>
+            ) : null}
             <div className="mt-1 flex items-center justify-between border-t border-border pt-2 font-semibold">
               <dt>Total</dt>
               <dd className="tabular">{formatPaise(order.total)}</dd>

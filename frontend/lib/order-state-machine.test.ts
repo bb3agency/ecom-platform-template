@@ -62,4 +62,10 @@ describe("manualNextStatuses", () => {
     expect(manualNextStatuses("REFUNDED", { canRefund: true })).toEqual([]);
     expect(manualNextStatuses("NOT_A_STATUS")).toEqual([]);
   });
+
+  it("offers only a refund on an order placed while delivery was off", () => {
+    expect(manualNextStatuses("CONFIRMED", { deliveryEnabled: false })).toEqual([]);
+    expect(manualNextStatuses("CONFIRMED", { deliveryEnabled: false, isLocalDelivery: true })).toEqual([]);
+    expect(manualNextStatuses("CONFIRMED", { deliveryEnabled: false, canRefund: true })).toEqual(["REFUNDED"]);
+  });
 });

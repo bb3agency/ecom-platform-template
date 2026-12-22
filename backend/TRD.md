@@ -1522,6 +1522,7 @@ All subsequent requests:
 | `POST /api/v1/ops/system/restart` | system-restart | `challengeId`, `otpCode` |
 | `POST /api/v1/ops/users/:id/deactivate` | user-deactivate | `challengeId`, `otpCode` |
 | `POST /api/v1/ops/invites/:id/revoke` | invite-revoke | `challengeId`, `otpCode` |
+| `POST /api/v1/ops/delivery-mode` | delivery-mode | `challengeId`, `otpCode` |
 
 **OTP Challenge Flow:**
 ```
@@ -1539,7 +1540,7 @@ All subsequent requests:
 ```
 
 **OTP Challenge Properties:**
-- **Allowlisted actions:** `config-save`, `load-shed-change`, `user-deactivate`, `system-restart`, `invite-revoke`
+- **Allowlisted actions:** `config-save`, `load-shed-change`, `user-deactivate`, `system-restart`, `invite-revoke`, `delivery-mode`
 - **TTL:** 600 seconds (10 minutes)
 - **Max Attempts:** 3 per challenge
 - **Delivery:** Email via Resend (async, best-effort)

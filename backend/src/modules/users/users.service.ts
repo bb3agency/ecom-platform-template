@@ -1,6 +1,7 @@
 import { FastifyInstance } from 'fastify';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { orderHasDelivery } from '@common/reliability/delivery-mode';
 import {
   AddressListQuery,
   AdminCustomerOrdersQuery,
@@ -577,6 +578,7 @@ export class UsersService {
           orderNumber: true,
           status: true,
           paymentMode: true,
+          deliveryEnabled: true,
           subtotal: true,
           shippingCharge: true,
           discountAmount: true,
@@ -614,6 +616,7 @@ export class UsersService {
         id: order.id,
         orderNumber: order.orderNumber,
         status: order.status,
+        deliveryEnabled: orderHasDelivery(order),
         paymentMode: (order as Record<string, unknown>).paymentMode ?? null,
         subtotal: order.subtotal,
         shippingCharge: order.shippingCharge,
@@ -766,6 +769,7 @@ export class UsersService {
         id: order.id,
         orderNumber: order.orderNumber,
         status: order.status,
+        deliveryEnabled: orderHasDelivery(order),
         subtotal: order.subtotal,
         shippingCharge: order.shippingCharge,
         discountAmount: order.discountAmount,
@@ -803,6 +807,7 @@ export class UsersService {
             id: true,
             orderNumber: true,
             status: true,
+            deliveryEnabled: true,
             subtotal: true,
             shippingCharge: true,
             discountAmount: true,
@@ -847,6 +852,7 @@ export class UsersService {
         id: order.id,
         orderNumber: order.orderNumber,
         status: order.status,
+        deliveryEnabled: orderHasDelivery(order),
         subtotal: order.subtotal,
         shippingCharge: order.shippingCharge,
         discountAmount: order.discountAmount,

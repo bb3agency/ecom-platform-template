@@ -1,12 +1,23 @@
 "use client";
 
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   fetchPublicStoreConfigClient,
   type PublicStoreConfig,
 } from "@/lib/storefront-settings";
 
+type RefreshStoreConfig = () => Promise<PublicStoreConfig>;
+
 const StoreConfigContext = createContext<PublicStoreConfig | null>(null);
+const RefreshStoreConfigContext = createContext<RefreshStoreConfig | null>(null);
 
 export function StoreConfigProvider({
   config: initialConfig,
@@ -21,16 +32,17 @@ export function StoreConfigProvider({
     setConfig(initialConfig);
   }, [initialConfig]);
 
-  useEffect(() => {
-    let cancelled = false;
-
-    async function refreshStoreConfig() {
-      const next = await fetchPublicStoreConfigClient();
-      if (!cancelled && next.configAvailable) {
-        setConfig(next);
-      }
+  const mountedRef = useRef(true);
+  const refreshStoreConfig = useCallback<RefreshStoreConfig>(async () => {
+    const next = await fetchPublicStoreConfigClient();
+    if (mountedRef.current && next.configAvailable) {
+      setConfig(next);
     }
+    return next;
+  }, []);
 
+  useEffect(() => {
+    mountedRef.current = true;
     void refreshStoreConfig();
 
     const onFocus = () => {
@@ -38,13 +50,15 @@ export function StoreConfigProvider({
     };
     window.addEventListener("focus", onFocus);
     return () => {
-      cancelled = true;
+      mountedRef.current = false;
       window.removeEventListener("focus", onFocus);
     };
-  }, []);
+  }, [refreshStoreConfig]);
 
   return (
-    <StoreConfigContext.Provider value={config}>{children}</StoreConfigContext.Provider>
+    <RefreshStoreConfigContext.Provider value={refreshStoreConfig}>
+      <StoreConfigContext.Provider value={config}>{children}</StoreConfigContext.Provider>
+    </RefreshStoreConfigContext.Provider>
   );
 }
 
@@ -55,4 +69,17 @@ export function useStoreConfig(): PublicStoreConfig {
     throw new Error("useStoreConfig must be used within StoreConfigProvider");
   }
   return config;
+}
+
+/**
+ * Re-reads GET /store/config now, for the moments when a stale value would mislead the customer
+ * (checkout, just before paying). Resolves to what the server said; `configAvailable: false`
+ * means it could not be reached and the current settings were kept.
+ */
+export function useRefreshStoreConfig(): RefreshStoreConfig {
+  const refresh = useContext(RefreshStoreConfigContext);
+  if (!refresh) {
+    throw new Error("useRefreshStoreConfig must be used within StoreConfigProvider");
+  }
+  return refresh;
 }

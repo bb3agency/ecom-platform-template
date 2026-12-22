@@ -35,6 +35,7 @@ export const ORDER_STATUS_TRANSITIONS: Record<OrderStatusValue, ReadonlyArray<Or
  * - REFUNDED needs orders:refund and is offered only when the caller says so.
  * - PENDING_PAYMENT → CONFIRMED is refused by the API (only a verified payment confirms).
  * - Local-delivery orders skip SHIPPED: the store's own team delivers them.
+ * - Orders placed while delivery was off (`deliveryEnabled: false`) end at CONFIRMED.
  */
 /** Fulfilment stages a courier order may only reach by booking the courier. */
 const COURIER_FULFILMENT_STATUSES: ReadonlyArray<OrderStatusValue> = [
@@ -45,12 +46,15 @@ const COURIER_FULFILMENT_STATUSES: ReadonlyArray<OrderStatusValue> = [
 
 export function manualNextStatuses(
   current: string,
-  options: { isLocalDelivery?: boolean; canRefund?: boolean } = {},
+  options: { isLocalDelivery?: boolean; deliveryEnabled?: boolean; canRefund?: boolean } = {},
 ): OrderStatusValue[] {
   const next = ORDER_STATUS_TRANSITIONS[current as OrderStatusValue] ?? [];
   return next.filter((status) => {
     if (status === "CANCELLED") return false;
     if (status === "REFUNDED") return Boolean(options.canRefund);
+    // Placed while delivery was off: the order ends at CONFIRMED. The API refuses every manual
+    // move except cancel and refund.
+    if (options.deliveryEnabled === false) return false;
     if (current === "PENDING_PAYMENT" && status === "CONFIRMED") return false;
     if (options.isLocalDelivery && status === "SHIPPED") return false;
     // On a courier order these stages are facts only the courier knows. SHIPPED comes

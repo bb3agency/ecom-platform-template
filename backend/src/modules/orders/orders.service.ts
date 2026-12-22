@@ -28,6 +28,7 @@ import {
 } from '@common/shipping/local-delivery-split';
 import { parseBoxPresets } from '@common/shipping/select-box-preset';
 import { normalizeShippingWebhookPayload, readStrictDelhiveryOccurredAt } from '@common/shipping/normalize-shipping-webhook-payload';
+import { isDeliveryEnabled, orderHasDelivery } from '@common/reliability/delivery-mode';
 import { buildWebhookInboxRedriveSpec, type WebhookInboxRedriveSpec } from '@common/reliability/webhook-inbox-reclaim';
 import type { CheckoutRiskAssessmentPort } from '@common/interfaces/checkout-risk.interface';
 import { PaymentProviderAdapter } from '@common/interfaces/payment-provider.interface';
@@ -144,7 +145,8 @@ export function findStaleCartPrices(lines: PriceCheckCartLine[]): StaleCartPrice
 
 /** One order's worth of a cart after splitting across fulfilment channels. */
 type FulfilmentGroup = {
-  channel: 'LOCAL' | 'COURIER';
+  /** NONE = the delivery switch is off: nothing is delivered, quoted or charged. */
+  channel: 'LOCAL' | 'COURIER' | 'NONE';
   items: CheckoutCartItem[];
   subtotal: number;
   shippingCharge: number;
@@ -196,6 +198,28 @@ export class OrdersService {
         }))
       }
     );
+  }
+
+  /** Refuses an action that needs a delivery layer on an order placed without one. */
+  private assertOrderHasDelivery(order: { deliveryEnabled?: boolean | null }, message: string): void {
+    if (!orderHasDelivery(order)) {
+      throw new AppError(ERROR_CODES.DELIVERY_DISABLED, message, 409);
+    }
+  }
+
+  /**
+   * The customer was shown a zero delivery charge and this checkout would now add one. That
+   * happens when the delivery switch is turned back on between the quote and the payment.
+   * Refuse with PRICE_CHANGED so the storefront re-quotes and shows the new total first.
+   */
+  private assertDeliveryChargeWasShown(shownPaise: number | undefined, chargedPaise: number): void {
+    if (shownPaise === 0 && chargedPaise > 0) {
+      throw new AppError(
+        ERROR_CODES.PRICE_CHANGED,
+        'A delivery charge now applies to this order. Please review the updated total before paying.',
+        409
+      );
+    }
   }
 
   /**
@@ -306,7 +330,15 @@ export class OrdersService {
     hasItems?: boolean;
     pickupPincodeConfigured?: boolean;
     selectedShippingProvider?: string | null;
+    deliveryEnabled?: boolean | null;
   }): { canShipNow: boolean; shipBlockReason: string | null } {
+    // Placed while the delivery switch was off: there is nothing to book, ever.
+    if (!orderHasDelivery(input)) {
+      return {
+        canShipNow: false,
+        shipBlockReason: 'This order was placed without delivery, so there is nothing to ship.'
+      };
+    }
     // Merchant-fulfilled local delivery: no courier shipment is ever booked. The admin
     // fulfils directly and advances the status manually from the order detail panel.
     if (input.selectedShippingProvider === 'LOCAL') {
@@ -525,9 +557,30 @@ export class OrdersService {
     subtotal: number;
     discountAmount: number;
     freeShippingCoupon: boolean;
+    /** The delivery mode this checkout resolved once, up front. */
+    deliveryEnabled: boolean;
     selectedShippingProviderHint?: string | undefined;
     courierCompanyIdHint?: number | undefined;
-  }): Promise<{ mode: LocalDeliverySplitMode; group: FulfilmentGroup }> {
+  }): Promise<{ mode: LocalDeliverySplitMode | 'NO_DELIVERY'; group: FulfilmentGroup }> {
+    // Delivery switched off: no provider, no charge, and local-delivery-only products are
+    // sellable to any pincode because nothing is couriered. Client hints are ignored.
+    if (!input.deliveryEnabled) {
+      return {
+        mode: 'NO_DELIVERY',
+        group: {
+          channel: 'NONE',
+          items: input.cart.items,
+          subtotal: input.subtotal,
+          shippingCharge: 0,
+          discountAmount: input.discountAmount,
+          total: Math.max(input.subtotal - input.discountAmount, 0),
+          selectedShippingProvider: null,
+          courierCompanyId: null,
+          estimatedDays: null
+        }
+      };
+    }
+
     // Free-above threshold is evaluated on the whole-cart subtotal.
     const localQuote = await input.cartService.getLocalDeliveryQuoteForCheckout(
       input.destinationPincode,
@@ -712,6 +765,20 @@ export class OrdersService {
       throw new AppError(ERROR_CODES.UNAUTHORISED, 'Authentication required before checkout', 401);
     }
 
+    // Read the switch once, straight from Postgres, and use that answer for this whole
+    // checkout: the gate, the charge and the stamp on the order must never disagree.
+    const deliveryEnabled = await isDeliveryEnabled(this.fastify.prisma, this.fastify.log, {
+      fresh: true
+    });
+    if (!deliveryEnabled && input.paymentMode === 'COD') {
+      // COD cash is only recorded as collected on DELIVERED, which such an order never reaches.
+      throw new AppError(
+        ERROR_CODES.DELIVERY_DISABLED,
+        'Cash on Delivery is not available. Please pay online.',
+        409
+      );
+    }
+
     const address =
       userId && input.addressId
         ? await this.fastify.prisma.address.findFirst({
@@ -738,7 +805,9 @@ export class OrdersService {
     }
 
     const cartService = new CartService(this.fastify);
-    const serviceability = await cartService.checkPincodeServiceability(shippingAddress.pincode);
+    const serviceability = await cartService.checkPincodeServiceability(shippingAddress.pincode, {
+      deliveryEnabled
+    });
     if (!serviceability.serviceable) {
       throw new AppError(
         ERROR_CODES.PINCODE_NOT_SERVICEABLE,
@@ -839,7 +908,7 @@ export class OrdersService {
         );
       }
       const couponsEnabled = await isStorefrontCouponsEnabled(tx);
-      const effectiveCoupon = couponsEnabled ? cart.coupon : null;
+      const effectiveCoupon = this.resolveCheckoutCoupon(cart.coupon, couponsEnabled, deliveryEnabled);
       if (effectiveCoupon) {
         await this.validateOrderCoupon(effectiveCoupon, subtotal, userId, cart.items, tx);
       }
@@ -866,6 +935,7 @@ export class OrdersService {
         subtotal,
         discountAmount,
         freeShippingCoupon: effectiveCoupon?.type === CouponType.FREE_SHIPPING,
+        deliveryEnabled,
         ...(input.selectedShippingProvider !== undefined
           ? { selectedShippingProviderHint: input.selectedShippingProvider }
           : {}),
@@ -873,6 +943,7 @@ export class OrdersService {
           ? { courierCompanyIdHint: input.courierCompanyId }
           : {})
       });
+      this.assertDeliveryChargeWasShown(input.shippingChargePaise, group.shippingCharge);
 
       if (requestedPaymentMode === 'COD') {
         const codSettings = await tx.storeSettings.findUnique({
@@ -895,6 +966,7 @@ export class OrdersService {
           orderNumber,
           userId,
           status: orderStatus,
+          deliveryEnabled,
           ...({ paymentMode: requestedPaymentMode } as Record<string, unknown>),
           ...(group.selectedShippingProvider
             ? ({ selectedShippingProvider: group.selectedShippingProvider } as Record<string, unknown>)
@@ -913,7 +985,10 @@ export class OrdersService {
           },
           subtotal: group.subtotal,
           shippingCharge: group.shippingCharge,
-          ...({ shippingChargeQuotedPaise: group.shippingCharge } as Record<string, unknown>),
+          // Nothing was quoted when the delivery switch is off, so the column stays null.
+          ...(deliveryEnabled
+            ? ({ shippingChargeQuotedPaise: group.shippingCharge } as Record<string, unknown>)
+            : {}),
           discountAmount: group.discountAmount,
           total: group.total,
           ...(input.notes !== undefined ? { notes: input.notes } : {}),
@@ -1698,6 +1773,12 @@ export class OrdersService {
       throw new AppError(ERROR_CODES.UNAUTHORISED, 'Authentication required before checkout', 401);
     }
 
+    // Read the switch once, straight from Postgres. The answer is stored on the checkout
+    // session, and confirm-prepaid uses that stored value rather than the live switch.
+    const deliveryEnabled = await isDeliveryEnabled(this.fastify.prisma, this.fastify.log, {
+      fresh: true
+    });
+
     const address = input.addressId
       ? await this.fastify.prisma.address.findFirst({ where: { id: input.addressId, userId } })
       : null;
@@ -1713,7 +1794,9 @@ export class OrdersService {
     }
 
     const cartService = new CartService(this.fastify);
-    const serviceability = await cartService.checkPincodeServiceability(shippingAddress.pincode);
+    const serviceability = await cartService.checkPincodeServiceability(shippingAddress.pincode, {
+      deliveryEnabled
+    });
     if (!serviceability.serviceable) {
       throw new AppError(ERROR_CODES.PINCODE_NOT_SERVICEABLE, 'Delivery is unavailable for this pincode', 422);
     }
@@ -1795,7 +1878,7 @@ export class OrdersService {
     }
 
     const couponsEnabled = await isStorefrontCouponsEnabled(this.fastify.prisma);
-    const effectiveCoupon = couponsEnabled ? cart.coupon : null;
+    const effectiveCoupon = this.resolveCheckoutCoupon(cart.coupon, couponsEnabled, deliveryEnabled);
     if (effectiveCoupon) {
       await this.validateOrderCoupon(effectiveCoupon, subtotal, userId, cart.items, this.fastify.prisma);
     }
@@ -1814,6 +1897,7 @@ export class OrdersService {
       subtotal,
       discountAmount,
       freeShippingCoupon: effectiveCoupon?.type === CouponType.FREE_SHIPPING,
+      deliveryEnabled,
       ...(input.selectedShippingProvider !== undefined
         ? { selectedShippingProviderHint: input.selectedShippingProvider }
         : {}),
@@ -1822,6 +1906,7 @@ export class OrdersService {
         : {})
     });
 
+    this.assertDeliveryChargeWasShown(input.shippingChargePaise, group.shippingCharge);
     const shippingCharge = group.shippingCharge;
     const total = group.total;
 
@@ -1860,6 +1945,7 @@ export class OrdersService {
       razorpayOrderId: razorpayOrder.providerOrderId,
       selectedShippingProvider: group.selectedShippingProvider,
       courierCompanyId: group.courierCompanyId,
+      deliveryEnabled,
       items: cart.items.map((item) => ({
         variantId: item.variantId,
         productName: item.variant.product.name,
@@ -1905,6 +1991,8 @@ export class OrdersService {
       razorpayOrderId: string;
       selectedShippingProvider?: string | null;
       courierCompanyId?: number | null;
+      /** Absent on sessions prepared before this field existed; those had delivery. */
+      deliveryEnabled?: boolean;
       items: Array<{ variantId: string; productName: string; variantName: string; sku: string; quantity: number; unitPrice: number; totalPrice: number; weightGrams?: number | null }>;
       // Vestigial: the short-lived split release wrote a `groups` array. Local delivery no
       // longer splits, so a session carrying more than one group is stale — reject it below
@@ -1960,6 +2048,9 @@ export class OrdersService {
       throw new AppError(ERROR_CODES.CONFLICT, 'Payment confirmation already in progress for this session', 409);
     }
 
+    // What the customer agreed to and paid for, even if the switch moved since.
+    const deliveryEnabled = orderHasDelivery(session);
+
     try {
       const createdOrder = await this.fastify.prisma.$transaction(async (tx) => {
         const effectiveCoupon = session.couponId
@@ -1977,6 +2068,7 @@ export class OrdersService {
             userId,
             status: OrderStatus.CONFIRMED,
             paymentMode: 'PREPAID',
+            deliveryEnabled,
             ...(session.selectedShippingProvider
               ? ({ selectedShippingProvider: session.selectedShippingProvider } as Record<string, unknown>)
               : {}),
@@ -1994,7 +2086,9 @@ export class OrdersService {
             },
             subtotal: session.subtotal,
             shippingCharge: session.shippingCharge,
-            ...({ shippingChargeQuotedPaise: session.shippingCharge } as Record<string, unknown>),
+            ...(deliveryEnabled
+              ? ({ shippingChargeQuotedPaise: session.shippingCharge } as Record<string, unknown>)
+              : {}),
             discountAmount: session.discountAmount,
             total: session.total,
             ...(session.notes ? { notes: session.notes } : {}),
@@ -2880,6 +2974,7 @@ export class OrdersService {
     const baseWhere = {
       ...(query.status !== undefined ? { status: query.status } : {}),
       ...(query.paymentMode !== undefined ? { paymentMode: query.paymentMode } : {}),
+      ...(query.deliveryEnabled !== undefined ? { deliveryEnabled: query.deliveryEnabled } : {}),
       ...((fromDate || toDate) && {
         createdAt: {
           ...(fromDate ? { gte: fromDate } : {}),
@@ -2923,6 +3018,7 @@ export class OrdersService {
           userId: true,
           status: true,
           paymentMode: true,
+          deliveryEnabled: true,
           selectedShippingProvider: true,
           subtotal: true,
           shippingCharge: true,
@@ -2965,8 +3061,10 @@ export class OrdersService {
           shipmentStatus: item.shipment?.status ?? null,
           awbNumber: item.shipment?.awbNumber ?? null,
           selectedShippingProvider:
-            ((item as Record<string, unknown>)['selectedShippingProvider'] as string | null) ?? null
+            ((item as Record<string, unknown>)['selectedShippingProvider'] as string | null) ?? null,
+          deliveryEnabled: item.deliveryEnabled
         }),
+        deliveryEnabled: orderHasDelivery(item),
         isLocalDelivery:
           (((item as Record<string, unknown>)['selectedShippingProvider'] as string | null) ?? null) === 'LOCAL',
         shippingMode: 'MANUAL',
@@ -3017,6 +3115,7 @@ export class OrdersService {
         orderNumber: true,
         status: true,
         paymentMode: true,
+        deliveryEnabled: true,
         selectedShippingProvider: true,
         total: true,
         createdAt: true,
@@ -3045,6 +3144,7 @@ export class OrdersService {
     type BoardItem = {
       canShipNow: boolean;
       shipBlockReason: string | null;
+      deliveryEnabled: boolean;
       isLocalDelivery: boolean;
       shippingMode: 'AUTO' | 'MANUAL';
       id: string;
@@ -3090,8 +3190,10 @@ export class OrdersService {
           shipmentStatus: order.shipment?.status ?? null,
           awbNumber: order.shipment?.awbNumber ?? null,
           selectedShippingProvider:
-            ((order as Record<string, unknown>)['selectedShippingProvider'] as string | null) ?? null
+            ((order as Record<string, unknown>)['selectedShippingProvider'] as string | null) ?? null,
+          deliveryEnabled: order.deliveryEnabled
         }),
+        deliveryEnabled: orderHasDelivery(order),
         isLocalDelivery:
           (((order as Record<string, unknown>)['selectedShippingProvider'] as string | null) ?? null) === 'LOCAL',
         shippingMode: 'MANUAL',
@@ -3280,11 +3382,11 @@ export class OrdersService {
       }
     }
 
-    // Local delivery orders skip cartonization entirely — no courier box dimensions or
+    // Local delivery orders (and orders placed without delivery) skip cartonization entirely — no courier box dimensions or
     // packaging weight are needed when the merchant delivers directly.
     const isLocalDeliveryOrder =
       ((order as Record<string, unknown>)['selectedShippingProvider'] as string | null) === 'LOCAL';
-    const packingBox = isLocalDeliveryOrder ? null : await this.computeOrderPackingBox(order.items);
+    const packingBox = isLocalDeliveryOrder || !orderHasDelivery(order) ? null : await this.computeOrderPackingBox(order.items);
     return { ...this.serializeOrder(order), packingBox };
   }
 
@@ -3427,6 +3529,15 @@ export class OrdersService {
           ERROR_CODES.INVALID_STATUS_TRANSITION,
           'Order confirmation is webhook-driven and cannot be set manually',
           409
+        );
+      }
+
+      // Placed while the delivery switch was off: the lifecycle ends at CONFIRMED, and the
+      // merchant can still cancel or refund.
+      if (input.status !== OrderStatus.CANCELLED && input.status !== OrderStatus.REFUNDED) {
+        this.assertOrderHasDelivery(
+          existing,
+          'This order was placed without delivery, so it stays confirmed. It can only be cancelled or refunded.'
         );
       }
 
@@ -3781,6 +3892,11 @@ export class OrdersService {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Order not found', 404);
     }
 
+    this.assertOrderHasDelivery(
+      existing,
+      'This order was placed without delivery, so there is nothing to ship.'
+    );
+
     // Defense in depth: local delivery orders never book a courier shipment, even if a
     // client bypasses the disabled UI action.
     if (
@@ -3864,12 +3980,15 @@ export class OrdersService {
     return this.serializeOrder(existing);
   }
 
-  /** Rejects fulfilment actions on terminal orders (cancelled/refunded) or cancelled shipments. */
+  /** Rejects fulfilment actions on orders without delivery and on terminal (cancelled/refunded) orders. */
   private async assertOrderFulfilmentActive(orderId: string, action: string): Promise<void> {
     const order = await this.fastify.prisma.order.findUnique({
       where: { id: orderId },
-      select: { status: true }
+      select: { status: true, deliveryEnabled: true }
     });
+    if (order) {
+      this.assertOrderHasDelivery(order, `Cannot ${action}: this order was placed without delivery.`);
+    }
     if (order && (order.status === OrderStatus.CANCELLED || order.status === OrderStatus.REFUNDED)) {
       throw new AppError(
         ERROR_CODES.INVALID_STATUS_TRANSITION,
@@ -3907,6 +4026,11 @@ export class OrdersService {
     if (!existing) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Order not found', 404);
     }
+
+    this.assertOrderHasDelivery(
+      existing,
+      'This order was placed without delivery, so no courier AWB applies.'
+    );
 
     const selectedProvider =
       ((existing as Record<string, unknown>)['selectedShippingProvider'] as string | null) ?? null;
@@ -4523,6 +4647,7 @@ export class OrdersService {
         id: true,
         orderNumber: true,
         status: true,
+        deliveryEnabled: true,
         selectedShippingProvider: true,
         user: {
           select: {
@@ -4561,6 +4686,17 @@ export class OrdersService {
       PAYMENT_FAILED: 'PaymentFailed'
     };
     let template = input.template ?? statusToTemplate[order.status] ?? 'OrderConfirmed';
+    if (
+      template === 'OrderShipped' ||
+      template === 'OutForDelivery' ||
+      template === 'LocalOrderOutForDelivery' ||
+      template === 'OrderDelivered'
+    ) {
+      this.assertOrderHasDelivery(
+        order,
+        'This order was placed without delivery, so no shipping or delivery message can be sent for it.'
+      );
+    }
     if (isLocalDeliveryOrder && (template === 'OrderShipped' || template === 'OutForDelivery')) {
       // Merchant-fulfilled local delivery: no courier, no AWB, no tracking link —
       // use the local wording instead of the courier templates.
@@ -4568,9 +4704,11 @@ export class OrdersService {
     }
 
     // Shipped/OFD templates render AWB + tracking link when available.
-    const notificationData: Record<string, string> = {
+    const notificationData: Record<string, string | boolean> = {
       orderId: order.id,
       orderNumber: order.orderNumber,
+      // Selects the order-confirmed wording that promises no dispatch or tracking.
+      ...(orderHasDelivery(order) ? {} : { deliveryEnabled: false }),
       ...(order.shipment?.awbNumber ? { awb: order.shipment.awbNumber } : {}),
       ...(order.shipment?.trackingUrl ? { trackingUrl: order.shipment.trackingUrl } : {})
     };
@@ -4712,6 +4850,22 @@ export class OrdersService {
         'Failed to enqueue order cancellation notifications'
       );
     }
+  }
+
+  /**
+   * The coupon a checkout actually uses. A FREE_SHIPPING coupon left on the cart from before
+   * the delivery switch went off is ignored: it is worth nothing with no delivery charge, and
+   * it must neither block the checkout nor burn one of the customer's uses.
+   */
+  private resolveCheckoutCoupon(
+    coupon: Coupon | null,
+    couponsEnabled: boolean,
+    deliveryEnabled: boolean
+  ): Coupon | null {
+    if (!couponsEnabled || (!deliveryEnabled && coupon?.type === CouponType.FREE_SHIPPING)) {
+      return null;
+    }
+    return coupon;
   }
 
   private async validateOrderCoupon(
@@ -5307,6 +5461,10 @@ export class OrdersService {
     if (!order) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Order not found', 404);
     }
+    this.assertOrderHasDelivery(
+      order,
+      'Return requests are not available for this order. Please contact the store for help.'
+    );
     if (order.status !== OrderStatus.DELIVERED) {
       throw new AppError(
         ERROR_CODES.INVALID_STATUS_TRANSITION,
@@ -5908,6 +6066,7 @@ export class OrdersService {
       orderNumber: string;
       userId: string;
       status: OrderStatus;
+      deliveryEnabled?: boolean | null;
       shippingAddress: unknown;
       subtotal: number;
       shippingCharge: number;
@@ -5996,6 +6155,7 @@ export class OrdersService {
     const exposeInternalReferences = options?.exposeInternalReferences ?? true;
     const selectedShippingProviderValue =
       ((order as Record<string, unknown>)['selectedShippingProvider'] as string | null | undefined) ?? null;
+    const deliveryEnabled = orderHasDelivery(order);
     const shipActionState = this.resolveShipActionState({
       status: order.status,
       paymentMode:
@@ -6005,10 +6165,14 @@ export class OrdersService {
       awbNumber: order.shipment?.awbNumber ?? null,
       hasCompleteShippingAddress: this.hasCompleteShippingAddress(order.shippingAddress),
       hasItems: order.items.length > 0,
-      selectedShippingProvider: selectedShippingProviderValue
+      selectedShippingProvider: selectedShippingProviderValue,
+      deliveryEnabled
     });
     return {
       ...shipActionState,
+      // false = placed while the delivery switch was off; the UIs hide everything about
+      // shipping for this order. Follows the order, never the live switch.
+      deliveryEnabled,
       // Merchant-fulfilled local delivery flag — admin + storefront UIs branch on this.
       isLocalDelivery: selectedShippingProviderValue === 'LOCAL',
       shippingMode: 'MANUAL',
@@ -6725,6 +6889,7 @@ export class OrdersService {
             orderNumber: true,
             status: true,
             paymentMode: true,
+            deliveryEnabled: true,
             user: { select: { email: true, phone: true } },
             payment: { select: { status: true, providerPaymentId: true, amount: true } },
             items: { select: { variantId: true, quantity: true } },
@@ -6737,6 +6902,10 @@ export class OrdersService {
     if (!shipment) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Shipment not found', 404);
     }
+    this.assertOrderHasDelivery(
+      shipment.order,
+      'Cannot check the courier: this order was placed without delivery.'
+    );
     if (!shipment.awbNumber) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Shipment has no AWB number — cannot sync', 400);
     }

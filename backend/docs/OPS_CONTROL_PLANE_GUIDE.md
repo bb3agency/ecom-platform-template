@@ -68,6 +68,7 @@ All critical mutations require a **secondary OTP challenge** (email-based 2FA):
 | `POST /api/v1/ops/users/:id/deactivate` | user-deactivate | `challengeId`, `otpCode` |
 | `POST /api/v1/ops/admin-users/:id/deactivate` | admin-user-deactivate | `challengeId`, `otpCode`, `reason` |
 | `POST /api/v1/ops/invites/:id/revoke` | invite-revoke | `challengeId`, `otpCode` |
+| `POST /api/v1/ops/delivery-mode` | delivery-mode | `challengeId`, `otpCode`, `deliveryEnabled`, `reason` |
 
 **OTP Challenge Pattern:**
 ```typescript
@@ -98,6 +99,7 @@ await api.post('/api/v1/ops/system/restart', {
 | `user-deactivate` | `POST /api/v1/ops/users/:opsUserId/deactivate` |
 | `admin-user-deactivate` | `POST /api/v1/ops/admin-users/:adminUserId/deactivate` |
 | `invite-revoke` | `POST /api/v1/ops/invites/:inviteId/revoke` |
+| `delivery-mode` | `POST /api/v1/ops/delivery-mode` |
 
 Requests with any other `action` string return `400 VALIDATION_ERROR`. On commit, each critical endpoint passes `expectedAction` into `verifyEmailOtp()` — a challenge issued for `config-save` cannot be used to restart the system (`403 FORBIDDEN` action mismatch).
 
@@ -450,7 +452,7 @@ Response fields:
 `POST /api/v1/ops/otp/request` (`ops:write`)
 
 - Sends email OTP for privileged write action authorization.
-- Body: `{ action }` where `action` is one of: `config-save`, `load-shed-change`, `user-deactivate`, `system-restart`, `invite-revoke`.
+- Body: `{ action }` where `action` is one of: `config-save`, `load-shed-change`, `user-deactivate`, `system-restart`, `invite-revoke`, `delivery-mode`.
 
 `POST /api/v1/ops/otp/verify` (`ops:write`)
 
@@ -647,6 +649,22 @@ Exceptions during the cutover are caught at the handler level: the worker writes
 - `DEFAULT_MAINTENANCE_PENDING_WINDOW_MS` (compile-time constant in `maintenance-state.ts`, currently `120000`) — the 2-minute warning window. Change requires a deploy.
 
 
+### 6.7.1 Delivery on/off switch
+
+`GET /api/v1/ops/delivery-mode` (`ops:read`) and `POST /api/v1/ops/delivery-mode` (`ops:write`, OTP action `delivery-mode`, reason 10-500 chars). Turns the delivery layer off for a client that sells online but ships outside the product. Only ops can set it; the merchant admin cannot.
+
+**What changes for new checkouts while it is off:** prepaid only, no delivery charge, no pincode gate, no courier call, and the order ends at `CONFIRMED`. The buyer can review from there. Customer return requests are refused; the merchant still cancels and refunds from admin.
+
+**What does not change:** orders placed before the flip ship, deliver and capture COD exactly as before. `openDeliveryOrders` in the GET response is how many are still in that pipeline.
+
+**How it behaves:**
+
+- Takes effect at once in the API process that served the write, and within 5 seconds in the others. Checkouts always read the row fresh. No restart.
+- The store config the storefront caches can lag by up to a minute. A stale page is refused safely (`DELIVERY_DISABLED` for COD, `PRICE_CHANGED` if a charge now applies).
+- If the row cannot be read, delivery counts as **on** and the failure is logged, so a database hiccup can never switch a shop's delivery off.
+
+**Before turning it off:** check the store's WhatsApp `order_confirmed` template and, if used, the MSG91 template. Their approved text may promise dispatch and lives with the provider, not in this code (`docs/WHATSAPP_TEMPLATE_REGISTRY.md`). Email and the built-in SMS text switch by themselves.
+
 ### 6.8 Operational audit timeline
 
 `GET /api/v1/ops/audit/logs` (`ops:read`)
@@ -661,7 +679,7 @@ Query params:
 
 Response items include: `id`, `requestId`, `actionType`, `actionStatus`, `requestPath`, `method`, `summary`, `createdAt`.
 
-Audit action types recorded: `INVITE_CREATED`, `INVITE_CONSUMED`, `INVITE_EXPIRED_CLEANED`, `INVITE_REVOKED`, `OTP_CHALLENGE_REQUESTED`, `OTP_CHALLENGE_VERIFIED`, `OTP_CHALLENGE_FAILED`, `USER_DEACTIVATED`, `OPS_USER_LOGGED_IN`, `OPS_USER_LOGGED_OUT`, `ENV_READ`, `ENV_UPDATE`, `LOAD_SHED_CHANGE`, `CONTAINER_RESTART`. The `LOAD_SHED_CHANGE` payload includes the previous and new `mode` and (for maintenance transitions) the `phase` flip and any `pendingUntil` deadline, so post-incident review can reconstruct the exact downtime window.
+Audit action types recorded: `INVITE_CREATED`, `INVITE_CONSUMED`, `INVITE_EXPIRED_CLEANED`, `INVITE_REVOKED`, `DELIVERY_MODE_CHANGE`, `OTP_CHALLENGE_REQUESTED`, `OTP_CHALLENGE_VERIFIED`, `OTP_CHALLENGE_FAILED`, `USER_DEACTIVATED`, `OPS_USER_LOGGED_IN`, `OPS_USER_LOGGED_OUT`, `ENV_READ`, `ENV_UPDATE`, `LOAD_SHED_CHANGE`, `CONTAINER_RESTART`. The `LOAD_SHED_CHANGE` payload includes the previous and new `mode` and (for maintenance transitions) the `phase` flip and any `pendingUntil` deadline, so post-incident review can reconstruct the exact downtime window.
 
 Use in UI for:
 

@@ -6,6 +6,7 @@ import { assertTurnstileToken } from '@common/auth/turnstile-verify';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { invalidateLoadShedProcessCache, LOAD_SHED_MODE_KEY, setLoadShedMode, setLoadShedModeViaRedis } from '@common/reliability/load-shed.guard';
+import { readDeliveryMode, writeDeliveryMode } from '@common/reliability/delivery-mode';
 import {
   DEFAULT_MAINTENANCE_PENDING_WINDOW_MS,
   invalidateMaintenanceProcessCache,
@@ -66,7 +67,8 @@ type OpsActionTypeValue =
   | 'USER_DEACTIVATED'
   | 'OPS_USER_LOGGED_IN'
   | 'OPS_USER_LOGGED_OUT'
-  | 'QUEUE_MUTATION';
+  | 'QUEUE_MUTATION'
+  | 'DELIVERY_MODE_CHANGE';
 
 type OpsActionStatusValue = 'EXECUTED' | 'FAILED';
 
@@ -131,7 +133,8 @@ export const OPS_CRITICAL_OTP_ACTIONS = [
   'user-deactivate',
   'admin-user-deactivate',
   'system-restart',
-  'invite-revoke'
+  'invite-revoke',
+  'delivery-mode'
 ] as const;
 
 export type OpsCriticalOtpAction = (typeof OPS_CRITICAL_OTP_ACTIONS)[number];
@@ -2293,6 +2296,90 @@ export class OpsService {
       updated: true,
       phase: nextRecord.phase,
       pendingUntil: nextRecord.pendingUntil
+    };
+  }
+
+  /**
+   * Delivery switch for the ops console, with how many orders are still in the delivery
+   * pipeline (they keep shipping whatever the switch says). Unlike checkout code, this fails
+   * when the state cannot be read: an operator must not be shown a guess.
+   */
+  async getDeliveryMode(): Promise<{
+    deliveryEnabled: boolean;
+    reason: string | null;
+    setAt: string | null;
+    setByOpsUserId: string | null;
+    openDeliveryOrders: number;
+  }> {
+    const [mode, openDeliveryOrders] = await Promise.all([
+      readDeliveryMode(this.fastify.prisma),
+      this.fastify.prisma.order.count({
+        where: {
+          deliveryEnabled: true,
+          status: { in: ['CONFIRMED', 'PROCESSING', 'SHIPPED', 'OUT_FOR_DELIVERY'] }
+        }
+      })
+    ]);
+    return {
+      deliveryEnabled: mode.deliveryEnabled,
+      reason: mode.reason,
+      setAt: mode.setAt?.toISOString() ?? null,
+      setByOpsUserId: mode.setByOpsUserId,
+      openDeliveryOrders
+    };
+  }
+
+  /**
+   * Turns the delivery layer on or off for NEW checkouts, after OTP confirmation. Takes effect
+   * without a restart; existing orders keep the mode they were placed with.
+   * `updated` is false when the switch already had the requested value (still audited).
+   */
+  async setDeliveryMode(input: {
+    requesterId: string;
+    deliveryEnabled: boolean;
+    reason: string;
+    challengeId: string;
+    otpCode: string;
+    requestIp: string;
+    requestPath: string;
+    method: string;
+  }): Promise<{ deliveryEnabled: boolean; updated: boolean; setAt: string }> {
+    await this.verifyEmailOtp({
+      opsUserId: input.requesterId,
+      challengeId: input.challengeId,
+      code: input.otpCode,
+      expectedAction: 'delivery-mode',
+      requestIp: input.requestIp,
+      requestPath: input.requestPath,
+      method: input.method
+    });
+
+    const previous = await readDeliveryMode(this.fastify.prisma);
+    const setAt = new Date();
+    await writeDeliveryMode(this.fastify.prisma, {
+      deliveryEnabled: input.deliveryEnabled,
+      reason: input.reason,
+      setByOpsUserId: input.requesterId,
+      setAt
+    });
+
+    await this.appendAuditLog({
+      opsUserId: input.requesterId,
+      actionType: 'DELIVERY_MODE_CHANGE',
+      actionStatus: 'EXECUTED',
+      requestId: crypto.randomUUID(),
+      requestIp: input.requestIp,
+      requestPath: input.requestPath,
+      method: input.method,
+      previousState: { deliveryEnabled: previous.deliveryEnabled },
+      newState: { deliveryEnabled: input.deliveryEnabled },
+      summary: { reason: input.reason }
+    });
+
+    return {
+      deliveryEnabled: input.deliveryEnabled,
+      updated: previous.deliveryEnabled !== input.deliveryEnabled,
+      setAt: setAt.toISOString()
     };
   }
 

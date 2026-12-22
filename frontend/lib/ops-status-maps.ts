@@ -69,6 +69,7 @@ export function auditStatusTone(status: "EXECUTED" | "FAILED"): StatusTone {
 /** Plain-language names for audit action types. */
 export const AUDIT_ACTION_LABELS: Record<string, string> = {
   LOAD_SHED_CHANGE: "Traffic mode changed",
+  DELIVERY_MODE_CHANGE: "Delivery switched on or off",
   ENV_READ: "Configuration viewed",
   ENV_UPDATE: "Configuration saved",
   CONTAINER_RESTART: "Restart scheduled",

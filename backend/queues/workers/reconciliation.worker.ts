@@ -1,6 +1,7 @@
 import { OrderStatus, PaymentStatus, Prisma, PrismaClient as RealPrismaClient } from '@prisma/client';
 import { Queue, Worker, type ConnectionOptions } from 'bullmq';
 import { releaseCouponUsageForOrder, clearUnfinalizedCouponLinks } from '@common/coupons/coupon-usage';
+import { orderHasDelivery } from '@common/reliability/delivery-mode';
 import { releaseReservationsForOrder } from '@common/orders/release-reservations';
 import { restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
 import {
@@ -73,6 +74,7 @@ export function buildHealJobId(orderId: string, nowMs: number = Date.now()): str
 type IssueCheckOrder = {
   id: string;
   status: OrderStatus;
+  deliveryEnabled: boolean;
   payment: { status: PaymentStatus } | null;
   shipment: { id: string } | null;
 };
@@ -180,6 +182,7 @@ export function createReconciliationWorker(
               select: {
                 id: true,
                 status: true,
+                deliveryEnabled: true,
                 payment: { select: { status: true } },
                 shipment: { select: { id: true } }
               }
@@ -249,7 +252,8 @@ export function createReconciliationWorker(
               });
             }
 
-            if (order.status === OrderStatus.SHIPPED && !order.shipment) {
+            // An order placed without delivery never has a shipment, so that is not an issue.
+            if (order.status === OrderStatus.SHIPPED && !order.shipment && orderHasDelivery(order)) {
               issues.push({
                 issueType: 'ORDER_SHIPPED_WITHOUT_SHIPMENT',
                 details: {
@@ -524,7 +528,7 @@ export function createReconciliationWorker(
           cursor = orders[orders.length - 1]?.id;
         }
 
-        await resolveClearedIssues('ORDER_SHIPPED_WITHOUT_SHIPMENT', (order) => order.shipment === null);
+        await resolveClearedIssues('ORDER_SHIPPED_WITHOUT_SHIPMENT', (order) => order.shipment === null && orderHasDelivery(order));
         await resolveClearedIssues(
           'PAYMENT_CAPTURED_ORDER_NOT_CONFIRMED',
           (order) =>

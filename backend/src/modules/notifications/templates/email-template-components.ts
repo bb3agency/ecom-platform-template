@@ -279,23 +279,34 @@ function SecurityNote(message: string): ReactElement {
 
 // ─── Customer-facing templates ────────────────────────────────────────────────
 
-export function OrderConfirmedEmail(orderId: string): ReactElement {
+/** `hasDelivery: false` = placed without delivery, so nothing about dispatch or tracking is promised. */
+export function OrderConfirmedEmail(
+  orderId: string,
+  options: { hasDelivery?: boolean } = {}
+): ReactElement {
+  const hasDelivery = options.hasDelivery !== false;
   return Wrapper(
     StatusBadge('Order Confirmed', B.successGreen, B.successBg),
     Heading('Your order is confirmed!'),
-    Body(`Great news! We've received your order and our team is getting it ready for dispatch. You'll receive another email when your items are on their way.`),
+    Body(
+      hasDelivery
+        ? `Great news! We've received your order and our team is getting it ready for dispatch. You'll receive another email when your items are on their way.`
+        : `Great news! We've received your order and your payment.`
+    ),
     InfoBox(
       el('table', { width: '100%', cellPadding: 0, cellSpacing: 0 },
         el('tbody', null,
           InfoRow('Order ID', orderId),
-          InfoRow('Status', 'Confirmed — preparing for dispatch'),
-          InfoRow('Next Step', 'You will be notified when your order ships')
+          InfoRow('Status', hasDelivery ? 'Confirmed — preparing for dispatch' : 'Confirmed — payment received'),
+          hasDelivery ? InfoRow('Next Step', 'You will be notified when your order ships') : null
         )
       ),
       B.successBg, B.successBorder
     ),
     el('p', { style: { fontSize: '13px', color: B.textMuted, margin: '24px 0 0', lineHeight: '1.6' } },
-      'Questions about your order? Reply to this email or visit your account dashboard to track progress.'
+      hasDelivery
+        ? 'Questions about your order? Reply to this email or visit your account dashboard to track progress.'
+        : 'Questions about your order? Reply to this email or view it in your account.'
     )
   );
 }

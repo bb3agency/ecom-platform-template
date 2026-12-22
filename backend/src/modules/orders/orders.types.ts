@@ -13,6 +13,8 @@ export type AdminOrderListQuery = {
   sort?: 'newest' | 'oldest';
   /** 'owed' = cancelled orders whose refund never completed (refund-owed.ts). */
   refund?: 'owed';
+  /** false = only orders placed while the delivery switch was off. */
+  deliveryEnabled?: boolean;
 };
 
 export type AdminOrderExportQuery = {

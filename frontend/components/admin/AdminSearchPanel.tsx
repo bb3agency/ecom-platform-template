@@ -35,6 +35,8 @@ import {
   type PaginatedResponse,
 } from "@/lib/admin-api";
 import { formatPaise } from "@/lib/admin-format";
+import { filterAdminNavForDelivery } from "@/lib/delivery-mode";
+import { useAdminDelivery } from "@/contexts/admin-delivery-context";
 import { cn } from "@/lib/utils";
 import { resolveProductImageUrl } from "@/lib/media-url";
 
@@ -244,10 +246,10 @@ const QUICK_ACTIONS: QuickAction[] = [
   },
 ];
 
-function matchQuickActions(query: string): QuickAction[] {
+function matchQuickActions(query: string, showShipments: boolean): QuickAction[] {
   const q = query.toLowerCase().trim();
   if (!q) return [];
-  return QUICK_ACTIONS.filter((action) =>
+  return filterAdminNavForDelivery(QUICK_ACTIONS, showShipments).filter((action) =>
     action.keywords.some((kw) => kw.includes(q) || q.includes(kw)) ||
     action.label.toLowerCase().includes(q) ||
     action.description.toLowerCase().includes(q),
@@ -257,6 +259,7 @@ function matchQuickActions(query: string): QuickAction[] {
 const DEBOUNCE_MS = 300;
 
 export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
+  const { showShipments } = useAdminDelivery();
   const router = useRouter();
   const api = useAuthenticatedApi();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -373,7 +376,7 @@ export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
     debounceRef.current = setTimeout(() => void search(val), DEBOUNCE_MS);
   }
 
-  const quickActions = query.trim() ? matchQuickActions(query) : [];
+  const quickActions = query.trim() ? matchQuickActions(query, showShipments) : [];
 
   // Build flat list of all result links for keyboard nav (quick actions first)
   const allItems: { href: string; label: string }[] = [];

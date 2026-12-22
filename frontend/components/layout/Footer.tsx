@@ -54,8 +54,9 @@ export function Footer({ categories }: FooterProps) {
               {APP_NAME}
             </Link>
             <p className="text-sm font-medium leading-relaxed text-[#767676]">
-              Farm-fresh chemical free produce delivered to your door. Trusted by
-              families across India for quality and purity.
+              Farm-fresh chemical free produce
+              {config.deliveryEnabled ? " delivered to your door" : ""}. Trusted by families
+              across India for quality and purity.
             </p>
             {socialLinks.length > 0 ? (
               <div className="flex gap-3">
@@ -114,8 +115,12 @@ export function Footer({ categories }: FooterProps) {
                 { label: "About Us", href: "/about" },
                 { label: "Privacy Policy", href: "/privacy" },
                 { label: "Terms & Conditions", href: "/terms" },
-                { label: "Shipping Policy", href: "/shipping" },
-                { label: "Return Policy", href: "/returns" },
+                ...(config.deliveryEnabled
+                  ? [
+                      { label: "Shipping Policy", href: "/shipping" },
+                      { label: "Return Policy", href: "/returns" },
+                    ]
+                  : [{ label: "Refund Policy", href: "/returns" }]),
               ].map((link) => (
                 <li key={link.href}>
                   <Link

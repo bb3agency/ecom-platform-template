@@ -33,7 +33,13 @@ const HERO_CHIPS = [
   { icon: ShieldCheck, label: "Lab verified" },
 ];
 
-export function HeroSection() {
+interface HeroSectionProps {
+  /** Live delivery switch; off, the "Farm to Door" delivery time is not shown. */
+  deliveryEnabled?: boolean;
+}
+
+export function HeroSection({ deliveryEnabled = true }: HeroSectionProps) {
+  const stats = deliveryEnabled ? HERO_STATS : HERO_STATS.filter((stat) => stat.label !== "Farm to Door");
   return (
     <section className="relative overflow-hidden bg-[#eff5ee]">
       {/* Decorative blurs */}
@@ -113,7 +119,7 @@ export function HeroSection() {
 
             {/* Stat ribbon */}
             <div className="mt-10 grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-5">
-              {HERO_STATS.map((stat) => (
+              {stats.map((stat) => (
                 <div
                   key={stat.label}
                   className="group relative flex items-center gap-4 overflow-hidden rounded-2xl border border-[#23403d]/10 bg-white/90 p-4 shadow-sm backdrop-blur-md transition-all hover:-translate-y-1 hover:shadow-md sm:p-5"

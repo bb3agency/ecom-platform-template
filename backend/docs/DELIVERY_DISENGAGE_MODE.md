@@ -1,7 +1,21 @@
-# Delivery-disengaged mode — design plan
+# Delivery-disengaged mode — design
 
-**Status:** planning only. Nothing below is built.
+**Status:** BUILT 2026-12-22 (backend-core 0.7.0, frontend-core 0.7.0) (see *As built*). The rest of this page is the original plan, kept for its reasoning; where the two differ, *As built* wins.
 **Date:** 2026-12-22 · **Researched against:** backend-core 0.6.2 / frontend-core 0.6.1
+
+---
+
+## As built (backend)
+
+**Owner decisions:** prepaid only while off; safe to flip on a live store; reviews open once a no-delivery order is confirmed; customer return requests are refused; the merchant still cancels and refunds from admin.
+
+- **Switch:** `DeliveryModeState` (one row; none = enabled), read through `src/common/reliability/delivery-mode.ts`. Postgres only: no Redis copy, because a stale cache must not outrank the database. A short in-process memo serves display reads; checkouts read fresh. An unreadable state counts as **enabled** and is logged.
+- **Ops API:** `GET`/`POST /api/v1/ops/delivery-mode` (OTP action `delivery-mode`, audited, no restart).
+- **Each order keeps its mode:** `Order.deliveryEnabled`, fixed when the checkout is prepared, so flipping while a customer pays changes nothing for them. Everything after checkout reads the order, never the switch.
+- **New error code `DELIVERY_DISABLED` (409):** COD while off, and any shipping action, forward status or return request on a no-delivery order.
+- **FREE_SHIPPING coupons** cannot be applied while off; one left on a cart is ignored rather than used up. Creating them in admin is still allowed.
+- **Quiet elsewhere:** no dispatch promise in email or SMS, no delivery row on the invoice, no reconciliation issue, not counted as waiting to ship.
+- **Not in code:** the WhatsApp `order_confirmed` text is approved by Meta. Reword it there before switching a store off.
 
 ---
 
@@ -58,7 +72,7 @@ Verified in the code, not assumed:
 
 ---
 
-## The one open decision: COD
+## The one open decision: COD (decided: prepaid only)
 
 **COD cash is marked collected when an order reaches `DELIVERED`** — `orders.service.ts:3574-3598`, *"Local COD marked DELIVERED = cash collected at the doorstep — capture the payment"*, and the courier-webhook equivalent in `shipping.worker.ts`.
 
@@ -125,7 +139,7 @@ A focused release rather than a wave — **days, not weeks** — assuming the CO
 
 ---
 
-## Open questions
+## Open questions (1 and 2 answered, see *As built*; 3 left open)
 
 1. **COD or prepaid-only** for delivery-disengaged clients? *(gates the design)*
 2. Does the switch ever flip on a **live** store, or is it set at onboarding? *(decides whether the per-order stamp is needed)*

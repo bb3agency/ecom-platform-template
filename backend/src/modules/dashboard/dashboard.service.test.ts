@@ -132,8 +132,12 @@ describe('DashboardService action queue and status counts', () => {
       lowStockVariants: 1,
       outOfStockVariants: 2
     });
-    expect(prisma.order.count).toHaveBeenNthCalledWith(1, { where: { status: 'CONFIRMED' } });
-    expect(prisma.order.count).toHaveBeenNthCalledWith(2, { where: { status: 'PROCESSING' } });
+    expect(prisma.order.count).toHaveBeenNthCalledWith(1, {
+      where: { status: 'CONFIRMED', deliveryEnabled: true }
+    });
+    expect(prisma.order.count).toHaveBeenNthCalledWith(2, {
+      where: { status: 'PROCESSING', deliveryEnabled: true }
+    });
     expect(prisma.returnRequest.count).toHaveBeenCalledWith({ where: { status: 'REQUESTED' } });
   });
 

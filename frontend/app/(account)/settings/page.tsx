@@ -267,7 +267,7 @@ export default function AccountSettingsPage() {
       <SectionCard
         icon={<Smartphone className="size-5" aria-hidden />}
         title="Mobile Number"
-        description="Used for OTP sign-in and delivery updates."
+        description="Used for OTP sign-in and order updates."
       >
         {currentPhone && !editingPhone ? (
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -306,7 +306,7 @@ export default function AccountSettingsPage() {
             {!currentPhone && (
               <p className="text-sm text-[#767676]">
                 No mobile number on your account yet. Add one to enable OTP sign-in and receive
-                delivery updates.
+                order updates.
               </p>
             )}
             <div className="grid gap-1.5 sm:max-w-sm">
@@ -357,7 +357,7 @@ export default function AccountSettingsPage() {
           </div>
           <div>
             <p className="font-heading text-base font-bold text-[#23403d]">Saved Addresses</p>
-            <p className="text-xs text-[#767676] sm:text-sm">Manage delivery addresses used at checkout.</p>
+            <p className="text-xs text-[#767676] sm:text-sm">Manage addresses used at checkout.</p>
           </div>
         </div>
         <ChevronRight className="size-5 text-[#767676] transition-transform group-hover:translate-x-0.5" aria-hidden />

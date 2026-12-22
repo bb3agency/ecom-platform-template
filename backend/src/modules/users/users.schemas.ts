@@ -54,6 +54,8 @@ const orderSchema = {
     id: { type: 'string', maxLength: 64 },
     orderNumber: { type: 'string', maxLength: 30 },
     status: { type: 'string', maxLength: 40 },
+    // false = placed while the ops delivery switch was off; hide everything about shipping.
+    deliveryEnabled: { type: 'boolean' },
     subtotal: { type: 'integer', minimum: 0, maximum: 1000000000 },
     shippingCharge: { type: 'integer', minimum: 0, maximum: 1000000000 },
     discountAmount: { type: 'integer', minimum: 0, maximum: 1000000000 },
@@ -463,6 +465,7 @@ export const adminGetCustomerOrdersSchema = {
               id: { type: 'string', maxLength: 64 },
               orderNumber: { type: 'string', maxLength: 64 },
               status: { type: 'string', maxLength: 40 },
+              deliveryEnabled: { type: 'boolean' },
               subtotal: { type: 'integer', minimum: 0 },
               shippingCharge: { type: 'integer', minimum: 0 },
               discountAmount: { type: 'integer', minimum: 0 },

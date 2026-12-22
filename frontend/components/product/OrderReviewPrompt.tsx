@@ -9,25 +9,30 @@ import {
   getReviewableProducts,
   type ReviewableProduct,
 } from "@/lib/reviews-api";
+import { canReviewOrder } from "@/lib/delivery-mode";
 import { getApiErrorMessage } from "@/lib/error-messages";
 
 interface OrderReviewPromptProps {
   orderId: string;
   orderStatus: string;
+  /** The order's own flag. False: placed while delivery was off. Missing means delivered by the store. */
+  deliveryEnabled?: boolean;
 }
 
 /**
  * Write-a-review surface on the customer's order detail page. Only renders for a
- * DELIVERED order when storefront reviews are enabled and the order has at least
- * one not-yet-reviewed product (verified-purchase reviews).
+ * finished order when storefront reviews are enabled and the order has at least
+ * one not-yet-reviewed product (verified-purchase reviews). Finished means DELIVERED,
+ * or CONFIRMED for an order the store does not deliver itself.
  */
-export function OrderReviewPrompt({ orderId, orderStatus }: OrderReviewPromptProps) {
+export function OrderReviewPrompt({ orderId, orderStatus, deliveryEnabled }: OrderReviewPromptProps) {
   const { reviewsEnabled } = useStoreConfig();
   const accessToken = useAuthStore((s) => s.accessToken);
   const [products, setProducts] = useState<ReviewableProduct[]>([]);
   const [loaded, setLoaded] = useState(false);
 
-  const active = reviewsEnabled && orderStatus === "DELIVERED" && Boolean(accessToken);
+  const active =
+    reviewsEnabled && canReviewOrder({ status: orderStatus, deliveryEnabled }) && Boolean(accessToken);
 
   useEffect(() => {
     let cancelled = false;

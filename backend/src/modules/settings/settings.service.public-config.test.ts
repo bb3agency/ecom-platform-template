@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance } from 'fastify';
 import { featureFlags } from '@config/feature-flags';
 import { invalidateStorefrontCouponsCache } from '@common/coupons/coupons-feature';
+import { getPublicStoreConfigSchema } from './settings.schemas';
 import { SettingsService } from './settings.service';
 
 describe('SettingsService getPublicStoreConfig', () => {
@@ -51,6 +52,7 @@ describe('SettingsService getPublicStoreConfig', () => {
 
     const fastify = {
       prisma: {
+        deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: { findUnique },
         coupon: { count: vi.fn() }
       }
@@ -58,6 +60,7 @@ describe('SettingsService getPublicStoreConfig', () => {
     const service = new SettingsService(fastify);
 
     await expect(service.getPublicStoreConfig()).resolves.toEqual({
+      deliveryEnabled: true,
       isCodEnabled: true,
       minOrderValuePaise: 25000,
       mobileOtpSignupEnabled: true,
@@ -96,6 +99,7 @@ describe('SettingsService getPublicStoreConfig', () => {
 
     const fastify = {
       prisma: {
+        deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: { findUnique },
         coupon: { count: vi.fn() }
       }
@@ -107,5 +111,32 @@ describe('SettingsService getPublicStoreConfig', () => {
         couponsEnabled: false
       })
     );
+  });
+
+  it.each([
+    ['off', { deliveryEnabled: false }, false],
+    ['on', { deliveryEnabled: true }, true],
+    ['never used', null, true]
+  ])('delivery switch %s: COD and returns follow it, whatever the merchant toggles say', async (_name, row, expected) => {
+    const service = new SettingsService({
+      prisma: {
+        deliveryModeState: { findUnique: async () => row },
+        storeSettings: { findUnique: async () => ({ isCodEnabled: true, returnsEnabled: true, reviewsEnabled: true }) },
+        coupon: { count: vi.fn() }
+      }
+    } as unknown as FastifyInstance);
+    const app = Fastify();
+    app.get('/config', { schema: { response: { 200: getPublicStoreConfigSchema.response[200] } } }, () =>
+      service.getPublicStoreConfig()
+    );
+    const response = await app.inject({ url: '/config' });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      deliveryEnabled: expected,
+      isCodEnabled: expected,
+      returnsEnabled: expected,
+      reviewsEnabled: true
+    });
+    await app.close();
   });
 });

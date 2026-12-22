@@ -24,6 +24,8 @@ const ERROR_MESSAGES: Record<string, string> = {
   COUPON_EXPIRED: "This coupon has expired.",
   COUPON_USAGE_EXCEEDED: "This coupon has reached its usage limit.",
   PINCODE_NOT_SERVICEABLE: "Delivery is not available for this pincode. Try another address.",
+  /** Fallback; screens with a specific action use lib/delivery-errors.ts. */
+  DELIVERY_DISABLED: "This is not available because delivery is arranged outside this store.",
   RATE_LIMIT_EXCEEDED: "Too many attempts. Please wait a moment and try again.",
   ORDER_NOT_FOUND: "Order not found.",
   CONFIG_NOT_READY:

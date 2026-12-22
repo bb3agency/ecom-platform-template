@@ -171,7 +171,10 @@ enum OpsActionType {
   USER_DEACTIVATED
   OPS_USER_LOGGED_IN
   OPS_USER_LOGGED_OUT
+  /// Unused; kept because Postgres cannot drop an enum value.
+  USER_KEY_ROTATED
   QUEUE_MUTATION
+  DELIVERY_MODE_CHANGE
 }
 
 enum OpsActionStatus {
@@ -560,6 +563,7 @@ model ProductVariant {
   updatedAt      DateTime    @updatedAt
 
   @@index([productId])
+  @@index([productId, sortOrder])
   @@index([sku])
 }
 
@@ -671,6 +675,11 @@ model Order {
   total           Int
   notes              String?
   paymentMode        PaymentMode          @default(PREPAID)
+  /// Whether the delivery layer applied when this order was placed (see
+  /// DeliveryModeState). Stamped once at creation and never updated: everything after
+  /// checkout follows THIS value, not the live switch, so flipping the switch cannot
+  /// strand an order in flight. false = the lifecycle ends at CONFIRMED.
+  deliveryEnabled    Boolean              @default(true)
   courierCompanyId              Int?
   shiprocketOrderId             String?
   selectedShippingProvider      ShippingProvider?
@@ -1080,6 +1089,20 @@ model MaintenanceState {
   phase           String?
   pendingUntil    DateTime?
   activatedAt     DateTime?
+  reason          String?
+  setByOpsUserId  String?
+  setAt           DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+}
+
+/// Durable delivery on/off switch, set only from the ops console via
+/// `POST /api/v1/ops/delivery-mode`. Singleton row; NO row means delivery is enabled.
+/// It decides how NEW checkouts behave. Existing orders follow `Order.deliveryEnabled`.
+/// Read through `common/reliability/delivery-mode.ts`.
+model DeliveryModeState {
+  id              String    @id @default(uuid())
+  singletonKey    String    @unique @default("singleton")
+  deliveryEnabled Boolean   @default(true)
   reason          String?
   setByOpsUserId  String?
   setAt           DateTime  @default(now())

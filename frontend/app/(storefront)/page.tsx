@@ -51,13 +51,13 @@ export default async function HomePage() {
 
   return (
     <div className="flex flex-col bg-white">
-      <HeroSection />
+      <HeroSection deliveryEnabled={storeConfig.deliveryEnabled} />
 
       <Suspense fallback={<ProductSectionSkeleton background="bg-white" />}>
         <FeaturedProducts />
       </Suspense>
 
-      <CategoryShowcase categories={categories} />
+      <CategoryShowcase categories={categories} deliveryEnabled={storeConfig.deliveryEnabled} />
 
       <Suspense fallback={<ProductSectionSkeleton background="bg-[#faf8f5]" />}>
         <BestsellersSection />
@@ -66,7 +66,10 @@ export default async function HomePage() {
       <Suspense fallback={<TestimonialsSectionSkeleton />}>
         {storeConfig.reviewsEnabled ? <TestimonialsSection /> : null}
       </Suspense>
-      <FaqSection isCodEnabled={storeConfig.isCodEnabled} />
+      <FaqSection
+        isCodEnabled={storeConfig.isCodEnabled}
+        deliveryEnabled={storeConfig.deliveryEnabled}
+      />
     </div>
   );
 }

@@ -12,6 +12,23 @@ Each entry MUST carry the **Propagation** block.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
+### Added
+- **Ops > Delivery**: shows the current mode, how many delivery orders are still open, and switches it with a one-time code and a reason. After an error it re-reads the real state.
+- **Checkout, cart, order pages, admin and dashboard follow the switch.** While off, checkout asks for billing and contact details only, offers online payment only and shows no delivery line. Rules for an existing order follow that order's own `deliveryEnabled`, never the live switch.
+- If the switch moves while a customer is at checkout, they must review the new total before paying.
+
+### Fixed
+- Finished orders were labelled "To fulfil"; they now read "Confirmed".
+
+**Propagation:**
+- Severity: **MEDIUM** (feature) - Layers: frontend core (checkout, admin, ops, `lib/delivery-*`) and theme
+- Migration: NO - Flag: none (fails open to delivery ON with an older backend) - Breaking: NO.
+- **Requires backend-core 0.7.0**: merge the backend sync first, or Ops > Delivery cannot load.
+- Theme files to carry by hand into each client (not synced): `app/(account)/orders/[id]/page.tsx`, `app/(account)/{addresses,dashboard,settings}/page.tsx`, `app/(storefront)/{page,about/page,shipping/page,returns/page,products/[slug]/page}.tsx`, `components/product/{OrderReviewPrompt,ProductReviewsSection}.tsx`, `components/cart/CartWorkspace.tsx`, `components/layout/Footer.tsx`, `components/storefront/home/{FaqSection,CategoryShowcase,HeroSection}.tsx`, `lib/content.ts`. They only matter once the store is switched off, but the order page must be carried before then.
+- Rollback: revert the commit.
+
 ## [0.6.2] - 2026-12-22
 
 ### Security

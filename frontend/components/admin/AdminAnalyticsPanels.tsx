@@ -20,6 +20,7 @@ import { resolveApiBaseUrl } from "@/lib/api-base";
 import { useAdminDataRefreshEffect } from "@/hooks/use-admin-data-refresh-effect";
 import { ADMIN_DASHBOARD_REFRESH_SCOPES } from "@/lib/admin-data-refresh";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
+import { useAdminDelivery } from "@/contexts/admin-delivery-context";
 import { hasAdminPermission, ADMIN_PERMISSIONS } from "@/lib/permissions";
 import type {
   AdminAnalyticsCategoryBreakdown,
@@ -48,6 +49,7 @@ export function AdminAnalyticsPageContent() {
   const trendLabel = trendPeriodLabel(range.from, range.to);
   const accessToken = useAuthStore((s) => s.accessToken);
   const { adminUser } = useAdminAuth();
+  const { showShipments } = useAdminDelivery();
   const canExport = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.analyticsExport);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -117,7 +119,7 @@ export function AdminAnalyticsPageContent() {
       <AdminFunnelPanel from={range.from} to={range.to} />
       <AdminCategoryBreakdownPanel from={range.from} to={range.to} />
       <AdminInventoryAlertsPanel />
-      <AdminShippingProviderStatsPanel from={range.from} to={range.to} />
+      {showShipments ? <AdminShippingProviderStatsPanel from={range.from} to={range.to} /> : null}
       <AdminNotificationStatsPanel from={range.from} to={range.to} />
       <AdminSalesChartPanel from={range.from} to={range.to} />
       <AdminTopProductsPanel from={range.from} to={range.to} />

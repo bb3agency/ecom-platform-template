@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useRefetchKey } from "@/hooks/use-refetch-key";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
+import { useAdminDelivery } from "@/contexts/admin-delivery-context";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { createIdempotencyKey } from "@/lib/idempotency";
 import type { AdminStoreProfile } from "@/lib/admin-api";
@@ -92,6 +93,7 @@ const DEPLOYED_WEBSITE_URL = process.env.NEXT_PUBLIC_STOREFRONT_URL ?? "(not set
 export function StoreSettingsPanel() {
   const api = useAuthenticatedApi();
   const { adminUser } = useAdminAuth();
+  const { deliveryEnabled } = useAdminDelivery();
   const canWrite = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.settingsWrite);
 
   const refetchKey = useRefetchKey();
@@ -693,8 +695,8 @@ export function StoreSettingsPanel() {
                 included in your GST-inclusive prices, carved out per line — the grand total
                 always stays exactly what the customer paid, and invoices are titled TAX
                 INVOICE. Within-state vs out-of-state is classified automatically from your
-                pickup pincode (Shipping settings) against the customer&apos;s delivery
-                pincode. When off, your price is billed as-is with no tax rows anywhere and
+                store pincode (Settings, {deliveryEnabled ? "Shipping" : "Store pincode & minimum order"})
+                against the pincode the customer enters at checkout. When off, your price is billed as-is with no tax rows anywhere and
                 invoices render as a plain INVOICE. Until you set it, this follows your
                 GSTIN: on when a GSTIN is filled in below, off otherwise.
               </span>

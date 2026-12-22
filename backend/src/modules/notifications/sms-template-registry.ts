@@ -23,6 +23,9 @@ export class SmsTemplateRegistry {
     return {
       OrderConfirmed:
         '{{storeName}}: Your order {{orderId}} is confirmed! We are preparing it for dispatch. You will be notified when it ships.',
+      // Used instead of OrderConfirmed for an order placed without delivery.
+      OrderConfirmedNoDelivery:
+        '{{storeName}}: Your order {{orderId}} is confirmed and your payment has been received. Thank you for shopping with us.',
       OrderShipped:
         '{{storeName}}: Order {{orderId}} has been shipped! {{estimatedDeliveryText}}Track your shipment: {{trackingUrl}}',
       OutForDelivery:
@@ -102,7 +105,10 @@ export class SmsTemplateRegistry {
   }
 
   resolve(name: string, data: Record<string, unknown>): string {
-    const template = this.templates[name];
+    // Same notification, different promise: without delivery nothing will be dispatched.
+    const templateKey =
+      name === 'OrderConfirmed' && data.deliveryEnabled === false ? 'OrderConfirmedNoDelivery' : name;
+    const template = this.templates[templateKey];
     if (!template) {
       return `${name}${JSON.stringify(data)}`;
     }

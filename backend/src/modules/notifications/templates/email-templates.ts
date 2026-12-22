@@ -76,7 +76,7 @@ export async function renderNotificationEmail(template: string, data: Record<str
     case 'OrderConfirmed':
       return {
         subject: `Order confirmed — ${orderRef}`,
-        html: await render(OrderConfirmedEmail(orderRef))
+        html: await render(OrderConfirmedEmail(orderRef, { hasDelivery: data.deliveryEnabled !== false }))
       };
     case 'PaymentFailed':
       return {

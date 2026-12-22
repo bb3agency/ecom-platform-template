@@ -56,7 +56,7 @@ export const enforceMandatoryOpsPermissions = (current: string[]) => {
 ## 2. Critical Action Protection via OTP
 
 ### Mechanism
-Six critical operations require email OTP verification before execution:
+Seven critical operations require email OTP verification before execution:
 
 ```
 1. config-save          → POST /api/v1/ops/config/save
@@ -65,6 +65,7 @@ Six critical operations require email OTP verification before execution:
 4. admin-user-deactivate → POST /api/v1/ops/admin-users/:id/deactivate
 5. system-restart      → POST /api/v1/ops/system/restart
 6. invite-revoke       → POST /api/v1/ops/invites/:id/revoke
+7. delivery-mode       → POST /api/v1/ops/delivery-mode
 ```
 
 ### Two-Step Flow

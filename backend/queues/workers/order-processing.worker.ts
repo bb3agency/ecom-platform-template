@@ -6,6 +6,7 @@ import { sendTechnicalFailureAlert } from '../../src/modules/notifications/notif
 import { canTransitionOrder } from '@common/orders/order-state-machine';
 import { mapPaymentEventToStatuses } from '@common/orders/webhook-status-mappers';
 import { REFUND_NOTE } from '@common/payments/refund-retry-policy';
+import { orderHasDelivery } from '@common/reliability/delivery-mode';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { type InvoiceStorageAdapter } from '@common/interfaces/invoice-storage.interface';
@@ -818,6 +819,7 @@ async function handleProcessOrderUpdate(
         id: string;
         orderNumber: string;
         userId: string;
+        deliveryEnabled: boolean;
         user: { email: string | null; phone: string | null };
       }
     | undefined;
@@ -831,6 +833,7 @@ async function handleProcessOrderUpdate(
           orderNumber: true,
           userId: true,
           status: true,
+          deliveryEnabled: true,
           discountAmount: true,
           coupons: {
             select: {
@@ -1000,6 +1003,7 @@ async function handleProcessOrderUpdate(
         id: order.id,
         orderNumber: order.orderNumber,
         userId: order.userId,
+        deliveryEnabled: orderHasDelivery(order),
         user: {
           email: order.user.email,
           phone: order.user.phone
@@ -1072,7 +1076,9 @@ async function handleProcessOrderUpdate(
       data: {
         orderId: sideEffectsTarget.id,
         orderNumber: sideEffectsTarget.orderNumber,
-        providerOrderId: data.providerOrderId ?? ''
+        providerOrderId: data.providerOrderId ?? '',
+        // Selects the wording that promises no dispatch or tracking.
+        ...(sideEffectsTarget.deliveryEnabled ? {} : { deliveryEnabled: false })
       }
     }, notificationsQueue, `notifications-primary-${sideEffectsTarget.id}-OrderConfirmed`);
   }

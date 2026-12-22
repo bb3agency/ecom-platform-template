@@ -47,9 +47,10 @@ const REVIEWS_STAT = { value: "4.8 ★", label: "Average Rating" } as const;
 
 export default async function AboutPage() {
   const storeConfig = await getPublicStoreConfig();
-  const stats = storeConfig.reviewsEnabled
-    ? [...BASE_STATS, REVIEWS_STAT]
-    : [...BASE_STATS];
+  const baseStats = storeConfig.deliveryEnabled
+    ? BASE_STATS
+    : BASE_STATS.filter((stat) => stat.label !== "Farm to Door");
+  const stats = storeConfig.reviewsEnabled ? [...baseStats, REVIEWS_STAT] : [...baseStats];
   return (
     <div className="flex flex-col bg-[#eff5ee] min-h-screen pb-16">
       {/* ── Page Header Banner ──────────────────────────────────────────── */}
@@ -94,7 +95,8 @@ export default async function AboutPage() {
                   Who we are
                 </p>
                 <h2 className="mb-4 font-heading text-2xl font-bold text-[#23403d] sm:text-3xl">
-                  Farm-fresh chemical-free produce, direct to your doorstep
+                  Farm-fresh chemical-free produce
+                  {storeConfig.deliveryEnabled ? ", direct to your doorstep" : ""}
                 </h2>
                 <div className="space-y-4 text-sm font-medium leading-relaxed text-[#767676]">
                   <p>
@@ -110,8 +112,10 @@ export default async function AboutPage() {
                   </p>
                   <p>
                     Every batch is lab-tested for <strong className="text-[#23403d]">300+ pesticide residues</strong> before
-                    it leaves the farm. If it does not pass, it does not ship — period. Orders
-                    are harvested and dispatched within 48 hours for peak freshness.
+                    it leaves the farm. If it does not pass, we do not sell it.
+                    {storeConfig.deliveryEnabled
+                      ? " Orders are harvested and dispatched within 48 hours for peak freshness."
+                      : ""}
                   </p>
                 </div>
               </div>
@@ -180,12 +184,16 @@ export default async function AboutPage() {
             <h2 className="mb-8 font-heading text-2xl font-bold text-[#23403d] sm:text-3xl">
               From seed to your table
             </h2>
-            <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
+            <div
+              className={`grid gap-6 ${storeConfig.deliveryEnabled ? "sm:grid-cols-2 lg:grid-cols-4" : "sm:grid-cols-3"}`}
+            >
               {[
                 { icon: Sprout, step: "1", title: "Certified Farming", desc: "Partner farmers grow using native seeds and zero chemicals on certified plots." },
                 { icon: Star, step: "2", title: "Lab Testing", desc: "Every harvest is tested for 300+ pesticide residues before leaving the farm." },
                 { icon: Leaf, step: "3", title: "Fresh Harvest", desc: "We harvest within 48 hours of your order to ensure peak nutrition and freshness." },
-                { icon: Truck, step: "4", title: "Fast Delivery", desc: "Cold-chain delivery to your door — produce arrives as fresh as the morning harvest." },
+                ...(storeConfig.deliveryEnabled
+                  ? [{ icon: Truck, step: "4", title: "Fast Delivery", desc: "Cold-chain delivery to your door — produce arrives as fresh as the morning harvest." }]
+                  : []),
               ].map(({ icon: Icon, step, title, desc }) => (
                 <div key={step} className="relative flex flex-col items-center text-center">
                   <div className="mb-4 flex size-14 items-center justify-center rounded-full bg-[#eff5ee]">
@@ -203,7 +211,8 @@ export default async function AboutPage() {
             </div>
           </div>
 
-          {/* Delivery areas */}
+          {/* Delivery areas — only for a store that delivers */}
+          {storeConfig.deliveryEnabled ? (
           <div className="rounded-[20px] bg-[#23403d] p-6 shadow-sm sm:p-8 lg:p-12 text-center">
             <Truck className="mx-auto mb-4 size-10 text-white/70" aria-hidden />
             <h2 className="mb-3 font-heading text-2xl font-bold text-white sm:text-3xl">
@@ -220,6 +229,7 @@ export default async function AboutPage() {
               Shop Now
             </Link>
           </div>
+          ) : null}
 
         </div>
       </section>

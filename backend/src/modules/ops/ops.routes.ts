@@ -541,7 +541,8 @@ export async function registerOpsRoutes(fastify: FastifyInstance): Promise<void>
                 'user-deactivate',
                 'admin-user-deactivate',
                 'system-restart',
-                'invite-revoke'
+                'invite-revoke',
+                'delivery-mode'
               ],
               maxLength: 40
             }
@@ -1381,6 +1382,96 @@ export async function registerOpsRoutes(fastify: FastifyInstance): Promise<void>
         request,
         requesterId: opsUser.id,
         mode: body.mode,
+        reason: body.reason,
+        challengeId: body.challengeId,
+        otpCode: parseOpsOtpCodeInput(body.otpCode, 'otpCode'),
+        requestIp: request.ip,
+        requestPath: request.url,
+        method: request.method
+      });
+    }
+  );
+
+  fastify.get(
+    '/api/v1/ops/delivery-mode',
+    {
+      preHandler: [opsAuthGuard, opsPermissionGuard('ops:read')],
+      config: { rateLimit: routeRateLimitProfiles.opsRead },
+      schema: {
+        params: emptyObjectSchema,
+        querystring: emptyObjectSchema,
+        response: {
+          200: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['deliveryEnabled', 'reason', 'setAt', 'setByOpsUserId', 'openDeliveryOrders'],
+            properties: {
+              deliveryEnabled: { type: 'boolean' },
+              reason: { type: ['string', 'null'], maxLength: 500 },
+              setAt: { type: ['string', 'null'], maxLength: 40 },
+              setByOpsUserId: { type: ['string', 'null'], maxLength: 64 },
+              // Orders placed with delivery that are not finished yet. They keep shipping
+              // after the switch is turned off.
+              openDeliveryOrders: { type: 'integer', minimum: 0 }
+            }
+          },
+          ...standardAdminErrorResponses
+        }
+      }
+    },
+    async () => {
+      return opsService.getDeliveryMode();
+    }
+  );
+
+  fastify.post(
+    '/api/v1/ops/delivery-mode',
+    {
+      preHandler: [opsAuthGuard, opsPermissionGuard('ops:write')],
+      config: { rateLimit: routeRateLimitProfiles.opsCritical },
+      schema: {
+        params: emptyObjectSchema,
+        querystring: emptyObjectSchema,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['deliveryEnabled', 'reason', 'challengeId', 'otpCode'],
+          properties: {
+            deliveryEnabled: { type: 'boolean' },
+            reason: { type: 'string', minLength: 10, maxLength: 500 },
+            challengeId: { type: 'string', minLength: 1, maxLength: 80 },
+            otpCode: OPS_OTP_INPUT_JSON_SCHEMA
+          }
+        },
+        response: {
+          200: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['deliveryEnabled', 'updated', 'setAt'],
+            properties: {
+              deliveryEnabled: { type: 'boolean' },
+              updated: { type: 'boolean' },
+              setAt: { type: 'string', maxLength: 40 }
+            }
+          },
+          ...standardAdminErrorResponses
+        }
+      }
+    },
+    async (request) => {
+      const opsUser = request.opsUser;
+      if (!opsUser) {
+        throw new AppError(ERROR_CODES.UNAUTHORISED, 'Ops authentication required', 401);
+      }
+      const body = request.body as {
+        deliveryEnabled: boolean;
+        reason: string;
+        challengeId: string;
+        otpCode: string;
+      };
+      return opsService.setDeliveryMode({
+        requesterId: opsUser.id,
+        deliveryEnabled: body.deliveryEnabled,
         reason: body.reason,
         challengeId: body.challengeId,
         otpCode: parseOpsOtpCodeInput(body.otpCode, 'otpCode'),

@@ -26,6 +26,7 @@ function createFastify(
   const isLocalDeliveryOnly = opts.localDeliveryOnly ?? true;
   return {
     prisma: {
+      deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
       storeSettings: {
         findUnique: vi.fn().mockResolvedValue(LOCAL_SETTINGS_ROW)
       },

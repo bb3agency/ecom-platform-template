@@ -182,7 +182,9 @@ export default async function ProductDetailPage({ params }: ProductDetailPagePro
                 {productBuyable ? (
                   <>
                     <span className="inline-block size-2 rounded-full bg-[#00aa63]" aria-hidden />
-                    <span className="text-[#00aa63]">In stock, ready to ship</span>
+                    <span className="text-[#00aa63]">
+                      {storeConfig.deliveryEnabled ? "In stock, ready to ship" : "In stock"}
+                    </span>
                   </>
                 ) : (
                   <>
@@ -208,8 +210,12 @@ export default async function ProductDetailPage({ params }: ProductDetailPagePro
             <div className="mt-2 grid grid-cols-2 gap-3 rounded-[20px] bg-[#faf3ef] p-4 sm:gap-4 sm:p-5">
               {[
                 { icon: Leaf, text: "Naturally Grown" },
-                { icon: Truck, text: "Free Delivery" },
-                { icon: RotateCcw, text: "Easy Returns" },
+                ...(storeConfig.deliveryEnabled
+                  ? [
+                      { icon: Truck, text: "Free Delivery" },
+                      { icon: RotateCcw, text: "Easy Returns" },
+                    ]
+                  : []),
                 { icon: ShieldCheck, text: "Secure Pay" },
               ].map(({ icon: Icon, text }) => (
                 <div key={text} className="flex items-center gap-2 sm:gap-3">

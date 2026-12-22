@@ -61,4 +61,50 @@ describe('ReviewsService.listReviewableProductsForOrder', () => {
 
     expect(result.items).toEqual([]);
   });
+
+  it.each([
+    ['DELIVERED', true, true],
+    ['CONFIRMED', true, false],
+    ['CONFIRMED', false, true],
+    ['CANCELLED', false, false],
+    ['PENDING_PAYMENT', false, false]
+  ])('order %s with deliveryEnabled=%s: reviewable=%s', async (status, deliveryEnabled, reviewable) => {
+    const stored: Record<string, unknown> = { status, deliveryEnabled };
+    // A small stand-in for the database: the order matches when every key of any OR branch does.
+    const findFirst = async ({ where }: { where: Record<string, unknown> }) => {
+      const branches = (where.OR as Array<Record<string, unknown>> | undefined) ?? [{ status: where.status }];
+      return branches.some((branch) => Object.entries(branch).every(([key, value]) => stored[key] === value))
+        ? { id: 'order_1', items: [{ variant: { product: { id: 'p1', name: 'Honey', slug: 'honey', isActive: true } } }] }
+        : null;
+    };
+    const service = new ReviewsService({
+      prisma: {
+        storeSettings: { findUnique: async () => ({ reviewsEnabled: true }) },
+        product: { findFirst: async () => ({ id: 'p1' }) },
+        order: { findFirst },
+        review: {
+          findMany: async () => [],
+          findUnique: async () => null,
+          create: async () => ({
+            id: 'review_1',
+            userId: 'user_1',
+            productId: 'p1',
+            orderId: 'order_1',
+            rating: 5,
+            body: null,
+            images: [],
+            approved: false,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+            user: { id: 'user_1', firstName: null, lastName: null }
+          })
+        }
+      }
+    } as unknown as FastifyInstance);
+
+    expect((await service.listReviewableProductsForOrder('user_1', 'order_1')).items).toHaveLength(reviewable ? 1 : 0);
+    const create = service.createReview('user_1', { productId: 'p1', orderId: 'order_1', rating: 5 });
+    if (reviewable) await expect(create).resolves.toMatchObject({ id: 'review_1' });
+    else await expect(create).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
 });

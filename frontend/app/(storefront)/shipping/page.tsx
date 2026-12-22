@@ -1,12 +1,17 @@
 import Link from "next/link";
 import { ChevronRight, Truck, MapPin, Clock, PackageCheck, AlertCircle, Leaf } from "lucide-react";
 import { APP_NAME } from "@/lib/constants";
+import { getPublicStoreConfig } from "@/lib/storefront-settings";
 
-export const metadata = {
-  title: `Shipping Policy — ${APP_NAME}`,
-  description:
-    "Delivery areas, charges, timelines, and how we handle cold-chain dispatch for your chemical-free produce orders.",
-};
+export async function generateMetadata() {
+  const { deliveryEnabled } = await getPublicStoreConfig();
+  return {
+    title: `Shipping Policy — ${APP_NAME}`,
+    description: deliveryEnabled
+      ? "Delivery areas, charges, timelines, and how we handle cold-chain dispatch for your chemical-free produce orders."
+      : "Delivery is arranged outside this website. How to ask about an order you placed here.",
+  };
+}
 
 const SECTIONS = [
   {
@@ -47,7 +52,19 @@ const SECTIONS = [
   },
 ];
 
-export default function ShippingPolicyPage() {
+/** Shown while delivery is switched off: none of the promises above apply. */
+const DELIVERY_OFF_SECTIONS = [
+  {
+    icon: AlertCircle,
+    title: "Delivery is arranged outside this website",
+    content:
+      "You order and pay here, and your order is confirmed straight away. This website does not calculate delivery charges, check pincodes or track parcels. The address you enter is used for your invoice and so that we can contact you about the order.",
+  },
+];
+
+export default async function ShippingPolicyPage() {
+  const { deliveryEnabled } = await getPublicStoreConfig();
+  const sections = deliveryEnabled ? SECTIONS : DELIVERY_OFF_SECTIONS;
   return (
     <div className="flex flex-col bg-[#eff5ee] min-h-screen pb-16">
       {/* ── Page Header Banner ──────────────────────────────────────────── */}
@@ -87,7 +104,7 @@ export default function ShippingPolicyPage() {
       <section className="mx-auto w-full max-w-[1440px] px-4 pt-8 sm:pt-12 lg:px-8">
         <div className="rounded-[20px] bg-white p-6 shadow-sm sm:p-8 lg:p-12">
           <div className="grid gap-8">
-            {SECTIONS.map(({ icon: Icon, title, content }) => (
+            {sections.map(({ icon: Icon, title, content }) => (
               <div key={title} className="flex gap-4 sm:gap-6">
                 <div className="flex size-10 shrink-0 items-center justify-center rounded-full bg-[#eff5ee] mt-0.5">
                   <Icon className="size-5 text-[#ec6e55]" aria-hidden />
@@ -104,7 +121,7 @@ export default function ShippingPolicyPage() {
 
           <div className="mt-10 rounded-[16px] border border-[#e3ebe1] bg-[#faf9f7] p-5 sm:p-6">
             <p className="text-sm font-medium text-[#767676]">
-              <strong className="text-[#23403d]">Questions about your delivery?</strong>{" "}
+              <strong className="text-[#23403d]">Questions about your {deliveryEnabled ? "delivery" : "order"}?</strong>{" "}
               Contact us at{" "}
               <a
                 href="mailto:hello@raghavaorganics.com"

@@ -18,6 +18,7 @@ import {
   paymentStatusDisplay,
   sentenceCaseEnum,
 } from "@/lib/admin-format";
+import { isDeliveryOrder } from "@/lib/delivery-mode";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { isInvoiceEligibleOrderStatus } from "@/lib/order-status-ui";
 import { toast } from "@/lib/toast";
@@ -91,7 +92,7 @@ export function AdminOrderDetailHeader({
   order: AdminOrderDetailFull;
   onChanged: () => void;
 }) {
-  const status = orderStatusDisplay(order.status);
+  const status = orderStatusDisplay(order.status, order);
   const invoice = useInvoiceDownload(order, onChanged);
   const canInvoice = Boolean(order.invoice?.hasPdf) || isInvoiceEligibleOrderStatus(order.status);
 
@@ -148,7 +149,9 @@ export function AdminOrderContextColumn({ order }: { order: AdminOrderDetailFull
             ) : null}
           </div>
           <div className="min-w-0 border-t border-border pt-4">
-            <p className="mb-1 text-xs text-muted-foreground">Ship to</p>
+            <p className="mb-1 text-xs text-muted-foreground">
+              {isDeliveryOrder(order) ? "Ship to" : "Billing address"}
+            </p>
             {address ? (
               <address className="text-sm not-italic leading-relaxed text-foreground">
                 {address.fullName}
@@ -192,6 +195,8 @@ export function AdminOrderContextColumn({ order }: { order: AdminOrderDetailFull
         )}
       </Panel>
 
+      {/* No shipping panel for an order this store does not deliver. */}
+      {isDeliveryOrder(order) || order.shipment ? (
       <Panel title="Shipping">
         {order.shipment ? (
           <KeyValueList
@@ -238,6 +243,7 @@ export function AdminOrderContextColumn({ order }: { order: AdminOrderDetailFull
           </div>
         ) : null}
       </Panel>
+      ) : null}
 
       {order.notes ? (
         <Panel title="Customer note">

@@ -14,7 +14,8 @@ export type OpsOtpActionType =
   | "user-deactivate"
   | "admin-user-deactivate"
   | "system-restart"
-  | "invite-revoke";
+  | "invite-revoke"
+  | "delivery-mode";
 
 export interface OpsSession {
   id: string;
@@ -50,9 +51,20 @@ export interface OpsLoadShedStatus {
   reason: string | null;
 }
 
+/** The delivery on/off switch. No saved row means it was never changed: delivery is on. */
+export interface OpsDeliveryMode {
+  deliveryEnabled: boolean;
+  reason: string | null;
+  setAt: string | null;
+  setByOpsUserId: string | null;
+  /** Orders placed with delivery on that still have to be shipped or delivered. */
+  openDeliveryOrders: number;
+}
+
 /** Mirrors the backend `OpsActionType` enum — the only valid audit `actionType` filters. */
 export const OPS_AUDIT_ACTION_TYPES = [
   "LOAD_SHED_CHANGE",
+  "DELIVERY_MODE_CHANGE",
   "ENV_READ",
   "ENV_UPDATE",
   "CONTAINER_RESTART",
@@ -412,6 +424,22 @@ export async function setOpsLoadShedMode(input: {
   pendingUntil: string | null;
 }> {
   return opsFetch("/ops/load-shed", {
+    method: "POST",
+    body: JSON.stringify({ ...input, otpCode: normalizedOtpCode(input.otpCode) }),
+  });
+}
+
+export async function getOpsDeliveryMode(): Promise<OpsDeliveryMode> {
+  return opsFetch<OpsDeliveryMode>("/ops/delivery-mode");
+}
+
+export async function setOpsDeliveryMode(input: {
+  deliveryEnabled: boolean;
+  reason: string;
+  challengeId: string;
+  otpCode: string;
+}): Promise<{ deliveryEnabled: boolean; updated: boolean; setAt: string | null }> {
+  return opsFetch("/ops/delivery-mode", {
     method: "POST",
     body: JSON.stringify({ ...input, otpCode: normalizedOtpCode(input.otpCode) }),
   });

@@ -4,10 +4,12 @@ import { useEffect, useState } from "react";
 import { useRefetchKey } from "@/hooks/use-refetch-key";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
+import { useAdminDelivery } from "@/contexts/admin-delivery-context";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { createIdempotencyKey } from "@/lib/idempotency";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { toast } from "@/lib/toast";
+import { Notice } from "@/components/ui/console";
 import { Banknote, Clock, MapPin, Smartphone, Star, AlertTriangle, Loader2 } from "lucide-react";
 
 interface CodSettings {
@@ -24,6 +26,9 @@ export function CodSettingsPanel() {
   const { adminUser } = useAdminAuth();
   const canWrite = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.settingsWrite);
   const refetchKey = useRefetchKey();
+  // COD and returns need delivery. While it is off their stored values are kept (and saved back
+  // unchanged) but cannot be edited here, because they have no effect.
+  const { deliveryEnabled } = useAdminDelivery();
 
   const [settings, setSettings] = useState<CodSettings | null>(null);
   const [isCodEnabled, setIsCodEnabled] = useState(true);
@@ -105,9 +110,13 @@ export function CodSettingsPanel() {
   return (
     <div className="space-y-6">
       <div>
-        <h3 className="text-lg font-medium text-foreground">Cash on Delivery &amp; Sign-up Settings</h3>
+        <h3 className="text-lg font-medium text-foreground">
+          {deliveryEnabled ? "Cash on Delivery & Sign-up Settings" : "Sign-up, reviews and cancellation"}
+        </h3>
         <p className="text-sm text-muted-foreground">
-          Configure COD availability, customer cancellation policies, regional rules, and customer sign-up options.
+          {deliveryEnabled
+            ? "Configure COD availability, customer cancellation policies, regional rules, and customer sign-up options."
+            : "Configure customer cancellation, sign-up options and reviews."}
         </p>
       </div>
 
@@ -119,7 +128,7 @@ export function CodSettingsPanel() {
         <form onSubmit={(e) => { e.preventDefault(); void onSave(); }} className="space-y-6">
           
           {/* Fail-case warnings */}
-          {isCodEnabled && !settings?.sellerState?.trim() && (
+          {deliveryEnabled && isCodEnabled && !settings?.sellerState?.trim() && (
             <div className="flex min-w-0 items-start gap-2.5 rounded-lg border border-warning-soft bg-warning-soft p-3.5 text-xs text-warning overflow-hidden">
               <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden />
               <span>
@@ -129,7 +138,15 @@ export function CodSettingsPanel() {
             </div>
           )}
 
+          {deliveryEnabled ? null : (
+            <Notice tone="info" title="Delivery is switched off for this store">
+              Orders are paid online only, so Cash on Delivery and customer return requests are
+              unavailable. Your saved choices are kept for when delivery is switched back on.
+            </Notice>
+          )}
+
           {/* Enable/Disable Card */}
+          {deliveryEnabled ? (
           <div className="rounded-xl border border-border bg-muted/10 p-4 sm:p-5 space-y-4">
             <h4 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
               <Banknote className="h-4 w-4 text-primary" />
@@ -153,6 +170,7 @@ export function CodSettingsPanel() {
               </div>
             </label>
           </div>
+          ) : null}
 
           {/* Configuration Card */}
           <div className="rounded-xl border border-border bg-muted/10 p-4 sm:p-5 space-y-5">
@@ -180,7 +198,9 @@ export function CodSettingsPanel() {
                   </span>
                 </div>
                 <span className="text-xs text-muted-foreground/80">
-                  Allow customers to cancel COD orders from their portal within this window.
+                  {deliveryEnabled
+                    ? "Allow customers to cancel COD orders from their portal within this window."
+                    : "How long customers can cancel an order from their account."}
                 </span>
               </label>
 
@@ -246,12 +266,16 @@ export function CodSettingsPanel() {
                 </span>
                 <p className="text-xs text-muted-foreground">
                   When enabled, star ratings show on product cards and product pages, and
-                  customers can review products they&apos;ve had delivered (reviews appear
-                  after you approve them in Reviews). Disabled by default.
+                  customers can review products{" "}
+                  {deliveryEnabled
+                    ? "they've had delivered"
+                    : "from their confirmed orders"}{" "}
+                  (reviews appear after you approve them in Reviews). Disabled by default.
                 </p>
               </div>
             </label>
 
+            {deliveryEnabled ? (
             <label className="flex items-start gap-3 rounded-lg border border-border bg-background/60 p-4 transition-all hover:bg-background cursor-pointer">
               <input
                 type="checkbox"
@@ -271,6 +295,7 @@ export function CodSettingsPanel() {
                 </p>
               </div>
             </label>
+            ) : null}
           </div>
 
           {/* Submit Action */}
@@ -287,7 +312,7 @@ export function CodSettingsPanel() {
                   Saving Changes...
                 </>
               ) : (
-                "Save COD Settings"
+                deliveryEnabled ? "Save COD Settings" : "Save settings"
               )}
             </button>
           </div>

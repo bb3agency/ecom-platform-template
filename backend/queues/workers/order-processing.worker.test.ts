@@ -886,6 +886,35 @@ describe('order-processing worker error and retry behavior', () => {
     expect(state.tx.order.updateMany).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [false, false],
+    [true, undefined]
+  ])('tells the confirmation message whether the order has delivery (%s)', async (deliveryEnabled, expected) => {
+    boot();
+    state.tx.order.findUnique.mockResolvedValue({
+      id: 'order_1',
+      status: 'PENDING_PAYMENT',
+      userId: 'user_1',
+      deliveryEnabled,
+      coupons: [],
+      user: { email: 'c@example.com', phone: null },
+      items: [{ variantId: 'variant_1', quantity: 2 }],
+      payment: { id: 'payment_1', status: 'CREATED' }
+    });
+    state.tx.order.updateMany.mockResolvedValue({ count: 1 });
+    state.tx.inventory.updateMany.mockResolvedValue({ count: 1 });
+
+    await state.processor?.({
+      name: 'process-order-update',
+      data: { orderId: 'order_1', toStatus: 'CONFIRMED', triggeredBy: 'PAYMENT_WEBHOOK', providerPaymentId: 'pay_1', providerOrderId: 'order_1' }
+    });
+
+    const call = state.notificationsAdd.mock.calls.find((args) => args[0] === 'send-primary');
+    const payload = call?.[1] as { template: string; data: Record<string, unknown> };
+    expect(payload.template).toBe('OrderConfirmed');
+    expect(payload.data['deliveryEnabled']).toBe(expected);
+  });
+
   it('process-order-update enqueues invoice and uses send-primary for OrderConfirmed', async () => {
     boot();
     state.tx.order.findUnique.mockResolvedValue({
