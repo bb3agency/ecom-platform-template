@@ -2,53 +2,21 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Store, Truck, Bike, ClipboardList, Wallet, Bell, ChevronRight } from "lucide-react";
+import { ChevronRight } from "lucide-react";
+import { getAdminSettingsLinks } from "@/components/admin/admin-settings-nav-config";
+import { useAdminDelivery } from "@/contexts/admin-delivery-context";
 import { cn } from "@/lib/utils";
-
-const SETTINGS_LINKS = [
-  {
-    href: "/admin/settings/store",
-    label: "Store Profile",
-    description: "Name, contact, compliance IDs",
-    icon: Store,
-  },
-  {
-    href: "/admin/settings/shipping",
-    label: "Shipping",
-    description: "Pickup pincode and minimum order",
-    icon: Truck,
-  },
-  {
-    href: "/admin/settings/local-delivery",
-    label: "Local Delivery",
-    description: "Whitelisted pincodes you deliver yourself",
-    icon: Bike,
-  },
-  {
-    href: "/admin/settings/inventory",
-    label: "Inventory",
-    description: "Default low-stock threshold",
-    icon: ClipboardList,
-  },
-  {
-    href: "/admin/settings/cod",
-    label: "Cash on Delivery",
-    description: "COD enablement and cancellation",
-    icon: Wallet,
-  },
-  {
-    href: "/admin/settings/notifications",
-    label: "Notifications",
-    description: "Channels and per-template routing",
-    icon: Bell,
-  },
-];
 
 export default function SettingsLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const { deliveryEnabled } = useAdminDelivery();
+  const settingsLinks = getAdminSettingsLinks(deliveryEnabled);
 
   // Find active label for breadcrumbs / mobile header
-  const activeLink = SETTINGS_LINKS.find((link) => pathname === link.href) || SETTINGS_LINKS[0];
+  // (a section that is hidden while delivery is off can still be opened by URL)
+  const activeLink =
+    [...settingsLinks, ...getAdminSettingsLinks(true)].find((link) => pathname === link.href) ??
+    settingsLinks[0];
 
   return (
     <div className="flex flex-col gap-4 sm:gap-6">
@@ -70,7 +38,9 @@ export default function SettingsLayout({ children }: { children: React.ReactNode
           Settings
         </h1>
         <p className="mt-1 text-xs sm:text-sm text-muted-foreground">
-          Manage your store profile, inventory thresholds, shipping details, and payment options.
+          {deliveryEnabled
+            ? "Manage your store profile, inventory thresholds, shipping details, and payment options."
+            : "Manage your store profile, inventory thresholds, and customer options."}
         </p>
       </header>
 
@@ -80,7 +50,7 @@ export default function SettingsLayout({ children }: { children: React.ReactNode
         <aside className="lg:col-span-1 min-w-0 overflow-hidden">
           {/* Desktop Nav */}
           <nav className="hidden lg:flex flex-col gap-1.5 rounded-xl border border-border bg-card p-2 shadow-xs">
-            {SETTINGS_LINKS.map((item) => {
+            {settingsLinks.map((item) => {
               const Icon = item.icon;
               const isActive = pathname === item.href;
               return (
@@ -108,7 +78,7 @@ export default function SettingsLayout({ children }: { children: React.ReactNode
 
           {/* Mobile Nav (horizontal scrollable bar) */}
           <div className="lg:hidden -mx-3 sm:-mx-4 flex overflow-x-auto gap-2 px-3 sm:px-4 pb-2 scrollbar-none">
-            {SETTINGS_LINKS.map((item) => {
+            {settingsLinks.map((item) => {
               const Icon = item.icon;
               const isActive = pathname === item.href;
               return (

@@ -112,8 +112,8 @@ interface QueueItem {
 }
 
 const QUEUE_ITEMS: QueueItem[] = [
-  { key: "ordersToFulfil", label: (n) => (n === 1 ? "order to fulfil" : "orders to fulfil"), href: "/admin/orders?status=CONFIRMED&range=all", icon: ShoppingCart, tone: "brand" },
-  { key: "ordersProcessing", label: (n) => (n === 1 ? "order being processed" : "orders being processed"), href: "/admin/orders?status=PROCESSING&range=all", icon: Package, tone: "brand" },
+  { key: "ordersToFulfil", label: (n) => (n === 1 ? "order to fulfil" : "orders to fulfil"), href: "/admin/orders?status=CONFIRMED&delivery=ours&range=all", icon: ShoppingCart, tone: "brand" },
+  { key: "ordersProcessing", label: (n) => (n === 1 ? "order being processed" : "orders being processed"), href: "/admin/orders?status=PROCESSING&delivery=ours&range=all", icon: Package, tone: "brand" },
   { key: "refundsOwed", label: (n) => (n === 1 ? "refund still owed" : "refunds still owed"), href: "/admin/orders?refund=owed&range=all", icon: Banknote, tone: "danger" },
   { key: "returnsToReview", label: (n) => (n === 1 ? "return to review" : "returns to review"), href: "/admin/returns?status=REQUESTED", icon: RotateCcw, tone: "warning" },
   { key: "outOfStockVariants", label: (n) => (n === 1 ? "variant out of stock" : "variants out of stock"), href: "/admin/inventory?stock=out", icon: PackageX, tone: "danger" },

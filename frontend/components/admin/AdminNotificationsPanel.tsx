@@ -77,7 +77,7 @@ export function AdminNotificationsPanel({ onClose }: AdminNotificationsPanelProp
     setLoadingPending(true);
     setErrorPending(false);
     void api<PaginatedResponse<AdminOrderListItem>>(
-      "/admin/orders?limit=8&status=CONFIRMED",
+      "/admin/orders?limit=8&status=CONFIRMED&deliveryEnabled=true",
     )
       .then((res) => {
         if (!cancelled)
@@ -246,7 +246,7 @@ export function AdminNotificationsPanel({ onClose }: AdminNotificationsPanelProp
       {/* Footer */}
       <div className="border-t border-border/30 p-2">
         <Link
-          href={tab === "pending" ? "/admin/orders?status=CONFIRMED" : "/admin/orders?status=PAYMENT_FAILED"}
+          href={tab === "pending" ? "/admin/orders?status=CONFIRMED&delivery=ours" : "/admin/orders?status=PAYMENT_FAILED"}
           onClick={onClose}
           className="flex w-full items-center justify-center rounded-lg py-2 text-xs font-medium text-muted-foreground hover:bg-muted/50 hover:text-foreground transition-colors"
         >

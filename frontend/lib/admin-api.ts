@@ -145,6 +145,8 @@ export interface AdminOrderListItem {
   shipBlockReason: string | null;
   /** Merchant-fulfilled local delivery order — no courier is ever booked. */
   isLocalDelivery?: boolean;
+  /** Recorded when the order was placed. False: delivery happens outside this store. Missing = true. */
+  deliveryEnabled?: boolean;
   shippingMode: string;
 }
 
@@ -192,6 +194,8 @@ export interface AdminBoardOrderItem {
   shipBlockReason: string | null;
   /** Merchant-fulfilled local delivery order — no courier is ever booked. */
   isLocalDelivery?: boolean;
+  /** Recorded when the order was placed. False: delivery happens outside this store. Missing = true. */
+  deliveryEnabled?: boolean;
   shippingMode: string;
 }
 
@@ -290,6 +294,8 @@ export interface AdminOrderDetailFull {
   shipBlockReason: string | null;
   /** Merchant-fulfilled local delivery order (selectedShippingProvider = LOCAL). */
   isLocalDelivery?: boolean;
+  /** Recorded when the order was placed. False: delivery happens outside this store. Missing = true. */
+  deliveryEnabled?: boolean;
   /**
    * Why the last "Ship order" produced no AWB. Booking is asynchronous, so this is the
    * merchant's only visibility into a courier rejection. Admin-only.

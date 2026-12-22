@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useAdminDataRefreshEffect } from "@/hooks/use-admin-data-refresh-effect";
 import { AdminAuthProvider, useAdminAuth } from "@/contexts/admin-auth-context";
+import { AdminDeliveryProvider, useAdminDelivery } from "@/contexts/admin-delivery-context";
 import {
   AdminShellProvider,
 } from "@/contexts/admin-shell-context";
@@ -41,6 +42,7 @@ import { cn } from "@/lib/utils";
 import { BRAND_LOGO_SRC } from "@/lib/constants";
 import { useAuthStore } from "@/stores/auth";
 import { useToastStore } from "@/stores/toast";
+import { filterAdminNavForDelivery } from "@/lib/delivery-mode";
 import { canViewAdminRoute } from "@/lib/permissions";
 import { redirectToAdminLogin } from "@/lib/admin-auth-navigation";
 import { logoutSession } from "@/lib/auth-api";
@@ -62,7 +64,9 @@ const SIDEBAR_COLLAPSED_KEY = "admin.sidebar.collapsed";
 function AdminConsoleAuthenticated({ children }: AdminConsoleShellProps) {
   return (
     <AdminShellProvider>
-      <AdminConsoleFrame>{children}</AdminConsoleFrame>
+      <AdminDeliveryProvider>
+        <AdminConsoleFrame>{children}</AdminConsoleFrame>
+      </AdminDeliveryProvider>
     </AdminShellProvider>
   );
 }
@@ -92,6 +96,7 @@ function AdminConsoleFrame({ children }: { children: ReactNode }) {
   const bellButtonRef = useRef<HTMLButtonElement>(null);
 
   const { accessToken, adminUser } = useAdminAuth();
+  const { showShipments } = useAdminDelivery();
   const api = useAuthenticatedApi();
   const pushToast = useToastStore((s) => s.push);
 
@@ -121,7 +126,9 @@ function AdminConsoleFrame({ children }: { children: ReactNode }) {
   //    (another admin, a customer checkout, a webhook) — skipped while the tab is hidden.
   const refreshPendingCount = useCallback(() => {
     void api<PaginatedResponse<AdminOrderListItem>>(
-      "/admin/orders?page=1&limit=1&status=CONFIRMED",
+      // Orders placed while delivery was off end at CONFIRMED: there is nothing to fulfil, and
+      // counting them would leave a badge that never clears.
+      "/admin/orders?page=1&limit=1&status=CONFIRMED&deliveryEnabled=true",
     )
       .then((res) => setPendingOrdersCount(coercePaginatedResponse(res).meta.total))
       .catch((err: unknown) => {
@@ -217,8 +224,8 @@ function AdminConsoleFrame({ children }: { children: ReactNode }) {
     }
   }
 
-  const permittedNavItems = getAdminNavItems().filter((item) =>
-    canViewAdminRoute(adminUser, item.routeKey),
+  const permittedNavItems = filterAdminNavForDelivery(getAdminNavItems(), showShipments).filter(
+    (item) => canViewAdminRoute(adminUser, item.routeKey),
   );
 
   const pendingBadge =

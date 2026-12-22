@@ -42,6 +42,8 @@ export interface OrderJourney {
 const COURIER_FLOW: OrderStatusValue[] = ["CONFIRMED", "PROCESSING", "SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED"];
 // Local delivery: the store's own team delivers — there is no courier "shipped" hop.
 const LOCAL_FLOW: OrderStatusValue[] = ["CONFIRMED", "PROCESSING", "OUT_FOR_DELIVERY", "DELIVERED"];
+// Placed while delivery was off: confirmed is the last stage, so the order is complete there.
+const NO_DELIVERY_FLOW: OrderStatusValue[] = ["CONFIRMED"];
 
 const STAGE_LABEL: Record<OrderStatusValue, string> = {
   PENDING_PAYMENT: "Awaiting payment",
@@ -72,15 +74,23 @@ export function journeySourceLabel(triggeredBy: string | null | undefined): stri
 export function buildOrderJourney(input: {
   status: string;
   isLocalDelivery?: boolean;
+  /** The ORDER's own flag. Missing (older backend) means a normal delivery order. */
+  deliveryEnabled?: boolean;
   createdAt: string;
   history: JourneyHistoryEntry[];
   canRefund?: boolean;
 }): OrderJourney {
   const status = input.status as OrderStatusValue;
-  const flow = input.isLocalDelivery ? LOCAL_FLOW : COURIER_FLOW;
+  const endsAtConfirmed = input.deliveryEnabled === false;
+  const flow = endsAtConfirmed
+    ? NO_DELIVERY_FLOW
+    : input.isLocalDelivery
+      ? LOCAL_FLOW
+      : COURIER_FLOW;
   const allowed = new Set(
     manualNextStatuses(status, {
       isLocalDelivery: input.isLocalDelivery,
+      deliveryEnabled: input.deliveryEnabled,
       canRefund: input.canRefund,
     }),
   );
@@ -105,7 +115,8 @@ export function buildOrderJourney(input: {
   const stages: JourneyStage[] = flow.map((stageStatus, i) => {
     const entry = reached.get(stageStatus);
     let state: JourneyStageState;
-    if (!offTrack && i === currentIndex) state = "current";
+    // Nothing follows CONFIRMED on a no-delivery order, so it reads as finished, not in progress.
+    if (!offTrack && i === currentIndex) state = endsAtConfirmed ? "done" : "current";
     else if (i <= furthestReached) state = "done";
     else if (allowed.has(stageStatus)) state = "next";
     else state = "locked";

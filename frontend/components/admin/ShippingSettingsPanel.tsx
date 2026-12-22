@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useRefetchKey } from "@/hooks/use-refetch-key";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
+import { useAdminDelivery } from "@/contexts/admin-delivery-context";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { createIdempotencyKey } from "@/lib/idempotency";
 import type { AdminShippingSettings } from "@/lib/admin-api";
@@ -17,6 +18,8 @@ export function ShippingSettingsPanel() {
   const { adminUser } = useAdminAuth();
   const canWrite = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.settingsWrite);
   const refetchKey = useRefetchKey();
+  // While delivery is off only the pincode (GST place of supply) and the order minimum apply.
+  const { deliveryEnabled } = useAdminDelivery();
 
   const [settings, setSettings] = useState<AdminShippingSettings | null>(null);
   const [pickupPincode, setPickupPincode] = useState("");
@@ -72,7 +75,7 @@ export function ShippingSettingsPanel() {
       // Reflect any server-normalised value back
       const rupees = updated.minOrderValuePaise / 100;
       setMinOrderValueRupees(rupees === 0 ? "" : String(Number.isInteger(rupees) ? rupees : rupees.toFixed(2)));
-      setSuccess("Shipping settings updated successfully.");
+      setSuccess(deliveryEnabled ? "Shipping settings updated successfully." : "Settings updated successfully.");
       setTimeout(() => setSuccess(null), 4000);
     } catch (err) {
       setError(getApiErrorMessage(err));
@@ -86,9 +89,13 @@ export function ShippingSettingsPanel() {
   return (
     <div className="space-y-6">
       <div>
-        <h3 className="text-lg font-medium text-foreground">Shipping Settings</h3>
+        <h3 className="text-lg font-medium text-foreground">
+          {deliveryEnabled ? "Shipping Settings" : "Store pincode and minimum order"}
+        </h3>
         <p className="text-sm text-muted-foreground">
-          Manage fulfillment parameters including the origin pickup pincode and free/minimum order value thresholds.
+          {deliveryEnabled
+            ? "Manage fulfillment parameters including the origin pickup pincode and free/minimum order value thresholds."
+            : "Delivery is switched off for this store, so courier settings are hidden. These two settings still apply to every order."}
         </p>
       </div>
 
@@ -103,10 +110,10 @@ export function ShippingSettingsPanel() {
             <div className="flex min-w-0 items-start gap-2.5 rounded-lg border border-warning-soft bg-warning-soft p-3.5 text-xs text-warning overflow-hidden">
               <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden />
               <span className="break-words min-w-0">
-                <strong>Using default placeholder pincode (500001).</strong> This is
-                not your real warehouse/farm origin. Shipping providers (Delhivery,
-                Shiprocket) will compute incorrect serviceability and charges until
-                you save your actual pickup pincode below.
+                <strong>Using default placeholder pincode (500001).</strong>{" "}
+                {deliveryEnabled
+                  ? "This is not your real warehouse/farm origin. Shipping providers (Delhivery, Shiprocket) will compute incorrect serviceability and charges until you save your actual pickup pincode below."
+                  : "This is not your store's real pincode. Invoices can show the wrong GST split (CGST and SGST, or IGST) until you save the correct one below."}
               </span>
             </div>
           )}
@@ -124,13 +131,17 @@ export function ShippingSettingsPanel() {
 
           <div className="rounded-xl border border-border bg-muted/10 p-4 sm:p-5 space-y-4">
             <h4 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-              <Truck className="h-4 w-4 text-primary" />
-              Fulfillment & Delivery Origin
+              {deliveryEnabled ? (
+                <Truck className="h-4 w-4 text-primary" aria-hidden />
+              ) : (
+                <MapPin className="h-4 w-4 text-primary" aria-hidden />
+              )}
+              {deliveryEnabled ? "Fulfillment & Delivery Origin" : "Order settings"}
             </h4>
             
             <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2">
               <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground">
-                Pickup Pincode (Origin Pincode)
+                {deliveryEnabled ? "Pickup Pincode (Origin Pincode)" : "Store pincode"}
                 <div className="relative">
                   <span className="absolute inset-y-0 left-0 flex items-center pl-3 text-muted-foreground/60 select-none">
                     <MapPin className="h-4 w-4" />
@@ -146,7 +157,9 @@ export function ShippingSettingsPanel() {
                   />
                 </div>
                 <span className="text-xs text-muted-foreground/80">
-                  Used by shipping integrations to calculate dynamic courier charges from your warehouse/store.
+                  {deliveryEnabled
+                    ? "Used by shipping integrations to calculate dynamic courier charges from your warehouse/store."
+                    : "Where you sell from. Decides whether an invoice shows CGST and SGST, or IGST."}
                 </span>
               </label>
 
@@ -180,7 +193,7 @@ export function ShippingSettingsPanel() {
           )}
 
           {/* Provider Availability Card */}
-          {settings?.providerAvailability && (
+          {deliveryEnabled && settings?.providerAvailability && (
             <div className="rounded-xl border border-border bg-muted/10 p-4 sm:p-5 space-y-3">
               <h4 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                 <Package className="h-4 w-4 text-primary" />
@@ -247,7 +260,7 @@ export function ShippingSettingsPanel() {
                   Saving Changes...
                 </>
               ) : (
-                "Save Shipping Settings"
+                deliveryEnabled ? "Save Shipping Settings" : "Save settings"
               )}
             </button>
           </div>
@@ -255,7 +268,7 @@ export function ShippingSettingsPanel() {
       )}
 
       {/* Box Presets Panel */}
-      <BoxPresetsPanel canWrite={canWrite} />
+      {deliveryEnabled ? <BoxPresetsPanel canWrite={canWrite} /> : null}
     </div>
   );
 }

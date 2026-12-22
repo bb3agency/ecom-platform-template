@@ -7,6 +7,8 @@ export interface AdminOrderListItem {
   paymentMode: AdminPaymentMode;
   paymentStatus: string | null;
   canShipNow: boolean;
+  /** Recorded when the order was placed. False: delivery happens outside this store. Missing = true. */
+  deliveryEnabled?: boolean;
 }
 
 export interface AdminOrdersListResponse {
@@ -48,6 +50,8 @@ export interface AdminOrderDetail {
   shippingChargeQuotedPaise: number | null;
   /** Merchant-fulfilled local delivery order — no courier is ever booked. */
   isLocalDelivery?: boolean;
+  /** Recorded when the order was placed. False: delivery happens outside this store. Missing = true. */
+  deliveryEnabled?: boolean;
   /**
    * Why the last "Ship order" produced no AWB. Booking happens asynchronously in the
    * shipping worker, so without this the merchant sees an order sitting with no AWB and

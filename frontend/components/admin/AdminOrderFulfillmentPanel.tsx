@@ -23,6 +23,8 @@ import { parseApiErrorFromResponse } from "@/lib/api";
 import { createIdempotencyKey } from "@/lib/idempotency";
 import { notifyAdminDataChanged } from "@/lib/admin-data-refresh";
 import { getApiErrorMessageWithHint, getOpsErrorDetail } from "@/lib/error-messages";
+import { deliveryOffOrderNotice } from "@/lib/delivery-mode";
+import { resolveOrderFulfilment } from "@/lib/order-fulfilment";
 import { isInvoiceEligibleOrderStatus } from "@/lib/order-status-ui";
 import { toast } from "@/lib/toast";
 import { shippingProviderLabel } from "@/lib/shipping-provider-labels";
@@ -41,6 +43,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { Notice } from "@/components/ui/console";
 import { Textarea } from "@/components/ui/textarea";
 import type {
   AdminOrderDetail,
@@ -529,32 +532,24 @@ export function AdminOrderFulfillmentPanel({
   };
 
   const shipment = detail?.shipment;
-  // Merchant-fulfilled local delivery: no courier is ever booked for this order.
-  // Ship / schedule pickup / print label / sync do not apply — the admin delivers
-  // it directly, advances the status manually, and prints the invoice instead.
-  const isLocal = detail?.isLocalDelivery === true;
-  const hasShipment = Boolean(shipment?.awb);
+  // Which steps apply to this order, including none at all when it was placed while delivery was
+  // off. See lib/order-fulfilment.ts for the rules.
+  const {
+    deliveryOff,
+    isLocal,
+    hasShipment,
+    orderTerminal,
+    delivered,
+    fulfilmentActive,
+    canRebookCancelled,
+    canShip,
+    canCancel,
+    canSync,
+    bookingFailed,
+    shippedWithoutAwb,
+  } = resolveOrderFulfilment(detail);
+  const deliveryOffNotice = deliveryOff && detail ? deliveryOffOrderNotice(detail.status) : null;
   const pickupScheduled = Boolean(shipment?.pickupScheduledDate);
-  // A cancelled/refunded order (or a cancelled shipment) is terminal for fulfilment — no more
-  // ship/pickup/label/sync actions apply, even if an AWB was booked before cancellation.
-  const orderTerminal = ["CANCELLED", "REFUNDED"].includes(detail?.status ?? "");
-  const shipmentCancelled = shipment?.status === "CANCELLED";
-  // Delivered = the package physically reached the customer. Check the SHIPMENT status
-  // too, not just the order — the order can briefly lag behind the shipment (webhook
-  // ordering) and ship/pickup/label/cancel must not be offered on a delivered package.
-  const delivered = detail?.status === "DELIVERED" || shipment?.status === "DELIVERED";
-  const fulfilmentActive =
-    Boolean(detail) && !isLocal && !orderTerminal && !shipmentCancelled && !delivered;
-  // A cancelled shipment ends that booking, not the order: the order is still paid and
-  // live, so re-booking has to stay reachable. Pickup and label still need a live AWB and
-  // stay off `fulfilmentActive`; only shipping again is re-enabled here.
-  const canRebookCancelled =
-    Boolean(detail) && !isLocal && !orderTerminal && !delivered && shipmentCancelled;
-  // Admin can cancel up to and including SHIPPED (in transit). Once OUT_FOR_DELIVERY /
-  // DELIVERED / terminal, cancellation is no longer possible — mirrors the backend guard.
-  const cancellableStatuses = ["CONFIRMED", "PROCESSING", "SHIPPED"];
-  const canCancel =
-    Boolean(detail) && !delivered && cancellableStatuses.includes(detail?.status ?? "");
   const labelUrl = shipment?.shipmentLabelUrl ?? shipment?.labelUrl ?? null;
 
   // Pickup can be scheduled once an AWB is booked, regardless of provider.
@@ -568,20 +563,6 @@ export function AdminOrderFulfillmentPanel({
     !pickupWasScheduled &&
     detail?.status !== "DELIVERED";
   const canPrintLabel = fulfilmentActive && hasShipment;
-  const canShip = (fulfilmentActive || canRebookCancelled) && detail?.canShipNow === true;
-  // The courier rejected the last booking. Booking is asynchronous, so this is the only
-  // place the merchant can learn why no AWB arrived.
-  const bookingFailed = Boolean(detail?.shipmentBookingError) && !shipment?.awb;
-  // Reached SHIPPED without ever being booked — advanced by hand, so the courier never
-  // received it.
-  const shippedWithoutAwb =
-    detail?.status === "SHIPPED" && !shipment?.awb && detail?.isLocalDelivery !== true;
-  // Sync stays available on a DELIVERED shipment while the ORDER still lags behind —
-  // it is the manual repair path that promotes the order to DELIVERED.
-  const canSync =
-    hasShipment &&
-    detail?.shipment?.status !== "CANCELLED" &&
-    !(detail?.shipment?.status === "DELIVERED" && detail?.status === "DELIVERED");
 
   const runSyncStatus = async () => {
     if (!shipment?.id || busyAction) return;
@@ -626,8 +607,9 @@ export function AdminOrderFulfillmentPanel({
               Cancel Order
             </DialogTitle>
             <DialogDescription>
-              This cannot be undone. The shipment is recalled (RTO if already in transit), items
-              are restocked, and prepaid payments are automatically refunded to the customer.
+              {deliveryOff
+                ? "This cannot be undone. Items are restocked and the payment is automatically refunded to the customer. Anything already handed over outside this store has to be sorted out with the customer directly."
+                : "This cannot be undone. The shipment is recalled (RTO if already in transit), items are restocked, and prepaid payments are automatically refunded to the customer."}
             </DialogDescription>
           </DialogHeader>
           <DialogBody className="flex flex-col gap-4">
@@ -725,9 +707,11 @@ export function AdminOrderFulfillmentPanel({
           ) : null}
         </div>
         <p className="mt-0.5 text-sm text-muted-foreground">
-          {isLocal
-            ? "Local pincode — you deliver this yourself. No courier is booked."
-            : "Book the courier, schedule pickup, then print the label."}
+          {deliveryOff
+            ? "This store does not deliver this order."
+            : isLocal
+              ? "Local pincode — you deliver this yourself. No courier is booked."
+              : "Book the courier, schedule pickup, then print the label."}
         </p>
       </header>
 
@@ -760,6 +744,12 @@ export function AdminOrderFulfillmentPanel({
             <div className="h-4 w-3/4 animate-pulse rounded bg-muted" />
             <div className="h-4 w-1/2 animate-pulse rounded bg-muted" />
           </div>
+        ) : null}
+
+        {deliveryOffNotice ? (
+          <Notice tone={orderTerminal ? "info" : "success"} title={deliveryOffNotice.title}>
+            {deliveryOffNotice.body}
+          </Notice>
         ) : null}
 
         {/* The courier's own reason for refusing the booking. Without this the merchant
@@ -806,7 +796,7 @@ export function AdminOrderFulfillmentPanel({
             cancelled our reference and the parcel was re-created and shipped from the
             courier's own dashboard. Without this the order stays "not booked" forever
             and the customer never gets tracking. */}
-        {canWrite && !detail?.isLocalDelivery && (((bookingFailed || shippedWithoutAwb) && fulfilmentActive) || canRebookCancelled) ? (
+        {canWrite && !isLocal && (((bookingFailed || shippedWithoutAwb) && fulfilmentActive) || canRebookCancelled) ? (
           <div className="rounded-lg border border-border bg-muted/30 p-3">
             {attachAwbOpen ? (
               <div className="flex flex-col gap-2">
@@ -886,7 +876,7 @@ export function AdminOrderFulfillmentPanel({
               </>
             ) : null}
             <InfoChip
-              label="COD / collection"
+              label={deliveryOff ? "Payment" : "COD / collection"}
               value={codCollectionCopy(
                 detail.paymentMode,
                 detail.payment?.status,
@@ -917,7 +907,7 @@ export function AdminOrderFulfillmentPanel({
                 </p>
               </div>
             ) : null}
-            {!isLocal ? (
+            {!isLocal && !deliveryOff ? (
               <>
                 <InfoChip
                   label="Can ship now"
@@ -964,13 +954,13 @@ export function AdminOrderFulfillmentPanel({
                 ) : null}
               </>
             ) : null}
-            {detail?.shippingChargeQuotedPaise != null && (
+            {!deliveryOff && detail?.shippingChargeQuotedPaise != null && (
               <InfoChip
                 label={isLocal ? "Local delivery fee quoted" : "Rate quoted at checkout"}
                 value={`₹${(detail.shippingChargeQuotedPaise / 100).toFixed(2)}`}
               />
             )}
-            {!isLocal ? (
+            {!isLocal && !deliveryOff ? (
               <>
             <InfoChip label="AWB" value={shipment?.awb ?? "Not booked yet"} mono />
             <InfoChip
@@ -1064,7 +1054,7 @@ export function AdminOrderFulfillmentPanel({
 
         {/* Primary action steps — hidden entirely once the order/shipment is terminal
             (cancelled/refunded): shipping, pickup and label no longer apply. */}
-        {isLocal ? null : fulfilmentActive ? (
+        {isLocal || deliveryOff ? null : fulfilmentActive ? (
           <div className="grid min-w-0 grid-cols-1 gap-2">
             <ActionButton
               step={1}
@@ -1152,7 +1142,9 @@ export function AdminOrderFulfillmentPanel({
                 disabled={busyAction !== null || !canCancel}
                 title={
                   canCancel
-                    ? "Cancels the order, recalls the shipment (RTO if in transit), restocks items, and auto-refunds prepaid payments"
+                    ? deliveryOff
+                      ? "Cancels the order, restocks items, and refunds the payment"
+                      : "Cancels the order, recalls the shipment (RTO if in transit), restocks items, and auto-refunds prepaid payments"
                     : "Order can no longer be cancelled at this stage"
                 }
                 variant="warning"
@@ -1168,7 +1160,11 @@ export function AdminOrderFulfillmentPanel({
               <SecondaryButton
                 icon={<Mail className="h-3.5 w-3.5" />}
                 label="Resend notification"
-                title="Resends the notification matching the order's CURRENT status (confirmed / shipped / out for delivery / delivered / cancelled) to the customer by email"
+                title={
+                  deliveryOff
+                    ? "Resends the notification matching the order's CURRENT status (confirmed / cancelled) to the customer by email"
+                    : "Resends the notification matching the order's CURRENT status (confirmed / shipped / out for delivery / delivered / cancelled) to the customer by email"
+                }
                 disabled={busyAction !== null}
                 onClick={() =>
                   runAction("retrigger", "/admin/orders/:id/notifications/retrigger", {

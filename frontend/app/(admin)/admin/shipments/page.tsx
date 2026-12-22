@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { AdminShipmentsList } from "@/components/admin/AdminShipmentsList";
+import { AdminDeliveryOffNotice } from "@/components/admin/AdminDeliveryOffNotice";
 import { AdminPageHeader } from "@/components/admin/AdminPageHeader";
 import {
   defaultDateRange,
@@ -18,6 +19,10 @@ export default function AdminShipmentsPage() {
         range={range}
         onRangeChange={setRange}
       />
+      <AdminDeliveryOffNotice title="Delivery is switched off for new orders">
+        Orders placed before the switch still ship from here as usual. New orders are not delivered
+        by this store, so they never appear in this list.
+      </AdminDeliveryOffNotice>
       <AdminShipmentsList from={range.from} to={range.to} />
     </div>
   );
