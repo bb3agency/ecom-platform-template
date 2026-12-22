@@ -12,6 +12,21 @@ Each entry MUST carry the **Propagation** block.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-22
+
+### Added
+- Ops > Queues: jobs that gave up, why, and a safe replay. Ops > Audit log: check integrity. Ops > Merchant admins: edit permissions.
+
+### Changed
+- Ops codes are requested for one action and one target. Copy for expired codes is chosen by `hintKey`, never by message text.
+
+**Propagation:**
+- Severity: **MEDIUM** - Layers: frontend core (ops console, admin sign-in, permissions)
+- Migration: NO - Flag: none - Breaking: NO.
+- **Requires backend-core 0.9.0**: merge the backend sync first, or ops actions that need a code fail.
+- Theme files: none.
+- Rollback: revert the commit together with the backend.
+
 ## [0.8.0] - 2026-12-22
 
 ### Added

@@ -12,6 +12,38 @@ Each entry MUST carry the **Propagation** block (layers · migration · flag · 
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-22
+
+### Security
+- **Every `/admin`, `/ops` and `/auth/admin` route must carry a permission guard, or the API does not start.** A client repo declares its own admin routes in `src/modules/client/admin-route-policy.ts` (never synced). `npm run check:route-guards` reports a gap in CI, before a deploy.
+- Ops one-time codes are bound to one action and one target, work once, and lock after three wrong guesses even when those are sent together.
+- `ops:*` permissions cannot be granted to merchant admins. The sign-in lookup no longer reveals who is registered beyond a small number of tries.
+- Optional ops IP allowlist, **off by default** (`OPS_IP_ALLOWLIST_ENFORCED=false`): requests from outside the list are allowed and audited until you turn it on.
+
+### Fixed
+- **Going over a rate limit answered 500 instead of 429.** `retryAfterSeconds` is now in seconds.
+- The sign-in lookup never refuses a registered customer because of other visitors at the same address.
+- Failed jobs can be replayed safely from Ops > Queues. Inbox and outbox replays happen once and are audited.
+- A message the provider already accepted is not sent again. Technical alerts are delivered reliably, and storms are capped without losing any.
+- Maintenance, traffic mode and scheduled restarts live in Postgres and survive a Redis flush. New payments pause during the maintenance warning. One code schedules one restart.
+- The audit log is a verified hash chain in Postgres, checked daily. Entries older than two years are replaced by a signed checkpoint.
+- Sales figures use the store's business day (IST).
+
+### Added
+- `GET /ops/queues/dlq/entries`, `POST /ops/queues/dlq/entries/:id/replay`.
+
+### Changed
+- `GET /ops/audit/verify` covers the whole chain. Inbox replay returns `ENQUEUED`. `deadLetterTotal` can be null when it cannot be counted. `check-identifier` may answer `exists: true` for an unknown visitor. `hasPhone` and `mfaEnabled` were removed.
+
+**Propagation:**
+- Severity: **HIGH** - Layers: Prisma, auth, ops, queues, all workers, maintenance, analytics, CI
+- Migration: **YES** - `20261223050000`, `20261223060000`. Additive.
+- Flag: `OPS_IP_ALLOWLIST_ENFORCED` (default false) - Design impact: none - Breaking: only for a client repo with its own unguarded admin routes; declare them first.
+- **Before deploying:** the API and the workers must share the same `AUDIT_ANCHOR_SECRET` (or `JWT_SECRET` when it is not set).
+- **After deploying:** technical alerts that used to be lost may start arriving. Failed jobs are kept 90 days, at most 2,000; export older ones first if you need them. If the log says visitors arrive "under a proxy or CDN address", correct `TRUSTED_PROXY_ALLOWLIST_CIDR`.
+- `package.json` scripts and `.github/workflows` are not synced: add `check:route-guards` by hand. The unit tests make the same check without it.
+- Rollback: revert the commit; tables can stay.
+
 ## [0.8.0] - 2026-12-22
 
 ### Fixed - requests
