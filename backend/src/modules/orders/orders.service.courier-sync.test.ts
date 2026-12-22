@@ -181,6 +181,15 @@ describe('adminSyncShipmentStatus', () => {
     expect(h.db.history).toEqual([]);
   });
 
+  it('brings an order whose parcel the courier cancelled on the road back to SHIPPED, without a refund', async () => {
+    report('Cancelled');
+    const h = harness({ order: { status: 'OUT_FOR_DELIVERY' }, shipment: { status: 'OUT_FOR_DELIVERY' } });
+    await h.service.adminSyncShipmentStatus('s1');
+    expect(h.db.order.status).toBe('SHIPPED');
+    expect(h.db.shipment.status).toBe('CANCELLED');
+    expect(h.jobs()).toEqual(['AdminShipmentReview']);
+  });
+
   it('stores each courier scan once however often the button is pressed', async () => {
     const scan = { status: 'PU', description: 'Picked up', occurredAt: '2026-12-01T10:00:00.000Z' };
     const h = harness({});

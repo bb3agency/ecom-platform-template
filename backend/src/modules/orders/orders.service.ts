@@ -7479,9 +7479,11 @@ export class OrdersService {
     // reachable from a webhook, which can arrive out of order.
     // A parcel that is lost or on its way back is not out for delivery either; back at
     // SHIPPED the merchant can cancel and refund it, which OUT_FOR_DELIVERY does not allow.
-    const courierStage: OrderStatus | null =
-      (nextShipmentStatus ? mapShipmentStatusToCourierOrderStage(nextShipmentStatus) : null) ??
-      (isParcelOffRoute(review) ? OrderStatus.SHIPPED : null);
+    const courierStage: OrderStatus | null = isParcelOffRoute(review)
+      ? OrderStatus.SHIPPED
+      : nextShipmentStatus
+        ? mapShipmentStatusToCourierOrderStage(nextShipmentStatus)
+        : null;
     const orderAhead =
       !orderLagging &&
       courierStage != null &&

@@ -411,6 +411,22 @@ describe('courier webhooks', () => {
     expect(store.state().history).toHaveLength(1);
   });
 
+  it('a parcel cancelled while out for delivery is reported to the merchant, by webhook and by poll', async () => {
+    const viaWebhook = cod();
+    await boot(viaWebhook)('update-shipment-status', webhook('Cancelled', '2026-12-01T10:00:00Z'));
+    const viaPoll = cod();
+    adapter.trackShipment.mockResolvedValue({ status: 'Cancelled', events: [], providerPayload: {} });
+    await boot(viaPoll)('poll-shipment-statuses');
+
+    for (const store of [viaWebhook, viaPoll]) {
+      expect(store.state().shipment.status).toBe('CANCELLED');
+      expect(store.state().order.status).toBe('OUT_FOR_DELIVERY');
+      expect(store.restocked()).toBe(false);
+      expect(templates(store)).toEqual(['AdminShipmentReview']);
+      expect(store.state().history[0]?.note).toContain('cancelled a parcel that was out for delivery');
+    }
+  });
+
   it('a returned parcel is reported to the merchant and moves no money or stock', async () => {
     const store = createStore({ shipment: { status: 'RTO_INITIATED' } });
     await boot(store)('update-shipment-status', webhook('RTO Delivered', '2026-12-01T10:00:00Z'));
