@@ -81,7 +81,7 @@ export function OpsQueuesPanel() {
         items={[
           { label: "Waiting", value: totals.waiting },
           { label: "Running", value: totals.active },
-          { label: "Failed (retrying)", value: totals.failed },
+          { label: "Failed", value: totals.failed },
           { label: "Dead-letter", value: queues?.deadLetterTotal ?? "—", hint: "Gave up after all retries" },
         ]}
       />
