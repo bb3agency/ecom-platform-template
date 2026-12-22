@@ -1159,6 +1159,40 @@ export class CartService {
   }
 
   /**
+   * True when the delivery charge last shown for this pincode and payment mode is not the one
+   * about to be charged (the cart, the rate or the local-delivery settings moved since). The
+   * outdated quote is dropped, so the customer is asked to review a given change exactly once,
+   * even on a storefront that does not re-quote before resubmitting.
+   */
+  async discardMovedShippingQuote(input: {
+    userId: string;
+    cartId: string;
+    pincode: string;
+    paymentMode: 'COD' | 'PREPAID';
+    chargePaise: number;
+  }): Promise<boolean> {
+    const key = this.buildShippingQuoteKey(input.userId, undefined, input.pincode, input.paymentMode);
+    if (!key) return false;
+    try {
+      const raw = await this.fastify.redis.get(key);
+      const shown = raw ? (JSON.parse(raw) as { cartId?: string; shippingChargePaise?: number }) : null;
+      if (
+        shown?.cartId !== input.cartId ||
+        typeof shown.shippingChargePaise !== 'number' ||
+        shown.shippingChargePaise === input.chargePaise
+      ) {
+        return false;
+      }
+      await this.fastify.redis.del(key);
+      return true;
+    } catch (error) {
+      // A cache problem must never block a checkout.
+      this.fastify.log?.warn({ err: error, key }, 'discardMovedShippingQuote: failed to compare delivery quote');
+      return false;
+    }
+  }
+
+  /**
    * Authoritative cheapest-provider quote for checkout. Re-runs the SAME cross-provider comparison
    * as getDeliveryRates (Delhivery vs Shiprocket, on chargeable weight), so the order is always
    * assigned to the genuinely cheapest serviceable provider — independent of what the client sent.

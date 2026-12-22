@@ -76,14 +76,14 @@ Identity boundary contract (critical):
 | DELETE | `/api/v1/cart/coupon` | Remove coupon | Cart mutation |
 | POST | `/api/v1/cart/check-pincode` | Check delivery serviceability | Shipping estimate flow |
 | GET | `/api/v1/cart/delivery-rates` | Estimate delivery rates | Query: `pincode`, optional `paymentMode=PREPAID\|COD` (default PREPAID) |
-| POST | `/api/v1/orders` | Create COD order only | Customer auth + idempotency; `409 PRICE_CHANGED` (`details.items[{ variantId, previousPricePaise, currentPricePaise }]`) when a cart price is stale — cart already re-priced |
+| POST | `/api/v1/orders` | Create COD order only | Customer auth + idempotency; `409 PRICE_CHANGED` (`details.items[{ variantId, previousPricePaise, currentPricePaise }]`) when a cart price is stale (cart already re-priced), the coupon stopped being usable (already removed) or the delivery charge moved; `items` is empty for the last two |
 | POST | `/api/v1/payments/prepare-checkout` | Prepare PREPAID checkout (new flow) | Customer auth + idempotency; returns `{ checkoutSessionId, razorpayOrderId, amount, currency }`; `409 PRICE_CHANGED` as for `/orders` |
 | POST | `/api/v1/payments/confirm-prepaid` | Confirm PREPAID payment (new flow) | Customer auth + idempotency; creates order in CONFIRMED state, or **CANCELLED with a full refund queued** when the coupon limit was reached after payment. Replays return the existing order whatever its status |
 | POST | `/api/v1/payments/initiate` | Razorpay params for an existing PENDING_PAYMENT order (old flow) | Customer auth + idempotency; reuses the existing Razorpay order while the payment is CREATED/FAILED and the amount is unchanged |
 | GET | `/api/v1/orders/:id` | Customer order detail | Owner-only; filters out PENDING_PAYMENT/PAYMENT_FAILED on customer pages |
 | GET | `/api/v1/orders/:id/invoice.pdf` | Customer invoice PDF | Owner-only PDF; generates on demand for invoice-eligible orders |
 | POST | `/api/v1/orders/:id/cancel` | Customer order cancel | Idempotency guarded; CONFIRMED+ only |
-| POST | `/api/v1/payments/retry` | Retry failed payment (old flow) | Customer flow; for PAYMENT_FAILED orders only; reuses the Razorpay order (via `initiate`) while the amount is unchanged |
+| POST | `/api/v1/payments/retry` | Retry failed payment (old flow) | Customer flow; for PAYMENT_FAILED orders only; reuses the Razorpay order (via `initiate`) while the amount is unchanged; `422 INSUFFICIENT_STOCK` or `409 COUPON_USAGE_EXCEEDED` before payment when the order can no longer be fulfilled |
 | GET | `/api/v1/shipping/track/:awb` | Track shipment | Customer auth |
 | POST | `/api/v1/orders/:id/return-requests` | Create return request (400 when merchant returns toggle is off; 409 while one is open) | Customer flow |
 | GET | `/api/v1/users/me` | Current customer profile | Customer auth |

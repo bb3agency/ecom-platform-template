@@ -49,6 +49,21 @@ export const errorDetailsSchema = {
           sku: { type: 'string', maxLength: 100 }
         }
       }
+    },
+    // PRICE_CHANGED: the cart lines whose unit price moved. Empty when the total moved for
+    // another reason (the coupon was removed, or the delivery charge changed).
+    items: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['variantId', 'previousPricePaise', 'currentPricePaise'],
+        properties: {
+          variantId: { type: 'string', maxLength: 64 },
+          previousPricePaise: { type: 'integer', minimum: 0 },
+          currentPricePaise: { type: 'integer', minimum: 0 }
+        }
+      }
     }
   }
 } as const;

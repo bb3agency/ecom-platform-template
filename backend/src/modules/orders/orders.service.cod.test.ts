@@ -149,7 +149,7 @@ describe('OrdersService createOrder — COD', () => {
         usesCount: 0,
         isActive: true,
         validFrom: new Date('2026-01-01T00:00:00.000Z'),
-        validUntil: new Date('2026-12-31T23:59:59.000Z'),
+        validUntil: new Date('2099-12-31T23:59:59.000Z'),
         applicableTo: null
       };
       const tx: ReturnType<typeof buildTx> & Record<string, unknown> = buildTx(true);
@@ -181,11 +181,12 @@ describe('OrdersService createOrder — COD', () => {
       } as typeof tx.order;
       tx.couponUsage = {
         findUnique: vi.fn().mockResolvedValue(null),
-        create: vi.fn().mockResolvedValue(undefined)
+        create: vi.fn().mockResolvedValue(undefined),
+        count: vi.fn().mockResolvedValue(0)
       };
       tx.coupon = {
-        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
-        update: vi.fn().mockResolvedValue(undefined)
+        findUnique: vi.fn().mockResolvedValue({ usesCount: 0, maxUsesTotal: null, maxUsesPerUser: null }),
+        updateMany: vi.fn().mockResolvedValue({ count: 1 })
       };
       const fastify = {
         prisma: {
@@ -334,13 +335,16 @@ describe('OrdersService retryPayment', () => {
               }
             })
             .mockResolvedValueOnce({
+              coupons: [],
               items: [{ variantId: 'variant_1', quantity: 2 }]
             })
         },
         cart: {
-          findFirst: vi.fn().mockResolvedValue({ id: 'cart_1' })
+          findFirst: vi.fn().mockResolvedValue({ id: 'cart_1', items: [] })
         },
+        inventory: { findUnique: vi.fn().mockResolvedValue({ quantity: 5 }) },
         cartReservation: {
+          aggregate: vi.fn().mockResolvedValue({ _sum: { quantity: null } }),
           upsert: reservationUpsert
         },
         $transaction: vi.fn().mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
@@ -420,13 +424,16 @@ describe('OrdersService retryPayment', () => {
               }
             })
             .mockResolvedValueOnce({
+              coupons: [],
               items: [{ variantId: 'variant_2', quantity: 1 }]
             })
         },
         cart: {
-          findFirst: vi.fn().mockResolvedValue({ id: 'cart_1' })
+          findFirst: vi.fn().mockResolvedValue({ id: 'cart_1', items: [] })
         },
+        inventory: { findUnique: vi.fn().mockResolvedValue({ quantity: 5 }) },
         cartReservation: {
+          aggregate: vi.fn().mockResolvedValue({ _sum: { quantity: null } }),
           upsert: reservationUpsert
         },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ minOrderValuePaise: 0 }) }

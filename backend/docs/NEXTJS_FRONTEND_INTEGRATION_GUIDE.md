@@ -274,7 +274,7 @@ Use this matrix for both storefront and admin/ops frontend clients:
 | 404 | `NOT_FOUND` | Render not-found state/page; avoid destructive retries. |
 | 409 | `CONFLICT`, `INVALID_STATUS_TRANSITION`, `INSUFFICIENT_STOCK` | Refresh relevant state and show actionable conflict message. |
 | 409 | `CONFLICT` (identity boundary) | For admin/ops/customer signup/invite flows, show hard-stop "email already used in another account domain" guidance. |
-| 409 | `PRICE_CHANGED` | `POST /orders` / `POST /payments/prepare-checkout` only (backend-core 0.5.0). The cart is already re-priced; `error.details.items[] = { variantId, previousPricePaise, currentPricePaise }`. Reload cart + delivery quote, show a clear "prices changed" message and the new total; next submit uses a new idempotency key. Do not retry automatically (§6.3). |
+| 409 | `PRICE_CHANGED` | `POST /orders` / `POST /payments/prepare-checkout` only (backend-core 0.5.0). The cart is already re-priced; `error.details.items[] = { variantId, previousPricePaise, currentPricePaise }`, **empty** when the total moved because the coupon was removed or the delivery charge changed. Reload cart + delivery quote, show a clear "prices changed" message and the new total; next submit uses a new idempotency key. Do not retry automatically (§6.3). |
 | 422 | `PINCODE_NOT_SERVICEABLE` | Block checkout continuation for that address and prompt alternate pincode/address. |
 | 429 | `RATE_LIMIT_EXCEEDED` | Show retry/backoff messaging; disable repeat actions for cooldown window. |
 | 500/502/503 | `INTERNAL_ERROR` and upstream failures | Show generic retry-safe error, record telemetry, and provide support escalation path. |

@@ -89,9 +89,7 @@ function buildConfirmPrepaidHarness(couponRow: {
   const tx = {
     coupon: {
       findUnique: vi.fn().mockResolvedValue({ id: 'coupon_1', ...couponRow }),
-      updateMany: couponUpdateMany,
-      // Plain function (not a vi mock) so the atomic CAS path runs.
-      update: async () => undefined
+      updateMany: couponUpdateMany
     },
     couponUsage: {
       findUnique: vi.fn().mockResolvedValue(null),
@@ -107,8 +105,14 @@ function buildConfirmPrepaidHarness(couponRow: {
     payment: { create: vi.fn().mockResolvedValue(undefined) },
     orderItem: { create: vi.fn().mockResolvedValue(undefined) },
     orderStatusHistory: { create: historyCreate },
-    cartItem: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
-    cart: { update: vi.fn().mockResolvedValue(undefined), findFirst: vi.fn().mockResolvedValue(null) },
+    cartItem: {
+      deleteMany: vi.fn().mockResolvedValue({ count: 1 }),
+      updateMany: vi.fn().mockResolvedValue({ count: 0 })
+    },
+    cart: {
+      updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+      findFirst: vi.fn().mockResolvedValue(null)
+    },
     outboxMessage: { create: outboxCreate }
   };
 
@@ -193,6 +197,45 @@ describe('OrdersService confirmPrepaid money safety', () => {
 
     expect(result).toMatchObject({ status: OrderStatus.CANCELLED });
     expect(h.couponUpdateMany).not.toHaveBeenCalled();
+  });
+
+  it('leaves in the cart whatever was added while the payment window was open', async () => {
+    const h = buildConfirmPrepaidHarness({ usesCount: 1, maxUsesTotal: 10, maxUsesPerUser: null });
+    // Paid for 1 x variant_1; since then the customer raised it to 3 and added variant_2.
+    let cart = [
+      { cartId: 'cart_1', variantId: 'variant_1', quantity: 3 },
+      { cartId: 'cart_1', variantId: 'variant_2', quantity: 2 }
+    ];
+    type LineFilter = { cartId: string; variantId?: string; quantity?: { lte?: number; gt?: number } };
+    const matches = (where: LineFilter) => (row: (typeof cart)[number]) =>
+      row.cartId === where.cartId &&
+      (where.variantId === undefined || row.variantId === where.variantId) &&
+      (where.quantity?.lte === undefined || row.quantity <= where.quantity.lte) &&
+      (where.quantity?.gt === undefined || row.quantity > where.quantity.gt);
+    h.tx.cartItem.deleteMany.mockImplementation(async ({ where }: { where: LineFilter }) => {
+      const before = cart.length;
+      cart = cart.filter((row) => !matches(where)(row));
+      return { count: before - cart.length };
+    });
+    h.tx.cartItem.updateMany.mockImplementation(
+      async ({ where, data }: { where: LineFilter; data: { quantity: { decrement: number } } }) => {
+        const rows = cart.filter(matches(where));
+        rows.forEach((row) => (row.quantity -= data.quantity.decrement));
+        return { count: rows.length };
+      }
+    );
+
+    await h.service.confirmPrepaid('user_1', confirmInput);
+
+    expect(cart).toEqual([
+      { cartId: 'cart_1', variantId: 'variant_1', quantity: 2 },
+      { cartId: 'cart_1', variantId: 'variant_2', quantity: 2 }
+    ]);
+    // Only the coupon that was redeemed is taken off, not one applied to the new items.
+    expect(h.tx.cart.updateMany).toHaveBeenCalledWith({
+      where: { id: 'cart_1', couponId: 'coupon_1' },
+      data: { couponId: null }
+    });
   });
 
   it('returns the already-materialised order for a replayed confirmation, whatever its status', async () => {

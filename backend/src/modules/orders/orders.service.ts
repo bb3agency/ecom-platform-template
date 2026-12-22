@@ -199,6 +199,40 @@ export class OrdersService {
   }
 
   /**
+   * The cart's coupon stopped being usable between pricing and checkout (expired, paused, used
+   * up, below its minimum). The total the customer reviewed no longer exists, so this is the
+   * same event as a price edit: take the coupon off the cart and answer PRICE_CHANGED, which
+   * storefronts already handle by reloading the cart and showing the new total.
+   */
+  private async rejectUnusableCartCoupon(userId: string, couponId: string): Promise<never> {
+    await this.fastify.prisma.cart.updateMany({
+      where: { userId, couponId },
+      data: { couponId: null }
+    });
+    throw new AppError(
+      ERROR_CODES.PRICE_CHANGED,
+      'The coupon on your cart can no longer be used and was removed. Please review the updated total before paying.',
+      409,
+      { items: [] }
+    );
+  }
+
+  /** Refuse a checkout whose delivery charge differs from the one the customer was shown. */
+  private async assertShippingChargeAsShown(
+    cartService: CartService,
+    input: Parameters<CartService['discardMovedShippingQuote']>[0]
+  ): Promise<void> {
+    if (await cartService.discardMovedShippingQuote(input)) {
+      throw new AppError(
+        ERROR_CODES.PRICE_CHANGED,
+        'The delivery charge for your cart has changed. Please review the updated total before paying.',
+        409,
+        { items: [] }
+      );
+    }
+  }
+
+  /**
    * Drop the cached storefront product list after a committed stock movement.
    *
    * Always called AFTER the transaction commits: inside it, a later rollback would have
@@ -748,6 +782,7 @@ export class OrdersService {
     }
 
     let stalePrices: StaleCartPrice[] = [];
+    let unusableCouponId: string | null = null;
     const createdOrder = await this.fastify.prisma.$transaction(async (tx) => {
       const cart = await tx.cart.findFirst({
         where: { userId },
@@ -840,8 +875,14 @@ export class OrdersService {
       }
       const couponsEnabled = await isStorefrontCouponsEnabled(tx);
       const effectiveCoupon = couponsEnabled ? cart.coupon : null;
+      const flagUnusableCoupon = (error: unknown): never => {
+        if (effectiveCoupon && error instanceof AppError) {
+          unusableCouponId = effectiveCoupon.id;
+        }
+        throw error;
+      };
       if (effectiveCoupon) {
-        await this.validateOrderCoupon(effectiveCoupon, subtotal, userId, cart.items, tx);
+        await this.validateOrderCoupon(effectiveCoupon, subtotal, userId, cart.items, tx).catch(flagUnusableCoupon);
       }
       const discountAmount = this.calculateOrderDiscount(subtotal, effectiveCoupon, cart.items);
       const requestedPaymentMode = input.paymentMode ?? 'PREPAID';
@@ -872,6 +913,13 @@ export class OrdersService {
         ...(input.courierCompanyId !== undefined
           ? { courierCompanyIdHint: input.courierCompanyId }
           : {})
+      });
+      await this.assertShippingChargeAsShown(cartService, {
+        userId,
+        cartId: cart.id,
+        pincode: shippingAddress.pincode,
+        paymentMode: paymentModeForQuote,
+        chargePaise: group.shippingCharge
       });
 
       if (requestedPaymentMode === 'COD') {
@@ -986,6 +1034,12 @@ export class OrdersService {
           userId,
           discountAmount,
           coupons: [{ id: effectiveCoupon.id, usesCount: effectiveCoupon.usesCount }]
+        }).catch((error: unknown) => {
+          // Lost the last use to a concurrent checkout. A CONFLICT (contention) stays retryable.
+          if (error instanceof AppError && error.code === ERROR_CODES.COUPON_USAGE_EXCEEDED) {
+            unusableCouponId = effectiveCoupon.id;
+          }
+          throw error;
         });
       }
 
@@ -1021,6 +1075,9 @@ export class OrdersService {
     }).catch(async (error: unknown) => {
       if (stalePrices.length > 0) {
         await this.rejectStaleCartPrices(stalePrices);
+      }
+      if (unusableCouponId) {
+        await this.rejectUnusableCartCoupon(userId, unusableCouponId);
       }
       throw error;
     });
@@ -1797,7 +1854,14 @@ export class OrdersService {
     const couponsEnabled = await isStorefrontCouponsEnabled(this.fastify.prisma);
     const effectiveCoupon = couponsEnabled ? cart.coupon : null;
     if (effectiveCoupon) {
-      await this.validateOrderCoupon(effectiveCoupon, subtotal, userId, cart.items, this.fastify.prisma);
+      await this.validateOrderCoupon(effectiveCoupon, subtotal, userId, cart.items, this.fastify.prisma).catch(
+        (error: unknown) => {
+          if (error instanceof AppError) {
+            return this.rejectUnusableCartCoupon(userId, effectiveCoupon.id);
+          }
+          throw error;
+        }
+      );
     }
     const discountAmount = this.calculateOrderDiscount(subtotal, effectiveCoupon, cart.items);
 
@@ -1824,6 +1888,13 @@ export class OrdersService {
 
     const shippingCharge = group.shippingCharge;
     const total = group.total;
+    await this.assertShippingChargeAsShown(cartService, {
+      userId,
+      cartId: cart.id,
+      pincode: shippingAddress.pincode,
+      paymentMode: 'PREPAID',
+      chargePaise: shippingCharge
+    });
 
     await this.checkoutRisk.assertInitiatePaymentAllowed({
       userId,
@@ -1831,6 +1902,22 @@ export class OrdersService {
       orderTotalPaise: total,
       ...(opts?.clientIp !== undefined ? { clientIp: opts.clientIp } : {})
     });
+
+    // Hold the stock for as long as this session can be paid. The cart's own hold may have
+    // lapsed while it sat idle, and then the last unit could sell while the customer pays.
+    const now = new Date();
+    await this.holdStockForCheckout(
+      cart.id,
+      cart.items.map((item) => ({
+        variantId: item.variantId,
+        // A live hold above the cart quantity also covers an order awaiting its payment retry.
+        quantity: Math.max(
+          item.quantity,
+          (cart.reservations ?? []).find((row) => row.variantId === item.variantId && row.expiresAt > now)
+            ?.quantity ?? 0
+        )
+      }))
+    );
 
     let razorpayOrder: { providerOrderId: string; amount: number; currency: string };
     try {
@@ -2043,8 +2130,22 @@ export class OrdersService {
           }
         });
 
-        await tx.cartItem.deleteMany({ where: { cartId: session.cartId } });
-        await tx.cart.update({ where: { id: session.cartId }, data: { couponId: null } });
+        // Take only what was paid for out of the cart: anything added while the payment window
+        // was open is not part of this order and must still be there afterwards.
+        for (const item of session.items) {
+          const cartLine = { cartId: session.cartId, variantId: item.variantId };
+          await tx.cartItem.deleteMany({ where: { ...cartLine, quantity: { lte: item.quantity } } });
+          await tx.cartItem.updateMany({
+            where: { ...cartLine, quantity: { gt: item.quantity } },
+            data: { quantity: { decrement: item.quantity } }
+          });
+        }
+        if (session.couponId) {
+          await tx.cart.updateMany({
+            where: { id: session.cartId, couponId: session.couponId },
+            data: { couponId: null }
+          });
+        }
 
         // The money is already captured: from here on NOTHING may throw for a business
         // reason, or the rollback strands the payment with no order. A coupon whose last
@@ -5184,6 +5285,10 @@ export class OrdersService {
       );
     }
 
+    // Before anything changes: an order that can no longer be fulfilled must not be paid for,
+    // only to be cancelled and refunded after capture.
+    await this.restoreCheckoutReservationsForOrder(userId, orderId);
+
     if (order.status === OrderStatus.PAYMENT_FAILED) {
       await this.fastify.prisma.$transaction(async (tx) => {
         const transitioned = await tx.order.updateMany({
@@ -5215,65 +5320,73 @@ export class OrdersService {
       });
     }
 
-    await this.restoreCheckoutReservationsForOrder(userId, orderId);
-
     return this.initiatePayment(userId, { orderId }, opts);
   }
 
+  /**
+   * Hold the stock of an unpaid order again, on top of whatever the customer's cart holds now.
+   * Refuses when the stock or the coupon is gone, before the customer pays.
+   */
   private async restoreCheckoutReservationsForOrder(userId: string, orderId: string): Promise<void> {
     const order = await this.fastify.prisma.order.findFirst({
       where: { id: orderId, userId },
       select: {
-        items: {
-          select: {
-            variantId: true,
-            quantity: true
-          }
-        }
+        coupons: { select: { id: true, usesCount: true, maxUsesTotal: true, maxUsesPerUser: true } },
+        items: { select: { variantId: true, quantity: true } }
       }
     });
     if (!order || order.items.length === 0) {
       return;
     }
+    for (const coupon of order.coupons) {
+      await assertCouponWithinUsageLimits(this.fastify.prisma, coupon, userId, orderId);
+    }
 
     const cart = await this.fastify.prisma.cart.findFirst({
       where: { userId },
-      select: { id: true }
+      select: { id: true, items: { select: { variantId: true, quantity: true } } }
     });
     if (!cart) {
       return;
     }
 
-    const reservationDelegate = (
-      this.fastify.prisma as unknown as {
-        cartReservation?: {
-          upsert: (args: unknown) => Promise<unknown>;
-        };
-      }
-    ).cartReservation;
-    if (!reservationDelegate?.upsert) {
-      return;
-    }
-
-    const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+    const orderedByVariant = new Map<string, number>();
     for (const item of order.items) {
-      await reservationDelegate.upsert({
-        where: {
-          cartId_variantId: {
-            cartId: cart.id,
-            variantId: item.variantId
-          }
-        },
-        create: {
-          cartId: cart.id,
-          variantId: item.variantId,
-          quantity: item.quantity,
-          expiresAt
-        },
-        update: {
-          quantity: item.quantity,
-          expiresAt
-        }
+      orderedByVariant.set(item.variantId, (orderedByVariant.get(item.variantId) ?? 0) + item.quantity);
+    }
+    const holds: Array<{ variantId: string; quantity: number }> = [];
+    for (const [variantId, ordered] of orderedByVariant) {
+      const inventory = await this.fastify.prisma.inventory.findUnique({
+        where: { variantId },
+        select: { quantity: true }
+      });
+      const heldElsewhere = await this.fastify.prisma.cartReservation.aggregate({
+        where: { variantId, cartId: { not: cart.id }, expiresAt: { gt: new Date() } },
+        _sum: { quantity: true }
+      });
+      const available = (inventory?.quantity ?? 0) - (heldElsewhere._sum.quantity ?? 0);
+      if (available < ordered) {
+        throw new AppError(ERROR_CODES.INSUFFICIENT_STOCK, `Insufficient stock for variant ${variantId}`, 422);
+      }
+      // One row holds both the order and the units still in the cart, so replacing the cart's
+      // hold with the order quantity alone would put the shopper's own cart units back on sale.
+      const inCart = cart.items.find((item) => item.variantId === variantId)?.quantity ?? 0;
+      holds.push({ variantId, quantity: Math.min(ordered + inCart, available) });
+    }
+    await this.holdStockForCheckout(cart.id, holds);
+  }
+
+  /** Hold stock on a cart for the 30 minutes a checkout session or payment retry stays payable. */
+  private async holdStockForCheckout(
+    cartId: string,
+    holds: Array<{ variantId: string; quantity: number }>
+  ): Promise<void> {
+    const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+    for (const { variantId, quantity } of holds) {
+      await this.fastify.prisma.cartReservation.upsert({
+        where: { cartId_variantId: { cartId, variantId } },
+        create: { cartId, variantId, quantity, expiresAt },
+        update: { quantity, expiresAt }
       });
     }
   }
