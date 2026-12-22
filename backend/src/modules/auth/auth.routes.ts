@@ -247,7 +247,7 @@ export async function registerAuthRoutes(fastify: FastifyInstance): Promise<void
     {
       schema: checkIdentifierSchema,
       config: {
-        rateLimit: routeRateLimitProfiles.authSensitive
+        rateLimit: routeRateLimitProfiles.authIdentifierCheck
       }
     },
     async (request) => authService.checkIdentifier(request.body as never, request.ip)

@@ -128,6 +128,29 @@ describe('rate-limit policies', () => {
     expect(key).not.toContain('Customer@Example.com');
   });
 
+  it('lets a customer check their identifier after someone else at the address used up the limit', async () => {
+    const { default: Fastify } = await import('fastify');
+    const { registerGlobalErrorHandler } = await import('@common/errors/error-handler');
+    const { registerRateLimitPlugin } = await import('@common/plugins/rate-limit.plugin');
+    const { registerAuthRoutes } = await import('@modules/auth/auth.routes');
+    const { AuthService } = await import('@modules/auth/auth.service');
+    vi.spyOn(AuthService.prototype, 'checkIdentifier').mockResolvedValue({ exists: true, identifierType: 'email' });
+    const app = Fastify();
+    await registerGlobalErrorHandler(app);
+    await registerRateLimitPlugin(app);
+    await registerAuthRoutes(app);
+    const check = (identifier: string) =>
+      app.inject({ method: 'POST', url: '/api/v1/auth/check-identifier', payload: { identifier } });
+
+    const statuses: number[] = [];
+    for (let i = 0; i < 10; i += 1) statuses.push((await check('attacker@example.com')).statusCode);
+
+    expect(statuses).toContain(429);
+    expect((await check('customer@example.com')).statusCode).toBe(200);
+    await app.close();
+    vi.restoreAllMocks();
+  });
+
   it('uses ops_session cookie as per-user key for admin-tier ops routes with no Bearer token', async () => {
     const { rateLimitKeyGenerator } = await import('./rate-limit-policies');
     const request = buildRequest({

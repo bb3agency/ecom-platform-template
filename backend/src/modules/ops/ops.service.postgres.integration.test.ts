@@ -138,6 +138,38 @@ describe.skipIf(!databaseUrl)('OpsService against Postgres', () => {
     expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
   });
 
+  it('accepts no code after three wrong ones, however many are tried at the same moment', async () => {
+    const challenge = await createChallenge('system-restart', null);
+    const attempt = (code: string) =>
+      service.verifyEmailOtp({ opsUserId, challengeId: challenge.id, code, expectedAction: 'system-restart', ...meta });
+
+    const wrong = await Promise.allSettled(['000001', '000002', '000003', '000004', '000005'].map(attempt));
+    for (const result of wrong) {
+      expect(result).toMatchObject({ status: 'rejected', reason: { statusCode: 401 } });
+    }
+
+    expect(await prisma.opsOtpChallenge.findUniqueOrThrow({ where: { id: challenge.id } })).toMatchObject({
+      status: 'FAILED',
+      failedAttempts: 3
+    });
+    await expect(attempt('123456')).rejects.toMatchObject({ statusCode: 409 });
+    // Every attempt has its own audit entry.
+    expect(await prisma.opsAuditLog.count({ where: { actionType: 'OTP_CHALLENGE_FAILED' } })).toBe(5);
+  });
+
+  it('refuses a correct code when wrong ones used up the attempts after it was read', async () => {
+    const challenge = await createChallenge('system-restart', null);
+    const input = { opsUserId, challengeId: challenge.id, code: '123456', expectedAction: 'system-restart' as const, ...meta };
+    const lock = vi.spyOn(service, 'runAuditedMutation').mockImplementationOnce(async (run) => {
+      await prisma.opsOtpChallenge.update({ where: { id: challenge.id }, data: { failedAttempts: 3 } });
+      lock.mockRestore();
+      return service.runAuditedMutation(run);
+    });
+
+    await expect(service.verifyEmailOtp(input)).rejects.toMatchObject({ statusCode: 409 });
+    expect((await prisma.opsOtpChallenge.findUniqueOrThrow({ where: { id: challenge.id } })).consumedAt).toBeNull();
+  });
+
   it('verifies entries written by the previous version, whose JSON Postgres has reordered', async () => {
     let previousChainHash = 'GENESIS';
     for (let i = 0; i < 3; i += 1) {

@@ -1,7 +1,7 @@
 import { invalidateMaintenanceProcessCache } from '@common/reliability/maintenance-state';
 import crypto from 'crypto';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
@@ -59,6 +59,7 @@ function createOpsServiceHarness() {
   const opsOtpChallengeCreate = vi.fn();
   const opsOtpChallengeUpdate = vi.fn();
   const opsOtpChallengeUpdateMany = vi.fn(async () => ({ count: 1 }));
+  const opsOtpChallengeUpdateManyAndReturn = vi.fn(async (): Promise<unknown[]> => []);
 
   const opsConfigSecretFindMany = vi.fn(async () => []);
   const opsConfigSecretUpsert = vi.fn();
@@ -107,7 +108,8 @@ function createOpsServiceHarness() {
         findUnique: opsOtpChallengeFindUnique,
         create: opsOtpChallengeCreate,
         update: opsOtpChallengeUpdate,
-        updateMany: opsOtpChallengeUpdateMany
+        updateMany: opsOtpChallengeUpdateMany,
+        updateManyAndReturn: opsOtpChallengeUpdateManyAndReturn
       },
       opsConfigSecret: {
         findMany: opsConfigSecretFindMany,
@@ -148,6 +150,7 @@ function createOpsServiceHarness() {
       },
       cartCleanup: {
         add: vi.fn(async () => undefined),
+        getJob: vi.fn(async () => undefined),
         remove: vi.fn(async () => 1)
       }
     },
@@ -198,6 +201,7 @@ function createOpsServiceHarness() {
       opsOtpChallengeCreate,
       opsOtpChallengeUpdate,
       opsOtpChallengeUpdateMany,
+      opsOtpChallengeUpdateManyAndReturn,
       opsConfigSecretFindMany,
       opsConfigSecretUpsert,
       opsAuditLogFindFirst,
@@ -354,13 +358,11 @@ describe('OpsService failcase coverage', () => {
       statusCode: 401
     });
 
-    expect(mocks.opsOtpChallengeUpdateMany).toHaveBeenCalledWith({
-      where: { id: 'challenge_1', status: 'PENDING' },
-      data: {
-        failedAttempts: 3,
-        status: 'FAILED'
-      }
+    expect(mocks.opsOtpChallengeUpdateManyAndReturn).toHaveBeenCalledWith({
+      where: { id: 'challenge_1', failedAttempts: { lt: 3 } },
+      data: { failedAttempts: { increment: 1 } }
     });
+    expect(mocks.opsOtpChallengeUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { status: 'FAILED' } }));
   });
 
   it('verifyEmailOtp accepts OTP input with non-digit separators', async () => {
@@ -418,7 +420,7 @@ describe('OpsService failcase coverage', () => {
 
     await expect(use()).resolves.toEqual({ verified: true });
     expect(mocks.opsOtpChallengeUpdateMany).toHaveBeenCalledWith({
-      where: { id: 'challenge_verified', status: 'VERIFIED', consumedAt: null },
+      where: { id: 'challenge_verified', status: 'VERIFIED', consumedAt: null, failedAttempts: { lt: 3 } },
       data: { status: 'VERIFIED', consumedAt: expect.any(Date) }
     });
 
@@ -1805,7 +1807,11 @@ describe('OpsService OTP use, targets and audit', () => {
       where: Record<string, unknown>;
       data: Record<string, unknown>;
     }) => {
-      const matches = Object.entries(args.where).every(([key, value]) => row[key] === value);
+      const matches = Object.entries(args.where).every(([key, value]) =>
+        typeof (value as { lt?: unknown } | null)?.lt === 'number'
+          ? Number(row[key]) < (value as { lt: number }).lt
+          : row[key] === value
+      );
       if (matches) Object.assign(row, args.data);
       return { count: matches ? 1 : 0 };
     }) as never);
@@ -1950,6 +1956,39 @@ describe('OpsService OTP use, targets and audit', () => {
     await expect(attempt(5, async () => 'again')).rejects.toMatchObject(used);
   });
 
+  it('schedules one restart when Redis stored the job but its answer was lost', async () => {
+    const { service, fastify, mocks } = createOpsServiceHarness();
+    withStoredChallenge(mocks);
+    vi.spyOn(alertModule, 'sendTechnicalFailureAlert').mockResolvedValue(undefined);
+    // BullMQ keeps the first job of an id and ignores later ones.
+    const jobs = new Map<string, { data: { scheduledFor: string } }>();
+    const queue = (fastify as unknown as {
+      queues: { cartCleanup: Record<'add' | 'getJob', Mock<(...args: never[]) => Promise<unknown>>> };
+    }).queues.cartCleanup;
+    queue.add.mockImplementation(async (_name: string, data: { scheduledFor: string }, options: { jobId: string }) => {
+      if (!jobs.has(options.jobId)) jobs.set(options.jobId, { data });
+      if (queue.add.mock.calls.length === 1) throw new Error('Connection is closed.');
+    });
+    queue.getJob.mockImplementation(async (id: string) => jobs.get(id));
+    const requestIds = new Set<string>();
+    mocks.opsAuditLogCreate.mockImplementation((async ({ data }: { data: { requestId: string } }) => {
+      if (requestIds.has(data.requestId)) throw new Error('Unique constraint failed on requestId');
+      requestIds.add(data.requestId);
+      return {};
+    }) as never);
+
+    const body = { delayMinutes: 5, challengeId: 'challenge_1', otpCode: '123456' };
+    const request = { method: 'POST', url: '/api/v1/ops/system/restart', body };
+    const schedule = () =>
+      service.runOtpProtected(request, 'ops_1', () => service.scheduleRestart({ opsUserId: 'ops_1', ...body, ...requestMeta }));
+
+    await expect(schedule()).rejects.toMatchObject({ statusCode: 503 });
+    const result = await schedule();
+
+    expect([...jobs.keys()]).toEqual([result.jobId]);
+    expect(result.scheduledFor).toBe(jobs.get(result.jobId)!.data.scheduledFor);
+  });
+
   it('runOtpProtected does not give the code back after a failure that is not transient', async () => {
     const { service, mocks } = createOpsServiceHarness();
     const row = withStoredChallenge(mocks);
@@ -2045,6 +2084,67 @@ describe('OpsService OTP use, targets and audit', () => {
     mocks.redisSet.mockResolvedValue(null as unknown as string);
     expect(await check('198.51.100.9', ['203.0.113.0/24'])).toBe(blocked);
     expect(mocks.opsAuditLogCreate).toHaveBeenCalledTimes(1);
+  });
+
+  /** A Redis that keeps string keys, enough for the sign-in code and the audit lock. */
+  function withLoginOtp(mocks: ReturnType<typeof createOpsServiceHarness>['mocks'], otp: string) {
+    const store = new Map<string, string>();
+    const otpKey = `ops:login-otp:${hashOtp('ops@example.com')}`;
+    store.set(otpKey, `ops_1||${hashOtp(otp)}`);
+    mocks.redisGet.mockImplementation(async (key: string) => store.get(key) ?? null);
+    mocks.redisSet.mockImplementation((async (key: string, value: string, ...options: unknown[]) => {
+      if (options.includes('NX') && store.has(key)) return null;
+      store.set(key, value);
+      return 'OK';
+    }) as never);
+    mocks.redisDel.mockImplementation((async (...keys: string[]) => keys.filter((key) => store.delete(key)).length) as never);
+    mocks.redisEval.mockImplementation((async (_script: string, _count: number, key: string, expected: string) => {
+      if (store.get(key) !== expected) return 0;
+      store.delete(key);
+      return 200_000;
+    }) as never);
+    mocks.opsUserFindUnique.mockResolvedValue({
+      id: 'ops_1', email: 'ops@example.com', name: 'Ops', permissions: ['OPS_READ'], isActive: true, ipAllowlist: []
+    });
+    return { store, otpKey, sessions: () => [...store.keys()].filter((key) => key.startsWith('ops:browser-session:')) };
+  }
+
+  const signIn = { email: 'ops@example.com', otp: '654321', ...requestMeta };
+
+  it.each(['the audit log', 'the session store'])('keeps the sign-in code when %s is unavailable', async (part) => {
+    const { service, mocks } = createOpsServiceHarness();
+    const { store, otpKey, sessions } = withLoginOtp(mocks, '654321');
+    if (part === 'the audit log') {
+      vi.spyOn(service, 'runAuditedMutation').mockRejectedValueOnce(new AppError(ERROR_CODES.INTERNAL_ERROR, 'busy', 503));
+    } else {
+      const set = mocks.redisSet.getMockImplementation() as (...args: unknown[]) => Promise<string | null>;
+      let failed = false;
+      mocks.redisSet.mockImplementation((async (key: string, ...rest: unknown[]) => {
+        if (!failed && key.startsWith('ops:browser-session:')) {
+          failed = true;
+          throw new Error('Connection is closed.');
+        }
+        return set(key, ...rest);
+      }) as never);
+    }
+
+    await expect(service.verifyLoginOtp(signIn)).rejects.toThrow();
+    expect(sessions()).toHaveLength(0);
+    expect(mocks.redisSet).toHaveBeenCalledWith(otpKey, `ops_1||${hashOtp('654321')}`, 'PX', 200_000, 'NX');
+
+    await expect(service.verifyLoginOtp(signIn)).resolves.toMatchObject({ opsUserId: 'ops_1' });
+    expect(store.has(otpKey)).toBe(false);
+    await expect(service.verifyLoginOtp(signIn)).rejects.toMatchObject({ statusCode: 401 });
+  });
+
+  it('creates one session when the same sign-in code is sent twice at once', async () => {
+    const { service, mocks } = createOpsServiceHarness();
+    const { sessions } = withLoginOtp(mocks, '654321');
+
+    const results = await Promise.allSettled([service.verifyLoginOtp(signIn), service.verifyLoginOtp(signIn)]);
+
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(sessions()).toHaveLength(1);
   });
 
   it('refuses sign-in from outside the allowlist while enforced, and creates no session', async () => {

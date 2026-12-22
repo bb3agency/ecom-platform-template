@@ -265,28 +265,60 @@ describe('AuthService.checkIdentifier', () => {
     });
   });
 
-  it('stops an address after 60 unknown identifiers in an hour; known ones do not count', async () => {
-    const known = createHarness({ userRole: Role.CUSTOMER });
-    for (let i = 0; i < 70; i += 1) {
-      await known.service.checkIdentifier({ identifier: PHONE }, '10.0.0.1');
-    }
-
-    const unknown = createHarness();
-    unknown.redis.set.mockImplementation(async (key: string, value: string) => {
-      if (!unknown.store.has(key)) unknown.store.set(key, value);
+  /** Redis whose `SET … NX` keeps an existing value, with one registered customer in the store. */
+  function createLookupHarness() {
+    const h = createHarness();
+    h.redis.set.mockImplementation(async (key: string, value: string) => {
+      if (!h.store.has(key)) h.store.set(key, value);
       return 'OK';
     });
-    for (let i = 0; i < 60; i += 1) {
-      await expect(
-        unknown.service.checkIdentifier({ identifier: `person${i}@example.com` }, '10.0.0.1')
-      ).resolves.toMatchObject({ exists: false });
-    }
-    await expect(
-      unknown.service.checkIdentifier({ identifier: 'one-more@example.com' }, '10.0.0.1')
-    ).rejects.toMatchObject({ statusCode: 429, code: 'RATE_LIMIT_EXCEEDED' });
+    const findUnique = vi.fn(async ({ where }: { where: { email: string } }) =>
+      where.email === 'customer@example.com' ? { id: 'customer-1' } : null
+    );
+    const warn = vi.fn();
+    const fastify = (h.service as unknown as { fastify: { prisma: { user: unknown }; log: unknown } }).fastify;
+    fastify.prisma.user = { findUnique, findFirst: vi.fn(async () => null) };
+    fastify.log = { warn };
+    const check = (identifier: string, ip: string) => h.service.checkIdentifier({ identifier }, ip);
+    const miss = async (times: number, ip: string) => {
+      for (let i = 0; i < times; i += 1) await check(`person${i}@example.com`, ip);
+    };
+    return { ...h, check, miss, findUnique, warn };
+  }
+
+  it('never refuses a registered customer, however many unknown identifiers their address has tried', async () => {
+    const h = createLookupHarness();
+    await h.miss(500, '49.205.10.20');
+
+    await expect(h.check('customer@example.com', '49.205.10.20')).resolves.toEqual({
+      exists: true,
+      identifierType: 'email'
+    });
+  });
+
+  it('gives registered and unregistered identifiers the same answer after 60 misses, without a lookup', async () => {
+    const h = createLookupHarness();
+    await h.miss(59, '49.205.10.20');
+    await expect(h.check('nobody@example.com', '49.205.10.20')).resolves.toMatchObject({ exists: false });
+    h.findUnique.mockClear();
+
+    await expect(h.check('nobody@example.com', '49.205.10.20')).resolves.toMatchObject({ exists: true });
+    await expect(h.check('customer@example.com', '49.205.10.20')).resolves.toMatchObject({ exists: true });
+    expect(h.findUnique).not.toHaveBeenCalled();
     // Another address is unaffected.
-    await expect(
-      unknown.service.checkIdentifier({ identifier: 'one-more@example.com' }, '10.0.0.2')
-    ).resolves.toMatchObject({ exists: false });
+    await expect(h.check('nobody@example.com', '49.205.10.21')).resolves.toMatchObject({ exists: false });
+  });
+
+  it.each(['172.18.0.1', '172.68.1.9'])('keeps no hour-long count for %s, which stands for every visitor', async (ip) => {
+    vi.stubEnv('NODE_ENV', 'production');
+    const h = createLookupHarness();
+    await h.miss(60, ip);
+
+    const windows = h.redis.set.mock.calls.map((call) => (call as unknown[])[3]);
+    expect(new Set(windows)).toEqual(new Set([60]));
+    await expect(h.check('customer@example.com', ip)).resolves.toMatchObject({ exists: true });
+    // The operator is told once, not once per visitor.
+    expect(h.warn).toHaveBeenCalledTimes(1);
+    vi.unstubAllEnvs();
   });
 });

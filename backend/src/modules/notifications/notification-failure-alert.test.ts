@@ -57,6 +57,12 @@ describe('technical failure alerts', () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it('reports a failure that carries no message instead of failing itself', async () => {
+    // Code can throw something that is not an Error; the caller does not wait for this promise.
+    await expect(alert({ errorMessage: undefined as unknown as string })).resolves.toBeUndefined();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it('falls back to the environment when the stored key cannot be read or decrypted', async () => {
     findSecrets.mockResolvedValueOnce([{ secretKey: 'RESEND_API_KEY', encryptedValue: 'not-decryptable' }]);
     await alert({ component: 'a' });

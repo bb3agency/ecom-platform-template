@@ -42,7 +42,8 @@ async function buildApp(challengeAction = 'delivery-mode', options: { auditFails
     order: { count: orderCount },
     opsOtpChallenge: {
       findUnique: async () => challenge,
-      updateMany: async () => ({ count: 1 })
+      updateMany: async () => ({ count: 1 }),
+      updateManyAndReturn: async () => [{ ...challenge, failedAttempts: 1 }]
     },
     opsAuditLog: {
       findFirst: async () => null,

@@ -1,5 +1,6 @@
 import rateLimit from '@fastify/rate-limit';
 import { FastifyInstance } from 'fastify';
+import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { recordCheckoutPath } from '@common/observability/metrics';
 import {
@@ -47,21 +48,16 @@ export async function registerRateLimitPlugin(fastify: FastifyInstance): Promise
         );
       }
     },
-    errorResponseBuilder: (_request, context) => ({
-      success: false,
-      error: {
-        code: ERROR_CODES.RATE_LIMIT_EXCEEDED,
-        message: 'Rate limit exceeded',
-        statusCode: 429,
-        details: {
-          kind: 'transient',
-          hintKey: 'rate_limit_exceeded',
-          retryable: true,
-          retryAfterSeconds: context.ttl,
-          remediation: 'Wait and retry with exponential backoff and jitter.'
-        }
-      }
-    })
+    // The plugin throws this value, so it has to be an error the global handler recognises:
+    // a plain response body has no status and was answered as a 500.
+    errorResponseBuilder: (_request, context) =>
+      new AppError(ERROR_CODES.RATE_LIMIT_EXCEEDED, 'Rate limit exceeded', 429, {
+        kind: 'transient',
+        hintKey: 'rate_limit_exceeded',
+        retryable: true,
+        retryAfterSeconds: Math.ceil(context.ttl / 1000),
+        remediation: 'Wait and retry with exponential backoff and jitter.'
+      })
   });
 }
 

@@ -757,6 +757,7 @@ Run from the backend repo (same commands as CI subsets):
 | `npm run coverage:ratchet` | Coverage floor gate |
 | `npm run test:security` | Security-focussed tests |
 | `npm run route:discipline-check` | Route structure guardrail |
+| `npm run check:route-guards` | Registers every route as at start; fails if an admin or ops route has no permission guard |
 | `npm run serializer:exposure-check` | Serializer leak guardrail |
 | `npm run test:guardrails` | Tests for the scripts above |
 | `npm run contract:admin` | Admin contract smoke checks |

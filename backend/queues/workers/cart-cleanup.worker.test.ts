@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createCartCleanupWorker, type CartCleanupWorkerDeps } from './cart-cleanup.worker';
+import {
+  ADMIN_AUDIT_CHAIN,
+  appendAuditChainEntry,
+  ensureAuditChain,
+  verifyAuditChain
+} from '@common/audit/audit-chain';
+import { createFakeAuditChainStore } from '@common/audit/audit-chain.fake';
 import * as alertModule from '@modules/notifications/notification-failure-alert';
 import { SYSTEM_RESTART_CHANNEL } from '@common/restart/system-restart';
 
@@ -74,7 +81,11 @@ describe('cart-cleanup worker', () => {
     let headMissing = false;
     const prisma = {
       auditChainHead: { findUnique: async () => null },
-      auditChainEntry: { findFirst: async () => (headMissing ? { sequence: 4 } : null) }
+      auditChainEntry: {
+        // `createdAt` is only asked for by retention, which has nothing to remove here.
+        findFirst: async ({ where }: { where: { createdAt?: unknown } }) =>
+          headMissing && !where.createdAt ? { sequence: 4 } : null
+      }
     };
     createCartCleanupWorker({}, { ...workerDeps, prisma: prisma as never });
 
@@ -89,6 +100,57 @@ describe('cart-cleanup worker', () => {
     ]);
     alert.mockRestore();
     vi.unstubAllEnvs();
+  });
+
+  describe('admin audit chain retention', () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+
+    /** Five entries: the first two are three years old, the third is just under two years old. */
+    async function createAgedChain() {
+      vi.stubEnv('AUDIT_ANCHOR_SECRET', 'audit-chain-test-key');
+      const store = createFakeAuditChainStore();
+      await ensureAuditChain(store.prisma, ADMIN_AUDIT_CHAIN);
+      for (let i = 1; i <= 4; i += 1) await appendAuditChainEntry(store.prisma, ADMIN_AUDIT_CHAIN, { i });
+      store.entries.slice(0, 2).forEach((entry) => { entry.createdAt = new Date(Date.now() - 3 * 365 * DAY_MS); });
+      store.entries[2]!.createdAt = new Date(Date.now() - 720 * DAY_MS);
+      createCartCleanupWorker({}, { ...workerDeps, prisma: store.prisma as never });
+      return store;
+    }
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    });
+
+    it('removes entries older than two years, day after day, and what is left still verifies', async () => {
+      const store = await createAgedChain();
+
+      await processor?.({ name: 'verify-audit-chains', data: {} });
+      expect(store.entries.map((entry) => `${entry.sequence}:${entry.kind}`)).toEqual([
+        '2:ENTRY', '3:ENTRY', '4:ENTRY', '5:CHECKPOINT'
+      ]);
+      // Eleven days later the next entry has expired as well.
+      store.entries[0]!.createdAt = new Date(Date.now() - 731 * DAY_MS);
+      await processor?.({ name: 'verify-audit-chains', data: {} });
+      expect(store.entries.map((entry) => entry.sequence)).toEqual([3, 4, 5, 6]);
+
+      // Finally the chain has been idle for so long that everything in it has expired.
+      store.entries.forEach((entry) => { entry.createdAt = new Date(Date.now() - 731 * DAY_MS); });
+      await processor?.({ name: 'verify-audit-chains', data: {} });
+      await appendAuditChainEntry(store.prisma, ADMIN_AUDIT_CHAIN, { i: 5 });
+      expect(store.entries.map((entry) => entry.sequence)).toEqual([7, 8]);
+      await expect(verifyAuditChain(store.prisma, ADMIN_AUDIT_CHAIN)).resolves.toMatchObject({ valid: true });
+    });
+
+    it('removes nothing from a chain that has been tampered with', async () => {
+      const alert = vi.spyOn(alertModule, 'sendTechnicalFailureAlert').mockResolvedValue(undefined);
+      const store = await createAgedChain();
+      store.entries[1]!.payload = '{"i":99}';
+
+      await processor?.({ name: 'verify-audit-chains', data: {} });
+
+      expect(alert).toHaveBeenCalledTimes(1);
+      expect(store.entries).toHaveLength(5);
+    });
   });
 
   it('keeps notification acceptance records for longer than a failed job can be replayed', async () => {

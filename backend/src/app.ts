@@ -19,11 +19,13 @@ import { registerSettingsRoutes } from './modules/settings/settings.routes';
 import { registerUsersRoutes } from './modules/users/users.routes';
 import { registerWishlistRoutes } from './modules/wishlist/wishlist.routes';
 import { assertAdminPolicyRegistryIntegrity } from '@common/auth/admin-policy-registry.validation';
+import { loadClientRoutePolicy } from '@common/auth/client-route-policy';
 import { assertRouteHasPermissionGuard } from '@common/auth/route-permission-guards';
 
 export async function registerApp(fastify: FastifyInstance): Promise<void> {
-  assertAdminPolicyRegistryIntegrity();
-  fastify.addHook('onRoute', assertRouteHasPermissionGuard);
+  const clientPolicy = await loadClientRoutePolicy();
+  assertAdminPolicyRegistryIntegrity(clientPolicy.endpoints);
+  fastify.addHook('onRoute', (route) => assertRouteHasPermissionGuard(route, clientPolicy.withoutPermissionGuard));
   await registerHealthRoutes(fastify);
   // Public maintenance status + Nginx auth_request gate. Registered before
   // auth/cart/etc so the routes are reachable while the platform is in

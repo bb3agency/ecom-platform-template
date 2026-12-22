@@ -375,7 +375,10 @@ function deliverFailureEmail(input: TechnicalFailureAlertInput): Promise<AlertDe
  * Repeats of the same failure are capped per 15-minute window and then summed up in one
  * digest. The first alert of a distinct failure is always sent.
  */
-export async function sendTechnicalFailureAlert(input: TechnicalFailureAlertInput): Promise<void> {
+export async function sendTechnicalFailureAlert(alert: TechnicalFailureAlertInput): Promise<void> {
+  // A thrown value that is not an Error has no message. Callers do not wait for this promise, and
+  // an unhandled rejection stops the process.
+  const input: TechnicalFailureAlertInput = { ...alert, errorMessage: String(alert.errorMessage ?? 'Unknown error') };
   if (input.template === 'NotificationDeliveryFailure') {
     return;
   }

@@ -45,6 +45,7 @@ Canonical low-noise index of backend HTTP endpoints. Route files and schemas rem
 | POST | `/api/v1/auth/verify-otp` | Verify OTP and issue auth | Sets refresh cookie. Wrong code adds a strike to `otp:verify-fails:<phone>`; the 3rd strike in 15 min deletes the live OTP. Non-customer users get `401` |
 | POST | `/api/v1/auth/signup-phone` | Phone signup flow | Idempotency guarded |
 | POST | `/api/v1/auth/forgot-password` | Forgot password flow | Idempotency guarded |
+| POST | `/api/v1/auth/check-identifier` | Is this email or phone registered? | A hint for the login form; never refuses because of other visitors. After many unknown identifiers from one address it answers `exists: true` for everyone |
 | POST | `/api/v1/auth/login` | Customer login | Sets refresh cookie |
 | POST | `/api/v1/auth/refresh` | Refresh access token | Uses HTTP-only refresh cookie. Token stored as `sha256:<hex>` (legacy bcrypt rows verify until expiry) |
 | POST | `/api/v1/auth/logout` | Logout | Clears refresh cookie |

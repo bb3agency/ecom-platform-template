@@ -22,6 +22,8 @@ import {
   resolveOtpDeliveryChannels
 } from '@common/notifications/otp-deliverability';
 import { sendNotificationFailureAlert, sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
+import { isSharedClientAddress } from '@common/security/shared-client-address';
+import { isProductionLikeEnv } from '@common/security/webhook-allowlist';
 import { OtpChannel } from './otp-channel';
 
 type PublicUser = {
@@ -104,8 +106,11 @@ const OTP_TTL_SECONDS = 5 * 60;
 const OTP_RESEND_SECONDS = 60;
 const OTP_MAX_ATTEMPTS = 3;
 const OTP_ATTEMPT_WINDOW_SECONDS = 15 * 60;
-const CHECK_IDENTIFIER_MAX_MISSES = 60;
-const CHECK_IDENTIFIER_WINDOW_SECONDS = 60 * 60;
+/** Only misses count: someone testing a list mostly misses, customers mostly hit. */
+const CHECK_IDENTIFIER_CAP = { maxMisses: 60, windowSeconds: 60 * 60 };
+/** For an address that stands for many visitors: resets quickly, so one script cannot use it up for long. */
+const CHECK_IDENTIFIER_SHARED_ADDRESS_CAP = { maxMisses: 10, windowSeconds: 60 };
+const SHARED_ADDRESS_REPORT_MS = 60 * 60 * 1000;
 const ACCESS_TOKEN_TTL = '15m';
 const REFRESH_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const PASSWORD_RESET_TOKEN_BYTES = 24;
@@ -201,6 +206,8 @@ async function refreshTokenMatchesHash(refreshToken: string, storedHash: string)
 }
 
 export class AuthService {
+  private sharedAddressReportedAt = 0;
+
   constructor(private readonly fastify: FastifyInstance) {}
 
   async getCustomerOtpChannelConfig(): Promise<{ channel: OtpChannel; availableChannels: OtpChannel[] }> {
@@ -1137,26 +1144,32 @@ export class AuthService {
   }
 
   /**
-   * Lightweight identifier check used by login forms.
-   * Says whether a phone number or email is registered, and nothing else about the account.
-   * Only misses count towards the hourly cap: someone testing a list mostly misses, while
-   * customers who share an address (mobile carriers, offices) mostly hit.
+   * Lightweight identifier check used by login forms, so a visitor without an account is told so
+   * early. It is a convenience: sign-in itself never depends on the answer.
+   *
+   * Past the cap on misses the answer is "exists" for everyone, without a lookup. A list of
+   * identifiers can then no longer be tested here, and a registered customer who shares the
+   * address (mobile carriers, offices) still continues to the code or password step, which give
+   * the same answer whether or not the account exists. It must never refuse: OWASP warns that a
+   * lockout tied to the source address is itself a denial of service.
+   * https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html
    */
   async checkIdentifier(
     input: CheckIdentifierInput,
     clientIp: string
   ): Promise<{ exists: boolean; identifierType: 'phone' | 'email' }> {
-    const missKey = `auth:check-identifier:misses:${stableHash(clientIp)}`;
-    const misses = Number((await this.fastify.redis.get(missKey)) ?? '0');
-    if (misses >= CHECK_IDENTIFIER_MAX_MISSES) {
-      const ttl = await this.fastify.redis.ttl(missKey);
-      throw new AppError(ERROR_CODES.RATE_LIMIT_EXCEEDED, 'Too many attempts. Try again later.', 429, {
-        retryAfterSeconds: ttl > 0 ? ttl : CHECK_IDENTIFIER_WINDOW_SECONDS
-      });
-    }
-
     const raw = input.identifier.trim();
     const identifierType: 'phone' | 'email' = raw.includes('@') ? 'email' : 'phone';
+
+    const shared = isSharedClientAddress(clientIp);
+    if (shared) this.reportSharedClientAddress(clientIp);
+    const cap = shared ? CHECK_IDENTIFIER_SHARED_ADDRESS_CAP : CHECK_IDENTIFIER_CAP;
+    const missKey = `auth:check-identifier:misses:${stableHash(clientIp)}`;
+    const misses = Number((await this.fastify.redis.get(missKey)) ?? '0');
+    if (misses >= cap.maxMisses) {
+      return { exists: true, identifierType };
+    }
+
     const user =
       identifierType === 'email'
         ? await this.fastify.prisma.user.findUnique({ where: { email: raw.toLowerCase() }, select: { id: true } })
@@ -1164,10 +1177,22 @@ export class AuthService {
 
     if (!user) {
       // NX sets the window once, so repeated misses cannot extend it.
-      await this.fastify.redis.set(missKey, '0', 'EX', CHECK_IDENTIFIER_WINDOW_SECONDS, 'NX');
+      await this.fastify.redis.set(missKey, '0', 'EX', cap.windowSeconds, 'NX');
       await this.fastify.redis.incr(missKey);
     }
     return { exists: !!user, identifierType };
+  }
+
+  /** In production a visitor should never appear under an infrastructure address. */
+  private reportSharedClientAddress(clientIp: string): void {
+    const now = Date.now();
+    if (!isProductionLikeEnv(process.env.NODE_ENV) || now - this.sharedAddressReportedAt < SHARED_ADDRESS_REPORT_MS) return;
+    this.sharedAddressReportedAt = now;
+    this.fastify.log.warn(
+      { clientIp },
+      'Visitors are arriving under a proxy or CDN address, so limits per address apply to all of them together. ' +
+        'Check TRUSTED_PROXY_ALLOWLIST_CIDR and that the proxy passes on the real client address.'
+    );
   }
 
   async login(input: LoginInput, context?: LoginContext): Promise<AuthResult> {

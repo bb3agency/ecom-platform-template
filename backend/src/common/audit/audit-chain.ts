@@ -20,6 +20,13 @@ export const REPLAY_AUDIT_CHAIN = 'analytics-replay';
 export const AUDIT_CHAINS = [ADMIN_AUDIT_CHAIN, REPLAY_AUDIT_CHAIN] as const;
 export type AuditChainName = (typeof AUDIT_CHAINS)[number];
 
+/**
+ * How long the admin chain is kept: two years. An audit log is read long after the event, unlike a
+ * debug log. PCI DSS 10.5.1 asks for at least 12 months and India's DPDP Rules 2025 (rule 6) for
+ * one year; the second year leaves room for an investigation that starts late.
+ */
+export const ADMIN_AUDIT_RETENTION_DAYS = 730;
+
 type AuditEntryKind = 'GENESIS' | 'ENTRY' | 'CHECKPOINT';
 
 const GENESIS_PREVIOUS_HASH = 'GENESIS';

@@ -319,11 +319,27 @@ export async function resolveRateLimitMax(request: FastifyRequest): Promise<numb
 
 export const baseRateLimitWindow = ONE_MINUTE;
 
+/**
+ * Per identifier and address. By address alone, a handful of requests a minute would keep every
+ * customer behind the same address from signing in. Trying many identifiers is limited in
+ * `AuthService.checkIdentifier`.
+ */
+function identifierCheckKeyGenerator(request: FastifyRequest): string {
+  const identifier = (request.body as { identifier?: unknown } | null | undefined)?.identifier;
+  const subject = typeof identifier === 'string' ? identifier.trim().toLowerCase() : 'anonymous';
+  return `tier:auth:path:${getRoutePath(request)}:id:${hashValue(subject)}:ip:${request.ip}`;
+}
+
 export const routeRateLimitProfiles = {
   authLogin: {
     max: getEdgeRule('auth').appLimitPerMinute,
     timeWindow: '1 minute',
     keyGenerator: rateLimitKeyGenerator
+  },
+  authIdentifierCheck: {
+    max: Math.max(4, Math.floor(getEdgeRule('auth').appLimitPerMinute / 2)),
+    timeWindow: '1 minute',
+    keyGenerator: identifierCheckKeyGenerator
   },
   authSensitive: {
     max: Math.max(4, Math.floor(getEdgeRule('auth').appLimitPerMinute / 2)),

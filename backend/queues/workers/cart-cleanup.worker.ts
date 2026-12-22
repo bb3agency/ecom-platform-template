@@ -18,7 +18,13 @@ import {
   attachRedisErrorListener,
   buildStandardRedisOptions
 } from '@common/redis/redis-connection';
-import { AUDIT_CHAINS, verifyAuditChain } from '@common/audit/audit-chain';
+import {
+  ADMIN_AUDIT_CHAIN,
+  ADMIN_AUDIT_RETENTION_DAYS,
+  AUDIT_CHAINS,
+  pruneAuditChain,
+  verifyAuditChain
+} from '@common/audit/audit-chain';
 import { createQueueRegistry as createRealQueueRegistry, type QueueRegistry } from '@queues/queue-registry';
 
 /**
@@ -348,8 +354,10 @@ export function createCartCleanupWorker(
       }
 
       if (job.name === 'verify-audit-chains') {
+        let adminChainValid = false;
         for (const chain of AUDIT_CHAINS) {
           const result = await verifyAuditChain(prisma, chain);
+          if (chain === ADMIN_AUDIT_CHAIN) adminChainValid = result.valid;
           if (result.valid) {
             log.info(result, 'Audit chain verified');
             continue;
@@ -368,6 +376,13 @@ export function createCartCleanupWorker(
             component: 'audit-chain',
             terminalFailure: true
           });
+        }
+        // Retention, which also bounds the daily walk above. A broken chain is evidence: keep all
+        // of it. The replay chain applies its own, shorter retention when a replay is requested.
+        if (adminChainValid) {
+          const cutoff = new Date(Date.now() - ADMIN_AUDIT_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+          const removed = await pruneAuditChain(prisma, ADMIN_AUDIT_CHAIN, cutoff);
+          if (removed > 0) log.info({ removed, cutoff }, 'Admin audit chain retention applied');
         }
         return;
       }

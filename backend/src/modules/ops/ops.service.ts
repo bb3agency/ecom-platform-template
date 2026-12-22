@@ -182,6 +182,13 @@ function getBrowserSessionTtlSeconds(): number {
 }
 
 const OPS_LOGIN_OTP_MAX_ATTEMPTS = 5;
+/** Removes the code if it is still the one we read. Returns its remaining life in ms, or 0. */
+const TAKE_LOGIN_OTP_SCRIPT = `
+if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end
+local ttl = redis.call('pttl', KEYS[1])
+redis.call('del', KEYS[1])
+return ttl
+`;
 export const OPS_BROWSER_SESSION_COOKIE_NAME = 'ops_session';
 const OPS_BROWSER_SESSION_REDIS_PREFIX = 'ops:browser-session:';
 
@@ -350,6 +357,7 @@ type OpsPrismaLike = {
     }): Promise<OpsOtpChallengeRecord[]>;
     update(args: { where: { id: string }; data: Record<string, unknown> }): Promise<OpsOtpChallengeRecord>;
     updateMany(args: { where: Record<string, unknown>; data: Record<string, unknown> }): Promise<{ count: number }>;
+    updateManyAndReturn(args: { where: Record<string, unknown>; data: Record<string, unknown> }): Promise<OpsOtpChallengeRecord[]>;
   };
   opsConfigSecret: {
     findMany(args: {
@@ -1301,7 +1309,7 @@ export class OpsService {
     await this.runAuditedMutation(async ({ tx, audit }) => {
       // Atomic CAS: only verify if still pending (prevents races with concurrent verification)
       const result = await (tx as unknown as OpsPrismaLike).opsOtpChallenge.updateMany({
-        where: { id: challenge.id, status: 'PENDING', consumedAt: null },
+        where: { id: challenge.id, status: 'PENDING', consumedAt: null, failedAttempts: { lt: OPS_OTP_MAX_ATTEMPTS } },
         data: { status: 'VERIFIED', verifiedAt: new Date() }
       });
       if (result.count === 0) throw this.otpUsedConcurrentlyError();
@@ -1341,7 +1349,8 @@ export class OpsService {
   ): Promise<void> {
     const now = new Date();
     const result = await (tx as unknown as OpsPrismaLike).opsOtpChallenge.updateMany({
-      where: { id: challenge.id, status: challenge.status, consumedAt: null },
+      // The attempts are checked again here: wrong codes sent at the same time may have used them up.
+      where: { id: challenge.id, status: challenge.status, consumedAt: null, failedAttempts: { lt: OPS_OTP_MAX_ATTEMPTS } },
       data: { status: 'VERIFIED', consumedAt: now, ...(challenge.status === 'PENDING' ? { verifiedAt: now } : {}) }
     });
     if (result.count === 0) throw this.otpUsedConcurrentlyError();
@@ -1410,6 +1419,7 @@ export class OpsService {
       Boolean(challenge.requestHash) && challenge.requestHash !== opsOtpRequestContext.getStore()?.requestHash;
     const usable =
       (challenge.status === 'PENDING' || challenge.status === 'VERIFIED') &&
+      challenge.failedAttempts < OPS_OTP_MAX_ATTEMPTS &&
       !challenge.consumedAt &&
       !reservedForOtherRequest;
     if (!usable) {
@@ -1442,21 +1452,25 @@ export class OpsService {
     }
 
     if (hashOpaqueToken(normalizedCode) !== challenge.codeHash) {
-      const attempts = challenge.failedAttempts + 1;
-      // Atomic CAS: only update if unchanged (prevents races with concurrent expiry).
-      await prisma.opsOtpChallenge.updateMany({
-        where: { id: challenge.id, status: challenge.status },
-        data: {
-          failedAttempts: attempts,
-          ...(attempts >= OPS_OTP_MAX_ATTEMPTS ? { status: 'FAILED' as OpsOtpChallengeStatus } : {})
-        }
+      // Counted by the database: codes tried at the same moment all read the same count above.
+      const [counted] = await prisma.opsOtpChallenge.updateManyAndReturn({
+        where: { id: challenge.id, failedAttempts: { lt: OPS_OTP_MAX_ATTEMPTS } },
+        data: { failedAttempts: { increment: 1 } }
       });
+      // No row: other attempts have already used up the limit.
+      const attempts = counted?.failedAttempts ?? OPS_OTP_MAX_ATTEMPTS;
+      if (attempts >= OPS_OTP_MAX_ATTEMPTS) {
+        await prisma.opsOtpChallenge.updateMany({
+          where: { id: challenge.id, status: { in: ['PENDING', 'VERIFIED'] }, consumedAt: null },
+          data: { status: 'FAILED' }
+        });
+      }
 
       await this.appendAuditLog({
         opsUserId: input.opsUserId,
         actionType: 'OTP_CHALLENGE_FAILED',
         actionStatus: 'FAILED',
-        requestId: `otp-failed:${challenge.id}:${attempts}`,
+        requestId: `otp-failed:${challenge.id}:${crypto.randomUUID()}`,
         requestIp: input.requestIp,
         requestPath: input.requestPath,
         method: input.method,
@@ -3096,7 +3110,7 @@ export class OpsService {
         opsUserId: systemActorId,
         actionType: 'OTP_CHALLENGE_FAILED',
         actionStatus: 'FAILED',
-        requestId: `ops-login-otp-fail:${opsUserId}:${Date.now()}`,
+        requestId: `ops-login-otp-fail:${opsUserId}:${crypto.randomUUID()}`,
         requestIp: input.requestIp,
         requestPath: input.requestPath,
         method: input.method,
@@ -3111,8 +3125,50 @@ export class OpsService {
       });
     }
 
-    await this.fastify.redis.del(otpKey, attemptKey);
+    // Taken in one step, so two requests cannot both use the code. Also refuses a code that wrong
+    // attempts, or a newer code, replaced since it was read above.
+    const remainingMs = Number(await this.fastify.redis.eval(TAKE_LOGIN_OTP_SCRIPT, 1, otpKey, stored));
+    if (!(remainingMs > 0)) {
+      throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired login OTP', 401, {
+        kind: 'auth',
+        hintKey: 'ops_login_otp_invalid'
+      });
+    }
 
+    try {
+      const session = await this.createBrowserSession(opsUserId, input);
+      await this.fastify.redis.del(attemptKey).catch((error: unknown) => {
+        // Expires by itself.
+        this.fastify.log.warn({ err: error }, 'Could not clear the ops login attempt counter');
+      });
+      return session;
+    } catch (error) {
+      const refused = error instanceof AppError && error.statusCode < 500;
+      if (!refused) {
+        // Nobody was signed in (audit lock timeout, database or Redis error): the operator can send
+        // the same code again until it would have expired. NX keeps a code requested meanwhile.
+        try {
+          await this.fastify.redis.set(otpKey, stored, 'PX', remainingMs, 'NX');
+        } catch (restoreError) {
+          this.fastify.log.warn({ err: restoreError, opsUserId }, 'Could not restore ops login OTP after a failed sign-in');
+        }
+      }
+      throw error;
+    }
+  }
+
+  /** Signs in an operator whose code has been accepted. */
+  private async createBrowserSession(
+    opsUserId: string,
+    input: { requestIp: string; requestPath: string; method: string }
+  ): Promise<{
+    sessionToken: string;
+    opsUserId: string;
+    name: string;
+    email: string;
+    permissions: string[];
+    expiresAt: string;
+  }> {
     const prisma = this.prisma();
     const opsUser = await prisma.opsUser.findUnique({ where: { id: opsUserId } });
     if (!opsUser || !opsUser.isActive) {
@@ -3230,9 +3286,11 @@ export class OpsService {
     });
 
     const delayMs = Math.max(0, Math.floor(input.delayMinutes)) * 60_000;
-    const scheduledFor = new Date(Date.now() + delayMs).toISOString();
+    let scheduledFor = new Date(Date.now() + delayMs).toISOString();
+    // One code, one restart: when Redis stored the job but its answer was lost, the operator's
+    // retry carries the same code, and BullMQ ignores a job id it already has.
     // BullMQ custom job ids must not contain ":".
-    const jobId = `ops-restart-${crypto.randomUUID()}`;
+    const jobId = `ops-restart-${input.challengeId}`;
 
     // Guard against a missing cart-cleanup queue (BullMQ plugin failed to
     // register at boot but the process kept running).
@@ -3263,7 +3321,8 @@ export class OpsService {
         opsUserId: input.opsUserId,
         actionType: 'CONTAINER_RESTART',
         actionStatus: 'EXECUTED',
-        requestId: jobId,
+        // A retry records its own entry; `requestId` is unique.
+        requestId: `${jobId}:requested:${crypto.randomUUID()}`,
         requestIp: input.requestIp,
         requestPath: input.requestPath,
         method: input.method,
@@ -3299,6 +3358,9 @@ export class OpsService {
         // One attempt: a retry would restart the platform a second time.
         { jobId, delay: delayMs, attempts: 1 }
       );
+      // The time of the job that will really run, which on a retry is the first one's.
+      const stored = await cartCleanupQueue.getJob(jobId);
+      if (typeof stored?.data?.scheduledFor === 'string') scheduledFor = stored.data.scheduledFor;
     } catch (enqueueErr) {
       this.fastify.log.error(
         { err: enqueueErr, opsUserId: input.opsUserId, jobId },
