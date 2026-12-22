@@ -226,11 +226,11 @@ describe('a return on an order whose money is already accounted for', () => {
     return { h, note: h.history.at(-1)!.note, line: sent.data.returnStatusLine };
   };
 
-  it.each([
-    ['COD, all of it already owed', { paymentMode: 'COD' as const, payment: { refundOwedPaise: 32000 } }],
+  it.each<[string, { paymentMode?: 'COD'; payment: Partial<PaymentRow> }]>([
+    ['COD, all of it already owed', { paymentMode: 'COD', payment: { refundOwedPaise: 32000 } }],
     [
       'COD, all of it already paid back',
-      { paymentMode: 'COD' as const, payment: { status: PaymentStatus.REFUNDED, refundedAmountPaise: 32000 } }
+      { paymentMode: 'COD', payment: { status: PaymentStatus.REFUNDED, refundedAmountPaise: 32000 } }
     ],
     ['prepaid, all of it already owed', { payment: { refundOwedPaise: 32000 } }],
     ['prepaid, all of it with the provider', { payment: { refundOwedPaise: 32000, refundPendingAmountPaise: 32000 } }]

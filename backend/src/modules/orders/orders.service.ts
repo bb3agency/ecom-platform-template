@@ -6176,7 +6176,7 @@ export class OrdersService {
       | { kind: 'PROVIDER'; amountPaise: number }
       | { kind: 'MANUAL'; amountPaise: number; reason: string }
       /** All the money is already refunded or already owed: this return adds nothing to pay. */
-      | { kind: 'COVERED'; amountPaise: 0 };
+      | { kind: 'COVERED'; amountPaise: number };
     let refundPlan: ReturnRefundPlan | null = null;
     let pricedItems: PricedReturnItem[] = [];
 
@@ -6451,10 +6451,12 @@ export class OrdersService {
           // genuinely on its way; a COD / unpriceable return needs a human, and the customer
           // must be told that rather than be left waiting 5-7 days for nothing.
           if (input.status === OrdersService.RETURN_RESTOCK_STATUS) {
+            // TypeScript does not see that the transaction above may have replaced the plan.
+            const settledPlan = refundPlan as ReturnRefundPlan | null;
             statusLines[input.status] =
-              refundPlan?.kind === 'PROVIDER'
+              settledPlan?.kind === 'PROVIDER'
                 ? 'refund approved and sent to your bank — it may take 5-7 business days to reflect'
-                : refundPlan?.kind === 'COVERED'
+                : settledPlan?.kind === 'COVERED'
                   ? 'return completed — it is covered by the refund already recorded for this order'
                   : 'return accepted — our team will contact you shortly to arrange your refund';
           }
