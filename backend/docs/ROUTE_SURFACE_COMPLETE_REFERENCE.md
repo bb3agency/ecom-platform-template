@@ -153,6 +153,14 @@ Verifies OTP **and** creates a new customer account simultaneously (phone-first 
 ### `POST /api/v1/auth/register`
 Email+password registration for customers. Returns `{ accessToken, user }`. Sets HTTP-only `refresh_token` cookie. Idempotent. Emails are normalized to lowercase before storage and lookup.
 
+### `POST /api/v1/auth/check-identifier`
+
+Tells the login form whether an email or phone is registered: `{ exists, identifierType }`. It is only a hint.
+
+- **`exists: true` does not prove an account.** After 60 unknown identifiers in an hour from one address, the answer is `true` for everyone at that address, without a lookup. The form carries on to the code or password step, which answers the same way for registered and unregistered identifiers. A visitor without an account is then not told "not registered" until the hour is over.
+- **Proxy, internal and Cloudflare addresses** stand for every visitor, so their count is 10 per minute instead. In production the API logs a warning: check `TRUSTED_PROXY_ALLOWLIST_CIDR`.
+- **Rate limit:** per identifier and address, so one visitor cannot use up another's.
+
 ### `POST /api/v1/auth/login`
 Email+password login. Returns `{ accessToken, user }`. Sets refresh cookie.
 
