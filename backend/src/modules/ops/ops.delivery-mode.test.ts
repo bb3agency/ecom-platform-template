@@ -69,6 +69,9 @@ async function buildApp(challengeAction = 'delivery-mode', options: { auditFails
   return { app, state, audit, orderCount };
 }
 
+// Every case starts the real ops routes, and compiling their schemas can take seconds on a busy machine.
+vi.setConfig({ testTimeout: 30_000 });
+
 describe('ops delivery mode', () => {
   beforeEach(() => {
     session.permissions = ['OPS_READ', 'OPS_WRITE'];
