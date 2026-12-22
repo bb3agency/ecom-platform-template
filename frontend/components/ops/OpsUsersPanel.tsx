@@ -22,6 +22,8 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { formatOpsDateTime } from "@/lib/ops-format";
 import { getApiErrorMessageWithHint } from "@/lib/error-messages";
+import { runLatest } from "@/lib/request-sequence";
+import { useRequestSequence } from "@/hooks/use-request-sequence";
 import { deactivateOpsUserClient, listOpsUsersClient, type OpsUserListItem } from "@/lib/ops-client-api";
 
 export function OpsUsersPanel() {
@@ -34,18 +36,18 @@ export function OpsUsersPanel() {
   const [target, setTarget] = useState<OpsUserListItem | null>(null);
   const [reason, setReason] = useState("");
 
+  const sequence = useRequestSequence();
   const load = useCallback(async () => {
     setLoading(true);
-    try {
-      const result = await listOpsUsersClient({ limit: 100 });
-      setUsers(Array.isArray(result.items) ? result.items : []);
-      setError(null);
-    } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    await runLatest(sequence, () => listOpsUsersClient({ limit: 100 }), {
+      success: (result) => {
+        setUsers(Array.isArray(result.items) ? result.items : []);
+        setError(null);
+      },
+      error: (err) => setError(getApiErrorMessageWithHint(err)),
+      settled: () => setLoading(false),
+    });
+  }, [sequence]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), 0);

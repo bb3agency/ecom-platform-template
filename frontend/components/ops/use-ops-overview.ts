@@ -1,8 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { getApiErrorMessageWithHint } from "@/lib/error-messages";
+import { createPollLoop, type PollLoop } from "@/lib/poll-loop";
+import { runLatest } from "@/lib/request-sequence";
+import { useRequestSequence } from "@/hooks/use-request-sequence";
 import { getOpsOverviewClient, isOpsUnauthorisedError, type OpsOverview } from "@/lib/ops-client-api";
 
 interface UseOpsOverviewResult {
@@ -22,31 +25,43 @@ export function useOpsOverview(pollMs?: number): UseOpsOverviewResult {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
-  const reload = useCallback(async () => {
+  const sequence = useRequestSequence();
+  const loopRef = useRef<PollLoop | null>(null);
+
+  const load = useCallback(async () => {
     setRefreshing(true);
-    try {
-      setOverview(await getOpsOverviewClient());
-      setError(null);
-    } catch (err) {
-      if (isOpsUnauthorisedError(err)) {
-        router.replace("/ops/login");
-        return;
-      }
-      setError(getApiErrorMessageWithHint(err));
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, [router]);
+    await runLatest(sequence, getOpsOverviewClient, {
+      success: (next) => {
+        setOverview(next);
+        setError(null);
+      },
+      error: (err) => {
+        if (isOpsUnauthorisedError(err)) router.replace("/ops/login");
+        else setError(getApiErrorMessageWithHint(err));
+      },
+      settled: () => {
+        setLoading(false);
+        setRefreshing(false);
+      },
+    });
+  }, [router, sequence]);
 
   useEffect(() => {
-    const first = window.setTimeout(() => void reload(), 0);
-    const timer = pollMs ? window.setInterval(() => void reload(), pollMs) : undefined;
+    const loop = createPollLoop(async () => {
+      await load();
+      return pollMs ?? null;
+    });
+    loopRef.current = loop;
+    const first = window.setTimeout(() => void loop.runNow(), 0);
     return () => {
       window.clearTimeout(first);
-      if (timer) window.clearInterval(timer);
+      loop.stop();
     };
-  }, [reload, pollMs]);
+  }, [load, pollMs]);
+
+  const reload = useCallback(async () => {
+    await loopRef.current?.runNow();
+  }, []);
 
   return { overview, error, loading, refreshing, reload };
 }
