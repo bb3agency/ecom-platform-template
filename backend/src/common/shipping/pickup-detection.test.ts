@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   isExistingPickupMessage,
   isPickupNotApplicableMessage,
+  parsePickupSlot,
   payloadIndicatesExistingPickup
 } from './pickup-detection';
 
@@ -23,6 +24,10 @@ describe('isExistingPickupMessage', () => {
   it('does not match unrelated failures', () => {
     const negatives = [
       'ClientWarehouse matching query does not exist',
+      'pickup location does not exist',
+      'pickup address already deleted',
+      'No open pickup request found',
+      'Order already delivered, pickup cannot be generated',
       'Invalid shipment id',
       'Insufficient balance',
       'Pincode not serviceable',
@@ -48,6 +53,35 @@ describe('payloadIndicatesExistingPickup', () => {
   it('returns false for a normal success payload', () => {
     expect(payloadIndicatesExistingPickup({ pickup_id: 12345, success: true })).toBe(false);
     expect(payloadIndicatesExistingPickup({ status: 1, pickup_token_number: 'PKP1' })).toBe(false);
+  });
+});
+
+describe('payloadIndicatesExistingPickup scope', () => {
+  it('reads the explicit flag and nested messages, not every key of the body', () => {
+    expect(payloadIndicatesExistingPickup({ pr_exist: true, pickup_id: 1 })).toBe(true);
+    expect(payloadIndicatesExistingPickup({ response: { data: 'Already in Pickup Queue.' } })).toBe(true);
+    expect(payloadIndicatesExistingPickup({ pr_exist: false, pickup_id: 1 })).toBe(false);
+    expect(payloadIndicatesExistingPickup({ note: 'open pickup window 10-18' })).toBe(false);
+  });
+});
+
+describe('parsePickupSlot', () => {
+  const MESSAGE = 'Pickup Request 9 Already Exist for 16 Jun in slot 18:00 - 21:00';
+
+  it('reads the slot as IST in the current year', () => {
+    expect(parsePickupSlot(MESSAGE, new Date('2026-06-15T10:00:00Z'))).toBe('2026-06-16T12:30:00.000Z');
+  });
+
+  it('rolls over the new year', () => {
+    expect(parsePickupSlot('for 2 Jan in slot 10:00 - 12:00', new Date('2026-12-31T10:00:00Z'))).toBe(
+      '2027-01-02T04:30:00.000Z'
+    );
+  });
+
+  it('returns null when no slot is named', () => {
+    expect(parsePickupSlot('Pickup request already exists')).toBeNull();
+    expect(parsePickupSlot('for 99 Foo in slot 18:00')).toBeNull();
+    expect(parsePickupSlot(undefined)).toBeNull();
   });
 });
 

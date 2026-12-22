@@ -376,7 +376,95 @@ describe('DelhiveryAdapter', () => {
 
     expect(result.scheduled).toBe(true);
     expect(result.alreadyScheduled).toBe(true);
-    expect(result.pickupScheduledDate).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    // Delhivery named no slot, so none is reported: ours was only what we asked for.
+    expect(result.pickupScheduledDate).toBeUndefined();
+  });
+
+  it('schedulePickup announces every waiting parcel and reports the slot Delhivery names', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          pr_exist: true,
+          pickup_id: 42,
+          message: 'Pickup Request 42 Already Exist for 16 Jun 2026 in slot 18:00 - 21:00'
+        })
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const adapter = new DelhiveryAdapter({ apiKey: 'test_key', pickupLocationName: 'Home' });
+    const result = await adapter.schedulePickup('AWB123', { expectedPackageCount: 7 });
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toMatchObject({ expected_package_count: 7 });
+    expect(result).toMatchObject({
+      alreadyScheduled: true,
+      pickupTokenNumber: '42',
+      pickupScheduledDate: '2026-06-16T12:30:00.000Z'
+    });
+  });
+
+  it('schedulePickup does not read a missing warehouse as an arranged pickup', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        text: async () => JSON.stringify({ error: 'pickup location does not exist' })
+      })
+    );
+    const adapter = new DelhiveryAdapter({ apiKey: 'test_key', pickupLocationName: 'Home' });
+    await expect(adapter.schedulePickup('AWB123')).rejects.toThrow();
+  });
+
+  it('serviceability respects the payment mode of the order', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            delivery_codes: [{ postal_code: { reachable: 'Y', pre_paid: 'Y', cash_on_delivery: 'N' } }]
+          })
+      })
+    );
+    const adapter = new DelhiveryAdapter({ apiKey: 'test_key' });
+    const check = async (paymentMode?: 'COD' | 'PREPAID') =>
+      (await adapter.checkServiceability('500001', undefined, paymentMode ? { paymentMode } : undefined)).serviceable;
+    expect(await check('COD')).toBe(false);
+    expect(await check('PREPAID')).toBe(true);
+    expect(await check()).toBe(true);
+  });
+
+  it('createShipment sends a 10-digit phone and refuses one that is not', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ success: true, packages: [{ waybill: 'W1', status: 'Success' }] })
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const adapter = new DelhiveryAdapter({ apiKey: 'test_key', pickupLocationName: 'Home' });
+    const book = (phone: string) =>
+      adapter.createShipment({
+        orderNumber: 'ORD-1',
+        amountRupees: 100,
+        destinationPincode: '500001',
+        originPincode: '560001',
+        totalWeightGrams: 500,
+        paymentMode: 'Prepaid',
+        sellerGstTin: 'NA',
+        hsnCode: '2106',
+        customer: { fullName: 'A', phone, line1: 'L', city: 'C', state: 'S' }
+      });
+
+    await book('+91 98765 43210');
+    const sent = decodeURIComponent(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)).replace(/\+/g, ' ');
+    expect(sent).toContain('"phone":"9876543210"');
+
+    await expect(book('12345')).rejects.toThrow('10-digit');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('schedulePickup treats an existing pickup reported with HTTP 200 + error flag as success', async () => {
@@ -595,7 +683,7 @@ describe('DelhiveryAdapter', () => {
           st: 'Telangana',
           pt: 'Pre-paid',
           prd: 'test-product',
-          weight: 2,
+          weight: 500,
           barcode: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=='
         }]
       })
@@ -614,6 +702,8 @@ describe('DelhiveryAdapter', () => {
     expect(html).not.toContain('cdn.jsdelivr.net');
     // Reads nested packages[0] fields — label is not blank.
     expect(html).toContain('Umesh J');
+    // Manifests are declared in grams; "500 kg" was printed for a half-kilo parcel.
+    expect(html).toContain('500 g<');
     expect(html).toContain('Kukatpally');
     expect(html).toContain('Hyderabad');
     expect(html).toContain('ORD-2026-00032');

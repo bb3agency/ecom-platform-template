@@ -4,7 +4,9 @@ import {
   type DeliveryRateInput,
   type DeliveryRateResult,
   type GenerateLabelResult,
+  type SchedulePickupOptions,
   type SchedulePickupResult,
+  type ServiceabilityOptions,
   type ServiceabilityResult,
   type ShipmentLookupResult,
   type ShippingProviderAdapter,
@@ -14,7 +16,12 @@ import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { resolveDelhiveryStatus } from '@common/shipping/delhivery-status';
 import { resolveShippingHsnCode } from '@common/shipping/resolve-shipping-hsn';
-import { isExistingPickupMessage, payloadIndicatesExistingPickup } from '@common/shipping/pickup-detection';
+import {
+  isExistingPickupMessage,
+  parsePickupSlot,
+  payloadIndicatesExistingPickup
+} from '@common/shipping/pickup-detection';
+import { normalizeIndianShippingPhone } from '@common/shipping/shiprocket-payload';
 
 type DelhiveryAdapterOptions = {
   apiKey: string;
@@ -93,6 +100,14 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
         503
       );
     }
+    const customerPhone = normalizeIndianShippingPhone(input.customer.phone);
+    if (!customerPhone) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        'Delhivery needs a 10-digit customer phone number to deliver this order',
+        422
+      );
+    }
     const productsDesc =
       input.items && input.items.length > 0
         ? input.items.map((i) => i.name).join(', ').slice(0, 255)
@@ -110,7 +125,7 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
 
     const shipmentEntry: Record<string, unknown> = {
       name: input.customer.fullName,
-      phone: input.customer.phone,
+      phone: customerPhone,
       add: input.customer.line2
         ? `${input.customer.line1}, ${input.customer.line2}`
         : input.customer.line1,
@@ -441,7 +456,11 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
     return 'not-cancelled';
   }
 
-  async checkServiceability(pincode: string, _originPincode?: string): Promise<ServiceabilityResult> {
+  async checkServiceability(
+    pincode: string,
+    _originPincode?: string,
+    options?: ServiceabilityOptions
+  ): Promise<ServiceabilityResult> {
     // Pincode endpoint is at /c/api/pin-codes (NOT under /api)
     const payload = await this.request(
       `/c/api/pin-codes/json/?filter_codes=${encodeURIComponent(pincode)}`
@@ -461,6 +480,17 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
           const reachable = pc.reachable;
           // Absent reachable field means serviceable (older API versions / full pincode list endpoint)
           serviceable = reachable === 'Y' || reachable === true || reachable === undefined;
+          // A reachable pincode can still be prepaid-only (or COD-only). Checked only when the
+          // caller says how the order is paid.
+          const modeFlag =
+            options?.paymentMode === 'COD'
+              ? pc.cash_on_delivery
+              : options?.paymentMode === 'PREPAID'
+                ? pc.pre_paid
+                : undefined;
+          if (modeFlag === 'N' || modeFlag === false) {
+            serviceable = false;
+          }
         }
       }
     }
@@ -537,7 +567,7 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
 
   // Delhivery pickup is location-based (one request per warehouse slot), not per-waybill.
   // The _awbNumber param is accepted for interface compatibility but is not sent to Delhivery.
-  async schedulePickup(_awbNumber: string): Promise<SchedulePickupResult> {
+  async schedulePickup(_awbNumber: string, options?: SchedulePickupOptions): Promise<SchedulePickupResult> {
     if (!this.pickupLocationName) {
       throw new AppError(
         ERROR_CODES.CONFIG_NOT_READY,
@@ -573,7 +603,7 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
       pickup_location: this.pickupLocationName,
       pickup_time: pickupTime,
       pickup_date: pickupDate,
-      expected_package_count: 1
+      expected_package_count: Math.max(1, Math.floor(options?.expectedPackageCount ?? 1))
     };
 
     let payload: Record<string, unknown>;
@@ -590,10 +620,11 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
       // instead of blocking the operator from "scheduling" later orders.
       if (err instanceof AppError && isExistingPickupMessage(err.message)) {
         const existingId = this.extractPickupId(err.message);
+        const existingSlot = parsePickupSlot(err.message);
         return {
           scheduled: true,
           alreadyScheduled: true,
-          pickupScheduledDate: `${pickupDate}T${pickupTime}+05:30`,
+          ...(existingSlot ? { pickupScheduledDate: existingSlot } : {}),
           ...(existingId ? { pickupTokenNumber: existingId } : {}),
           providerPayload: { note: 'existing_open_pickup_request', detail: err.message }
         };
@@ -610,10 +641,12 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
         payload.pickup_id != null
           ? String(payload.pickup_id)
           : this.extractPickupId(JSON.stringify(payload));
+      // The slot of THAT pickup, when Delhivery names it; never the one we just asked for.
+      const existingSlot = parsePickupSlot(JSON.stringify(payload));
       return {
         scheduled: true,
         alreadyScheduled: true,
-        pickupScheduledDate: `${pickupDate}T${pickupTime}+05:30`,
+        ...(existingSlot ? { pickupScheduledDate: existingSlot } : {}),
         ...(existingId ? { pickupTokenNumber: existingId } : {}),
         providerPayload: payload
       };
@@ -622,9 +655,10 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
     const pickupId =
       payload.pickup_id != null ? String(payload.pickup_id) : null;
 
+    const scheduled = pickupId !== null || payload.success === true;
     return {
-      scheduled: pickupId !== null || payload.success === true,
-      pickupScheduledDate: `${pickupDate}T${pickupTime}+05:30`,
+      scheduled,
+      ...(scheduled ? { pickupScheduledDate: `${pickupDate}T${pickupTime}+05:30` } : {}),
       ...(pickupId ? { pickupTokenNumber: pickupId } : {}),
       providerPayload: payload
     };
@@ -771,7 +805,7 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
     ${consigneePhone ? `<tr><td class="k">Phone</td><td>${esc(consigneePhone)}</td></tr>` : ''}
     ${orderRef ? `<tr><td class="k">Order</td><td>${esc(orderRef)}</td></tr>` : ''}
     ${product ? `<tr><td class="k">Product</td><td>${esc(product)}${qty ? ` (Qty ${esc(qty)})` : ''}</td></tr>` : ''}
-    ${weight ? `<tr><td class="k">Weight</td><td>${esc(weight)} kg</td></tr>` : ''}
+    ${weight ? `<tr><td class="k">Weight</td><td>${esc(weight)} g</td></tr>` : ''}
     ${hsn ? `<tr><td class="k">HSN</td><td>${esc(hsn)}</td></tr>` : ''}
     ${sellerGst ? `<tr><td class="k">Seller GST</td><td>${esc(sellerGst)}</td></tr>` : ''}
     ${sellerName || returnAddress ? `<tr><td class="k">Return</td><td>${esc(sellerName)}${returnAddress ? `, ${esc(returnAddress)}` : ''}${returnCity ? `, ${esc(returnCity)}` : ''}${returnState ? `, ${esc(returnState)}` : ''}${returnPin ? ` - ${esc(returnPin)}` : ''}</td></tr>` : ''}

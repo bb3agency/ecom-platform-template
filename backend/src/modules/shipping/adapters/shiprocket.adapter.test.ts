@@ -1041,3 +1041,161 @@ describe('ShiprocketAdapter', () => {
   });
 
 });
+
+/** Routes requests by path fragment; the first match answers. */
+function stubShiprocket(routes: Array<[string, (url: string) => { status?: number; body?: unknown }]>) {
+  const calls: string[] = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string) => {
+      const url = String(input);
+      if (url.includes('/auth/login')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ token: 't' }) };
+      }
+      calls.push(url);
+      const route = routes.find(([fragment]) => url.includes(fragment));
+      if (!route) throw new Error(`Unexpected request ${url}`);
+      const { status = 200, body } = route[1](url);
+      return { ok: status < 400, status, text: async () => (body === undefined ? '' : JSON.stringify(body)) };
+    })
+  );
+  return { calls, adapter: new ShiprocketAdapter({ email: 'a@b.c', password: 'pw' }) };
+}
+
+describe('ShiprocketAdapter cancelShipment outcome', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    'Order cannot be cancelled',
+    'Cancellation not allowed for shipped orders',
+    'Unable to cancel order',
+    'Cancel request failed'
+  ])('reads "%s" (HTTP 200) as a refusal', async (message) => {
+    const { adapter } = stubShiprocket([['/orders/cancel', () => ({ body: { message } })]]);
+    await expect(adapter.cancelShipment('123456')).rejects.toThrow('refused to cancel');
+  });
+
+  it('accepts a plain confirmation', async () => {
+    const { adapter, calls } = stubShiprocket([
+      ['/orders/cancel', () => ({ body: { message: 'Order cancelled successfully.' } })]
+    ]);
+    await expect(adapter.cancelShipment('123456')).resolves.toMatchObject({ cancelled: true });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('checks the order after the documented empty 204 answer', async () => {
+    const { adapter } = stubShiprocket([
+      ['/orders/cancel', () => ({ status: 204 })],
+      ['/orders/show/123456', () => ({ body: { data: { status: 'CANCELED' } } })]
+    ]);
+    await expect(adapter.cancelShipment('123456')).resolves.toMatchObject({ cancelled: true });
+  });
+
+  it('does not report success while the order is still active', async () => {
+    vi.useFakeTimers();
+    const { adapter } = stubShiprocket([
+      ['/orders/cancel', () => ({ body: { message: 'Cancellation is in progress. Please wait for some time.' } })],
+      ['/orders/show/123456', () => ({ body: { data: { status: 'CANCELLATION REQUESTED' } } })]
+    ]);
+    const outcome = expect(adapter.cancelShipment('123456')).rejects.toThrow('still shows it as active');
+    await vi.runAllTimersAsync();
+    await outcome;
+  });
+});
+
+describe('ShiprocketAdapter booking lookup', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+  const others = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({ id: i, channel_order_id: `ORD-1${i}`, status: 'NEW' }));
+
+  it('finds a booking that is not on the first page', async () => {
+    const { adapter } = stubShiprocket([
+      [
+        'page=2',
+        () => ({
+          body: {
+            data: [{ id: 7, channel_order_id: 'ORD-1', status: 'PICKUP SCHEDULED', shipments: [{ id: 8, awb: 'A1' }] }],
+            meta: { pagination: { total_pages: 2 } }
+          }
+        })
+      ],
+      ['/orders?search=', () => ({ body: { data: others(50), meta: { pagination: { total_pages: 2 } } } })]
+    ]);
+    await expect(adapter.findShipmentByReference('ORD-1')).resolves.toMatchObject({ state: 'found', awbNumber: 'A1' });
+  });
+
+  it('throws, never "not found", when the result set is too large to read', async () => {
+    const { adapter } = stubShiprocket([['/orders?search=', () => ({ body: { data: others(50) } })]]);
+    await expect(adapter.findShipmentByReference('ORD-1')).rejects.toThrow('too many orders');
+  });
+
+  it('takes the shipment that has an AWB, wherever it is listed', async () => {
+    const { adapter } = stubShiprocket([
+      [
+        '/orders?search=',
+        () => ({
+          body: {
+            data: [
+              {
+                id: 7,
+                channel_order_id: 'ORD-1',
+                status: 'READY TO SHIP',
+                shipments: [
+                  { id: 1, awb: 'DEAD', status: 'Canceled' },
+                  { id: 2, awb: '' },
+                  { id: 3, awb: 'LIVE' }
+                ]
+              }
+            ]
+          }
+        })
+      ]
+    ]);
+    await expect(adapter.findShipmentByReference('ORD-1')).resolves.toMatchObject({
+      awbNumber: 'LIVE',
+      shiprocketShipmentId: '3'
+    });
+  });
+
+  it('gives no answer while a cancellation is only requested', async () => {
+    const { adapter } = stubShiprocket([
+      [
+        '/orders?search=',
+        () => ({ body: { data: [{ id: 7, channel_order_id: 'ORD-1', status: 'CANCELLATION REQUESTED' }] } })
+      ]
+    ]);
+    await expect(adapter.findShipmentByReference('ORD-1')).rejects.toThrow('cancellation pending');
+  });
+
+  it('never returns our own reference as the Shiprocket order id', async () => {
+    const { adapter } = stubShiprocket([
+      [
+        '/courier/track/awb/',
+        () => ({ body: { tracking_data: { shipment_track: [{ shipment_id: 5, channel_order_id: 'ORD-1' }] } } })
+      ],
+      ['/orders?search=', () => ({ body: { data: [] } })]
+    ]);
+    const result = await adapter.findShipmentByAwb('A1');
+    expect(result).toMatchObject({ state: 'found', shiprocketShipmentId: '5' });
+    expect(result).not.toHaveProperty('shiprocketOrderId');
+  });
+
+  it('reports an AWB the courier already cancelled as cancelled', async () => {
+    const { adapter } = stubShiprocket([
+      ['/courier/track/awb/', () => ({ status: 500, body: { message: 'Ohh! This AWB has been cancelled.' } })]
+    ]);
+    await expect(adapter.findShipmentByAwb('A1')).resolves.toMatchObject({ state: 'cancelled' });
+  });
+
+  it('asks serviceability for the real weight and payment mode', async () => {
+    const { adapter, calls } = stubShiprocket([['/courier/serviceability/', () => ({ body: { data: {} } })]]);
+    await adapter.checkServiceability('500001', '560001', { paymentMode: 'COD', totalWeightGrams: 2500 });
+    expect(calls[0]).toContain('cod=1');
+    expect(calls[0]).toContain('weight=2.5');
+  });
+});

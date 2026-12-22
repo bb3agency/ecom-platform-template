@@ -1,4 +1,10 @@
-import type { ShipmentLookupResult, ShippingProviderAdapter } from '@common/interfaces/shipping-provider.interface';
+import type {
+  GenerateLabelResult,
+  SchedulePickupOptions,
+  SchedulePickupResult,
+  ShipmentLookupResult,
+  ShippingProviderAdapter
+} from '@common/interfaces/shipping-provider.interface';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import DelhiveryAdapter from './adapters/delhivery.adapter';
@@ -109,6 +115,27 @@ class CircuitBreakerShippingAdapter implements ShippingProviderAdapter {
         }
       };
     }
+
+    const schedulePickup = delegate.schedulePickup?.bind(delegate);
+    if (schedulePickup) {
+      this.schedulePickup = (shipmentId, options) => this.guarded(() => schedulePickup(shipmentId, options));
+    }
+    const generateLabel = delegate.generateLabel?.bind(delegate);
+    if (generateLabel) {
+      this.generateLabel = (shipmentId) => this.guarded(() => generateLabel(shipmentId));
+    }
+  }
+
+  private async guarded<T>(call: () => Promise<T>): Promise<T> {
+    this.assertClosed();
+    try {
+      const result = await call();
+      this.recordSuccess();
+      return result;
+    } catch (error) {
+      this.recordFailure();
+      throw error;
+    }
   }
 
   private assertClosed(): void {
@@ -166,10 +193,10 @@ class CircuitBreakerShippingAdapter implements ShippingProviderAdapter {
     }
   }
 
-  async checkServiceability(pincode: string, originPincode?: string) {
+  async checkServiceability(...args: Parameters<ShippingProviderAdapter['checkServiceability']>) {
     this.assertClosed();
     try {
-      const result = await this.delegate.checkServiceability(pincode, originPincode);
+      const result = await this.delegate.checkServiceability(...args);
       this.recordSuccess();
       return result;
     } catch (error) {
@@ -190,36 +217,6 @@ class CircuitBreakerShippingAdapter implements ShippingProviderAdapter {
     }
   }
 
-  async schedulePickup(shiprocketShipmentId: string) {
-    if (!this.delegate.schedulePickup) {
-      throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'schedulePickup not supported by this shipping provider', 501);
-    }
-    this.assertClosed();
-    try {
-      const result = await this.delegate.schedulePickup(shiprocketShipmentId);
-      this.recordSuccess();
-      return result;
-    } catch (error) {
-      this.recordFailure();
-      throw error;
-    }
-  }
-
-  async generateLabel(shiprocketShipmentId: string) {
-    if (!this.delegate.generateLabel) {
-      throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'generateLabel not supported by this shipping provider', 501);
-    }
-    this.assertClosed();
-    try {
-      const result = await this.delegate.generateLabel(shiprocketShipmentId);
-      this.recordSuccess();
-      return result;
-    } catch (error) {
-      this.recordFailure();
-      throw error;
-    }
-  }
-
   /**
    * Only defined when the delegate supports lookups, so callers can feature-detect
    * with `adapter.findShipmentByReference` exactly as on the raw adapter.
@@ -228,6 +225,10 @@ class CircuitBreakerShippingAdapter implements ShippingProviderAdapter {
 
   /** Same contract as `findShipmentByReference`: present only when the delegate supports it. */
   findShipmentByAwb?: (awbNumber: string) => Promise<ShipmentLookupResult>;
+
+  schedulePickup?: (shipmentId: string, options?: SchedulePickupOptions) => Promise<SchedulePickupResult>;
+
+  generateLabel?: (shipmentId: string) => Promise<GenerateLabelResult>;
 }
 
 export function resolveShippingProviderRuntime(runtimeConfig: NodeJS.ProcessEnv = process.env): ShippingProviderRuntime {
@@ -371,6 +372,23 @@ export function resolveShippingProviderRuntime(runtimeConfig: NodeJS.ProcessEnv 
   };
 }
 
+/** An empty or malformed value falls back: `Number('')` is 0, which would open the breaker at once. */
+function positiveNumberOr(raw: string | undefined, fallback: number): number {
+  const parsed = Number(raw?.trim());
+  return raw?.trim() && Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export function withCircuitBreaker(
+  adapter: ShippingProviderAdapter,
+  runtimeConfig: NodeJS.ProcessEnv
+): ShippingProviderAdapter {
+  return new CircuitBreakerShippingAdapter(
+    adapter,
+    positiveNumberOr(runtimeConfig.SHIPPING_CB_FAILURE_THRESHOLD, 5),
+    positiveNumberOr(runtimeConfig.SHIPPING_CB_COOLDOWN_MS, 30_000)
+  );
+}
+
 export function createShippingProvider(runtimeConfig: NodeJS.ProcessEnv = process.env): ShippingProviderAdapter | null {
   const runtime = resolveShippingProviderRuntime(runtimeConfig);
   // noop and unconfigured adapters throw deterministically — wrapping them in a circuit breaker
@@ -378,9 +396,7 @@ export function createShippingProvider(runtimeConfig: NodeJS.ProcessEnv = proces
   if (runtime.provider === 'noop' || runtime.provider === 'unconfigured') {
     return runtime.adapter as ShippingProviderAdapter;
   }
-  const failureThreshold = Number(runtimeConfig.SHIPPING_CB_FAILURE_THRESHOLD ?? 5);
-  const cooldownMs = Number(runtimeConfig.SHIPPING_CB_COOLDOWN_MS ?? 30_000);
-  return new CircuitBreakerShippingAdapter(runtime.adapter as ShippingProviderAdapter, failureThreshold, cooldownMs);
+  return withCircuitBreaker(runtime.adapter as ShippingProviderAdapter, runtimeConfig);
 }
 
 export type DualShippingRuntime = {
@@ -430,7 +446,5 @@ export function createShippingAdapterForProvider(
   if (runtime.provider === 'unconfigured' || runtime.provider === 'noop') {
     return null;
   }
-  const failureThreshold = Number(runtimeConfig.SHIPPING_CB_FAILURE_THRESHOLD ?? 5);
-  const cooldownMs = Number(runtimeConfig.SHIPPING_CB_COOLDOWN_MS ?? 30_000);
-  return new CircuitBreakerShippingAdapter(runtime.adapter as ShippingProviderAdapter, failureThreshold, cooldownMs);
+  return withCircuitBreaker(runtime.adapter as ShippingProviderAdapter, runtimeConfig);
 }
