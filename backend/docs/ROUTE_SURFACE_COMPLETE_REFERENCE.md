@@ -382,7 +382,7 @@ Shipping provider (Delhivery/Shiprocket) webhook. Verifies auth token and proces
   2. `x-shiprocket-token: <SHIPROCKET_WEBHOOK_TOKEN>` — alternate
   3. `Authorization: Bearer <SHIPROCKET_WEBHOOK_TOKEN>` — backward compat
 
-**Security:** IP allowlist via `SHIPPING_WEBHOOK_ALLOWLIST_CIDR`. Timestamp skew check (configurable via `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS` / `SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS`). Idempotent — duplicate AWB+status events are discarded via `WebhookInboxEvent`.
+**Security:** IP allowlist via `SHIPPING_WEBHOOK_ALLOWLIST_CIDR`. A Delhivery event dated more than `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS` in the future is refused; late events are accepted. Times without a zone are read as Indian time. Idempotent — duplicate AWB+status+time events are discarded via `WebhookInboxEvent`.
 
 **Notification context:**
 - `OrderShipped` email includes: order ID, AWB tracking number, tracking URL (linked), estimated delivery days, and a prominent "Track Your Order" button.
