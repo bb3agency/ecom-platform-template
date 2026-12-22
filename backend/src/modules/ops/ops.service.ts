@@ -182,6 +182,13 @@ function getBrowserSessionTtlSeconds(): number {
 }
 
 const OPS_LOGIN_OTP_MAX_ATTEMPTS = 5;
+/** Removes the code if it is still the one we read. Returns its remaining life in ms, or 0. */
+const TAKE_LOGIN_OTP_SCRIPT = `
+if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end
+local ttl = redis.call('pttl', KEYS[1])
+redis.call('del', KEYS[1])
+return ttl
+`;
 export const OPS_BROWSER_SESSION_COOKIE_NAME = 'ops_session';
 const OPS_BROWSER_SESSION_REDIS_PREFIX = 'ops:browser-session:';
 
@@ -3118,8 +3125,50 @@ export class OpsService {
       });
     }
 
-    await this.fastify.redis.del(otpKey, attemptKey);
+    // Taken in one step, so two requests cannot both use the code. Also refuses a code that wrong
+    // attempts, or a newer code, replaced since it was read above.
+    const remainingMs = Number(await this.fastify.redis.eval(TAKE_LOGIN_OTP_SCRIPT, 1, otpKey, stored));
+    if (!(remainingMs > 0)) {
+      throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired login OTP', 401, {
+        kind: 'auth',
+        hintKey: 'ops_login_otp_invalid'
+      });
+    }
 
+    try {
+      const session = await this.createBrowserSession(opsUserId, input);
+      await this.fastify.redis.del(attemptKey).catch((error: unknown) => {
+        // Expires by itself.
+        this.fastify.log.warn({ err: error }, 'Could not clear the ops login attempt counter');
+      });
+      return session;
+    } catch (error) {
+      const refused = error instanceof AppError && error.statusCode < 500;
+      if (!refused) {
+        // Nobody was signed in (audit lock timeout, database or Redis error): the operator can send
+        // the same code again until it would have expired. NX keeps a code requested meanwhile.
+        try {
+          await this.fastify.redis.set(otpKey, stored, 'PX', remainingMs, 'NX');
+        } catch (restoreError) {
+          this.fastify.log.warn({ err: restoreError, opsUserId }, 'Could not restore ops login OTP after a failed sign-in');
+        }
+      }
+      throw error;
+    }
+  }
+
+  /** Signs in an operator whose code has been accepted. */
+  private async createBrowserSession(
+    opsUserId: string,
+    input: { requestIp: string; requestPath: string; method: string }
+  ): Promise<{
+    sessionToken: string;
+    opsUserId: string;
+    name: string;
+    email: string;
+    permissions: string[];
+    expiresAt: string;
+  }> {
     const prisma = this.prisma();
     const opsUser = await prisma.opsUser.findUnique({ where: { id: opsUserId } });
     if (!opsUser || !opsUser.isActive) {

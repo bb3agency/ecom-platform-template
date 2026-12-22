@@ -809,7 +809,7 @@ Body: `{ email }`. Looks up the ops user by email. If found and active, generate
 
 #### `POST /api/v1/ops/auth/login/verify-otp`
 **Public — no auth required.** Rate-limited (`authSensitive`).  
-Body: `{ email, otp }`. Verifies the 6-digit OTP against the pending challenge. On success: sets the `ops_session` HTTP-only cookie (path `/api/v1/ops`, `httpOnly`, `sameSite=strict`) and returns `{ opsUserId, name, email, permissions[], expiresAt }`. The cookie has no `Max-Age` (session cookie) — the server-side Redis TTL enforces the absolute expiry. On failure: increments attempt counter; 5 consecutive failures expire the challenge.
+Body: `{ email, otp }`. Verifies the 6-digit OTP against the pending challenge. On success: sets the `ops_session` HTTP-only cookie (path `/api/v1/ops`, `httpOnly`, `sameSite=strict`) and returns `{ opsUserId, name, email, permissions[], expiresAt }`. The cookie has no `Max-Age` (session cookie) — the server-side Redis TTL enforces the absolute expiry. On failure: increments attempt counter; 5 consecutive failures expire the challenge. A code signs in once. If the sign-in fails on our side (5xx, for example `503` while the audit log is busy), nobody is signed in and the same code works again until it expires.
 
 #### `POST /api/v1/ops/auth/logout`
 **`ops:read`** — Clears the `ops_session` cookie. Returns `{ loggedOut: true }`.

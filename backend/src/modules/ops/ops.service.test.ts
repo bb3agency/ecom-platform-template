@@ -2086,6 +2086,67 @@ describe('OpsService OTP use, targets and audit', () => {
     expect(mocks.opsAuditLogCreate).toHaveBeenCalledTimes(1);
   });
 
+  /** A Redis that keeps string keys, enough for the sign-in code and the audit lock. */
+  function withLoginOtp(mocks: ReturnType<typeof createOpsServiceHarness>['mocks'], otp: string) {
+    const store = new Map<string, string>();
+    const otpKey = `ops:login-otp:${hashOtp('ops@example.com')}`;
+    store.set(otpKey, `ops_1||${hashOtp(otp)}`);
+    mocks.redisGet.mockImplementation(async (key: string) => store.get(key) ?? null);
+    mocks.redisSet.mockImplementation((async (key: string, value: string, ...options: unknown[]) => {
+      if (options.includes('NX') && store.has(key)) return null;
+      store.set(key, value);
+      return 'OK';
+    }) as never);
+    mocks.redisDel.mockImplementation((async (...keys: string[]) => keys.filter((key) => store.delete(key)).length) as never);
+    mocks.redisEval.mockImplementation((async (_script: string, _count: number, key: string, expected: string) => {
+      if (store.get(key) !== expected) return 0;
+      store.delete(key);
+      return 200_000;
+    }) as never);
+    mocks.opsUserFindUnique.mockResolvedValue({
+      id: 'ops_1', email: 'ops@example.com', name: 'Ops', permissions: ['OPS_READ'], isActive: true, ipAllowlist: []
+    });
+    return { store, otpKey, sessions: () => [...store.keys()].filter((key) => key.startsWith('ops:browser-session:')) };
+  }
+
+  const signIn = { email: 'ops@example.com', otp: '654321', ...requestMeta };
+
+  it.each(['the audit log', 'the session store'])('keeps the sign-in code when %s is unavailable', async (part) => {
+    const { service, mocks } = createOpsServiceHarness();
+    const { store, otpKey, sessions } = withLoginOtp(mocks, '654321');
+    if (part === 'the audit log') {
+      vi.spyOn(service, 'runAuditedMutation').mockRejectedValueOnce(new AppError(ERROR_CODES.INTERNAL_ERROR, 'busy', 503));
+    } else {
+      const set = mocks.redisSet.getMockImplementation() as (...args: unknown[]) => Promise<string | null>;
+      let failed = false;
+      mocks.redisSet.mockImplementation((async (key: string, ...rest: unknown[]) => {
+        if (!failed && key.startsWith('ops:browser-session:')) {
+          failed = true;
+          throw new Error('Connection is closed.');
+        }
+        return set(key, ...rest);
+      }) as never);
+    }
+
+    await expect(service.verifyLoginOtp(signIn)).rejects.toThrow();
+    expect(sessions()).toHaveLength(0);
+    expect(mocks.redisSet).toHaveBeenCalledWith(otpKey, `ops_1||${hashOtp('654321')}`, 'PX', 200_000, 'NX');
+
+    await expect(service.verifyLoginOtp(signIn)).resolves.toMatchObject({ opsUserId: 'ops_1' });
+    expect(store.has(otpKey)).toBe(false);
+    await expect(service.verifyLoginOtp(signIn)).rejects.toMatchObject({ statusCode: 401 });
+  });
+
+  it('creates one session when the same sign-in code is sent twice at once', async () => {
+    const { service, mocks } = createOpsServiceHarness();
+    const { sessions } = withLoginOtp(mocks, '654321');
+
+    const results = await Promise.allSettled([service.verifyLoginOtp(signIn), service.verifyLoginOtp(signIn)]);
+
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(sessions()).toHaveLength(1);
+  });
+
   it('refuses sign-in from outside the allowlist while enforced, and creates no session', async () => {
     vi.stubEnv('OPS_IP_ALLOWLIST_ENFORCED', 'true');
     const { service, mocks } = createOpsServiceHarness();
