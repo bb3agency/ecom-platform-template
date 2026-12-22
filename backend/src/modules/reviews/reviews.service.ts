@@ -23,6 +23,17 @@ type ReviewWithUser = Prisma.ReviewGetPayload<{
   };
 }> & { product?: { name: string; slug: string } | null };
 
+/**
+ * Orders whose buyer may review: delivered ones, plus orders placed without delivery, which
+ * end at CONFIRMED and would otherwise never be reviewable.
+ */
+const REVIEWABLE_ORDER_WHERE: Prisma.OrderWhereInput = {
+  OR: [
+    { status: OrderStatus.DELIVERED },
+    { status: OrderStatus.CONFIRMED, deliveryEnabled: false }
+  ]
+};
+
 export class ReviewsService {
   constructor(private readonly fastify: FastifyInstance) {}
 
@@ -37,11 +48,11 @@ export class ReviewsService {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Product not found', 404);
     }
 
-    const deliveredOrder = await this.fastify.prisma.order.findFirst({
+    const reviewableOrder = await this.fastify.prisma.order.findFirst({
       where: {
         id: input.orderId,
         userId,
-        status: OrderStatus.DELIVERED,
+        ...REVIEWABLE_ORDER_WHERE,
         items: {
           some: {
             variant: {
@@ -52,10 +63,10 @@ export class ReviewsService {
       },
       select: { id: true }
     });
-    if (!deliveredOrder) {
+    if (!reviewableOrder) {
       throw new AppError(
         ERROR_CODES.FORBIDDEN,
-        'Only delivered order purchasers can review this product',
+        'Only customers with a completed order can review this product',
         403
       );
     }
@@ -102,10 +113,10 @@ export class ReviewsService {
   }
 
   /**
-   * Distinct products from one of the customer's DELIVERED orders that are eligible
+   * Distinct products from one of the customer's reviewable orders (see REVIEWABLE_ORDER_WHERE) that are eligible
    * for a review, each flagged with whether they've already reviewed it. Drives the
    * storefront write-review UI. Returns an empty list (never throws) when reviews are
-   * disabled, the order isn't theirs, or it isn't DELIVERED — the UI simply shows nothing.
+   * disabled, the order isn't theirs, or it isn't reviewable yet — the UI simply shows nothing.
    */
   async listReviewableProductsForOrder(userId: string, orderId: string) {
     if (!(await isStorefrontReviewsEnabled(this.fastify.prisma))) {
@@ -113,7 +124,7 @@ export class ReviewsService {
     }
 
     const order = await this.fastify.prisma.order.findFirst({
-      where: { id: orderId, userId, status: OrderStatus.DELIVERED },
+      where: { id: orderId, userId, ...REVIEWABLE_ORDER_WHERE },
       select: {
         items: {
           select: {
