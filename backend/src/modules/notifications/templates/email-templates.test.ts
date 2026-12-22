@@ -8,6 +8,14 @@ describe('renderNotificationEmail', () => {
     expect(rendered.html).toContain('Order Confirmed');
   });
 
+  it('promises no dispatch or tracking for an order placed without delivery', async () => {
+    const normal = await renderNotificationEmail('OrderConfirmed', { orderNumber: 'ORD-1' });
+    expect(normal.html).toMatch(/dispatch/i);
+    const noDelivery = await renderNotificationEmail('OrderConfirmed', { orderNumber: 'ORD-1', deliveryEnabled: false });
+    expect(noDelivery.html).toContain('ORD-1');
+    expect(noDelivery.html).not.toMatch(/dispatch|ship|on their way|track/i);
+  });
+
   it('rejects unsupported template names', async () => {
     await expect(
       renderNotificationEmail('UnknownTemplate', {

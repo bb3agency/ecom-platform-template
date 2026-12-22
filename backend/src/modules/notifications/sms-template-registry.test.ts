@@ -72,4 +72,13 @@ describe('SmsTemplateRegistry', () => {
       OrderConfirmed: 'Hello {{orderId}}'
     });
   });
+
+  it('promises no dispatch for an order placed without delivery', () => {
+    const registry = new SmsTemplateRegistry();
+    const data = { storeName: 'Acme', orderId: 'ORD-1' };
+    expect(registry.resolve('OrderConfirmed', data)).toMatch(/dispatch/i);
+    const text = registry.resolve('OrderConfirmed', { ...data, deliveryEnabled: false });
+    expect(text).toContain('ORD-1');
+    expect(text).not.toMatch(/dispatch|ships/i);
+  });
 });

@@ -1,6 +1,7 @@
 import { type Prisma, type PrismaClient } from '@prisma/client';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { orderHasDelivery } from '@common/reliability/delivery-mode';
 import { type InvoiceStorageAdapter } from '@common/interfaces/invoice-storage.interface';
 import { renderInvoicePdfBuffer } from '@modules/invoices/invoice-renderer';
 import {
@@ -422,6 +423,7 @@ type LoadedInvoiceOrder = {
   shippingAddress: Prisma.JsonValue | null;
   subtotal: number;
   shippingCharge: number;
+  deliveryEnabled?: boolean;
   discountAmount: number;
   total: number;
   items: InvoiceOrderItem[];
@@ -541,7 +543,8 @@ async function renderInvoicePdfContent(
     },
     lineItems,
     subtotalPaise: order.subtotal,
-    shippingPaise: order.shippingCharge,
+    // Placed without delivery: no delivery row at all, rather than a zero one.
+    shippingPaise: orderHasDelivery(order) ? order.shippingCharge : null,
     discountPaise: order.discountAmount,
     totalPaise: order.total,
     cgstPaise,

@@ -35,7 +35,8 @@ export type InvoicePdfPayload = {
   };
   lineItems: InvoiceLineItem[];
   subtotalPaise: number;
-  shippingPaise: number;
+  /** null = the order has no delivery layer, so the delivery row is left out. */
+  shippingPaise: number | null;
   discountPaise: number;
   totalPaise: number;
   cgstPaise: number;
@@ -212,6 +213,20 @@ function metaLine(label: string, value: string) {
     createElement(Text, { style: styles.metaLabel }, label),
     createElement(Text, { style: styles.metaValue }, value)
   );
+}
+
+/** The delivery row of the totals box; none when the order was placed without delivery. */
+export function deliveryTotalsRows(
+  payload: Pick<InvoicePdfPayload, 'shippingPaise'>,
+  gstBilling: boolean
+): Array<{ label: string; value: string }> {
+  if (payload.shippingPaise === null) return [];
+  return [
+    {
+      label: gstBilling ? 'Delivery / Shipping (untaxed)' : 'Delivery / Shipping',
+      value: formatPaise(payload.shippingPaise)
+    }
+  ];
 }
 
 function totalsRow(label: string, value: string, muted = true) {
@@ -422,11 +437,11 @@ export async function renderInvoicePdfBuffer(payload: InvoicePdfPayload): Promis
                       totalsRow('SGST', formatPaise(payload.sgstPaise))
                     ]
                   : [totalsRow('IGST', formatPaise(payload.igstPaise))]),
-                totalsRow('Delivery / Shipping (untaxed)', formatPaise(payload.shippingPaise))
+                ...deliveryTotalsRows(payload, true).map((row) => totalsRow(row.label, row.value))
               ]
             : [
                 totalsRow('Subtotal', formatPaise(payload.subtotalPaise)),
-                totalsRow('Delivery / Shipping', formatPaise(payload.shippingPaise)),
+                ...deliveryTotalsRows(payload, false).map((row) => totalsRow(row.label, row.value)),
                 ...(payload.discountPaise > 0
                   ? [totalsRow('Discount', `- ${formatPaise(payload.discountPaise)}`)]
                   : [])

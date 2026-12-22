@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  deliveryTotalsRows,
   formatRegistrationLine,
   renderCreditNotePdfBuffer,
   renderInvoicePdfBuffer,
@@ -75,6 +76,22 @@ function invoicePayload(overrides: Partial<InvoicePdfPayload['seller']>): Invoic
     amountInWords: 'Nine Hundred Fifty Rupees Only'
   };
 }
+
+describe('delivery row in the totals', () => {
+  it('is absent for an order placed without delivery, in both billing modes', async () => {
+    const payload = { ...invoicePayload({}), shippingPaise: null };
+    expect(deliveryTotalsRows(payload, true)).toEqual([]);
+    expect(deliveryTotalsRows(payload, false)).toEqual([]);
+    const pdf = await renderInvoicePdfBuffer({ ...payload, gstBilling: true });
+    expect(pdf.subarray(0, 5).toString()).toBe('%PDF-');
+  });
+
+  it('is still printed at zero for a free-delivery order', () => {
+    expect(deliveryTotalsRows({ shippingPaise: 0 }, true)).toEqual([
+      { label: 'Delivery / Shipping (untaxed)', value: expect.stringContaining('0.00') }
+    ]);
+  });
+});
 
 describe('renderInvoicePdfBuffer GST billing modes', () => {
   it('renders a plain INVOICE (no tax columns) when gstBilling is false', async () => {
