@@ -3237,9 +3237,11 @@ export class OpsService {
     });
 
     const delayMs = Math.max(0, Math.floor(input.delayMinutes)) * 60_000;
-    const scheduledFor = new Date(Date.now() + delayMs).toISOString();
+    let scheduledFor = new Date(Date.now() + delayMs).toISOString();
+    // One code, one restart: when Redis stored the job but its answer was lost, the operator's
+    // retry carries the same code, and BullMQ ignores a job id it already has.
     // BullMQ custom job ids must not contain ":".
-    const jobId = `ops-restart-${crypto.randomUUID()}`;
+    const jobId = `ops-restart-${input.challengeId}`;
 
     // Guard against a missing cart-cleanup queue (BullMQ plugin failed to
     // register at boot but the process kept running).
@@ -3270,7 +3272,8 @@ export class OpsService {
         opsUserId: input.opsUserId,
         actionType: 'CONTAINER_RESTART',
         actionStatus: 'EXECUTED',
-        requestId: jobId,
+        // A retry records its own entry; `requestId` is unique.
+        requestId: `${jobId}:requested:${crypto.randomUUID()}`,
         requestIp: input.requestIp,
         requestPath: input.requestPath,
         method: input.method,
@@ -3306,6 +3309,9 @@ export class OpsService {
         // One attempt: a retry would restart the platform a second time.
         { jobId, delay: delayMs, attempts: 1 }
       );
+      // The time of the job that will really run, which on a retry is the first one's.
+      const stored = await cartCleanupQueue.getJob(jobId);
+      if (typeof stored?.data?.scheduledFor === 'string') scheduledFor = stored.data.scheduledFor;
     } catch (enqueueErr) {
       this.fastify.log.error(
         { err: enqueueErr, opsUserId: input.opsUserId, jobId },

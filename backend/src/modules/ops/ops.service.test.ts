@@ -150,6 +150,7 @@ function createOpsServiceHarness() {
       },
       cartCleanup: {
         add: vi.fn(async () => undefined),
+        getJob: vi.fn(async () => undefined),
         remove: vi.fn(async () => 1)
       }
     },
@@ -1953,6 +1954,39 @@ describe('OpsService OTP use, targets and audit', () => {
     await expect(attempt(0, async () => 'different request')).rejects.toMatchObject(used);
     await expect(attempt(5, async () => 'done')).resolves.toBe('done');
     await expect(attempt(5, async () => 'again')).rejects.toMatchObject(used);
+  });
+
+  it('schedules one restart when Redis stored the job but its answer was lost', async () => {
+    const { service, fastify, mocks } = createOpsServiceHarness();
+    withStoredChallenge(mocks);
+    vi.spyOn(alertModule, 'sendTechnicalFailureAlert').mockResolvedValue(undefined);
+    // BullMQ keeps the first job of an id and ignores later ones.
+    const jobs = new Map<string, { data: { scheduledFor: string } }>();
+    const queue = (fastify as unknown as {
+      queues: { cartCleanup: { add: ReturnType<typeof vi.fn>; getJob: ReturnType<typeof vi.fn> } };
+    }).queues.cartCleanup;
+    queue.add.mockImplementation(async (_name: string, data: { scheduledFor: string }, options: { jobId: string }) => {
+      if (!jobs.has(options.jobId)) jobs.set(options.jobId, { data });
+      if (queue.add.mock.calls.length === 1) throw new Error('Connection is closed.');
+    });
+    queue.getJob.mockImplementation(async (id: string) => jobs.get(id));
+    const requestIds = new Set<string>();
+    mocks.opsAuditLogCreate.mockImplementation((async ({ data }: { data: { requestId: string } }) => {
+      if (requestIds.has(data.requestId)) throw new Error('Unique constraint failed on requestId');
+      requestIds.add(data.requestId);
+      return {};
+    }) as never);
+
+    const body = { delayMinutes: 5, challengeId: 'challenge_1', otpCode: '123456' };
+    const request = { method: 'POST', url: '/api/v1/ops/system/restart', body };
+    const schedule = () =>
+      service.runOtpProtected(request, 'ops_1', () => service.scheduleRestart({ opsUserId: 'ops_1', ...body, ...requestMeta }));
+
+    await expect(schedule()).rejects.toMatchObject({ statusCode: 503 });
+    const result = await schedule();
+
+    expect([...jobs.keys()]).toEqual([result.jobId]);
+    expect(result.scheduledFor).toBe(jobs.get(result.jobId)!.data.scheduledFor);
   });
 
   it('runOtpProtected does not give the code back after a failure that is not transient', async () => {
