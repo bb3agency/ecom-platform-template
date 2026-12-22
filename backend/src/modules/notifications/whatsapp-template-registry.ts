@@ -1,3 +1,4 @@
+import { DEFAULT_STORE_NAME } from '@common/store/store-identity';
 /**
  * Maps abstract notification template names (e.g. 'OrderConfirmed') to the
  * approved Meta WhatsApp Cloud API template that must exist in WhatsApp Manager.
@@ -19,7 +20,6 @@
  * client on the platform.
  */
 
-const DEFAULT_STORE_NAME = 'Our Store';
 
 type TemplateData = Record<string, unknown>;
 

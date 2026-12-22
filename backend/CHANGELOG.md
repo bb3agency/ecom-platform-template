@@ -12,6 +12,24 @@ Each entry MUST carry the **Propagation** block (layers · migration · flag · 
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-22
+
+### Fixed
+- **Customers could be sent the text `[MISSING_CONFIG:StoreSettings.storeName]`.** SMS and WhatsApp messages now use the store name, or "Our Store" while none is saved.
+- **The start-up alert asked for a website address no screen can enter.** The address now comes from `STOREFRONT_URL`, which every production deployment already sets. A saved `websiteUrl` still wins.
+- Missing store details are no longer reported as a "Notification delivery failure". The new `StoreSetupIncomplete` email lists what is missing, what it affects and where to enter it. It asks only for what invoices really need (GSTIN is optional), and does so whether or not GST invoicing is on, because every order gets an invoice.
+- The "your email or phone was changed" security email shows the time in IST, and no longer says "sent to your previous mobile number" in an email.
+
+### Added
+- A shared test that every email template shared code sends exists in the client repo. Templates are never synced, so a missing one used to fail silently: both existing clients lacked `AccountIdentifierChanged`.
+
+**Propagation:**
+- Severity: **MEDIUM** - Layers: workers, notifications
+- Migration: NO - Flag: none - Design impact: none - Breaking: NO.
+- **By hand in each client:** add `AccountIdentifierChanged` and `StoreSetupIncomplete` to `backend/src/modules/notifications/templates/` (copy from the template repo). `required-email-templates.test.ts` fails until you do.
+- **After deploying:** open Admin > Settings > Store, check the store name and seller details, and save.
+- Rollback: revert the commit.
+
 ## [0.9.0] - 2026-12-22
 
 ### Security

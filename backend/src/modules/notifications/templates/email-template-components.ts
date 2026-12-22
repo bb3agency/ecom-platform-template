@@ -601,7 +601,6 @@ export function AccountIdentifierChangedEmail(
     Heading(`Your ${identifierLabel} was changed`),
     Body(
       `The ${identifierLabel} on your ${storeName} account was changed on ${changedAt}. ` +
-        `This message was sent to your previous ${identifierLabel} so you know it happened. ` +
         `For your security, all devices were signed out.`
     ),
     SecurityNote(
@@ -610,6 +609,27 @@ export function AccountIdentifierChangedEmail(
     Divider(),
     el('p', { style: { fontSize: '12px', color: B.textMuted, margin: 0, lineHeight: '1.6' } },
       `${storeName} will never ask you to share a one-time code or password with anyone.`
+    )
+  );
+}
+
+export type MissingStoreDetailRow = { label: string; effect: string };
+
+/** Asks the merchant to finish the store profile. Not a failure: it says what to type, and where. */
+export function StoreSetupIncompleteEmail(storeName: string, missing: MissingStoreDetailRow[]): ReactElement {
+  return Wrapper(
+    StatusBadge('Action needed', B.warningAmber, B.warningBg),
+    Heading('Some store details are missing'),
+    Body(`${storeName} is running, but these details have not been filled in yet:`),
+    InfoBox(
+      el('table', { width: '100%', cellPadding: 0, cellSpacing: 0 },
+        el('tbody', null, ...missing.map((item) => InfoRow(item.label, item.effect)))
+      ),
+      B.warningBg, B.warningBorder
+    ),
+    Body('To fix this, sign in to the admin panel, open Settings, then Store, fill in the details and save. They take effect straight away.'),
+    el('p', { style: { fontSize: '13px', color: B.textMuted, margin: 0, lineHeight: '1.6' } },
+      'This reminder is sent when the store restarts, until the details are complete.'
     )
   );
 }

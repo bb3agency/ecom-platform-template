@@ -1,6 +1,7 @@
 import { PrismaClient, Role } from '@prisma/client';
 import pino from 'pino';
 import { decryptOpsConfigValue } from '@common/security/ops-config-crypto';
+import { resolveStoreWebsiteUrl, type MissingStoreDetail } from '@common/store/store-identity';
 import { ResendAdapter } from './adapters/resend.adapter';
 
 export type TechnicalFailureStage =
@@ -333,14 +334,11 @@ async function resolveClientMetadata(prisma: PrismaClient): Promise<{ clientName
     }
   });
 
-  const clientName = (settings?.storeName ?? '').trim();
-  const websiteUrl = (settings?.websiteUrl ?? '').trim();
+  const websiteUrl = resolveStoreWebsiteUrl(settings);
+  // An unnamed store is still identifiable by its address.
+  const clientName = (settings?.storeName ?? '').trim() || websiteUrl.replace(/^https?:\/\//, '') || 'Unnamed store';
 
-  // No fallback: if missing, return explicit markers so alerts surface configuration gaps.
-  return {
-    clientName: clientName.length > 0 ? clientName : '[MISSING_CONFIG:StoreSettings.storeName]',
-    websiteUrl: websiteUrl.length > 0 ? websiteUrl : '[MISSING_CONFIG:StoreSettings.websiteUrl]'
-  };
+  return { clientName, websiteUrl: websiteUrl || 'no website address set' };
 }
 
 function deliverFailureEmail(input: TechnicalFailureAlertInput): Promise<AlertDeliveryResult> {
@@ -412,6 +410,22 @@ export async function sendLowStockAlert(input: {
   items: LowStockAlertItem[];
 }): Promise<AlertDeliveryResult> {
   return emailAlertAudience(input.prisma, 'LowStockAlert', { items: input.items }, { template: 'LowStockAlert' });
+}
+
+/**
+ * Reminds ops and admin users which store details are still blank. A task for the merchant,
+ * not a technical failure, so it does not use the failure template or count against its cap.
+ */
+export async function sendStoreSetupReminder(input: {
+  prisma: PrismaClient;
+  missing: MissingStoreDetail[];
+}): Promise<AlertDeliveryResult> {
+  return emailAlertAudience(
+    input.prisma,
+    'StoreSetupIncomplete',
+    { missing: input.missing },
+    { template: 'StoreSetupIncomplete' }
+  );
 }
 
 export type ProcessRestartAlertInput = {

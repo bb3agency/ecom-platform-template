@@ -85,10 +85,10 @@ async function prepareLogoForUpload(source: Blob): Promise<Blob | null> {
 }
 
 // ---------------------------------------------------------------------------
-// These two values are deployment-time configuration set by the platform admin
-// in the backend .env / frontend .env.local. They are shown as read-only here.
+// Deployment-time configuration set by the platform admin in the frontend env.
 // ---------------------------------------------------------------------------
-const DEPLOYED_STORE_NAME = process.env.NEXT_PUBLIC_STORE_NAME ?? "(not set)";
+/** Suggested the first time, until the merchant saves a store name. */
+const DEPLOYED_STORE_NAME = process.env.NEXT_PUBLIC_STORE_NAME ?? "";
 const DEPLOYED_WEBSITE_URL = process.env.NEXT_PUBLIC_STOREFRONT_URL ?? "(not set)";
 
 export function StoreSettingsPanel() {
@@ -101,6 +101,9 @@ export function StoreSettingsPanel() {
 
   const [gstin, setGstin] = useState("");
   const [fssaiNumber, setFssaiNumber] = useState("");
+  const [storeName, setStoreName] = useState("");
+  // The suggested name is only in the form until it is saved, so say so.
+  const [storeNameSaved, setStoreNameSaved] = useState(true);
   const [sellerLegalName, setSellerLegalName] = useState("");
   const [sellerAddress, setSellerAddress] = useState("");
   const [sellerState, setSellerState] = useState("");
@@ -292,6 +295,9 @@ export function StoreSettingsPanel() {
     void api<AdminStoreProfile>("/admin/settings/store")
       .then((result) => {
         if (!cancelled) {
+          const savedName = result.storeName?.trim() ?? "";
+          setStoreName(savedName || DEPLOYED_STORE_NAME);
+          setStoreNameSaved(savedName !== "");
           setGstin(result.gstin ?? "");
           setFssaiNumber(result.fssaiNumber ?? "");
           setSellerLegalName(result.sellerLegalName ?? "");
@@ -329,6 +335,7 @@ export function StoreSettingsPanel() {
           // value while the UI shows the field as empty.
           gstin: gstin.trim(),
           fssaiNumber: fssaiNumber.trim(),
+          storeName: storeName.trim() || undefined,
           sellerLegalName: sellerLegalName.trim() || undefined,
           sellerAddress: sellerAddress.trim() || undefined,
           sellerState: sellerState.trim() ? sellerState.trim() : null,
@@ -341,6 +348,7 @@ export function StoreSettingsPanel() {
           // upload/remove controls above (legacy URL values are cleared by Remove).
         }),
       });
+      if (storeName.trim()) setStoreNameSaved(true);
       setSuccess("Store settings saved successfully.");
       setTimeout(() => setSuccess(null), 4000);
     } catch (err) {
@@ -354,7 +362,7 @@ export function StoreSettingsPanel() {
     "block w-full rounded-lg border border-border bg-background/50 px-3.5 py-2 text-sm text-foreground placeholder-muted-foreground/60 transition-all focus:border-primary focus:bg-background focus:ring-2 focus:ring-primary/20 focus:outline-hidden disabled:opacity-50";
 
   const missingSellerDetails =
-    !sellerLegalName.trim() || !sellerAddress.trim() || !sellerState.trim();
+    (!sellerLegalName.trim() && !storeName.trim()) || !sellerAddress.trim() || !sellerState.trim();
 
   return (
     <div className="space-y-6">
@@ -362,7 +370,7 @@ export function StoreSettingsPanel() {
         <h3 className="text-lg font-medium text-foreground">Store Profile</h3>
         <p className="text-sm text-muted-foreground">
           Your store address (shown on the storefront footer) and the compliance IDs used on GST
-          invoices. Brand name and website URL are set at deployment time by your platform admin.
+          invoices. The website address is set at deployment time by your platform admin.
         </p>
       </div>
 
@@ -383,25 +391,12 @@ export function StoreSettingsPanel() {
         <div className="flex min-w-0 items-start gap-2.5 rounded-lg border border-info-soft bg-info-soft p-3 text-xs text-info overflow-hidden">
           <Info className="h-3.5 w-3.5 shrink-0 mt-0.5 text-info" aria-hidden />
           <span className="break-words min-w-0">
-            Store name and website URL are set in the deployment environment by your platform
-            admin (<code className="font-mono text-xs break-all">NEXT_PUBLIC_STORE_NAME</code> and{" "}
-            <code className="font-mono text-xs break-all">NEXT_PUBLIC_STOREFRONT_URL</code>). To
-            update these values, ask your platform admin to update the deployment config.
+            The website address and the name in the page titles are set by your platform admin
+            when the store is deployed. To change them, ask your platform admin.
           </span>
         </div>
 
         <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2">
-          <div className="grid min-w-0 grid-cols-1 gap-1.5 min-w-0">
-            <span className="text-sm font-medium text-foreground">Store Name</span>
-            <div className="flex min-w-0 items-center gap-2 rounded-lg border border-border bg-muted/40 px-3.5 py-2">
-              <Store className="h-4 w-4 shrink-0 text-muted-foreground/60" aria-hidden />
-              <span className="text-sm text-foreground font-medium truncate">{DEPLOYED_STORE_NAME}</span>
-            </div>
-            <span className="text-xs text-muted-foreground/70 truncate">
-              From <code className="font-mono text-xs">NEXT_PUBLIC_STORE_NAME</code>
-            </span>
-          </div>
-
           <div className="grid min-w-0 grid-cols-1 gap-1.5 min-w-0">
             <span className="text-sm font-medium text-foreground">Website URL</span>
             <div className="flex min-w-0 items-center gap-2 rounded-lg border border-border bg-muted/40 px-3.5 py-2">
@@ -443,6 +438,23 @@ export function StoreSettingsPanel() {
             </div>
           ) : (
             <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2">
+              <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground sm:col-span-2">
+                Store Name
+                <input
+                  type="text"
+                  placeholder="The name customers know you by"
+                  maxLength={150}
+                  className={inputClass}
+                  value={storeName}
+                  onChange={(e) => setStoreName(e.target.value)}
+                  disabled={!canWrite}
+                />
+                <span className="text-xs font-normal text-muted-foreground">
+                  Used in customer emails and messages, and on invoices.
+                  {storeNameSaved ? "" : " Not saved yet: check it and press Save."}
+                </span>
+              </label>
+
               <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground sm:col-span-2">
                 Seller Legal Name
                 <input
@@ -721,9 +733,9 @@ export function StoreSettingsPanel() {
           <div className="flex min-w-0 items-start gap-2.5 rounded-lg border border-warning-soft bg-warning-soft p-3.5 text-xs text-warning overflow-hidden">
             <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-warning" aria-hidden />
             <span>
-              <strong>GST invoicing is enabled</strong> but the seller identity is incomplete.
-              Invoice PDF generation will fail until seller legal name, address, and operating
-              state are filled in. (GSTIN and FSSAI are optional.)
+              <strong>Invoices cannot be created yet.</strong> Fill in the store name (or seller
+              legal name), store address and operating state above, then save. (GSTIN and FSSAI
+              are optional.)
             </span>
           </div>
         )}

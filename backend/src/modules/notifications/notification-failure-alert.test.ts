@@ -4,6 +4,7 @@ import { ResendAdapter } from './adapters/resend.adapter';
 import {
   resetTechnicalFailureAlertState,
   sendLowStockAlert,
+  sendStoreSetupReminder,
   sendTechnicalFailureAlert,
   type TechnicalFailureAlertInput
 } from './notification-failure-alert';
@@ -133,5 +134,18 @@ describe('technical failure alerts', () => {
     await expect(sendLowStockAlert({ prisma, items })).resolves.toBe('failed');
     vi.stubEnv('RESEND_API_KEY', '');
     await expect(sendLowStockAlert({ prisma, items })).resolves.toBe('unconfigured');
+  });
+
+  it('identifies an unnamed store by its deployed address, with no config marker', async () => {
+    vi.stubEnv('STOREFRONT_URL', 'https://sweets.test');
+    (prisma.storeSettings.findUnique as unknown as import('vitest').Mock).mockResolvedValueOnce(null);
+    const missing = [{ label: 'Store Name', effect: 'x' }];
+    await expect(sendStoreSetupReminder({ prisma, missing })).resolves.toBe('sent');
+    expect(send).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        template: 'StoreSetupIncomplete',
+        data: { missing, clientName: 'sweets.test', websiteUrl: 'https://sweets.test' }
+      })
+    );
   });
 });
