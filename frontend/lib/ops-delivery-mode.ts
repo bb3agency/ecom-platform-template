@@ -72,6 +72,15 @@ export function deliverySwitchEffects(deliveryEnabled: boolean): string[] {
   ];
 }
 
+/**
+ * After a failed switch request, decides from a fresh reading whether the change happened anyway:
+ * the switch is saved before its audit entry, so a 503 can arrive with delivery already changed.
+ * `fresh` is null when the state could not be read either.
+ */
+export function wasSwitchApplied(target: boolean, fresh: { deliveryEnabled: boolean } | null): boolean {
+  return fresh !== null && fresh.deliveryEnabled === target;
+}
+
 /** What happens to the orders already in the delivery pipeline. */
 export function openDeliveryOrdersNote(count: number): string {
   if (count === 0) return "No delivery orders are open right now.";

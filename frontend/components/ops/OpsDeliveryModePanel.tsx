@@ -23,7 +23,7 @@ import {
   setOpsDeliveryMode,
   type OpsDeliveryMode,
 } from "@/lib/ops-client-api";
-import { deliverySwitchEffects, openDeliveryOrdersNote } from "@/lib/ops-delivery-mode";
+import { deliverySwitchEffects, openDeliveryOrdersNote, wasSwitchApplied } from "@/lib/ops-delivery-mode";
 
 const REASON_MIN = 10;
 const REASON_MAX = 500;
@@ -41,21 +41,24 @@ export function OpsDeliveryModePanel() {
   // reverse what the operator is about to approve.
   const [target, setTarget] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
-  const [result, setResult] = useState<string | null>(null);
+  const [result, setResult] = useState<{ tone: "success" | "warning"; text: string } | null>(null);
 
-  const load = useCallback(async () => {
+  /** Returns the fresh state, or null when it could not be read. */
+  const load = useCallback(async (): Promise<OpsDeliveryMode | null> => {
     const ticket = sequence.begin();
     setError(null);
     try {
       const next = await getOpsDeliveryMode();
       if (sequence.isLatest(ticket)) setMode(next);
+      return next;
     } catch (err) {
-      if (!sequence.isLatest(ticket)) return;
+      if (!sequence.isLatest(ticket)) return null;
       if (isOpsUnauthorisedError(err)) {
         router.replace("/ops/login");
-        return;
+        return null;
       }
       setError(getApiErrorMessage(err));
+      return null;
     }
   }, [router, sequence]);
 
@@ -92,8 +95,8 @@ export function OpsDeliveryModePanel() {
 
       <div aria-live="polite" className="contents">
         {result ? (
-          <Notice tone="success" icon={CircleCheck}>
-            {result}
+          <Notice tone={result.tone} icon={result.tone === "success" ? CircleCheck : TriangleAlert}>
+            {result.text}
           </Notice>
         ) : null}
       </div>
@@ -170,21 +173,31 @@ export function OpsDeliveryModePanel() {
         confirmLabel={target ? "Switch on" : "Switch off"}
         tone={target ? "default" : "danger"}
         onConfirm={async ({ challengeId, otpCode }) => {
-          const response = await setOpsDeliveryMode({
-            deliveryEnabled: target,
-            reason: trimmedReason,
-            challengeId,
-            otpCode,
-          });
+          const state = target ? "on" : "off";
+          try {
+            const response = await setOpsDeliveryMode({
+              deliveryEnabled: target,
+              reason: trimmedReason,
+              challengeId,
+              otpCode,
+            });
+            setResult({
+              tone: "success",
+              text: response.updated
+                ? `Delivery is now ${state} for new orders.`
+                : `Delivery was already ${state} — nothing changed.`,
+            });
+            await load();
+          } catch (err) {
+            // The error may have come after the switch was saved: show the real state.
+            if (!wasSwitchApplied(target, await load())) throw err;
+            setResult({
+              tone: "warning",
+              text: `Delivery is now ${state} for new orders, but the server reported an error while recording it. Check that the audit log has this change.`,
+            });
+          }
           setReason("");
           setReasonTouched(false);
-          const state = response.deliveryEnabled ? "on" : "off";
-          setResult(
-            response.updated
-              ? `Delivery is now ${state} for new orders.`
-              : `Delivery was already ${state} — nothing changed.`,
-          );
-          await load();
         }}
       >
         <KeyValueList

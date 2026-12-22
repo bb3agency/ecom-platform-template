@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { OPS_NAV_ITEMS } from "@/components/ops/ops-nav-config";
 import { OPS_AUDIT_ACTION_TYPES } from "@/lib/ops-client-api";
 import { auditActionLabel } from "@/lib/ops-status-maps";
-import { deliverySwitchEffects, openDeliveryOrdersNote, resolveShippingModeNotice } from "./ops-delivery-mode";
+import { deliverySwitchEffects, openDeliveryOrdersNote, resolveShippingModeNotice, wasSwitchApplied } from "./ops-delivery-mode";
 
 const none = { hasDelhivery: false, hasShiprocket: false };
 
@@ -35,6 +35,14 @@ describe("delivery switch wording", () => {
     expect(openDeliveryOrdersNote(0)).toBe("No delivery orders are open right now.");
     expect(openDeliveryOrdersNote(1)).toContain("1 delivery order is still open. It keeps");
     expect(openDeliveryOrdersNote(12)).toContain("12 delivery orders are still open. They keep");
+  });
+});
+
+describe("wasSwitchApplied", () => {
+  it("recognises a change that was saved although the request failed", () => {
+    expect(wasSwitchApplied(false, { deliveryEnabled: false })).toBe(true);
+    expect(wasSwitchApplied(false, { deliveryEnabled: true })).toBe(false);
+    expect(wasSwitchApplied(false, null)).toBe(false);
   });
 });
 
