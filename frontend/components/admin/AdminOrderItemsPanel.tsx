@@ -12,7 +12,7 @@ import {
   type AdminOrderLineItem,
 } from "@/lib/admin-api";
 import { formatPaise } from "@/lib/admin-format";
-import { isDeliveryOrder } from "@/lib/delivery-mode";
+import { isSelfDeliveredOrder, showsDeliveryCharge } from "@/lib/delivery-mode";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { toast } from "@/lib/toast";
 import { planOrderItemEdits } from "@/lib/order-item-edits";
@@ -211,10 +211,10 @@ export function AdminOrderItemsPanel({ orderId, onUpdated }: AdminOrderItemsPane
                 <dd className="tabular">−{formatPaise(order.discountAmount)}</dd>
               </div>
             ) : null}
-            {/* Absent, not "Free", when this store does not deliver the order. */}
-            {isDeliveryOrder(order) ? (
+            {/* Absent, not "Free", when this store does not deliver the order and charged nothing. */}
+            {showsDeliveryCharge(order) ? (
               <div className="flex items-center justify-between">
-                <dt className="text-muted-foreground">Shipping</dt>
+                <dt className="text-muted-foreground">{isSelfDeliveredOrder(order) ? "Delivery charge" : "Shipping"}</dt>
                 <dd className="tabular">{order.shippingCharge > 0 ? formatPaise(order.shippingCharge) : "Free"}</dd>
               </div>
             ) : null}

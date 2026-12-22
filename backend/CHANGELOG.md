@@ -12,6 +12,21 @@ Each entry MUST carry the **Propagation** block (layers · migration · flag · 
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-22
+
+### Added
+- **The owner's own delivery charge, for stores whose delivery switch is off.** `StoreSettings.selfDeliveryChargePaise` is one flat amount per order (0 = none, the default). It is added to the Razorpay amount, saved on the order as `shippingCharge`, printed on the invoice as the existing untaxed delivery row, and credited back on a full refund. No courier, pincode check or tracking is involved.
+- `GET`/`PATCH /admin/settings/shipping` carry `selfDeliveryChargePaise` (optional on PATCH: leaving it out keeps the saved amount). `GET /store/config` publishes it, always 0 while delivery is on.
+
+### Changed
+- With delivery off, a checkout whose shown delivery charge differs from the current one answers `PRICE_CHANGED`, so an owner's edit never changes what a customer pays without them seeing it. Orders already placed, and payments already started, keep their charge.
+- The hidden notification surcharge is not added: the customer pays exactly what the owner typed.
+
+**Propagation:**
+- Severity: **LOW** - Layers: database, API (cart, orders, settings, invoices)
+- Migration: **YES** - `20261225010000_self_delivery_charge` (one column with a default; additive) - Flag: none, nothing changes until an owner sets an amount - Breaking: NO.
+- Rollback: revert the commit; the column can stay.
+
 ## [0.9.1] - 2026-12-22
 
 ### Fixed

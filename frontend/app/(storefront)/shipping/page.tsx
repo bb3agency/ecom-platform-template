@@ -62,9 +62,20 @@ const DELIVERY_OFF_SECTIONS = [
   },
 ];
 
+/** Shown while delivery is switched off and the owner delivers for their own charge. */
+const OWN_DELIVERY_SECTIONS = [
+  {
+    icon: AlertCircle,
+    title: "We deliver your order directly",
+    content:
+      "A delivery charge is added to your order and shown at checkout before you pay. We deliver ourselves or through a carrier we choose, so there is no tracking on this website. We use the address and phone number you enter to deliver your order and for your invoice. Contact us with any question about your delivery.",
+  },
+];
+
 export default async function ShippingPolicyPage() {
-  const { deliveryEnabled } = await getPublicStoreConfig();
-  const sections = deliveryEnabled ? SECTIONS : DELIVERY_OFF_SECTIONS;
+  const { deliveryEnabled, selfDeliveryChargePaise } = await getPublicStoreConfig();
+  const ownerDelivers = selfDeliveryChargePaise > 0;
+  const sections = deliveryEnabled ? SECTIONS : ownerDelivers ? OWN_DELIVERY_SECTIONS : DELIVERY_OFF_SECTIONS;
   return (
     <div className="flex flex-col bg-[#eff5ee] min-h-screen pb-16">
       {/* ── Page Header Banner ──────────────────────────────────────────── */}
@@ -121,7 +132,7 @@ export default async function ShippingPolicyPage() {
 
           <div className="mt-10 rounded-[16px] border border-[#e3ebe1] bg-[#faf9f7] p-5 sm:p-6">
             <p className="text-sm font-medium text-[#767676]">
-              <strong className="text-[#23403d]">Questions about your {deliveryEnabled ? "delivery" : "order"}?</strong>{" "}
+              <strong className="text-[#23403d]">Questions about your {deliveryEnabled || ownerDelivers ? "delivery" : "order"}?</strong>{" "}
               Contact us at{" "}
               <a
                 href="mailto:hello@raghavaorganics.com"

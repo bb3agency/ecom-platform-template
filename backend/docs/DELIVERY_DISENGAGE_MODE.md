@@ -7,6 +7,8 @@
 
 ## As built (backend)
 
+**Owner's own delivery charge (added in 0.10.0, 2026-12-22):** the owner can set one flat amount per order in Admin > Settings while the switch is off, and delivers by their own means. It is added to the online payment, kept on the order (`shippingCharge`) and printed on the invoice, untaxed like every delivery charge. 0 means no charge and no row. Where the text below says "no fee" or "no charge", read "no *courier* charge". A changed amount applies to new checkouts only; a customer already at checkout is shown the new total first. FREE_SHIPPING coupons still cannot be used while off.
+
 **Owner decisions:** prepaid only while off; safe to flip on a live store; reviews open once a no-delivery order is confirmed; customer return requests are refused; the merchant still cancels and refunds from admin.
 
 - **Switch:** `DeliveryModeState` (one row; none = enabled), read through `src/common/reliability/delivery-mode.ts`. Postgres only: no Redis copy, because a stale cache must not outrank the database. A short in-process memo serves display reads; checkouts read fresh. An unreadable state counts as **enabled** and is logged.
@@ -14,7 +16,7 @@
 - **Each order keeps its mode:** `Order.deliveryEnabled`, fixed when the checkout is prepared, so flipping while a customer pays changes nothing for them. Everything after checkout reads the order, never the switch.
 - **New error code `DELIVERY_DISABLED` (409):** COD while off, and any shipping action, forward status or return request on a no-delivery order.
 - **FREE_SHIPPING coupons** cannot be applied while off; one left on a cart is ignored rather than used up. Creating them in admin is still allowed.
-- **Quiet elsewhere:** no dispatch promise in email or SMS, no delivery row on the invoice, no reconciliation issue, not counted as waiting to ship.
+- **Quiet elsewhere:** no dispatch promise in email or SMS, no delivery row on the invoice unless the owner's own charge applied, no reconciliation issue, not counted as waiting to ship.
 - **Not in code:** the WhatsApp `order_confirmed` text is approved by Meta. Reword it there before switching a store off.
 
 ---

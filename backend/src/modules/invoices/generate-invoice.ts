@@ -634,8 +634,9 @@ function buildInvoiceSnapshot(
     },
     lineItems,
     subtotalPaise: order.subtotal,
-    // Placed without delivery: no delivery row at all, rather than a zero one.
-    shippingPaise: orderHasDelivery(order) ? order.shippingCharge : null,
+    // Placed without delivery: the merchant's own charge when there was one, otherwise no
+    // delivery row at all, rather than a zero one.
+    shippingPaise: orderHasDelivery(order) || order.shippingCharge > 0 ? order.shippingCharge : null,
     discountPaise: order.discountAmount,
     totalPaise: order.total,
     cgstPaise,

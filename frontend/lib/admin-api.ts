@@ -1060,6 +1060,8 @@ export interface AdminLocalDeliverySettings {
 export interface AdminShippingSettings {
   pickupPincode: string;
   minOrderValuePaise: number;
+  /** Flat delivery charge per order while the ops delivery switch is off; 0 = none. */
+  selfDeliveryChargePaise: number;
   source: "database" | "environment" | "default";
   providerAvailability: ShippingProviderAvailability;
 }

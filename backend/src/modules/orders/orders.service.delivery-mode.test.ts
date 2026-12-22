@@ -39,8 +39,10 @@ function harness(options: {
   deliveryEnabled: boolean | 'unreadable';
   coupon?: unknown;
   localDeliveryOnly?: boolean;
+  selfChargePaise?: number;
 }) {
   const switchState = { value: options.deliveryEnabled };
+  const selfCharge = { value: options.selfChargePaise ?? 0 };
   const redisStore = new Map<string, string>();
   const orders: Array<Record<string, unknown>> = [];
   const outbox: Array<Record<string, unknown>> = [];
@@ -88,7 +90,12 @@ function harness(options: {
     cartItem: { update: async () => undefined, updateMany: async () => undefined, deleteMany: async () => undefined },
     cartReservation: { aggregate: async () => ({ _sum: { quantity: 0 } }), updateMany: async () => undefined, upsert: async () => undefined },
     storeSettings: {
-      findUnique: async () => ({ minOrderValuePaise: 0, isCodEnabled: true, couponsEnabled: true })
+      findUnique: async () => ({
+        minOrderValuePaise: 0,
+        isCodEnabled: true,
+        couponsEnabled: true,
+        selfDeliveryChargePaise: selfCharge.value
+      })
     },
     coupon: { count: async () => 1, findUnique: async () => null },
     payment: { findFirst: async () => null, create: async () => undefined },
@@ -144,7 +151,7 @@ function harness(options: {
     createOrder: razorpayCreateOrder,
     verifyPaymentSignature: () => true
   };
-  return { service, switchState, orders, outbox, razorpayCreateOrder, redisStore, log };
+  return { service, switchState, selfCharge, orders, outbox, razorpayCreateOrder, redisStore, log };
 }
 
 const courierGate = vi.fn();
@@ -296,6 +303,59 @@ describe('a session keeps the mode it was prepared with', () => {
       h.service.prepareCheckout('user_1', { shippingAddress: ADDRESS, shippingChargePaise: 0 })
     ).rejects.toMatchObject({ code: 'PRICE_CHANGED', statusCode: 409 });
     expect(h.razorpayCreateOrder).not.toHaveBeenCalled();
+  });
+});
+
+describe("the merchant's own delivery charge while delivery is off", () => {
+  it('is added to what Razorpay takes and saved on the order, with no courier involved', async () => {
+    const h = harness({ deliveryEnabled: false, selfChargePaise: 6000 });
+    const prepared = await h.service.prepareCheckout('user_1', { shippingAddress: ADDRESS, shippingChargePaise: 6000 });
+    // Exactly the merchant's figure: 200 + 60, no notification surcharge on top.
+    expect(prepared.amount).toBe(26000);
+    expect(h.razorpayCreateOrder).toHaveBeenCalledWith(expect.objectContaining({ amount: 26000 }));
+    await h.service.confirmPrepaid('user_1', { checkoutSessionId: prepared.checkoutSessionId, ...CONFIRM });
+    expect(h.orders[0]).toMatchObject({
+      deliveryEnabled: false,
+      subtotal: 20000,
+      shippingCharge: 6000,
+      total: 26000,
+      status: OrderStatus.CONFIRMED
+    });
+    expect(h.orders[0]).not.toHaveProperty('selectedShippingProvider');
+    expect(courierCharge).not.toHaveBeenCalled();
+  });
+
+  it('is applied on the legacy POST /orders path too', async () => {
+    const h = harness({ deliveryEnabled: false, selfChargePaise: 6000 });
+    await h.service.createOrder('user_1', { shippingAddress: ADDRESS, paymentMode: 'PREPAID' });
+    expect(h.orders[0]).toMatchObject({ deliveryEnabled: false, shippingCharge: 6000, total: 26000 });
+  });
+
+  it('is ignored while delivery is on', async () => {
+    const h = harness({ deliveryEnabled: true, selfChargePaise: 6000 });
+    const prepared = await h.service.prepareCheckout('user_1', { shippingAddress: ADDRESS });
+    expect(prepared.amount).toBe(25000);
+  });
+
+  it.each([
+    ['raised', 6000, 8000],
+    ['lowered', 6000, 4000],
+    ['removed', 6000, 0],
+    ['set for the first time', 0, 6000]
+  ])('asks the customer to review the total when the charge was %s meanwhile', async (_name, shown, now) => {
+    const h = harness({ deliveryEnabled: false, selfChargePaise: now });
+    await expect(
+      h.service.prepareCheckout('user_1', { shippingAddress: ADDRESS, shippingChargePaise: shown })
+    ).rejects.toMatchObject({ code: 'PRICE_CHANGED', statusCode: 409 });
+    expect(h.razorpayCreateOrder).not.toHaveBeenCalled();
+  });
+
+  it('an edit after the payment started does not change that order', async () => {
+    const h = harness({ deliveryEnabled: false, selfChargePaise: 6000 });
+    const prepared = await h.service.prepareCheckout('user_1', { shippingAddress: ADDRESS, shippingChargePaise: 6000 });
+    h.selfCharge.value = 9000;
+    await h.service.confirmPrepaid('user_1', { checkoutSessionId: prepared.checkoutSessionId, ...CONFIRM });
+    expect(h.orders[0]).toMatchObject({ shippingCharge: 6000, total: 26000 });
   });
 });
 

@@ -16,11 +16,17 @@ import { getServerApiBaseUrl } from "@/lib/api-base";
 export interface PublicStoreConfig {
   /**
    * Platform delivery switch, set from the ops console. While false the store takes payment
-   * and confirms the order, and delivery happens outside this site: no delivery charge, no
+   * and confirms the order, and delivery happens outside this site: no courier, no
    * pincode check, no COD, no return requests. Applies to NEW orders only; an existing order
    * carries its own `deliveryEnabled` (see lib/delivery-mode.ts).
    */
   deliveryEnabled: boolean;
+  /**
+   * The owner's flat delivery charge per order in paise (Admin → Settings), for a store that
+   * delivers by its own means while `deliveryEnabled` is false. 0 means no charge, and it is
+   * always 0 while delivery is on.
+   */
+  selfDeliveryChargePaise: number;
   isCodEnabled: boolean;
   /** Minimum cart subtotal in paise. 0 means no minimum. */
   minOrderValuePaise: number;
@@ -77,6 +83,7 @@ const FAIL_CLOSED_CONFIG: PublicStoreConfig = {
   // Fail OPEN: an unreachable config (or a backend that predates the switch) must never turn
   // delivery off. That would drop delivery charges and the pincode check on a network hiccup.
   deliveryEnabled: true,
+  selfDeliveryChargePaise: 0,
   isCodEnabled: false,
   minOrderValuePaise: 0,
   mobileOtpSignupEnabled: false,
@@ -135,6 +142,12 @@ export function parsePublicStoreConfig(body: unknown): PublicStoreConfig {
       typeof record.deliveryEnabled === "boolean"
         ? record.deliveryEnabled
         : FAIL_CLOSED_CONFIG.deliveryEnabled,
+    selfDeliveryChargePaise:
+      record.deliveryEnabled === false &&
+      typeof record.selfDeliveryChargePaise === "number" &&
+      record.selfDeliveryChargePaise > 0
+        ? record.selfDeliveryChargePaise
+        : 0,
     isCodEnabled:
       typeof record.isCodEnabled === "boolean"
         ? record.isCodEnabled

@@ -17,13 +17,13 @@ const SHIPPING_LINK: AdminSettingsLink = {
 
 /**
  * The same page while delivery is off. It cannot disappear with the rest of delivery: the store
- * pincode still decides CGST/SGST or IGST on every invoice, and the minimum order value is only
- * editable here. The page drops its courier sections (ShippingSettingsPanel).
+ * pincode still decides CGST/SGST or IGST on every invoice, and the minimum order value and the
+ * owner's own delivery charge are only editable here. The page drops its courier sections (ShippingSettingsPanel).
  */
 const TAX_AND_MINIMUM_LINK: AdminSettingsLink = {
   href: SHIPPING_LINK.href,
-  label: "Store pincode & minimum order",
-  description: "GST place of supply, order minimum",
+  label: "Delivery charge & order rules",
+  description: "Your delivery charge, order minimum, store pincode",
   icon: ReceiptText,
 };
 

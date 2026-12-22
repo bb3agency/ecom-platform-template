@@ -24,6 +24,7 @@ const FAIL_CLOSED_EXPECTED = {
   galleryEnabled: false,
   returnsEnabled: false,
   deliveryEnabled: true, // the one flag that fails OPEN
+  selfDeliveryChargePaise: 0,
   wishlistEnabled: false,
   gstInvoicingEnabled: false,
   ...STORE_FIELDS,
@@ -82,6 +83,7 @@ describe("storefront-settings", () => {
       galleryEnabled: false,
       returnsEnabled: false,
       deliveryEnabled: true, // not sent by an older backend
+      selfDeliveryChargePaise: 0,
       wishlistEnabled: true,
       gstInvoicingEnabled: true,
       ...STORE_FIELDS,
@@ -121,6 +123,7 @@ describe("storefront-settings", () => {
       galleryEnabled: false,
       returnsEnabled: false,
       deliveryEnabled: true, // not sent by an older backend
+      selfDeliveryChargePaise: 0,
       wishlistEnabled: false,
       gstInvoicingEnabled: false,
       ...STORE_FIELDS,
@@ -156,6 +159,7 @@ describe("storefront-settings", () => {
       galleryEnabled: false,
       returnsEnabled: false,
       deliveryEnabled: true, // not sent by an older backend
+      selfDeliveryChargePaise: 0,
       wishlistEnabled: false,
       gstInvoicingEnabled: false,
       ...STORE_FIELDS,
@@ -178,6 +182,14 @@ describe("storefront-settings", () => {
       expect(parsePublicStoreConfig({}).deliveryEnabled).toBe(true);
       expect(parsePublicStoreConfig({ deliveryEnabled: null }).deliveryEnabled).toBe(true);
       expect(parsePublicStoreConfig({ deliveryEnabled: "false" }).deliveryEnabled).toBe(true);
+    });
+
+    it("reads the owner's delivery charge only while delivery is off", () => {
+      const charge = (body: unknown) => parsePublicStoreConfig(body).selfDeliveryChargePaise;
+      expect(charge({ deliveryEnabled: false, selfDeliveryChargePaise: 5_000 })).toBe(5_000);
+      expect(charge({ deliveryEnabled: true, selfDeliveryChargePaise: 5_000 })).toBe(0);
+      expect(charge({ deliveryEnabled: false })).toBe(0);
+      expect(charge({ deliveryEnabled: false, selfDeliveryChargePaise: -1 })).toBe(0);
     });
 
     it("stays on when the settings cannot be reached", async () => {

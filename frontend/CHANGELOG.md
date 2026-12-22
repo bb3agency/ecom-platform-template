@@ -12,6 +12,19 @@ Each entry MUST carry the **Propagation** block.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-22
+
+### Added
+- **Admin > Settings > Delivery charge & order rules** (the name of the Shipping page while delivery is off): the owner sets one delivery charge per order. Checkout shows it as its own row and in the total, and admin order totals show it.
+- Checkout says so, and asks for a fresh look at the total, when the charge changes while it is open.
+- `lib/delivery-mode.ts`: `isSelfDeliveredOrder`, `showsDeliveryCharge`, `sameDeliveryTerms`, `deliveryTermsChangedMessage` (replaces `deliveryModeChangedMessage`). `lib/checkout-submit.ts`: `haveDeliveryTermsChanged` replaces `hasDeliverySwitchFlipped`.
+
+**Propagation:**
+- Severity: **LOW** - Layers: frontend core (checkout, admin settings, admin orders, ops wording)
+- Migration: NO - Flag: none - Breaking: NO. Requires backend-core 0.10.0.
+- **By hand in each client (theme):** cart summary, account order page, and the terms, privacy and shipping pages need the wording and rows for an owner's own charge. Copy from the template repo.
+- Rollback: revert the commit.
+
 ## [0.9.1] - 2026-12-22
 
 ### Fixed

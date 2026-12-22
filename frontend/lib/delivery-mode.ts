@@ -12,6 +12,8 @@
  * and a failed request must never switch delivery off.
  */
 
+import { formatPrice } from "@/lib/format-price";
+
 export interface DeliveryAwareOrder {
   deliveryEnabled?: boolean | null;
 }
@@ -19,6 +21,19 @@ export interface DeliveryAwareOrder {
 /** False only when the order says so explicitly. */
 export function isDeliveryOrder(order: DeliveryAwareOrder | null | undefined): boolean {
   return order?.deliveryEnabled !== false;
+}
+
+/**
+ * The store delivers this order by its own means and charged for it: placed with the delivery
+ * switch off, with the owner's own delivery charge on it.
+ */
+export function isSelfDeliveredOrder(order: DeliveryAwareOrder & { shippingCharge: number }): boolean {
+  return !isDeliveryOrder(order) && order.shippingCharge > 0;
+}
+
+/** Totals show a delivery row for every delivery order, and otherwise only when one was charged. */
+export function showsDeliveryCharge(order: DeliveryAwareOrder & { shippingCharge: number }): boolean {
+  return isDeliveryOrder(order) || order.shippingCharge > 0;
 }
 
 // ── Customer rules for one order ─────────────────────────────────────────────
@@ -80,11 +95,31 @@ export function deliveryOffOrderNotice(status: string): DeliveryOffOrderNotice {
 /** Short form for list rows and board cards. */
 export const DELIVERY_OFF_ORDER_SHORT = "Delivered outside this store";
 
-/** Shown at checkout when the switch flipped while the page was open. */
-export function deliveryModeChangedMessage(deliveryEnabled: boolean): string {
-  return deliveryEnabled
-    ? "This store now delivers orders, so a delivery charge may apply. Please check your updated total before you pay."
-    : "This store is not arranging delivery right now, so there is no delivery charge and orders are paid online. Please check your updated total before you pay.";
+/** What a new order is charged for delivery, as published in GET /store/config. */
+export interface DeliveryTerms {
+  deliveryEnabled: boolean;
+  selfDeliveryChargePaise: number;
+}
+
+export function sameDeliveryTerms(a: DeliveryTerms, b: DeliveryTerms): boolean {
+  return a.deliveryEnabled === b.deliveryEnabled && a.selfDeliveryChargePaise === b.selfDeliveryChargePaise;
+}
+
+/** Shown at checkout when the switch flipped, or the owner edited the charge, with the page open. */
+export function deliveryTermsChangedMessage(before: DeliveryTerms, now: DeliveryTerms): string {
+  const review = "Please check your updated total before you pay.";
+  if (now.deliveryEnabled) {
+    return `This store now delivers orders, so a delivery charge may apply. ${review}`;
+  }
+  const charge = now.selfDeliveryChargePaise;
+  if (before.deliveryEnabled) {
+    return charge > 0
+      ? `Delivery for this store has changed: the delivery charge is now ${formatPrice(charge)} and orders are paid online. ${review}`
+      : `This store is not arranging delivery right now, so there is no delivery charge and orders are paid online. ${review}`;
+  }
+  return charge > 0
+    ? `The delivery charge is now ${formatPrice(charge)}. ${review}`
+    : `There is no delivery charge any more. ${review}`;
 }
 
 // ── Admin console visibility ─────────────────────────────────────────────────

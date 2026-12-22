@@ -28,7 +28,7 @@ import {
   confirmWithRetry,
   findMatchingSavedAddress,
   getCheckoutSubmitState,
-  hasDeliverySwitchFlipped,
+  haveDeliveryTermsChanged,
   isOutcomeUnknownError,
   isPriceChangedError,
   refreshAfterPriceChange,
@@ -39,7 +39,7 @@ import {
   type SubmitAttemptKeys,
 } from "@/lib/checkout-submit";
 import { buildCheckoutOutcomeUrl } from "@/lib/checkout-outcome";
-import { deliveryModeChangedMessage } from "@/lib/delivery-mode";
+import { deliveryTermsChangedMessage, sameDeliveryTerms, type DeliveryTerms } from "@/lib/delivery-mode";
 import { createIdempotencyKey } from "@/lib/idempotency";
 import { useAuthStore } from "@/stores/auth";
 import { useCartStore } from "@/stores/cart";
@@ -168,13 +168,21 @@ export function CheckoutForm() {
   // Delivery switched off: GST breakup for the entered pincode. Display only; it never gates
   // the button and never changes the total.
   const [taxPreview, setTaxPreview] = useState<{ pincode: string; breakup: DeliveryTaxBreakup } | null>(null);
-  // Set when delivery was switched on or off while this page was open.
+  // Set when delivery was switched on or off, or its charge edited, while this page was open.
   const [deliveryChangeNotice, setDeliveryChangeNotice] = useState<string | null>(null);
   const [couponCode, setCouponCode] = useState("");
   const [couponLoading, setCouponLoading] = useState(false);
   const [couponError, setCouponError] = useState<string | null>(null);
-  const { deliveryEnabled, couponsEnabled, isCodEnabled, minOrderValuePaise, configAvailable } =
-    useStoreConfig();
+  const {
+    deliveryEnabled,
+    selfDeliveryChargePaise,
+    couponsEnabled,
+    isCodEnabled,
+    minOrderValuePaise,
+    configAvailable,
+  } = useStoreConfig();
+  /** No courier, but the owner delivers and charges for it: the address is a delivery address. */
+  const ownerDelivers = !deliveryEnabled && selfDeliveryChargePaise > 0;
   const refreshStoreConfig = useRefreshStoreConfig();
   // Bumped after the mount-time coupon reset so the cart re-syncs from the
   // server AFTER the removal — otherwise an in-flight initial getCart could
@@ -280,23 +288,25 @@ export function CheckoutForm() {
   // Orders are prepaid only while delivery is off, whatever was selected before the switch.
   const paymentMode = deliveryEnabled ? chosenPaymentMode : "PREPAID";
 
-  // The switch flipped while the page was open (settings refresh on focus, on submit, or after
-  // the server refused the order): say so and show totals from a freshly loaded cart. A payment
+  // The switch flipped, or the owner edited the delivery charge, while the page was open (settings
+  // refresh on focus, on submit, or after the server refused the order): say so and show totals from a freshly loaded cart. A payment
   // that is already captured keeps the terms it was made under, so it is left alone.
-  const renderedDeliveryRef = useRef(deliveryEnabled);
+  const renderedDeliveryRef = useRef<DeliveryTerms>({ deliveryEnabled, selfDeliveryChargePaise });
   useEffect(() => {
-    if (renderedDeliveryRef.current === deliveryEnabled) return;
-    renderedDeliveryRef.current = deliveryEnabled;
+    const before = renderedDeliveryRef.current;
+    const now: DeliveryTerms = { deliveryEnabled, selfDeliveryChargePaise };
+    if (sameDeliveryTerms(before, now)) return;
+    renderedDeliveryRef.current = now;
     if (!deliveryEnabled) form.setValue("paymentMode", "PREPAID");
     if (pendingConfirmation) return;
     setCheckoutError(null);
-    setDeliveryChangeNotice(deliveryModeChangedMessage(deliveryEnabled));
+    setDeliveryChangeNotice(deliveryTermsChangedMessage(before, now));
     void getCart(useAuthStore.getState().accessToken ?? accessToken)
       .then(setCart)
       .catch(() => {
         // Keep the last known cart. The backend prices the order again on submit.
       });
-  }, [accessToken, deliveryEnabled, form, pendingConfirmation, setCart]);
+  }, [accessToken, deliveryEnabled, form, pendingConfirmation, selfDeliveryChargePaise, setCart]);
 
   // The customer usually learns about the change by pressing Place Order, far below the alerts.
   const deliveryNoticeRef = useRef<HTMLDivElement>(null);
@@ -529,6 +539,7 @@ export function CheckoutForm() {
     deliveryEnabled,
     cartTotalPaise: cartPayableTotal,
     quotedShippingPaise: activeQuote ? activeQuote.shippingCharge : null,
+    selfDeliveryChargePaise,
   });
   /** With delivery off there is nothing left to add, so the total is final, not an estimate. */
   const totalIsComplete = !deliveryEnabled || hasShippingQuote;
@@ -673,12 +684,12 @@ export function CheckoutForm() {
         setSubmitting(false);
         return;
       }
-      const [deliverySwitchFlipped, pincodeResult] = await Promise.all([
-        hasDeliverySwitchFlipped(deliveryEnabled, refreshStoreConfig),
-        // No pincode gate while delivery is off: the address only goes on the invoice.
+      const [deliveryTermsChanged, pincodeResult] = await Promise.all([
+        haveDeliveryTermsChanged({ deliveryEnabled, selfDeliveryChargePaise }, refreshStoreConfig),
+        // No pincode gate while delivery is off: no courier has to serve it.
         deliveryEnabled ? checkPincodeServiceability(values.pincode) : null,
       ]);
-      if (deliverySwitchFlipped) {
+      if (deliveryTermsChanged) {
         // The total on screen is out of date. The effect above explains it and reloads the cart;
         // the customer reviews the new total before anything is charged.
         setSubmitting(false);
@@ -720,7 +731,7 @@ export function CheckoutForm() {
 
       const quoteFields = {
         notes: values.notes,
-        ...buildDeliveryQuoteFields(deliveryEnabled, activeQuote),
+        ...buildDeliveryQuoteFields({ deliveryEnabled, selfDeliveryChargePaise }, activeQuote),
       };
       const destination = addressId ? { addressId } : { shippingAddress: enteredAddress };
 
@@ -823,7 +834,7 @@ export function CheckoutForm() {
         submitKeysRef.current = settleSubmitAttemptKeys(attemptKeys, err);
       }
       reportSubmitError(err);
-      // If the refusal came from a flipped delivery switch, the refreshed settings replace this
+      // If the refusal came from changed delivery terms, the refreshed settings replace this
       // error with an explanation and the updated total.
       if (shouldRecheckDeliverySwitch(err)) void refreshStoreConfig();
       setSubmitting(false);
@@ -835,8 +846,8 @@ export function CheckoutForm() {
   const labelCls = "block text-sm font-medium text-foreground";
   const fieldCls = "grid gap-1.5";
   const errorTextCls = "text-xs text-destructive";
-  // Browser autofill section: the address is only a billing address while delivery is off.
-  const addressSection = deliveryEnabled ? "shipping" : "billing";
+  // Browser autofill section: only a billing address when this store does not deliver the order.
+  const addressSection = deliveryEnabled || ownerDelivers ? "shipping" : "billing";
   const { errors } = form.formState;
   /** aria wiring: invalid state + description pointing at the field's error text. */
   const fieldA11y = (name: AddressFieldName) =>
@@ -886,19 +897,21 @@ export function CheckoutForm() {
           </div>
         ) : null}
 
-        {/* ── Address (delivery, or billing and contact when delivery is off) ── */}
+        {/* ── Address (delivery, or billing and contact when the store does not deliver) ── */}
         <div className="overflow-hidden rounded-xl border border-border bg-card">
           <div className="border-b border-border bg-muted px-5 py-3.5">
             <h2 className="flex items-center gap-2 text-sm font-bold text-primary">
               <MapPin className="size-4 text-accent" aria-hidden />
-              {deliveryEnabled ? "Shipping Details" : "Billing and contact details"}
+              {deliveryEnabled ? "Shipping Details" : ownerDelivers ? "Delivery details" : "Billing and contact details"}
             </h2>
           </div>
 
           <div className="grid gap-4 p-5">
             {deliveryEnabled ? null : (
               <p className="text-sm text-muted-foreground">
-                Used for your invoice, and so the store can contact you about this order.
+                {ownerDelivers
+                  ? "Where your order is delivered. Also used for your invoice."
+                  : "Used for your invoice, and so the store can contact you about this order."}
               </p>
             )}
             {/* Saved Addresses */}
@@ -1201,7 +1214,7 @@ export function CheckoutForm() {
         <div className="overflow-hidden rounded-xl border border-border bg-card">
           <div className="border-b border-border bg-muted px-5 py-3.5">
             <h2 className="flex items-center gap-2 text-sm font-bold text-primary">
-              {deliveryEnabled ? (
+              {deliveryEnabled || ownerDelivers ? (
                 <Truck className="size-4 text-accent" aria-hidden />
               ) : (
                 <Receipt className="size-4 text-accent" aria-hidden />
@@ -1226,7 +1239,7 @@ export function CheckoutForm() {
                 <span className="font-bold">Free shipping</span>
               </div>
             )}
-            {/* Absent, not "Free", while delivery is off: the store is not shipping anything. */}
+            {/* Delivery off: the owner's own charge, or no row at all (never "Free"). */}
             {deliveryEnabled ? (
               <div className="flex items-center justify-between">
                 <span className="text-muted-foreground">Shipping</span>
@@ -1241,6 +1254,11 @@ export function CheckoutForm() {
                           : "—"
                         : <span className="text-xs text-muted-foreground">Enter pincode</span>}
                 </span>
+              </div>
+            ) : ownerDelivers ? (
+              <div className="flex items-center justify-between">
+                <span className="text-muted-foreground">Delivery charge</span>
+                <span className="font-semibold text-primary">{formatPrice(selfDeliveryChargePaise)}</span>
               </div>
             ) : null}
             {shippingQuoteError && (

@@ -13,18 +13,26 @@ import { toast } from "@/lib/toast";
 import { Truck, MapPin, IndianRupee, AlertTriangle, Loader2, Package, Settings } from "lucide-react";
 import { BoxPresetsPanel } from "@/components/admin/BoxPresetsPanel";
 
+/** Paise → rupees for an input. Zero shows as empty; whole rupees show without decimals. */
+function paiseToRupeesInput(paise: number): string {
+  if (!paise) return "";
+  return paise % 100 === 0 ? String(paise / 100) : (paise / 100).toFixed(2);
+}
+
 export function ShippingSettingsPanel() {
   const api = useAuthenticatedApi();
   const { adminUser } = useAdminAuth();
   const canWrite = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.settingsWrite);
   const refetchKey = useRefetchKey();
-  // While delivery is off only the pincode (GST place of supply) and the order minimum apply.
+  // While delivery is off only the pincode (GST place of supply), the order minimum and the
+  // owner's own delivery charge apply.
   const { deliveryEnabled } = useAdminDelivery();
 
   const [settings, setSettings] = useState<AdminShippingSettings | null>(null);
   const [pickupPincode, setPickupPincode] = useState("");
   // Displayed and entered in rupees (₹). Multiplied ×100 on save, divided ÷100 on load.
   const [minOrderValueRupees, setMinOrderValueRupees] = useState("");
+  const [deliveryChargeRupees, setDeliveryChargeRupees] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
@@ -44,9 +52,8 @@ export function ShippingSettingsPanel() {
         if (!cancelled) {
           setSettings(result);
           setPickupPincode(result.pickupPincode);
-          // Convert paise → rupees for display. Show as integer if divisible by 100.
-          const rupees = result.minOrderValuePaise / 100;
-          setMinOrderValueRupees(rupees === 0 ? "" : String(Number.isInteger(rupees) ? rupees : rupees.toFixed(2)));
+          setMinOrderValueRupees(paiseToRupeesInput(result.minOrderValuePaise));
+          setDeliveryChargeRupees(paiseToRupeesInput(result.selfDeliveryChargePaise));
         }
       })
       .catch((err) => {
@@ -69,12 +76,19 @@ export function ShippingSettingsPanel() {
       const updated = await api<AdminShippingSettings>("/admin/settings/shipping", {
         method: "PATCH",
         idempotencyKey: createIdempotencyKey(),
-        body: JSON.stringify({ pickupPincode, minOrderValuePaise }),
+        body: JSON.stringify({
+          pickupPincode,
+          minOrderValuePaise,
+          // Sent only from the screen that shows it, so saving with delivery on never touches it.
+          ...(deliveryEnabled
+            ? {}
+            : { selfDeliveryChargePaise: Math.round(parseFloat(deliveryChargeRupees || "0") * 100) }),
+        }),
       });
       setSettings(updated);
       // Reflect any server-normalised value back
-      const rupees = updated.minOrderValuePaise / 100;
-      setMinOrderValueRupees(rupees === 0 ? "" : String(Number.isInteger(rupees) ? rupees : rupees.toFixed(2)));
+      setMinOrderValueRupees(paiseToRupeesInput(updated.minOrderValuePaise));
+      setDeliveryChargeRupees(paiseToRupeesInput(updated.selfDeliveryChargePaise));
       setSuccess(deliveryEnabled ? "Shipping settings updated successfully." : "Settings updated successfully.");
       setTimeout(() => setSuccess(null), 4000);
     } catch (err) {
@@ -90,12 +104,12 @@ export function ShippingSettingsPanel() {
     <div className="space-y-6">
       <div>
         <h3 className="text-lg font-medium text-foreground">
-          {deliveryEnabled ? "Shipping Settings" : "Store pincode and minimum order"}
+          {deliveryEnabled ? "Shipping Settings" : "Delivery charge and order rules"}
         </h3>
         <p className="text-sm text-muted-foreground">
           {deliveryEnabled
             ? "Manage fulfillment parameters including the origin pickup pincode and free/minimum order value thresholds."
-            : "Delivery is switched off for this store, so courier settings are hidden. These two settings still apply to every order."}
+            : "Courier delivery is switched off for this store, so you deliver orders your own way. These settings apply to every new order."}
         </p>
       </div>
 
@@ -140,6 +154,31 @@ export function ShippingSettingsPanel() {
             </h4>
             
             <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2">
+              {deliveryEnabled ? null : (
+                <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground sm:col-span-2">
+                  Delivery charge per order (₹)
+                  <div className="relative">
+                    <span className="absolute inset-y-0 left-0 flex items-center pl-3 text-muted-foreground/60 select-none">
+                      <IndianRupee className="h-4 w-4" />
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100000}
+                      step="0.01"
+                      placeholder="0"
+                      className={`${inputClass} pl-10`}
+                      value={deliveryChargeRupees}
+                      onChange={(event) => setDeliveryChargeRupees(event.target.value)}
+                    />
+                  </div>
+                  <span className="text-xs text-muted-foreground/80">
+                    Added once to every order. Customers see it at checkout, pay it online with the order, and it
+                    is shown on the invoice. Leave empty to charge nothing. Orders already placed do not change.
+                  </span>
+                </label>
+              )}
+
               <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground">
                 {deliveryEnabled ? "Pickup Pincode (Origin Pincode)" : "Store pincode"}
                 <div className="relative">

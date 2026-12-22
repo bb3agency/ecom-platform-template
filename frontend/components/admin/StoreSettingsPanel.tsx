@@ -710,7 +710,7 @@ export function StoreSettingsPanel() {
                 included in your GST-inclusive prices, carved out per line — the grand total
                 always stays exactly what the customer paid, and invoices are titled TAX
                 INVOICE. Within-state vs out-of-state is classified automatically from your
-                store pincode (Settings, {deliveryEnabled ? "Shipping" : "Store pincode & minimum order"})
+                store pincode (Settings, {deliveryEnabled ? "Shipping" : "Delivery charge & order rules"})
                 against the pincode the customer enters at checkout. When off, your price is billed as-is with no tax rows anywhere and
                 invoices render as a plain INVOICE. Until you set it, this follows your
                 GSTIN: on when a GSTIN is filled in below, off otherwise.

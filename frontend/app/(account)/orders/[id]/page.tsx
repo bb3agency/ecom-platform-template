@@ -24,7 +24,12 @@ import {
   type OrderSummary,
   type OrderLineItem,
 } from "@/lib/orders-api";
-import { canRequestOrderReturn, isDeliveryOrder } from "@/lib/delivery-mode";
+import {
+  canRequestOrderReturn,
+  isDeliveryOrder,
+  isSelfDeliveredOrder,
+  showsDeliveryCharge,
+} from "@/lib/delivery-mode";
 import { getReturnRequestErrorMessage } from "@/lib/delivery-errors";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { formatPrice } from "@/lib/format-price";
@@ -303,6 +308,8 @@ export default function AccountOrderDetailPage() {
     latestReturn !== null && ["REQUESTED", "APPROVED", "PICKED_UP"].includes(latestReturn.status);
   // The order's own flag, not the live store switch: it was fixed when the order was placed.
   const deliveredByStore = isDeliveryOrder(order);
+  /** No courier, but the owner charged for delivering it. */
+  const deliveredByOwner = isSelfDeliveredOrder(order);
   const canRequestReturn = 
     canRequestOrderReturn(order, { returnsEnabled, deliveryEnabled }) && !hasOpenReturn;
 
@@ -377,8 +384,9 @@ export default function AccountOrderDetailPage() {
 
         {!deliveredByStore && order.status === "CONFIRMED" && (
           <div className="mt-4 rounded-xl border border-[#dbe8d8] bg-[#eff5ee] px-3.5 py-2.5 text-sm text-[#23403d]">
-            Your order is confirmed and paid. Delivery is arranged outside this website, so there is no
-            tracking here.
+            {deliveredByOwner
+              ? "Your order is confirmed and paid. The store delivers it directly, so there is no tracking here."
+              : "Your order is confirmed and paid. Delivery is arranged outside this website, so there is no tracking here."}
           </div>
         )}
 
@@ -484,10 +492,10 @@ export default function AccountOrderDetailPage() {
               <span className="font-medium text-[#00aa63]">-{formatPrice(order.discountAmount)}</span>
             </div>
           )}
-          {/* Absent, not "Free", when the store does not deliver this order. */}
-          {deliveredByStore && (
+          {/* Absent, not "Free", when the store does not deliver this order and charged nothing. */}
+          {showsDeliveryCharge(order) && (
             <div className="flex items-center justify-between gap-3">
-              <span className="text-[#767676]">Shipping</span>
+              <span className="text-[#767676]">{deliveredByOwner ? "Delivery charge" : "Shipping"}</span>
               <span className="font-medium text-[#23403d]">
                 {order.shippingCharge > 0 ? formatPrice(order.shippingCharge) : "Free"}
               </span>
@@ -530,7 +538,7 @@ export default function AccountOrderDetailPage() {
       {addr ? (
         <DetailCard
           icon={<MapPin className="size-4" aria-hidden />}
-          title={deliveredByStore ? "Shipping Address" : "Billing Address"}
+          title={deliveredByStore ? "Shipping Address" : deliveredByOwner ? "Delivery Address" : "Billing Address"}
         >
           <address className="text-sm not-italic leading-relaxed text-[#767676]">
             <p className="font-bold text-[#23403d]">{addr.fullName}</p>

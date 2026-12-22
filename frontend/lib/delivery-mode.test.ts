@@ -7,12 +7,15 @@ import {
   canReviewOrder,
   deliveryOffOrderNotice,
   filterAdminNavForDelivery,
+  deliveryTermsChangedMessage,
   isDeliveryOrder,
+  isSelfDeliveredOrder,
   isProductWeightRequired,
   readDeliveryOrdersTotal,
   resolveOpenDeliveryOrders,
   shouldOfferFreeShippingCoupon,
   shouldShowShipments,
+  showsDeliveryCharge,
 } from "./delivery-mode";
 
 describe("isDeliveryOrder", () => {
@@ -50,6 +53,27 @@ describe("reviews and returns", () => {
     expect(canRequestOrderReturn(order, { returnsEnabled: false, deliveryEnabled: false })).toBe(true);
     // Delivery on: the flag is the merchant's own choice again.
     expect(canRequestOrderReturn(order, { returnsEnabled: false, deliveryEnabled: true })).toBe(false);
+  });
+});
+
+describe("the owner's own delivery charge", () => {
+  it("shows a delivery row when it was charged, and none when it was not", () => {
+    const off = { deliveryEnabled: false };
+    expect(showsDeliveryCharge({ ...off, shippingCharge: 5_000 })).toBe(true);
+    expect(showsDeliveryCharge({ ...off, shippingCharge: 0 })).toBe(false);
+    expect(showsDeliveryCharge({ deliveryEnabled: true, shippingCharge: 0 })).toBe(true);
+    expect(isSelfDeliveredOrder({ ...off, shippingCharge: 5_000 })).toBe(true);
+    expect(isSelfDeliveredOrder({ deliveryEnabled: true, shippingCharge: 5_000 })).toBe(false);
+  });
+
+  it("tells the shopper what changed while checkout was open", () => {
+    const off = (selfDeliveryChargePaise: number) => ({ deliveryEnabled: false, selfDeliveryChargePaise });
+    const on = { deliveryEnabled: true, selfDeliveryChargePaise: 0 };
+    expect(deliveryTermsChangedMessage(off(5_000), off(8_000))).toContain("now ₹80");
+    expect(deliveryTermsChangedMessage(off(5_000), off(0))).toContain("no delivery charge any more");
+    expect(deliveryTermsChangedMessage(on, off(5_000))).toContain("now ₹50");
+    expect(deliveryTermsChangedMessage(on, off(0))).toContain("no delivery charge");
+    expect(deliveryTermsChangedMessage(off(5_000), on)).toContain("now delivers");
   });
 });
 
@@ -105,7 +129,7 @@ describe("admin settings links", () => {
 
   it("keeps the GST pincode and minimum order reachable, without calling it Shipping", () => {
     const link = getAdminSettingsLinks(false).find((l) => l.href === "/admin/settings/shipping");
-    expect(link?.label).toBe("Store pincode & minimum order");
+    expect(link?.label).toBe("Delivery charge & order rules");
     expect(getAdminSettingsLinks(false).map((l) => l.label).join(" ")).not.toMatch(/shipping|cash on delivery/i);
   });
 });
