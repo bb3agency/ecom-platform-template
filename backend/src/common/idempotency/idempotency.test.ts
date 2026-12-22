@@ -80,6 +80,28 @@ describe('idempotency middleware', () => {
     );
   });
 
+  it('replays prepare-checkout with its checkoutSessionId intact, without storing credentials', async () => {
+    const { request, prisma } = createRequest();
+    request.idempotencyContext = { id: 'idem_1', route: '/api/v1/payments/prepare-checkout' };
+    const longNote = ` ${'x'.repeat(900)} `;
+    const response = {
+      checkoutSessionId: 'checkout:session:abc',
+      amount: 9000,
+      mobileOtpSignupEnabled: true,
+      a: { b: { c: { d: { e: { f: { deep: longNote } } } } } }
+    };
+
+    await idempotencyOnSend(
+      request,
+      { statusCode: 200 } as unknown as IdempotencyOnSendReply,
+      JSON.stringify({ ...response, accessToken: 'jwt' })
+    );
+
+    const [call] = prisma.idempotencyRecord.update.mock.calls as unknown as Array<[{ data: { responsePayload: unknown } }]>;
+    // Exactly what the client got the first time; only the credential is withheld.
+    expect(call?.[0].data.responsePayload).toEqual({ ...response, accessToken: '[REDACTED]' });
+  });
+
   it('marks 5xx responses as FAILED', async () => {
     const { request, prisma } = createRequest();
     request.idempotencyContext = { id: 'idem_x', route: '/api/v1/orders' };

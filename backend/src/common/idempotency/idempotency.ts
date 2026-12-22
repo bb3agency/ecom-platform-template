@@ -4,7 +4,7 @@ import { FastifyReply, FastifyRequest } from 'fastify';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { recordIdempotencyHit } from '@common/observability/metrics';
-import { redactSensitiveData } from '@common/security/redaction';
+import { redactForReplay } from '@common/security/redaction';
 
 const IDEMPOTENCY_TTL_HOURS = 24;
 const IDEMPOTENCY_HEADER = 'idempotency-key';
@@ -330,7 +330,7 @@ export async function idempotencyOnSend(
     typeof payload === 'string'
       ? parseJsonPayload(payload)
       : (payload as Prisma.InputJsonValue | null) ?? Prisma.JsonNull;
-  const sanitizedPayload = redactSensitiveData(parsedPayload) as Prisma.InputJsonValue;
+  const sanitizedPayload = redactForReplay(parsedPayload) as Prisma.InputJsonValue;
   await request.server.prisma.idempotencyRecord.update({
     where: { id: request.idempotencyContext.id },
     data: {
