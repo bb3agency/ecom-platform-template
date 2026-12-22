@@ -279,9 +279,22 @@ export class AuthService {
    * for session continuity. Client-supplied fingerprint headers remain ignored for
    * binding (spoofable), so the signed JWT + jti lookup and the full-token SHA-256 hash stay the stolen-cookie defense.
    */
+  /**
+   * Ties a session to the kind of browser it started in. Version and build numbers are left out:
+   * browsers update themselves every few weeks, and each update used to end every session.
+   */
   private deriveDeviceKeyHash(context?: LoginContext): string {
     const userAgent = context?.risk?.userAgent?.trim() || 'unknown-agent';
-    return stableHash(`ua|${userAgent}`);
+    const browser = userAgent.replace(/Build\/[^;)\s]+/g, 'Build').replace(/\d+(?:[._]\d+)*/g, '#');
+    return stableHash(`ua|${browser}`);
+  }
+
+  /** Also accepts the exact browser string, which is what sessions from before the change hold. */
+  private isSameDevice(storedHash: string, context?: LoginContext): boolean {
+    const userAgent = context?.risk?.userAgent?.trim() || 'unknown-agent';
+    return (
+      storedHash === this.deriveDeviceKeyHash(context) || storedHash === stableHash(`ua|${userAgent}`)
+    );
   }
 
   /** Always server-made: a client-chosen id could merge or split the token families that logout and reuse detection revoke. */
@@ -1548,7 +1561,7 @@ export class AuthService {
     }
     const deviceContext = this.deriveTokenIssueContext(context);
     const isMatch = await refreshTokenMatchesHash(refreshToken, tokenRecord.tokenHash);
-    if (!isMatch || tokenRecord.deviceKeyHash !== deviceContext.deviceKeyHash) {
+    if (!isMatch || !this.isSameDevice(tokenRecord.deviceKeyHash, context)) {
       await this.fastify.prisma.refreshToken.updateMany({
         where: {
           userId: payload.sub,
@@ -1594,7 +1607,7 @@ export class AuthService {
 
     const issued = await this.issueTokensForUser(user, {
       sessionId: payload.sid,
-      deviceKeyHash: tokenRecord.deviceKeyHash
+      deviceKeyHash: deviceContext.deviceKeyHash
     });
     return {
       accessToken: issued.accessToken,
