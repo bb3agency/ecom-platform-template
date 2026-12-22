@@ -153,6 +153,7 @@ export function OpsUsersPanel() {
         open={target !== null}
         onOpenChange={(open) => (!open ? setTarget(null) : undefined)}
         action="user-deactivate"
+        targetId={target?.id}
         title="Deactivate this operator?"
         description="They're signed out and can't sign in again. To restore access, send a new invite."
         confirmLabel="Deactivate"

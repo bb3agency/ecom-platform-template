@@ -226,6 +226,18 @@ function getOpsOtpErrorMessage(error: ApiError): string | null {
     return 'The verification code is incorrect. Click "Send OTP to email" to request a new code.';
   }
 
+  if (hintKey === "ops_ip_not_allowed") {
+    return "This network isn't on your account's IP allowlist. Connect from an allowed network, or ask the platform owner for help.";
+  }
+
+  if (
+    hintKey === "ops_otp_target_mismatch" ||
+    hintKey === "ops_otp_action_mismatch" ||
+    hintKey === "ops_otp_challenge_not_found"
+  ) {
+    return "That code was sent for a different action. Send a new code and try again.";
+  }
+
   if (hintKey === "ops_otp_expired" || (error.code === "TOKEN_EXPIRED" && serverMessage.includes("otp challenge"))) {
     return 'Your verification code has expired. Click "Send OTP to email" to request a new code.';
   }
@@ -260,6 +272,9 @@ export function getApiErrorMessageWithHint(error: unknown): string {
   const message = getApiErrorMessage(error);
   if (error instanceof ApiError) {
     const hintKey = readHintKey(error);
+    if (hintKey === "ops_audit_chain_lock_timeout") {
+      return ERROR_MESSAGES.ops_audit_chain_lock_timeout;
+    }
     if (
       hintKey === "ops_otp_challenge_not_pending" ||
       hintKey === "ops_otp_challenge_consumed_concurrently"
@@ -384,6 +399,15 @@ export function isOpsOtpVerificationError(error: unknown): boolean {
   return false;
 }
 
+/** The audit log was busy and nothing was changed: the same request can be sent again with the same code. */
+export function isOpsAuditLockTimeout(error: unknown): boolean {
+  return error instanceof ApiError && readHintKey(error) === "ops_audit_chain_lock_timeout";
+}
+
+export function isOpsIpNotAllowed(error: unknown): boolean {
+  return error instanceof ApiError && readHintKey(error) === "ops_ip_not_allowed";
+}
+
 export function isOpsOtpChallengeConsumed(error: unknown): boolean {
   if (!(error instanceof ApiError)) {
     return false;
@@ -392,6 +416,9 @@ export function isOpsOtpChallengeConsumed(error: unknown): boolean {
   if (
     hintKey === "ops_otp_challenge_not_pending" ||
     hintKey === "ops_otp_challenge_consumed_concurrently" ||
+    hintKey === "ops_otp_target_mismatch" ||
+    hintKey === "ops_otp_action_mismatch" ||
+    hintKey === "ops_otp_challenge_not_found" ||
     hintKey === "ops_otp_expired"
   ) {
     return true;

@@ -300,6 +300,7 @@ export function OpsInvitesPanel({ initialInvite = null }: OpsInvitesPanelProps) 
         open={revoke !== null}
         onOpenChange={(open) => (!open ? setRevoke(null) : undefined)}
         action="invite-revoke"
+        targetId={revoke?.row.id}
         title="Revoke this invite?"
         description="The setup link stops working immediately. You can send a new invite later."
         confirmLabel="Revoke invite"

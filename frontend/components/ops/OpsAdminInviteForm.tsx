@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import type { z } from "zod";
+import { OpsPermissionMatrix } from "@/components/ops/OpsPermissionMatrix";
 import { OpsField } from "@/components/ops/ui/ops-ui";
 import { Notice } from "@/components/ui/console";
 import { Button } from "@/components/ui/button";
@@ -19,8 +20,6 @@ import {
   type InviteFormProps,
 } from "@/components/ops/ops-invite-form-utils";
 
-const ALL_ADMIN_PERMISSIONS: string[] = Object.values(ADMIN_PERMISSIONS);
-const READ_ONLY_PERMISSIONS = ALL_ADMIN_PERMISSIONS.filter((p) => p.endsWith(":read"));
 const DEFAULT_PERMISSIONS = [
   ADMIN_PERMISSIONS.productsRead,
   ADMIN_PERMISSIONS.ordersRead,
@@ -28,20 +27,6 @@ const DEFAULT_PERMISSIONS = [
   ADMIN_PERMISSIONS.settingsRead,
   ADMIN_PERMISSIONS.analyticsRead,
 ];
-
-/** "orders:read" → area "orders", action "read". Grouped so the form reads as a matrix, not 25 loose boxes. */
-const PERMISSION_GROUPS: Array<{ area: string; permissions: string[] }> = (() => {
-  const groups = new Map<string, string[]>();
-  for (const permission of ALL_ADMIN_PERMISSIONS) {
-    const area = permission.split(":")[0] ?? permission;
-    groups.set(area, [...(groups.get(area) ?? []), permission]);
-  }
-  return [...groups.entries()].map(([area, permissions]) => ({ area, permissions }));
-})();
-
-function capitalize(value: string): string {
-  return value.charAt(0).toUpperCase() + value.slice(1);
-}
 
 export function OpsAdminInviteForm({ onCreated, onCancel }: InviteFormProps) {
   const [permissions, setPermissions] = useState<string[]>(DEFAULT_PERMISSIONS);
@@ -52,10 +37,6 @@ export function OpsAdminInviteForm({ onCreated, onCancel }: InviteFormProps) {
     mode: "onTouched",
   });
   const { errors, isSubmitting } = form.formState;
-
-  function toggle(permission: string) {
-    setPermissions((prev) => (prev.includes(permission) ? prev.filter((p) => p !== permission) : [...prev, permission]));
-  }
 
   const onSubmit = form.handleSubmit(async (values) => {
     if (permissions.length === 0) {
@@ -102,45 +83,7 @@ export function OpsAdminInviteForm({ onCreated, onCancel }: InviteFormProps) {
           <Input {...fieldProps("invite-admin-url", errors.setupBaseUrl?.message)} inputMode="url" {...form.register("setupBaseUrl")} />
         </OpsField>
 
-        <fieldset className="flex min-w-0 flex-col gap-3">
-          <legend className="text-sm font-medium text-foreground">Permissions</legend>
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
-            <span className="text-muted-foreground tabular">{permissions.length} selected</span>
-            <Button type="button" variant="link" size="sm" className="h-auto px-0" onClick={() => setPermissions(READ_ONLY_PERMISSIONS)}>
-              View only
-            </Button>
-            <Button type="button" variant="link" size="sm" className="h-auto px-0" onClick={() => setPermissions(ALL_ADMIN_PERMISSIONS)}>
-              Everything
-            </Button>
-            <Button type="button" variant="link" size="sm" className="h-auto px-0" onClick={() => setPermissions([])}>
-              None
-            </Button>
-          </div>
-          <div className="divide-y divide-border rounded-lg border border-border">
-            {PERMISSION_GROUPS.map((group) => (
-              <div key={group.area} className="flex min-w-0 flex-col gap-1.5 px-3 py-2.5 sm:flex-row sm:items-center sm:gap-4">
-                <p className="w-28 shrink-0 text-sm font-medium text-foreground">{capitalize(group.area)}</p>
-                <div className="flex min-w-0 flex-wrap gap-x-4 gap-y-1">
-                  {group.permissions.map((permission) => {
-                    const action = permission.split(":")[1] ?? permission;
-                    return (
-                      <label key={permission} className="flex min-h-9 cursor-pointer items-center gap-2 text-sm text-foreground">
-                        <input
-                          type="checkbox"
-                          checked={permissions.includes(permission)}
-                          onChange={() => toggle(permission)}
-                          className="size-4 accent-primary"
-                          aria-label={`${capitalize(group.area)}: ${action}`}
-                        />
-                        {capitalize(action)}
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-            ))}
-          </div>
-        </fieldset>
+        <OpsPermissionMatrix value={permissions} onChange={setPermissions} />
         {submitError ? <Notice tone="danger">{submitError}</Notice> : null}
       </SheetBody>
       <SheetFooter>
