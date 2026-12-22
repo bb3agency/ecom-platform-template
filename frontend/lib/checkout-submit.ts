@@ -12,20 +12,46 @@ import type { CheckoutPaymentMode } from "@/lib/orders-api";
 // ── Retryable errors ─────────────────────────────────────────────────────────
 
 /**
+ * `details.hintKey` of a 409 CONFLICT that does not tell us the request was refused:
+ * - `request_in_progress`: the same request is still running;
+ * - `request_failed`: the label older backends put on every CONFLICT, running or refused.
+ */
+const UNSETTLED_CONFLICT_HINTS: ReadonlySet<unknown> = new Set([
+  undefined,
+  "request_in_progress",
+  "request_failed",
+]);
+
+/**
  * True when the request may have reached (or may still be running on) the
  * backend and the SAME request should be retried with the SAME idempotency key:
- * client timeout, network failure, 5xx/503, and 409 "already processing".
- * 4xx answers are final — the backend caches them against the key, so retrying
- * a corrected request needs a fresh key.
+ * client timeout, network failure, 5xx/503, and a 409 for a request that is still
+ * being processed. Any other CONFLICT ("another refund is not finished yet") is a
+ * refusal: nothing happened, and trying again is a new request with a new key.
  */
 export function isRetryableCheckoutError(error: unknown): boolean {
   if (error instanceof ApiError) {
     if (error.code === "REQUEST_TIMEOUT" || error.status === 408) return true;
-    if (error.status === 409 && error.code === "CONFLICT") return true;
+    if (error.status === 409 && error.code === "CONFLICT") {
+      return UNSETTLED_CONFLICT_HINTS.has(error.details?.hintKey);
+    }
     return error.status >= 500;
   }
   // fetch() rejects with a TypeError on network failure (offline, DNS, reset).
   return error instanceof TypeError;
+}
+
+/**
+ * Whether the next identical try must send the same idempotency key.
+ * `outcomeUnknown`: an earlier try with this key may have gone through. A rate limit or an
+ * ended session is answered before the backend looks the key up, so it says nothing about
+ * that try, and a new key could then perform the action twice.
+ */
+export function keepsIdempotencyKey(error: unknown, outcomeUnknown: boolean): boolean {
+  if (isRetryableCheckoutError(error)) return true;
+  return (
+    outcomeUnknown && error instanceof ApiError && (error.status === 401 || error.status === 429)
+  );
 }
 
 /** Outcome unknown: the order may have been created even though we got no answer. */
@@ -108,6 +134,8 @@ export interface SubmitAttemptKeys {
   prepareKey: string;
   /** Set after a retryable failure: the next identical submit replays these keys. */
   reusable: boolean;
+  /** An earlier try with these keys may have gone through. */
+  outcomeUnknown?: boolean;
 }
 
 /**
@@ -132,7 +160,8 @@ export function settleSubmitAttemptKeys(
   keys: SubmitAttemptKeys,
   error: unknown,
 ): SubmitAttemptKeys {
-  return { ...keys, reusable: isRetryableCheckoutError(error) };
+  const keep = keepsIdempotencyKey(error, keys.outcomeUnknown ?? false);
+  return { ...keys, reusable: keep, outcomeUnknown: keep };
 }
 
 export interface CheckoutFingerprintInput {

@@ -50,6 +50,7 @@ function build(
     paymentMode?: 'COD' | 'PREPAID';
     provider?: 'LOCAL' | 'SHIPROCKET';
     payment?: Partial<PaymentRow>;
+    otherReturns?: Array<{ id: string; status: string; items: Array<Record<string, unknown>> }>;
   } = {}
 ) {
   const cod = opts.paymentMode === 'COD';
@@ -74,12 +75,18 @@ function build(
     subtotal: 30000,
     discountAmount: 0,
     updatedAt: new Date(0),
-    items: [{ id: 'oi_1', variantId: 'v1', quantity: 3, unitPrice: 10000 }],
+    items: [{ id: 'oi_1', variantId: 'v1', quantity: 3, unitPrice: 10000, totalPrice: 30000 }],
     invoice: null,
     shipment: null,
     statusHistory: [
       { id: 'h1', fromStatus: null, toStatus: 'CONFIRMED', triggeredBy: 'PREPAID_CONFIRMED', note: null, createdAt: new Date(0) }
     ]
+  };
+  const returnRow = {
+    id: 'rr_1',
+    orderId: 'order_1',
+    status: 'PICKED_UP',
+    items: [{ orderItemId: 'oi_1', quantity: 1 }] as Array<Record<string, unknown>>
   };
   const history: Array<{ fromStatus: string; toStatus: string; note: string }> = [];
   const outbox: Array<{ jobName: string; jobId: string; payload: Record<string, unknown> }> = [];
@@ -87,6 +94,7 @@ function build(
   const view = () => ({ ...order, payment: { ...payment } });
 
   const db = {
+    $queryRaw: vi.fn(async () => []),
     order: {
       findUnique: vi.fn(async () => view()),
       findUniqueOrThrow: vi.fn(async () => view())
@@ -124,13 +132,12 @@ function build(
       create: vi.fn(async (args: { data: (typeof outbox)[number] }) => void outbox.push(args.data))
     },
     returnRequest: {
-      findUnique: vi.fn(async () => ({
-        id: 'rr_1',
-        orderId: 'order_1',
-        status: 'PICKED_UP',
-        items: [{ orderItemId: 'oi_1', quantity: 1 }]
-      })),
-      updateMany: vi.fn(async () => ({ count: 1 })),
+      findUnique: vi.fn(async () => ({ ...returnRow })),
+      findMany: vi.fn(async () => [returnRow, ...(opts.otherReturns ?? [])].filter((row) => row.status === 'REFUNDED')),
+      updateMany: vi.fn(async (args: { data: Partial<typeof returnRow> }) => {
+        Object.assign(returnRow, args.data);
+        return { count: 1 };
+      }),
       findUniqueOrThrow: vi.fn(async () => ({
         id: 'rr_1',
         orderId: 'order_1',
@@ -156,9 +163,10 @@ function build(
     inventoryAdjustment: { create: vi.fn(async () => ({ id: 'adj_1' })) },
     $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(db))
   };
+  const notify = vi.fn();
   const fastify = {
     prisma: db,
-    queues: { notifications: { add: vi.fn() } },
+    queues: { notifications: { add: notify } },
     log: { error: vi.fn(), warn: vi.fn(), info: vi.fn() },
     redis: null
   } as unknown as FastifyInstance;
@@ -171,7 +179,7 @@ function build(
   }) as never);
   vi.spyOn(service, 'adminGetOrderById').mockImplementation((async () => buildRefundOwed(view())) as never);
   const jobs = () => outbox.filter((row) => row.jobName === 'initiate-razorpay-refund');
-  return { service, db, payment, order, history, outbox, jobs, manual };
+  return { service, db, payment, order, history, outbox, jobs, manual, notify };
 }
 
 const upi = (amountPaise: number, reference = 'UTR1') => ({ amountPaise, method: 'UPI' as const, reference });
@@ -200,6 +208,28 @@ describe('return refunds record the exact debt', () => {
     });
   });
 
+  const settled = (id: string, refundPaise: number) => ({
+    id,
+    status: 'REFUNDED',
+    items: [{ orderItemId: 'oi_1', quantity: 1, refundPaise }]
+  });
+  it.each([
+    ['the one return', {}, [10000], ['rr_1']],
+    ['the second return, after the first was paid', { otherReturns: [settled('rr_0', 7000)], payment: { refundedAmountPaise: 7000 } }, [10000], ['rr_1']],
+    ['part of the debt', {}, [4000, 6000], [undefined, undefined]],
+    ['a debt that is not only the return', { payment: { refundOwedPaise: 500 } }, [10500], [undefined]],
+    ['a return after another refund', { payment: { refundedAmountPaise: 500 } }, [10000], [undefined]],
+    ['one of two equal returns', { otherReturns: [settled('rr_0', 10000)], payment: { refundedAmountPaise: 10000 } }, [10000], [undefined]]
+  ])('COD: links the credit note to the return only when that is certain (%s)', async (_label, opts, amounts, links) => {
+    const h = build({ paymentMode: 'COD', ...opts });
+    await h.service.adminUpdateReturnRequest('admin_1', 'rr_1', { status: 'REFUNDED' });
+    for (const [index, amount] of amounts.entries()) {
+      await h.service.adminRecordManualRefund('order_1', 'admin_1', upi(amount), `k${index}`);
+    }
+    const jobs = h.outbox.filter((row) => row.jobName === 'generate-credit-note');
+    expect(jobs.map((job) => job.payload['returnRequestId'])).toEqual(links);
+  });
+
   it('prepaid: records the debt and tells the worker to pay no more than it', async () => {
     const h = build();
     await h.service.adminUpdateReturnRequest('admin_1', 'rr_1', { status: 'REFUNDED' });
@@ -211,6 +241,44 @@ describe('return refunds record the exact debt', () => {
     const h = build({ paymentMode: 'COD', payment: { refundedAmountPaise: 20000, refundOwedPaise: 9000 } });
     await h.service.adminUpdateReturnRequest('admin_1', 'rr_1', { status: 'REFUNDED' });
     expect(h.payment.refundOwedPaise).toBe(12000);
+  });
+});
+
+describe('a return on an order whose money is already accounted for', () => {
+  const complete = async (opts: Parameters<typeof build>[0]) => {
+    const h = build(opts);
+    // The customer is told what happens to the money.
+    Object.assign(h.order, { user: { email: 'c@example.com', phone: null } });
+    await h.service.adminUpdateReturnRequest('admin_1', 'rr_1', { status: 'REFUNDED' });
+    const sent = h.notify.mock.calls.at(-1)![1] as { data: { returnStatusLine: string } };
+    return { h, note: h.history.at(-1)!.note, line: sent.data.returnStatusLine };
+  };
+
+  it.each<[string, { paymentMode?: 'COD'; payment: Partial<PaymentRow> }]>([
+    ['COD, all of it already owed', { paymentMode: 'COD', payment: { refundOwedPaise: 32000 } }],
+    [
+      'COD, all of it already paid back',
+      { paymentMode: 'COD', payment: { status: PaymentStatus.REFUNDED, refundedAmountPaise: 32000 } }
+    ],
+    ['prepaid, all of it already owed', { payment: { refundOwedPaise: 32000 } }],
+    ['prepaid, all of it with the provider', { payment: { refundOwedPaise: 32000, refundPendingAmountPaise: 32000 } }]
+  ])('asks nobody to refund again: %s', async (_label, opts) => {
+    const { h, note, line } = await complete(opts);
+    expect(h.payment.refundOwedPaise).toBe(opts.payment.refundOwedPaise ?? 0);
+    expect(h.jobs()).toHaveLength(0);
+    expect(note).toMatch(/^Return completed .*nothing more to refund/);
+    expect(line).toMatch(/covered by the refund already recorded/);
+  });
+
+  it('names only the amount this return added', async () => {
+    const { note, line } = await complete({ paymentMode: 'COD', payment: { refundOwedPaise: 28000 } });
+    expect(note).toMatch(/^Refund still owed \(4000 paise\).*Refund the customer manually/);
+    expect(line).toMatch(/our team will contact you/);
+  });
+
+  it('still asks a person to look when the money was never recorded as collected', async () => {
+    const { note } = await complete({ paymentMode: 'COD', payment: { status: PaymentStatus.CREATED } });
+    expect(note).toMatch(/^Refund still owed \(10000 paise\)/);
   });
 });
 

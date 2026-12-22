@@ -61,10 +61,10 @@ Every refund that has gone through gets one credit note against the order's invo
 
 - **One per refund.** The job payload's `providerRefundId` is the key (`rfnd_…` from the gateway, `manual-…` for a refund recorded by hand). `CreditNote.refundKey` is unique, so a redelivered or concurrent job returns the existing note.
 - **Number.** `CRN-<year>-<5 digits>`, one consecutive series per store. Notes issued before this series keep their `CN-…` number.
-- **Content.** Based on what the invoice recorded when it was issued: its GST rates, HSN codes, GSTIN, supply type and GST mode, plus the invoice number and date (CGST Act s.34, CGST Rule 53). A refund for an approved return credits the returned items. Any other refund is spread over the invoice in proportion. The credits never exceed the invoice. A refund beyond it is shown as "Other refund", without tax. An invoice issued without GST gets a plain note without tax columns.
+- **Content.** Based on what the invoice recorded when it was issued: its GST rates, HSN codes, GSTIN, supply type and GST mode, plus the invoice number and date (CGST Act s.34, CGST Rule 53). A refund for an approved return credits the returned items. A cash-on-delivery refund recorded by hand counts as one only when that is certain: it settled the whole debt, all money that went back was for returns, and exactly one return was priced at that amount. Any other refund is spread over the invoice in proportion. The credits never exceed the invoice. A refund beyond it is shown as "Other refund", without tax. An invoice issued without GST gets a plain note without tax columns.
 - **Storage.** The row and its number are written in a short transaction. The PDF is rendered and uploaded after it, and a failed upload is finished by the job's retry under the same number.
 - **Download.** `GET /orders/:id/credit-notes/:creditNoteNumber/pdf` for the owner, and the same path under `/admin` with `orders:read`.
-- **Before this change** notes existed only as text in the order history. The migration copied what that text recorded into `CreditNote`. Their stored PDFs are served as they are. A missing file is rebuilt from current records and marked as a reissued copy.
+- **Before this change** notes existed only as text in the order history. The migration copied what that text recorded into `CreditNote`. The workers repeat that copy at every start (`adoptLegacyCreditNotes`), because the previous release's workers can still issue notes between the migration and their stop. Their stored PDFs are served as they are. A missing file is rebuilt from current records and marked as a reissued copy.
 
 ## 3. Automatic retry schedule
 
@@ -86,6 +86,10 @@ That is ~70 h in total (labelled "3 days"). Change it only in `REFUND_AUTO_RETRY
 
 **Double-refund safety:** every run goes through the CAS gate. If an admin retry, a `refund.failed` re-queue and a delayed automatic retry all exist at once, only the run that wins the reservation calls Razorpay. The others find a refundable balance of 0 and end. On an order that was **not** cancelled only part of the balance is owed, so the balance alone cannot stop a late retry: those jobs carry `recordedOwed: true` and are capped by the recorded debt.
 
+**Jobs queued before debts were recorded** have no `recordedOwed` and may wake days after the update. The queue does not need draining. On an order that was not cancelled, such a job:
+- pays when the payment has no refund at all (nothing refunded, in flight or owed). It then records its amount as owed, so every later attempt is capped;
+- otherwise sends nothing, writes `Refund not sent (N paise) …` and raises one terminal alert. Another refund was made or requested since, and it may be the same money. A person checks the Razorpay Dashboard and, if the customer is still owed, refunds it from the order page.
+
 ## 4. "Refund still owed"
 
 Two rules, one predicate (`refundOwedWhere` / `buildRefundOwed`).
@@ -105,15 +109,19 @@ Plus a 10-minute grace period after the cancel, so the normal refund job (which 
 
 | Event | Effect on `refundOwedPaise` |
 |---|---|
-| Return request → `REFUNDED` | + the returned lines (capped at what the payment can still give back), in the same transaction |
+| Return request → `REFUNDED` | + the invoiced (after-discount) value of the returned units, capped at what the payment can still give back, in the same transaction. A coupon limited to some products lowers only those lines. The price of each line is kept in `ReturnRequest.items[].refundPaise` and its credit note credits exactly that; parts of one line add up to its invoiced value (`src/modules/invoices/return-pricing.ts`). If the whole payment is already refunded or owed, nothing is added and nobody is asked to refund again: the history says `Return completed` |
 | Admin sets status `REFUNDED` on an order that is not cancelled | + the amount. **409** while an earlier debt is still open, so a double-click cannot owe it twice |
 | `refund.processed` (also for refunds made in the Razorpay Dashboard) | − the amount that moved |
 | `refund.failed` / provider refusal | unchanged: still owed |
 | Admin records a COD refund (§5) | − the amount paid |
 
-It is listed when nothing is in flight and the debt is older than 10 minutes. **COD debts (`providerPaymentId` null) are listed at once**, because only a person can pay them. Existing rows start at 0: nothing recorded whether past COD returns were already paid by hand.
+It is listed when nothing is in flight and the debt is older than 10 minutes. **COD debts (`providerPaymentId` null) are listed at once**, because only a person can pay them. Existing rows start at 0, because nothing recorded whether past COD returns were already paid by hand. The exception is a refund that was with Razorpay when the migration ran: that amount is recorded as owed, so its later `refund.processed` settles itself and not a newer debt.
+
+The migration runs shortly before the new workers start. If Razorpay confirms such a refund in that gap, the old worker does not lower the recorded debt. After this release, check any entry under **refunds still owed** that dates from the deploy in the Razorpay Dashboard before retrying it.
 
 A **full** refund of a `SHIPPED` or `OUT_FOR_DELIVERY` order is refused with 409, because those orders cannot become `REFUNDED`: cancel a shipped order instead. Part refunds are allowed at any stage.
+
+**A full refund stops the shipment.** While the whole remaining payment is owed or with the provider, the order cannot be shipped: `canShipNow` is false with a reason, `POST …/ship` answers 422, and a local delivery order cannot be moved to `SHIPPED`, `OUT_FOR_DELIVERY` or `DELIVERED` (409). The shipping worker checks again before it books. If the refund was requested while the courier was being called, it cancels that booking at the courier and leaves the order where it was.
 
 Where it surfaces:
 - **Admin order detail:** `refundOwed: { amountPaise, channel: GATEWAY | MANUAL, autoRetrying, lastError, lastFailedAt } | null`. `autoRetrying` and `lastError` come from the latest refund failure note.
@@ -155,9 +163,13 @@ Refund rows are **events, not status changes**: `fromStatus = toStatus = the ord
 | `Refund sent to provider` | Refund started |
 | `Refund failed` / `Refund failed at provider` | Refund failed |
 | `Refund still owed` | Refund still owed |
+| `Refund not sent` | Refund not sent (see §3) |
+| `Return completed` | Return completed: nothing more to refund (see §4) |
+| `Stock not returned` | Stock not returned (see §7) |
 | `Refund retry requested` | Refund retried |
 | `Refund paid outside the gateway` | Refund paid by hand |
 | `Partial refund processed` | Partial refund |
+| `Duplicate payment refund processed` / `… failed at provider` | Duplicate payment refunded / refund failed (this order's own payment did not move, see §7) |
 | `Refund initiated` (pre-0.4.0) | Refund attempted (it does **not** prove the money moved) |
 | `Refund processed` (status change → REFUNDED) | Refunded |
 
@@ -170,6 +182,8 @@ Refund rows are **events, not status changes**: `fromStatus = toStatus = the ord
 Required: `payment.captured`, `payment.failed`, `refund.processed`, **`refund.failed`**. Optional: `payment.authorized` (no-op).
 
 - `refund.*` payloads carry `payload.refund.entity`; its `id` and `amount` are forwarded to the worker.
+- **Which payment was refunded matters.** One Razorpay order can hold two captures. When the webhook's payment id is not the one stored on `Payment.providerPaymentId`, the order, its coupon, its debt and its credit notes stay untouched: the refund is noted on the order. If the payment entity's `amount_refunded` shows it went back in full, the open `RAZORPAY_DUPLICATE_CAPTURE` / `RAZORPAY_ORPHAN_CAPTURE` issue for it is closed.
+- **Stock.** When a full refund moves a `CONFIRMED` or `PROCESSING` order to `REFUNDED`, its items go back on the shelf once, under the ledger key a cancel uses. The webhook and the reconciliation heal share this rule (`common/orders/restock-on-full-refund.ts`). It never restocks an order placed without delivery or one whose parcel the courier has: the history then says `Stock not returned`, and a person adds the items back in Inventory if they are still in the store.
 - Redis/inbox dedupe for `refund.*` is keyed by **event + refund id**, so a failed refund followed by a retried one on the same payment are both processed.
 - If the API dies between claiming the inbox row and writing the outbox row, the row stays `PROCESSING` and the provider's retry is acked as a duplicate. The `reclaim-stuck-webhook-inbox` sweep (reconciliation queue, every 5 min) re-drives rows stuck longer than `WEBHOOK_INBOX_RECLAIM_AFTER_MINUTES` (default 10) from the `redriveSpec` stored at claim time. The outbox `jobId` is per event (`payment-webhook-<hash(event#refundId:paymentId)>`), so a re-drive never double-enqueues. After `WEBHOOK_INBOX_RECLAIM_MAX_ATTEMPTS` (default 3) the row goes `FAILED` with an alert.
 
@@ -208,7 +222,7 @@ Two paths catch these.
 
 **Wrong amount captured.** Razorpay's `payment.captured` payload (`payload.payment.entity.amount`, paise) and the scheduled reconciliation are both compared with `Payment.amount` and `Order.total`. A difference raises one critical `CAPTURED_AMOUNT_MISMATCH` issue and one alert. The captured payment and the order are kept: compare them in the Razorpay Dashboard, then refund or collect the difference. Exactly "order + reported gateway fee" is not flagged.
 
-Issue resolution: `RAZORPAY_CAPTURE_WEBHOOK_MISSING` resolves only when the local `Payment` now carries that capture (leaving the window is not a fix). Orphan and duplicate issues resolve when a **complete** (non-truncated) scan no longer sees them (refunded, recorded after all, or older than the window).
+Issue resolution: `RAZORPAY_CAPTURE_WEBHOOK_MISSING` resolves only when the local `Payment` now carries that capture (leaving the window is not a fix). Orphan and duplicate issues resolve on the `refund.processed` webhook that returns the whole payment (§7), or when a **complete** (non-truncated) scan no longer sees them (refunded, recorded after all, or older than the window).
 
 Controls:
 - `RAZORPAY_RECONCILE_ENABLED` (Ops UI → Config, restart to apply). Default `true`, and only ever active when `PAYMENT_PROVIDER=razorpay`. `false` removes the schedule; the worker also re-checks at run time.

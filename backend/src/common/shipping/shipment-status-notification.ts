@@ -30,8 +30,8 @@ const PARCEL_GONE = new Set(['LOST', 'DAMAGED', 'DESTROYED', 'DISPOSED_OFF']);
 /**
  * Single source of truth for shipment-status-driven customer notifications.
  * Used by the webhook, the background poll and the admin "Check courier" sync, so whichever
- * detects the transition first sends the correct template. The status-scoped dedup jobId
- * makes the others a no-op. Callers MUST only use this when they themselves changed the
+ * detects the transition first sends the correct template. The dedup jobId names the parcel
+ * and the status: the others are a no-op, and a re-shipped parcel is announced again. Callers MUST only use this when they themselves changed the
  * shipment to `nextShipmentStatus` (or repaired a lagging order), so a repeated poll never
  * re-sends.
  *
@@ -66,7 +66,7 @@ export function buildShipmentStatusNotification(
       template,
       data: { orderId, orderNumber: order.orderNumber ?? orderId, awb, ...extra }
     },
-    jobId: `shipping:primary:${orderId}:${suffix}`
+    jobId: `shipping:primary:${orderId}:${awb}:${suffix}`
   });
 
   switch (nextShipmentStatus) {

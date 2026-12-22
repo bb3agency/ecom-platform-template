@@ -19,9 +19,14 @@ vi.mock('@modules/shipping/shipping-provider', async (importOriginal) => {
  * order here would otherwise stay "not booked" with the customer never getting tracking.
  */
 describe('OrdersService adminAttachAwb', () => {
-  function buildHarness(order: Record<string, unknown> | null) {
+  /** `lockedShipment`: the shipment as it is once the order's row lock is held. */
+  function buildHarness(order: Record<string, unknown> | null, lockedShipment: unknown = order?.shipment ?? null) {
     const tx = {
-      shipment: { upsert: vi.fn().mockResolvedValue(undefined) },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      shipment: {
+        findUnique: vi.fn().mockResolvedValue(lockedShipment),
+        upsert: vi.fn().mockResolvedValue(undefined)
+      },
       order: { update: vi.fn().mockResolvedValue(undefined) },
       orderStatusHistory: { create: vi.fn().mockResolvedValue(undefined) }
     };
@@ -179,6 +184,40 @@ describe('OrdersService adminAttachAwb', () => {
     expect(tx.order.update).toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ shiprocketOrderId: null }) })
     );
+  });
+
+  describe('while a courier booking may be running', () => {
+    const intent = (ageMinutes: number) => ({
+      status: 'PENDING',
+      awbNumber: null,
+      provider: 'SHIPROCKET',
+      updatedAt: new Date(Date.now() - ageMinutes * 60_000)
+    });
+    const attach = async (seen: unknown, locked: unknown) => {
+      const { tx, service } = buildHarness({ ...baseOrder, shipment: seen }, locked);
+      const result = service.adminAttachAwb('order_1', { awbNumber: 'AWB-MANUAL' });
+      return { tx, result };
+    };
+
+    it.each([
+      ['already known', intent(1), intent(1)],
+      ['started after the order was read', null, intent(0)]
+    ])('refuses when the booking is %s', async (_label, seen, locked) => {
+      const { tx, result } = await attach(seen, locked);
+      await expect(result).rejects.toMatchObject({ statusCode: 409, code: ERROR_CODES.CONFLICT });
+      expect(tx.shipment.upsert).not.toHaveBeenCalled();
+    });
+
+    it('refuses when the booking finished at the same moment', async () => {
+      const { tx, result } = await attach(null, { status: 'BOOKED', awbNumber: 'AWB-JOB', updatedAt: new Date() });
+      await expect(result).rejects.toThrow('already has AWB AWB-JOB');
+      expect(tx.shipment.upsert).not.toHaveBeenCalled();
+    });
+
+    it('works again once no job can be behind the booking any more', async () => {
+      const { result } = await attach(intent(16), intent(16));
+      await expect(result).resolves.toMatchObject({ attached: true });
+    });
   });
 
   it('does not ship an order that was cancelled at the same moment', async () => {

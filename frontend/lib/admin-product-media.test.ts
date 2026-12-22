@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { uploadAdminCategoryImage, uploadAdminProductImages } from "@/lib/admin-product-media";
+import { apiClient } from "@/lib/api";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { uploadGalleryImage } from "@/lib/gallery-api";
 
 /**
- * Upload helpers bypass apiClient. They must still throw ApiError, otherwise the crafted
- * explanation from the API is lost now that plain exceptions show generic copy only.
+ * Upload helpers must throw ApiError, otherwise the crafted explanation from the API is lost
+ * (plain exceptions show generic copy only).
  */
 describe("image upload errors", () => {
   const file = new File(["x"], "x.png", { type: "image/png" });
@@ -29,9 +30,9 @@ describe("image upload errors", () => {
   });
 
   it.each([
-    ["product", () => uploadAdminProductImages("t", "p1", [file], { altText: "a", sortOrder: 0 })],
-    ["category", () => uploadAdminCategoryImage("t", "c1", file)],
-    ["gallery", () => uploadGalleryImage("t", file)],
+    ["product", () => uploadAdminProductImages(apiClient, "p1", [file], { altText: "a", sortOrder: 0 })],
+    ["category", () => uploadAdminCategoryImage(apiClient, "c1", file)],
+    ["gallery", () => uploadGalleryImage(apiClient, file)],
   ])("keeps the API's explanation for a %s image", async (_label, upload) => {
     const error = await upload().then(
       () => null,
@@ -42,7 +43,7 @@ describe("image upload errors", () => {
   });
 
   it("tells the admin to pick a file", async () => {
-    await expect(uploadAdminProductImages("t", "p1", [], { altText: "a", sortOrder: 0 })).rejects.toMatchObject({
+    await expect(uploadAdminProductImages(apiClient, "p1", [], { altText: "a", sortOrder: 0 })).rejects.toMatchObject({
       code: "VALIDATION_ERROR",
       message: "Select at least one image file.",
     });

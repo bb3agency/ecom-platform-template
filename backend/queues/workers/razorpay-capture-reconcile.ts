@@ -103,6 +103,25 @@ function issueRef(providerPaymentId: string, issueType: RazorpayReconcileIssueTy
   return `${providerPaymentId}:${issueType}`;
 }
 
+/**
+ * Closes the open orphan/duplicate capture issues of one Razorpay payment. Call it only when
+ * ALL of that payment went back to the customer; a part refund still leaves a double charge.
+ */
+export async function resolveRefundedCaptureIssues(
+  client: Pick<Prisma.TransactionClient, 'reconciliationIssue'>,
+  providerPaymentId: string
+): Promise<void> {
+  const issueTypes = [RAZORPAY_RECONCILE_ISSUE.orphanCapture, RAZORPAY_RECONCILE_ISSUE.duplicateCapture];
+  await client.reconciliationIssue.updateMany({
+    where: {
+      issueType: { in: issueTypes },
+      isResolved: false,
+      aggregateRef: { in: issueTypes.map((issueType) => issueRef(providerPaymentId, issueType)) }
+    },
+    data: { isResolved: true, resolvedAt: new Date() }
+  });
+}
+
 function paymentIdFromIssueRef(aggregateRef: string, issueType: string): string | null {
   const suffix = `:${issueType}`;
   return aggregateRef.endsWith(suffix) ? aggregateRef.slice(0, -suffix.length) : null;

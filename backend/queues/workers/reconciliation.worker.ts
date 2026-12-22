@@ -12,7 +12,7 @@ import { releaseCouponUsageForOrder, clearUnfinalizedCouponLinks } from '@common
 import { orderHasDelivery } from '@common/reliability/delivery-mode';
 import { releaseReservationsForOrder } from '@common/orders/release-reservations';
 import { canTransitionOrder } from '@common/orders/order-state-machine';
-import { restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
+import { restockOnFullRefund } from '@common/orders/restock-on-full-refund';
 import {
   RAZORPAY_CAPTURE_RECONCILE_JOB,
   isRazorpayCaptureReconcileEnabled
@@ -487,17 +487,8 @@ export function createReconciliationWorker(
                 const orderDelegate = tx.order as unknown as {
                   findUnique?: (args: {
                     where: { id: string };
-                    include: {
-                      items: { select: { variantId: true; quantity: true } };
-                      statusHistory: { select: { triggeredBy: true } };
-                    };
-                  }) => Promise<{
-                    id: string;
-                    status: OrderStatus;
-                    paymentMode: string | null;
-                    items: Array<{ variantId: string; quantity: number }>;
-                    statusHistory: Array<{ triggeredBy: string | null }>;
-                  } | null>;
+                    select: { status: true };
+                  }) => Promise<{ status: OrderStatus } | null>;
                   updateMany?: (args: {
                     where: Record<string, unknown>;
                     data: Record<string, unknown>;
@@ -507,10 +498,7 @@ export function createReconciliationWorker(
                 const snapshot = orderDelegate.findUnique
                   ? await orderDelegate.findUnique({
                       where: { id: order.id },
-                      include: {
-                        items: { select: { variantId: true, quantity: true } },
-                        statusHistory: { select: { triggeredBy: true } }
-                      }
+                      select: { status: true }
                     })
                   : null;
                 const priorStatus = snapshot?.status ?? order.status;
@@ -541,23 +529,13 @@ export function createReconciliationWorker(
                       note: 'Auto-heal: the payment is fully refunded but the order was not marked refunded'
                     }
                   });
-                  if (
-                    snapshot &&
-                    (priorStatus === OrderStatus.CONFIRMED || priorStatus === OrderStatus.PROCESSING)
-                  ) {
-                    await restoreOrderInventoryOnCancel(
-                      tx,
-                      {
-                        id: order.id,
-                        paymentMode: snapshot.paymentMode,
-                        items: snapshot.items,
-                        statusHistory: snapshot.statusHistory
-                      },
-                      {
-                        actor: { type: 'SYSTEM', label: 'reconciliation-worker' },
-                        reason: `Restocked while auto-healing a refunded status mismatch on order ${order.id}`
-                      }
-                    );
+                  if (snapshot) {
+                    await restockOnFullRefund(tx, {
+                      orderId: order.id,
+                      priorStatus,
+                      actor: { type: 'SYSTEM', label: 'reconciliation-worker' },
+                      reason: `Restocked while auto-healing a refunded status mismatch on order ${order.id}`
+                    });
                   }
                   await releaseCouponUsageForOrder(tx, order.id);
                   await clearUnfinalizedCouponLinks(tx, order.id);

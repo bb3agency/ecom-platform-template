@@ -18,6 +18,7 @@ import {
   resolveDefaultShippingHsn,
   resolveShippingHsnCode
 } from '@common/shipping/resolve-shipping-hsn';
+import { parseCourierTime } from '@common/shipping/courier-time';
 import {
   normalizeIndianShippingPhone,
   resolveShiprocketCustomerEmail
@@ -827,7 +828,7 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
       'UNKNOWN';
 
     const events = activities.map((a) => {
-      const occurredAt = a.date ? this.normalizeShiprocketDate(a.date) : undefined;
+      const occurredAt = a.date ? (parseCourierTime(a.date) ?? a.date) : undefined;
       return {
         status: a.status ?? 'UNKNOWN',
         ...(a.location != null ? { location: a.location } : {}),
@@ -953,7 +954,7 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
     // Fields live under `response` in the current API; fall back to the top level
     // for older/edge shapes so we never lose the scheduled date or token.
     const rawScheduledDate = payload.response?.pickup_scheduled_date ?? payload.pickup_scheduled_date;
-    const scheduledDate = rawScheduledDate ? this.normalizeShiprocketDate(rawScheduledDate) : undefined;
+    const scheduledDate = rawScheduledDate ? (parseCourierTime(rawScheduledDate) ?? rawScheduledDate) : undefined;
     const tokenNumber = payload.response?.pickup_token_number ?? payload.pickup_token_number;
     // Success is signalled by top-level `pickup_status`, nested `response.status`,
     // or simply the presence of a returned pickup slot/token.
@@ -1000,19 +1001,6 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
       labelUrl,
       providerPayload: payload as Record<string, unknown>
     };
-  }
-
-  // Shiprocket activity dates are in IST: "2024-06-14 15:30:00" (space-separated, no TZ marker).
-  // new Date("2024-06-14 15:30:00") parses as UTC, producing timestamps 5h30m too early.
-  private normalizeShiprocketDate(raw: string): string {
-    const isoLike = raw.match(/^(\d{4})-(\d{2})-(\d{2})\s(\d{2}):(\d{2}):(\d{2})$/);
-    if (isoLike) {
-      const [, year, month, day, hour, minute, second] = isoLike;
-      const parsed = new Date(`${year}-${month}-${day}T${hour}:${minute}:${second}+05:30`);
-      if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
-    }
-    const fallback = new Date(raw);
-    return Number.isNaN(fallback.getTime()) ? raw : fallback.toISOString();
   }
 
   private normalizeEstimatedDays(value: number): number {

@@ -205,6 +205,9 @@ const GENERIC_BACKEND_MESSAGES = new Set([
   "",
 ]);
 
+/** Default labels of the backend error handler; they add nothing to the message. */
+const UNINFORMATIVE_HINT_KEYS = new Set(["internal_error", "request_failed", "state_conflict"]);
+
 function readHintKey(error: ApiError): string | undefined {
   if (
     typeof error.details === "object" &&
@@ -349,7 +352,7 @@ export function getOpsErrorDetail(error: unknown): string | null {
   }
   const hintKey = readHintKey(error);
   const parts: string[] = [`Server: ${trimmed}`];
-  if (hintKey && hintKey !== "internal_error" && hintKey !== "request_failed") {
+  if (hintKey && !UNINFORMATIVE_HINT_KEYS.has(hintKey)) {
     parts.push(`hint=${hintKey}`);
   }
   parts.push(`code=${error.code}`);

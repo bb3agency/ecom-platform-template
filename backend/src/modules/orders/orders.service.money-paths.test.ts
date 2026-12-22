@@ -190,6 +190,19 @@ describe('OrdersService confirmPrepaid money safety', () => {
     expect(h.redisDel).toHaveBeenCalledWith(expect.stringContaining('rzp:confirm-prepaid'));
   });
 
+  it('says "still running" while another confirmation holds the lock, so the customer keeps the key', async () => {
+    const h = buildConfirmPrepaidHarness({ usesCount: 1, maxUsesTotal: 10, maxUsesPerUser: null });
+    const { redis } = (h.service as unknown as { fastify: { redis: { set: ReturnType<typeof vi.fn> } } }).fastify;
+    redis.set.mockResolvedValue(null);
+
+    await expect(h.service.confirmPrepaid('user_1', confirmInput)).rejects.toMatchObject({
+      code: 'CONFLICT',
+      statusCode: 409,
+      details: { hintKey: 'request_in_progress', retryable: true }
+    });
+    expect(h.tx.order.create).not.toHaveBeenCalled();
+  });
+
   it('does not throw when the coupon cap was reached after capture: cancels and queues a full refund', async () => {
     const h = buildConfirmPrepaidHarness({ usesCount: 5, maxUsesTotal: 5, maxUsesPerUser: null });
 

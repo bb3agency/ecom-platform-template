@@ -15,6 +15,7 @@ import { generateCreditNoteForOrder, type CreditNoteRefund } from '@modules/invo
 import { generateInvoiceForOrder } from '@modules/invoices/generate-invoice';
 import { finalizeCouponUsageForOrder, releaseCouponUsageForOrder } from '@common/coupons/coupon-usage';
 import { lockOrderRow } from '@common/orders/lock-order-row';
+import { restockOnFullRefund } from '@common/orders/restock-on-full-refund';
 import { releaseReservationsForOrder } from '@common/orders/release-reservations';
 import {
   applyStockMovements,
@@ -25,6 +26,7 @@ import {
 } from '@common/inventory/apply-stock-movement';
 import { invalidateProductsListCache } from '@common/cache/products-list-cache';
 import { checkCapturedAmount } from './captured-amount-check';
+import { resolveRefundedCaptureIssues } from './razorpay-capture-reconcile';
 import { reportSoldStockShortage } from './sold-stock-shortage';
 
 type OrderStatus =
@@ -115,12 +117,16 @@ type PaymentWebhookJobData = CapturedAmountJobData & {
   refundAmountPaise?: number;
   /** refund.* events only: the return request this refund pays for, when it was one. */
   returnRequestId?: string;
+  /** refund.processed only: nothing of this provider payment is left to refund. */
+  paymentFullyRefunded?: boolean;
   payload?: string;
   payloadMetadata?: Record<string, unknown>;
 };
 
 type GenerateInvoiceJobData = {
   orderId: string;
+  /** Set by an admin edit of the order's items: the issued invoice has to follow. */
+  orderEdited?: boolean;
 };
 
 type ProcessOrderUpdateJobData = {
@@ -410,7 +416,24 @@ export function createOrderProcessingWorker(
 
       if (job.name === 'generate-invoice') {
         const invoiceData = job.data as GenerateInvoiceJobData;
-        await generateInvoiceForOrder(prisma, invoiceData.orderId, invoiceStorageAdapter);
+        const outcome = await generateInvoiceForOrder(prisma, invoiceData.orderId, invoiceStorageAdapter, {
+          orderEdited: invoiceData.orderEdited === true
+        });
+        if (outcome === 'OUT_OF_DATE') {
+          await alertFn({
+            prisma,
+            template: 'InvoiceOutOfDate',
+            channel: 'UNKNOWN',
+            recipient: invoiceData.orderId,
+            errorMessage:
+              'The items of this order were changed, but it was dispatched before its invoice could be replaced. The invoice still shows the old items. Ask your accountant whether a credit note or a debit note is needed.',
+            failureStage: 'CORE_LOGIC',
+            domain: 'orders',
+            component: 'invoice-replacement',
+            queueName: 'order-processing',
+            jobName: job.name
+          });
+        }
         return;
       }
 
@@ -510,6 +533,14 @@ export function createOrderProcessingWorker(
         const payment = await tx.payment.findFirst({
           where: { providerOrderId: data.providerOrderId }
         });
+        const isRefundEvent = normalizedEvent.startsWith('refund.');
+        // One Razorpay order can hold two captures, so the order id alone does not say WHICH
+        // payment was refunded. A refund of the extra one must not refund the good order.
+        const isOtherPayment = payment?.providerPaymentId && payment.providerPaymentId !== data.providerPaymentId;
+        if (isRefundEvent && (!payment || isOtherPayment)) {
+          await recordRefundOfOtherPayment(tx, payment, data, normalizedEvent);
+          return;
+        }
         if (!payment) {
           return;
         }
@@ -522,7 +553,6 @@ export function createOrderProcessingWorker(
         // with pay_A and then succeed with pay_B on the same order_id, and a late
         // pay_A payment.failed must never overwrite the captured pay_B (that hid the
         // capture from cancel/refund and pointed refunds at the wrong payment).
-        const isRefundEvent = normalizedEvent.startsWith('refund.');
         const moneyCaptured =
           payment.status === PAYMENT_STATUS.CAPTURED ||
           payment.status === PAYMENT_STATUS.PARTIALLY_REFUNDED ||
@@ -531,6 +561,8 @@ export function createOrderProcessingWorker(
           return;
         }
 
+        // Before any write: every other path takes the order first and its payment second.
+        await lockOrderRow(tx, payment.orderId);
         const order = await tx.order.findUnique({
           where: { id: payment.orderId },
           include: {
@@ -695,6 +727,12 @@ export function createOrderProcessingWorker(
                   note: `Refund processed (${processedRefundAmount} paise)`
                 }
               });
+              await restockOnFullRefund(tx, {
+                orderId: order.id,
+                priorStatus: order.status,
+                actor: { type: 'SYSTEM', label: 'order-processing-worker' },
+                reason: `Restocked after order ${order.id} was refunded in full before it was shipped`
+              });
               await releaseCouponUsageForOrder(tx, order.id);
             }
           } else {
@@ -847,6 +885,42 @@ async function resolveOrderIdFromWebhookData(
     select: { orderId: true }
   });
   return payment?.orderId ?? null;
+}
+
+/**
+ * A refund of a capture that is not the one this order was paid with: the extra payment of a
+ * double charge, or a capture no order has. The order, its coupon, its debt and its credit
+ * notes stay as they are. The refund is noted on the order, and the capture issue is closed
+ * once the whole of that payment went back.
+ */
+async function recordRefundOfOtherPayment(
+  tx: Prisma.TransactionClient,
+  payment: { orderId: string; providerPaymentId: string | null } | null,
+  data: PaymentWebhookJobData,
+  normalizedEvent: string
+): Promise<void> {
+  const processed = normalizedEvent === 'refund.processed';
+  if (payment && (processed || normalizedEvent === 'refund.failed')) {
+    const order = await tx.order.findUnique({ where: { id: payment.orderId }, select: { status: true } });
+    if (order) {
+      await tx.orderStatusHistory.create({
+        data: {
+          orderId: payment.orderId,
+          fromStatus: order.status,
+          toStatus: order.status,
+          triggeredBy: 'PAYMENT_WEBHOOK',
+          note:
+            `${REFUND_NOTE.duplicatePayment} ${processed ? 'processed' : 'failed at provider'}` +
+            `${data.refundAmountPaise !== undefined ? ` (${data.refundAmountPaise} paise)` : ''} — payment ${data.providerPaymentId}` +
+            `${data.providerRefundId ? `, ref ${data.providerRefundId}` : ''}. ` +
+            `This order is paid by ${payment.providerPaymentId ?? 'another payment'}, which was not refunded.`
+        }
+      });
+    }
+  }
+  if (processed && data.paymentFullyRefunded) {
+    await resolveRefundedCaptureIssues(tx, data.providerPaymentId);
+  }
 }
 
 /** Has an earlier run already done the side effects of this born-confirmed order? */

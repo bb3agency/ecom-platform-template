@@ -2,6 +2,7 @@ import { createHash, createHmac } from 'crypto';
 import { Prisma } from '@prisma/client';
 import { FastifyReply, FastifyRequest } from 'fastify';
 import { AppError } from '@common/errors/app-error';
+import { requestInProgressError } from '@common/errors/request-in-progress';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { recordIdempotencyHit } from '@common/observability/metrics';
 import { redactForReplay } from '@common/security/redaction';
@@ -101,7 +102,15 @@ type IdempotencyDelegate = {
   }) => Promise<{ id: string }>;
 };
 
-export async function idempotencyPreHandler(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+/**
+ * Answers a repeated key from the stored record. A replay must RETURN the reply: `reply.sent` only
+ * turns true once the async onSend hooks have run, so without it Fastify goes on to the handler
+ * and performs the action a second time behind a correct-looking replay.
+ */
+export async function idempotencyPreHandler(
+  request: FastifyRequest,
+  reply: FastifyReply
+): Promise<FastifyReply | void> {
   const delegate = request.server.prisma.idempotencyRecord as unknown as IdempotencyDelegate;
   const idempotencyKey = getIdempotencyKeyHeader(request);
   if (!idempotencyKey) {
@@ -131,7 +140,7 @@ export async function idempotencyPreHandler(request: FastifyRequest, reply: Fast
 
     if (existing.status === 'PROCESSING') {
       recordIdempotencyHit(route, 'inflight');
-      throw new AppError(ERROR_CODES.CONFLICT, 'Request with this Idempotency-Key is already processing', 409);
+      throw requestInProgressError('Request with this Idempotency-Key is already processing');
     }
 
     if (existing.status === 'FAILED') {
@@ -151,7 +160,7 @@ export async function idempotencyPreHandler(request: FastifyRequest, reply: Fast
           }
         });
         if (retryResult.count === 0) {
-          throw new AppError(ERROR_CODES.CONFLICT, 'Request with this Idempotency-Key is already processing', 409);
+          throw requestInProgressError('Request with this Idempotency-Key is already processing');
         }
       } else {
         await delegate.update({
@@ -174,8 +183,7 @@ export async function idempotencyPreHandler(request: FastifyRequest, reply: Fast
     if (existing.status === 'COMPLETED' && existing.responsePayload) {
       recordIdempotencyHit(route, 'replayed');
       reply.header('Idempotent-Replayed', 'true');
-      reply.code(existing.responseStatus ?? 200).send(existing.responsePayload as object);
-      return;
+      return reply.code(existing.responseStatus ?? 200).send(existing.responsePayload as object);
     }
   }
 
@@ -244,7 +252,7 @@ export async function idempotencyPreHandler(request: FastifyRequest, reply: Fast
       }
     });
     if (!concurrent) {
-      throw new AppError(ERROR_CODES.CONFLICT, 'Idempotency record changed concurrently', 409);
+      throw requestInProgressError('Idempotency record changed concurrently');
     }
 
     if (concurrent.requestHash !== requestHash) {
@@ -254,7 +262,7 @@ export async function idempotencyPreHandler(request: FastifyRequest, reply: Fast
 
     if (concurrent.status === 'PROCESSING') {
       recordIdempotencyHit(route, 'inflight');
-      throw new AppError(ERROR_CODES.CONFLICT, 'Request with this Idempotency-Key is already processing', 409);
+      throw requestInProgressError('Request with this Idempotency-Key is already processing');
     }
 
     if (concurrent.status === 'FAILED') {
@@ -272,7 +280,7 @@ export async function idempotencyPreHandler(request: FastifyRequest, reply: Fast
           }
         });
         if (retryResult.count === 0) {
-          throw new AppError(ERROR_CODES.CONFLICT, 'Request with this Idempotency-Key is already processing', 409);
+          throw requestInProgressError('Request with this Idempotency-Key is already processing');
         }
       } else {
         await delegate.update({
@@ -295,11 +303,10 @@ export async function idempotencyPreHandler(request: FastifyRequest, reply: Fast
     if (concurrent.status === 'COMPLETED' && concurrent.responsePayload) {
       recordIdempotencyHit(route, 'replayed');
       reply.header('Idempotent-Replayed', 'true');
-      reply.code(concurrent.responseStatus ?? 200).send(concurrent.responsePayload as object);
-      return;
+      return reply.code(concurrent.responseStatus ?? 200).send(concurrent.responsePayload as object);
     }
 
-    throw new AppError(ERROR_CODES.CONFLICT, 'Request with this Idempotency-Key is already processing', 409);
+    throw requestInProgressError('Request with this Idempotency-Key is already processing');
   }
 
   request.idempotencyContext = {
@@ -314,6 +321,17 @@ function parseJsonPayload(payload: string): Prisma.InputJsonValue {
   } catch {
     return payload as Prisma.InputJsonValue;
   }
+}
+
+/**
+ * "Not now" answers: a CONFLICT refusal ("another refund is not finished yet, try again") or a 429.
+ * The action did not happen and the reason passes, so the same key may run it again, exactly as
+ * after a 5xx. Stored as final, they were replayed for 24 hours to a client that reuses its key.
+ */
+function isTryAgainLater(statusCode: number, payload: unknown): boolean {
+  if (statusCode === 429) return true;
+  if (statusCode !== 409 || !payload || typeof payload !== 'object') return false;
+  return (payload as { error?: { code?: unknown } }).error?.code === ERROR_CODES.CONFLICT;
 }
 
 export async function idempotencyOnSend(
@@ -334,7 +352,7 @@ export async function idempotencyOnSend(
   await request.server.prisma.idempotencyRecord.update({
     where: { id: request.idempotencyContext.id },
     data: {
-      status: statusCode >= 500 ? 'FAILED' : 'COMPLETED',
+      status: statusCode >= 500 || isTryAgainLater(statusCode, parsedPayload) ? 'FAILED' : 'COMPLETED',
       responseStatus: statusCode,
       responsePayload: sanitizedPayload,
       expiresAt: buildExpiryDate()

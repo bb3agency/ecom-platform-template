@@ -716,6 +716,7 @@ model Order {
   shipment           Shipment?
   statusHistory      OrderStatusHistory[]
   invoice            Invoice?
+  cancelledInvoices CancelledInvoice[]
   coupons            Coupon[]
   couponUsages       CouponUsage[]
   returnRequests     ReturnRequest[]
@@ -1039,6 +1040,23 @@ model Invoice {
   documentSnapshot  Json?
   issuedAt          DateTime    @default(now())
   creditNotes       CreditNote[]
+}
+
+/// An invoice replaced by a new one because the order changed before dispatch. Its number stays
+/// used (CGST Rule 46(b)) and is reported as cancelled.
+model CancelledInvoice {
+  id                      String   @id @default(uuid())
+  orderId                 String
+  order                   Order    @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  invoiceNumber           String   @unique
+  replacedByInvoiceNumber String
+  pdfUrl                  String
+  /// What the cancelled invoice printed. Null when it was issued before snapshots existed.
+  documentSnapshot        Json?
+  issuedAt                DateTime
+  cancelledAt             DateTime @default(now())
+
+  @@index([orderId])
 }
 
 model CreditNote {

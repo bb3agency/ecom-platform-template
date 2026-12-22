@@ -102,6 +102,7 @@ describe('OrdersService return restock', () => {
         order: {
           findUnique: vi.fn().mockResolvedValue({
             orderNumber: 'ORD-1',
+            items: [],
             user: { email: 'c@example.com', phone: null }
           })
         },

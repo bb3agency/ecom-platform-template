@@ -1,6 +1,7 @@
 import pino from 'pino';
 import { Queue, Worker, type ConnectionOptions } from 'bullmq';
 import { OrderStatus, ShippingProvider, ShipmentStatus, type Prisma, PrismaClient as RealPrismaClient } from '@prisma/client';
+import { lockOrderRow } from '@common/orders/lock-order-row';
 import { canTransitionOrder } from '@common/orders/order-state-machine';
 import { mapShipmentStatusToOrderStatus, mapShipmentWebhookStatus } from '@common/orders/webhook-status-mappers';
 import {
@@ -13,6 +14,7 @@ import { restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-
 import { releaseCouponUsageForOrder } from '@common/coupons/coupon-usage';
 import { resolvePickupPincode } from '@common/shipping/resolve-pickup-pincode';
 import { resolveBookingClientReference } from '@common/shipping/booking-client-reference';
+import { isFullRefundOutstanding } from '@common/payments/full-refund-outstanding';
 import {
   resolveDefaultShippingHsn,
   resolveShippingHsnCode
@@ -27,6 +29,7 @@ import {
   BOOKING_INTENT_MAX_SWEEP_REQUEUES,
   BOOKING_INTENT_STALE_MS,
   BOOKING_INTENT_SWEEP_BATCH,
+  bookingContentKey,
   buildBookingIntentPayload,
   isBookingIntent,
   readBookingIntentMeta
@@ -468,6 +471,9 @@ function estimatedDaysFrom(estimatedDelivery: Date | null | undefined): number |
   return Math.max(0, Math.ceil((estimatedDelivery.getTime() - Date.now()) / (24 * 60 * 60 * 1000)));
 }
 
+/** Undoes the SHIPPED transition when all the money of the order is going back. */
+class OrderBeingRefundedError extends Error {}
+
 export function createShippingWorker(
   connection: ConnectionOptions,
   notificationsQueueArg?: NotificationsQueue,
@@ -610,6 +616,11 @@ export function createShippingWorker(
         outcome.cancelBooking = true;
         return;
       }
+      // Read after the status change: it holds the order row, which a refund request takes too,
+      // so one of the two always sees the other.
+      if (!alreadyShipped && isFullRefundOutstanding(await tx.payment.findUnique({ where: { orderId: order.id } }))) {
+        throw new OrderBeingRefundedError();
+      }
 
       const providerLabel = provider === ShippingProvider.SHIPROCKET ? 'Shiprocket' : 'Delhivery';
       await tx.orderStatusHistory.create({
@@ -642,8 +653,13 @@ export function createShippingWorker(
             estimatedDeliveryText,
             ...(booking.estimatedDays != null ? { estimatedDays: booking.estimatedDays } : {})
           }
-        }, `shipping:primary:${order.id}:shipped`);
+          // Per parcel: after a re-ship the customer needs the new AWB.
+        }, `shipping:primary:${order.id}:${booking.awbNumber}:shipped`);
       }
+    }).catch((error: unknown) => {
+      // Rolled back, so the order is not shipped. The parcel must not leave either.
+      if (!(error instanceof OrderBeingRefundedError)) throw error;
+      outcome.cancelBooking = true;
     });
 
     if (!outcome.cancelBooking) {
@@ -777,9 +793,14 @@ export function createShippingWorker(
    * Re-ship (`existing.status` CANCELLED): the row still carries the DEAD booking, so it is
    * matched on exactly that AWB and everything that belonged to it is cleared. Leaving any
    * of it would print the old label, or cancel the old courier order, for the new parcel.
+   *
+   * Holds the order's row lock and checks that the order is still what this job read. An admin
+   * edit takes the same lock and is refused once an intent exists, so what the courier is sent
+   * can never differ from the order.
    */
   const writeBookingIntent = async (input: {
     orderId: string;
+    contentKey: string;
     clientReference: string;
     provider: ShippingProvider;
     existing:
@@ -787,13 +808,27 @@ export function createShippingWorker(
       | null
       | undefined;
   }): Promise<string | undefined> => {
-    const { orderId, clientReference, provider, existing } = input;
+    const { orderId, contentKey, clientReference, provider, existing } = input;
     const webhookPayload = buildBookingIntentPayload(
       clientReference,
-      readBookingIntentMeta(existing?.webhookPayload)
+      readBookingIntentMeta(existing?.webhookPayload),
+      new Date(),
+      contentKey
     ) as unknown as Prisma.InputJsonValue;
-    if (existing?.status === ShipmentStatus.CANCELLED) {
-      const replaced = await prisma.$transaction(async (tx) => {
+    return prisma.$transaction(async (tx) => {
+      await lockOrderRow(tx, orderId);
+      const current = await tx.order.findUnique({
+        where: { id: orderId },
+        select: {
+          total: true,
+          paymentMode: true,
+          items: { select: { variantId: true, quantity: true, totalPrice: true } }
+        }
+      });
+      if (!current || bookingContentKey(current) !== contentKey) {
+        throw new Error(`Order ${orderId} was edited while its shipment was being booked — retrying`);
+      }
+      if (existing?.status === ShipmentStatus.CANCELLED) {
         const cleared = await tx.shipment.updateMany({
           where: { id: existing.id, status: ShipmentStatus.CANCELLED, awbNumber: existing.awbNumber ?? null },
           data: {
@@ -809,30 +844,26 @@ export function createShippingWorker(
           }
         });
         if (cleared.count === 0) {
-          return false;
+          throw new Error(`Shipment for order ${orderId} changed while recording the booking intent — retrying`);
         }
         await tx.order.updateMany({ where: { id: orderId }, data: { shiprocketOrderId: null } });
-        return true;
-      });
-      if (!replaced) {
-        throw new Error(`Shipment for order ${orderId} changed while recording the booking intent — retrying`);
+        return existing.id;
       }
-      return existing.id;
-    }
-    if (existing) {
-      const updated = await prisma.shipment.updateMany({
-        where: { id: existing.id, awbNumber: null },
-        data: { provider, status: ShipmentStatus.PENDING, webhookPayload }
-      });
-      if (updated.count === 0) {
-        throw new Error(`Shipment for order ${orderId} changed while recording the booking intent — retrying`);
+      if (existing) {
+        const updated = await tx.shipment.updateMany({
+          where: { id: existing.id, awbNumber: null },
+          data: { provider, status: ShipmentStatus.PENDING, webhookPayload }
+        });
+        if (updated.count === 0) {
+          throw new Error(`Shipment for order ${orderId} changed while recording the booking intent — retrying`);
+        }
+        return existing.id;
       }
-      return existing.id;
-    }
-    const created = (await prisma.shipment.create({
-      data: { orderId, provider, status: ShipmentStatus.PENDING, webhookPayload }
-    })) as { id?: string } | null | undefined;
-    return created?.id;
+      const created = (await tx.shipment.create({
+        data: { orderId, provider, status: ShipmentStatus.PENDING, webhookPayload }
+      })) as { id?: string } | null | undefined;
+      return created?.id;
+    });
   };
 
   /**
@@ -1180,14 +1211,15 @@ export function createShippingWorker(
         // retries) — never book blind.
         let resumeProviderOrder: CreateShipmentInput['existingProviderOrder'];
         let bookingClientReference = currentClientReference;
+        const contentKey = bookingContentKey(order);
         if (order.shipment && isBookingIntent(order.shipment)) {
           const intentProvider = order.shipment.provider;
           const lookupAdapter = adapterForProvider(intentProvider);
           // Ask for the reference that was actually sent (recorded in the intent). The
           // counter on the order may have been advanced since, and a lookup under a
           // reference never sent answers "not found", i.e. "safe to book again".
-          const sentReference =
-            readBookingIntentMeta(order.shipment.webhookPayload)?.clientReference ?? currentClientReference;
+          const intentMeta = readBookingIntentMeta(order.shipment.webhookPayload);
+          const sentReference = intentMeta?.clientReference ?? currentClientReference;
           const lookup = await lookUpInFlightBooking(lookupAdapter, intentProvider, sentReference);
           if (hasAwb(lookup)) {
             const booking = bookingFromLookup(lookup);
@@ -1218,12 +1250,44 @@ export function createShippingWorker(
                 `${intentProvider} holds an order for ${order.orderNumber} without an AWB or shipment id — manual action required.`
               );
             }
-            bookingClientReference = sentReference;
-            resumeProviderOrder = {
-              shiprocketShipmentId: lookup.shiprocketShipmentId,
-              ...(lookup.shiprocketOrderId ? { shiprocketOrderId: lookup.shiprocketOrderId } : {})
-            };
+            if (intentMeta?.contentKey === contentKey) {
+              bookingClientReference = sentReference;
+              resumeProviderOrder = {
+                shiprocketShipmentId: lookup.shiprocketShipmentId,
+                ...(lookup.shiprocketOrderId ? { shiprocketOrderId: lookup.shiprocketOrderId } : {})
+              };
+            } else {
+              // The order there was made for other items or another total (or nobody recorded for
+              // which), and the courier collects the cash it was told. Shiprocket's update call
+              // is limited to line details, so cancel it and book anew. A cancelled reference
+              // cannot be used again; it is retired first, so a crash in between is harmless.
+              if (!lookup.shiprocketOrderId || !lookupAdapter) {
+                throw new Error(
+                  `${intentProvider} holds an outdated order for ${order.orderNumber} without an order id — cancel it at the courier.`
+                );
+              }
+              if (sentReference === currentClientReference) {
+                await burnBookingReference(order.id);
+                bookingClientReference = resolveBookingClientReference(
+                  order.orderNumber,
+                  (order.shipmentBookingAttempt ?? 0) + 1
+                );
+              }
+              const outdated = await lookupAdapter.cancelShipment(lookup.shiprocketOrderId);
+              if (!outdated.cancelled) {
+                throw new Error(
+                  `${intentProvider} did not confirm the cancellation of the outdated order it holds for ${order.orderNumber}.`
+                );
+              }
+            }
           }
+        }
+
+        // Checked here and not earlier: a booking the courier already holds was handled above
+        // (and cancelled again if need be). From this line on a new one would be made.
+        if (isFullRefundOutstanding(order.payment)) {
+          workerLog.warn({ orderId: order.id }, 'Dropped a shipment booking: the order is being refunded in full');
+          return;
         }
 
         const pickupPincode = await resolvePickupPincode(prisma);
@@ -1444,6 +1508,7 @@ export function createShippingWorker(
         const intentShipmentId = intentProvider
           ? await writeBookingIntent({
               orderId: order.id,
+              contentKey,
               clientReference: bookingClientReference,
               provider: intentProvider,
               existing: order.shipment
@@ -1655,6 +1720,18 @@ export function createShippingWorker(
         });
 
         for (const shipment of activeShipments) {
+          // Send every row to the back of the queue first, whatever happens to it below. The run
+          // takes the 50 least recently touched rows, so parcels that are skipped, unchanged or
+          // whose tracking call fails would otherwise fill every run and block all the others.
+          try {
+            await prisma.shipment.updateMany({
+              where: { id: shipment.id, status: shipment.status },
+              data: { updatedAt: new Date() }
+            });
+          } catch {
+            // Only the order of the next run depends on it.
+          }
+
           if (!shipment.awbNumber || !orderHasDelivery(shipment.order)) continue;
 
           // Repair lane — shipment is terminally delivered; promote the lagging order
@@ -1754,12 +1831,6 @@ export function createShippingWorker(
               review !== null && !shipment.order.statusHistory.some((entry) => entry.note === review.note);
 
             if (!shipmentChanged && !orderLagging && !reviewIsNew) {
-              // Rotate it to the back of the queue. The run takes the 50 least recently
-              // touched rows, so parcels that never change would otherwise fill every run.
-              await prisma.shipment.updateMany({
-                where: { id: shipment.id, status: shipment.status },
-                data: { updatedAt: new Date() }
-              });
               continue;
             }
 

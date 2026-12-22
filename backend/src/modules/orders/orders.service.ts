@@ -17,6 +17,7 @@ import { FastifyInstance } from 'fastify';
 import { generateUniqueOrderNumber } from './order-number';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { requestInProgressError } from '@common/errors/request-in-progress';
 import { escapeCsvCell } from '@common/security/csv-cell';
 import { decryptOpsConfigValue } from '@common/security/ops-config-crypto';
 import { isProductionLikeEnv } from '@common/security/webhook-allowlist';
@@ -29,6 +30,7 @@ import {
 import { parseBoxPresets } from '@common/shipping/select-box-preset';
 import { normalizeShippingWebhookPayload, readStrictDelhiveryOccurredAt } from '@common/shipping/normalize-shipping-webhook-payload';
 import { isDeliveryEnabled, orderHasDelivery } from '@common/reliability/delivery-mode';
+import { isFullRefundOutstanding, type RefundProgress } from '@common/payments/full-refund-outstanding';
 import { buildWebhookInboxRedriveSpec, type WebhookInboxRedriveSpec } from '@common/reliability/webhook-inbox-reclaim';
 import type { CheckoutRiskAssessmentPort } from '@common/interfaces/checkout-risk.interface';
 import { PaymentProviderAdapter } from '@common/interfaces/payment-provider.interface';
@@ -56,6 +58,14 @@ import {
   regenerateInvoicePdfForOrder
 } from '@modules/invoices/generate-invoice';
 import { readCreditNotePdf } from '@modules/invoices/generate-credit-note';
+import {
+  RETURN_PRICING_SELECT,
+  findReturnPaidBy,
+  priceReturn,
+  readReturnedQuantities,
+  withReturnRefunds,
+  type PricedReturnItem
+} from '@modules/invoices/return-pricing';
 import { buildReturnRefundReason, readReturnRequestIdFromRefundNotes } from '@common/orders/return-refund-reason';
 import {
   sendNotificationFailureAlert,
@@ -69,6 +79,7 @@ import { isStorefrontCouponsEnabled } from '@common/coupons/coupons-feature';
 import { assertCouponWithinUsageLimits, finalizeCouponUsageForOrder, releaseCouponUsageForOrder, type CouponLimitClient } from '@common/coupons/coupon-usage';
 import { couponScopeCoversLine, parseCouponScope } from '@common/coupons/coupon-scope';
 import { clampStoredCouponPercentage, MAX_COUPON_PERCENTAGE } from '@common/coupons/percentage-cap';
+import { BOOKING_INTENT_STALE_MS, isBookingIntent } from '@common/shipping/booking-intent';
 import { lockOrderRow } from '@common/orders/lock-order-row';
 import { hasOrderStockBeenDeducted, restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
 import {
@@ -107,6 +118,15 @@ const ORDER_CREDIT_NOTES = {
     invoice: { select: { invoiceNumber: true } }
   },
   orderBy: { issuedAt: 'asc' }
+} as const;
+
+/** What `isFullRefundOutstanding` needs, for the lists that select columns. */
+const REFUND_PROGRESS_SELECT = {
+  status: true,
+  amount: true,
+  refundedAmountPaise: true,
+  refundPendingAmountPaise: true,
+  refundOwedPaise: true
 } as const;
 
 /**
@@ -378,7 +398,7 @@ export class OrdersService {
   private resolveShipActionState(input: {
     status: OrderStatus;
     paymentMode?: string;
-    paymentStatus?: string | null;
+    payment: RefundProgress | null;
     shipmentStatus?: string | null;
     awbNumber?: string | null;
     hasCompleteShippingAddress?: boolean;
@@ -445,6 +465,12 @@ export class OrdersService {
         shipBlockReason: reasonByStatus[input.status] ?? 'Order is not in a shippable state.'
       };
     }
+    if (isFullRefundOutstanding(input.payment)) {
+      return {
+        canShipNow: false,
+        shipBlockReason: 'All the money for this order is being refunded, so it must not be shipped.'
+      };
+    }
     if (canRebookCancelledShipment) {
       return { canShipNow: true, shipBlockReason: null };
     }
@@ -458,7 +484,7 @@ export class OrdersService {
     }
     if (
       (input.paymentMode ?? 'PREPAID') !== 'COD' &&
-      input.paymentStatus !== PaymentStatus.CAPTURED
+      input.payment?.status !== PaymentStatus.CAPTURED
     ) {
       return {
         canShipNow: false,
@@ -540,8 +566,13 @@ export class OrdersService {
   }
 
   /**
-   * Optional replay defence: when a shipping provider sends `occurredAt` (ISO-8601), reject stale replays.
-   * Absent/empty `occurredAt` skips the check (backward compatible).
+   * Refuses a courier event dated further in the future than the allowed clock difference.
+   *
+   * An OLD event is accepted: couriers push scans late (offline scanners, queues, redelivery),
+   * and refusing one loses it. Age would not stop a replay either, because the courier's token
+   * is static, so whoever holds it can write any time. Replays are stopped by the inbox, which
+   * keeps every (AWB, status, time) for good, and an old event cannot move a shipment
+   * backwards (`shouldApplyShipmentStatus`).
    */
   private assertShippingWebhookOccurrenceSkew(
     occurredAt: string | undefined,
@@ -578,7 +609,7 @@ export class OrdersService {
     const maxSkewSeconds = Number(maxSkewRaw ?? 300);
     const limitMs =
       (Number.isFinite(maxSkewSeconds) && maxSkewSeconds > 0 ? maxSkewSeconds : 300) * 1000;
-    if (Math.abs(Date.now() - eventMs) > limitMs) {
+    if (eventMs - Date.now() > limitMs) {
       recordWebhookEvent({
         provider: 'shipping',
         event: eventLabel,
@@ -1487,6 +1518,8 @@ export class OrdersService {
     let queuedRefund = false;
     let refundReason = '';
     const updatedOrder = await this.fastify.prisma.$transaction(async (tx) => {
+      // Lock first: an item edit committing in between would make this return the old quantity.
+      await lockOrderRow(tx, orderId);
       const existing = await tx.order.findFirst({
         where: { id: orderId, userId },
         include: {
@@ -2193,7 +2226,7 @@ export class OrdersService {
     const captureKey = this.buildScopedKey('rzp:confirm-prepaid', input.checkoutSessionId);
     const captureLock = await this.fastify.redis.set(captureKey, '1', 'EX', 86400, 'NX');
     if (captureLock !== 'OK') {
-      throw new AppError(ERROR_CODES.CONFLICT, 'Payment confirmation already in progress for this session', 409);
+      throw requestInProgressError('Payment confirmation already in progress for this session');
     }
 
     // What the customer agreed to and paid for, even if the switch moved since.
@@ -2469,6 +2502,7 @@ export class OrdersService {
             amount?: number;
             currency?: string;
             fee?: number | null;
+            amount_refunded?: number | null;
           };
         };
         refund?: {
@@ -2540,6 +2574,15 @@ export class OrdersService {
             ...(typeof paymentEntity?.fee === 'number' ? { capturedFeePaise: paymentEntity.fee } : {})
           }
         : {};
+    // `amount_refunded` is the payment's running total. The worker closes a duplicate or
+    // orphan capture issue only once all of that payment went back.
+    // https://razorpay.com/docs/webhooks/payloads/refunds/
+    const paymentFullyRefunded =
+      normalizedEvent === 'refund.processed' &&
+      typeof paymentEntity?.amount === 'number' &&
+      typeof paymentEntity.amount_refunded === 'number' &&
+      paymentEntity.amount > 0 &&
+      paymentEntity.amount_refunded >= paymentEntity.amount;
     const markerEvent = providerRefundId ? `${normalizedEvent}#${providerRefundId}` : normalizedEvent;
     const normalizedEventId = eventIdHeader?.trim();
     let eventIdKey: string | null = null;
@@ -2580,6 +2623,7 @@ export class OrdersService {
         ...(providerRefundId ? { providerRefundId } : {}),
         ...(refundAmountPaise !== null ? { refundAmountPaise } : {}),
         ...(returnRequestId ? { returnRequestId } : {}),
+        ...(paymentFullyRefunded ? { paymentFullyRefunded } : {}),
         ...capturedMoney,
         payloadMetadata: {
           source: 'razorpay-webhook',
@@ -3226,7 +3270,7 @@ export class OrdersService {
           payment: {
             select: {
               method: true,
-              status: true
+              ...REFUND_PROGRESS_SELECT
             }
           },
           shipment: {
@@ -3247,7 +3291,7 @@ export class OrdersService {
           status: item.status,
           paymentMode:
             ((item as Record<string, unknown>)['paymentMode'] as string | undefined) ?? 'PREPAID',
-          paymentStatus: item.payment?.status ?? null,
+          payment: item.payment,
           shipmentStatus: item.shipment?.status ?? null,
           awbNumber: item.shipment?.awbNumber ?? null,
           selectedShippingProvider:
@@ -3323,11 +3367,7 @@ export class OrdersService {
             status: true
           }
         },
-        payment: {
-          select: {
-            status: true
-          }
-        }
+        payment: { select: REFUND_PROGRESS_SELECT }
       }
     });
 
@@ -3376,7 +3416,7 @@ export class OrdersService {
           status: order.status,
           paymentMode:
             ((order as Record<string, unknown>)['paymentMode'] as string | undefined) ?? 'PREPAID',
-          paymentStatus: order.payment?.status ?? null,
+          payment: order.payment,
           shipmentStatus: order.shipment?.status ?? null,
           awbNumber: order.shipment?.awbNumber ?? null,
           selectedShippingProvider:
@@ -3692,6 +3732,9 @@ export class OrdersService {
     // shipping worker would otherwise send.
     let localStatusNotificationTemplate: string | null = null;
     const updatedOrder = await this.fastify.prisma.$transaction(async (tx) => {
+      // Lock first: a cancel must return the quantity on the order now, not the one before an
+      // item edit, and a refund request must see a shipment that was booked meanwhile.
+      await lockOrderRow(tx, orderId);
       const existing = await tx.order.findUnique({
         where: { id: orderId },
         include: {
@@ -3768,6 +3811,18 @@ export class OrdersService {
         throw new AppError(
           ERROR_CODES.INVALID_STATUS_TRANSITION,
           `A courier order cannot be moved to ${input.status.replace(/_/g, ' ').toLowerCase()} by hand. ${guidance}`,
+          409
+        );
+      }
+
+      if (
+        manualFulfilmentStatuses.includes(input.status) &&
+        (existing.status === OrderStatus.CONFIRMED || existing.status === OrderStatus.PROCESSING) &&
+        isFullRefundOutstanding(existing.payment)
+      ) {
+        throw new AppError(
+          ERROR_CODES.CONFLICT,
+          'All the money for this order is being refunded, so it must not be handed over.',
           409
         );
       }
@@ -4187,7 +4242,7 @@ export class OrdersService {
     const shipState = this.resolveShipActionState({
       status: existing.status,
       paymentMode: existing.paymentMode ?? 'PREPAID',
-      paymentStatus: existing.payment?.status ?? null,
+      payment: existing.payment,
       shipmentStatus: existing.shipment?.status ?? null,
       awbNumber: existing.shipment?.awbNumber ?? null,
       hasCompleteShippingAddress: this.hasCompleteShippingAddress(existing.shippingAddress),
@@ -4256,6 +4311,35 @@ export class OrdersService {
   }
 
   /**
+   * A booking the courier cancelled leaves its dead AWB behind; that is the very case "attach
+   * AWB" exists for. A live AWB blocks it, and so does a booking job that may be talking to the
+   * courier right now: it would end in a second parcel. An intent nobody touched for
+   * BOOKING_INTENT_STALE_MS has no job behind it any more.
+   */
+  private assertAwbAttachable(
+    shipment: { status: ShipmentStatus; awbNumber: string | null; updatedAt: Date } | null
+  ): void {
+    if (shipment?.awbNumber && shipment.status !== ShipmentStatus.CANCELLED) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        `This order already has AWB ${shipment.awbNumber}.`,
+        409
+      );
+    }
+    if (
+      shipment &&
+      isBookingIntent(shipment) &&
+      Date.now() - shipment.updatedAt.getTime() < BOOKING_INTENT_STALE_MS
+    ) {
+      throw new AppError(
+        ERROR_CODES.CONFLICT,
+        'A courier booking for this order is still in progress. Wait 15 minutes, reload the order, and attach the AWB only if it still has none.',
+        409
+      );
+    }
+  }
+
+  /**
    * Attach an AWB that already exists at the courier.
    *
    * Recovery path for a parcel booked outside the app. The usual cause: the original
@@ -4298,15 +4382,7 @@ export class OrdersService {
         422
       );
     }
-    // A booking the courier cancelled leaves its dead AWB behind. That is the very case this
-    // action exists for, so only a live AWB blocks it.
-    if (existing.shipment?.awbNumber && existing.shipment.status !== ShipmentStatus.CANCELLED) {
-      throw new AppError(
-        ERROR_CODES.VALIDATION_ERROR,
-        `This order already has AWB ${existing.shipment.awbNumber}.`,
-        409
-      );
-    }
+    this.assertAwbAttachable(existing.shipment);
     const attachableStatuses: ReadonlyArray<OrderStatus> = [
       OrderStatus.CONFIRMED,
       OrderStatus.PROCESSING,
@@ -4360,6 +4436,15 @@ export class OrdersService {
     }
 
     await this.fastify.prisma.$transaction(async (tx) => {
+      // The booking job takes the same lock before it records its intent, so either it sees
+      // this AWB and books nothing, or the check below sees its intent.
+      await lockOrderRow(tx, existing.id);
+      this.assertAwbAttachable(
+        await tx.shipment.findUnique({
+          where: { orderId: existing.id },
+          select: { status: true, awbNumber: true, updatedAt: true }
+        })
+      );
       await tx.shipment.upsert({
         where: { orderId: existing.id },
         create: {
@@ -4835,6 +4920,12 @@ export class OrdersService {
             note: `${REFUND_NOTE.paidOutside} (${input.amountPaise} paise) by ${input.method.replace(/_/g, ' ').toLowerCase()} — ref ${reference} [admin:${adminUserId}]`
           }
         });
+        // A note for a return credits the returned items at their own tax rate.
+        const refundedReturns = await tx.returnRequest.findMany({
+          where: { orderId, status: 'REFUNDED' },
+          select: { id: true, items: true }
+        });
+        const returnRequestId = findReturnPaidBy(input, payment, refundedReturns);
         await tx.outboxMessage.create({
           data: {
             queueName: 'orderProcessing',
@@ -4843,6 +4934,7 @@ export class OrdersService {
               orderId,
               reason: `Refund processed (${input.amountPaise} paise)`,
               refundAmountPaise: input.amountPaise,
+              ...(returnRequestId ? { returnRequestId } : {}),
               // Same field the gateway path uses: it is what keeps one note per refund.
               providerRefundId: `manual-${record.id}`
             },
@@ -4868,6 +4960,8 @@ export class OrdersService {
     let queuedRefund = false;
     let refundReason = '';
     const updatedOrder = await this.fastify.prisma.$transaction(async (tx) => {
+      // Lock first: an item edit committing in between would make this return the old quantity.
+      await lockOrderRow(tx, orderId);
       const existing = await tx.order.findUnique({
         where: { id: orderId },
         include: {
@@ -5865,67 +5959,85 @@ export class OrdersService {
       );
     }
 
-    const order = await this.fastify.prisma.order.findFirst({
-      where: { id: orderId, userId },
-      include: { items: true, payment: true }
-    });
-    if (!order) {
-      throw new AppError(ERROR_CODES.NOT_FOUND, 'Order not found', 404);
-    }
-    this.assertOrderHasDelivery(
-      order,
-      'Return requests are not available for this order. Please contact the store for help.'
-    );
-    if (order.status !== OrderStatus.DELIVERED) {
-      throw new AppError(
-        ERROR_CODES.INVALID_STATUS_TRANSITION,
-        'Return requests can only be created for delivered orders',
-        409
+    const returnRequest = await this.fastify.prisma.$transaction(async (tx) => {
+      // One at a time per order: two simultaneous requests would both see no earlier return.
+      await lockOrderRow(tx, orderId);
+      const order = await tx.order.findFirst({
+        where: { id: orderId, userId },
+        include: { items: true, payment: true }
+      });
+      if (!order) {
+        throw new AppError(ERROR_CODES.NOT_FOUND, 'Order not found', 404);
+      }
+      this.assertOrderHasDelivery(
+        order,
+        'Return requests are not available for this order. Please contact the store for help.'
       );
-    }
-
-    // One open return per order: block a new request while an earlier one is still in flight
-    // (REQUESTED/APPROVED/PICKED_UP). A REJECTED request may be retried; REFUNDED is settled —
-    // a second return for other items is legitimate only after the first fully closes.
-    const openReturn = await this.fastify.prisma.returnRequest.findFirst({
-      where: { orderId, status: { in: ['REQUESTED', 'APPROVED', 'PICKED_UP'] } },
-      select: { id: true, status: true }
-    });
-    if (openReturn) {
-      throw new AppError(
-        ERROR_CODES.CONFLICT,
-        'A return request for this order is already in progress. You can track it from the order page.',
-        409
-      );
-    }
-
-    for (const reqItem of input.items) {
-      const orderItem = order.items.find((oi) => oi.id === reqItem.orderItemId);
-      if (!orderItem) {
+      if (order.status !== OrderStatus.DELIVERED) {
         throw new AppError(
-          ERROR_CODES.NOT_FOUND,
-          `Order item ${reqItem.orderItemId} not found`,
-          404
+          ERROR_CODES.INVALID_STATUS_TRANSITION,
+          'Return requests can only be created for delivered orders',
+          409
         );
       }
-      if (reqItem.quantity <= 0 || reqItem.quantity > orderItem.quantity) {
+
+      // One open return per order: block a new request while an earlier one is still in flight
+      // (REQUESTED/APPROVED/PICKED_UP). A REJECTED request may be retried; REFUNDED is settled —
+      // a second return for other items is legitimate only after the first fully closes.
+      const openReturn = await tx.returnRequest.findFirst({
+        where: { orderId, status: { in: ['REQUESTED', 'APPROVED', 'PICKED_UP'] } },
+        select: { id: true, status: true }
+      });
+      if (openReturn) {
         throw new AppError(
-          ERROR_CODES.VALIDATION_ERROR,
-          `Invalid return quantity for item ${reqItem.orderItemId}`,
-          400
+          ERROR_CODES.CONFLICT,
+          'A return request for this order is already in progress. You can track it from the order page.',
+          409
         );
       }
-    }
 
-    const returnRequest = (await this.fastify.prisma.returnRequest.create({
-      data: {
-        orderId,
-        userId,
-        items: input.items,
-        reason: input.reason,
-        status: 'REQUESTED'
+      // Units that already came back and were refunded cannot be returned a second time.
+      const settledReturns = await tx.returnRequest.findMany({
+        where: { orderId, status: 'REFUNDED' },
+        select: { items: true }
+      });
+      const returnable = new Map(order.items.map((item) => [item.id, item.quantity]));
+      for (const { items } of settledReturns) {
+        for (const [orderItemId, units] of readReturnedQuantities(items)) {
+          returnable.set(orderItemId, (returnable.get(orderItemId) ?? 0) - units);
+        }
       }
-    })) as { id: string; orderId: string; status: string; reason: string; createdAt: Date };
+
+      for (const reqItem of input.items) {
+        const orderItem = order.items.find((oi) => oi.id === reqItem.orderItemId);
+        if (!orderItem) {
+          throw new AppError(
+            ERROR_CODES.NOT_FOUND,
+            `Order item ${reqItem.orderItemId} not found`,
+            404
+          );
+        }
+        const left = (returnable.get(orderItem.id) ?? 0) - reqItem.quantity;
+        returnable.set(orderItem.id, left);
+        if (reqItem.quantity <= 0 || left < 0) {
+          throw new AppError(
+            ERROR_CODES.VALIDATION_ERROR,
+            `Invalid return quantity for item ${reqItem.orderItemId}`,
+            400
+          );
+        }
+      }
+
+      return (await tx.returnRequest.create({
+        data: {
+          orderId,
+          userId,
+          items: input.items,
+          reason: input.reason,
+          status: 'REQUESTED'
+        }
+      })) as { id: string; orderId: string; status: string; reason: string; createdAt: Date };
+    });
 
     return {
       id: returnRequest.id,
@@ -6025,77 +6137,6 @@ export class OrdersService {
     return `admin:${adminUserId}`;
   }
 
-  /**
-   * Price a return request's `items` JSON into the amount of money that must go back.
-   *
-   * Rule (stated once, here, because every caller must mean the same thing by it):
-   *   refund = Σ(orderItem.unitPrice × returnedQty)  −  that value's pro-rata share of the
-   *            order-level `discountAmount`,  and never any part of `shippingCharge`.
-   *
-   * - **Returned lines only.** A return is line-level and partial, so the whole order's total
-   *   is the wrong number. Quantities are clamped to the quantity actually ordered.
-   * - **Tax rides along.** This codebase stores GST *inclusive* in `unitPrice` (there is no
-   *   separate tax column on Order or OrderItem — `total = subtotal + shippingCharge −
-   *   discountAmount`), so the tax on a returned line is refunded automatically and in
-   *   exactly the proportion it was charged. Nothing extra to apportion.
-   * - **Discount is apportioned, not ignored.** The customer paid the discounted price, so
-   *   refunding the undiscounted line value would hand back more than was ever collected.
-   *   The share is `round(grossReturned × discountAmount / subtotal)` against the ORDER's
-   *   own pre-edit subtotal, which is the base the discount was computed on.
-   * - **Shipping is never refunded on a return.** Delivery was performed and paid for; a
-   *   return is not a cancellation. (A cancellation, which does refund shipping, is the
-   *   separate `cancelMyOrder` / `adminCancelOrder` path.)
-   * - **Never over-refund.** The result is clamped to the payment's remaining refundable
-   *   balance; the refunds worker clamps again atomically, so under-refunding leaves a
-   *   visible owed balance while over-refunding is impossible.
-   */
-  private resolveReturnRefundAmountPaise(
-    rawItems: unknown,
-    order: {
-      subtotal: number;
-      discountAmount: number;
-      items: Array<{ id: string; quantity: number; unitPrice: number }>;
-    }
-  ): number {
-    const lines = Array.isArray(rawItems) ? rawItems : [];
-    const requested = new Map<string, number>();
-    for (const line of lines) {
-      if (!line || typeof line !== 'object') {
-        continue;
-      }
-      const { orderItemId, quantity } = line as { orderItemId?: unknown; quantity?: unknown };
-      if (typeof orderItemId !== 'string' || typeof quantity !== 'number' || !Number.isFinite(quantity)) {
-        continue;
-      }
-      const qty = Math.trunc(quantity);
-      if (qty <= 0) {
-        continue;
-      }
-      requested.set(orderItemId, (requested.get(orderItemId) ?? 0) + qty);
-    }
-
-    let grossReturnedPaise = 0;
-    const orderItems = Array.isArray(order.items) ? order.items : [];
-    for (const orderItem of orderItems) {
-      const capped = Math.min(requested.get(orderItem.id) ?? 0, orderItem.quantity);
-      if (capped <= 0) {
-        continue;
-      }
-      grossReturnedPaise += capped * orderItem.unitPrice;
-    }
-
-    if (grossReturnedPaise <= 0) {
-      return 0;
-    }
-
-    const discountShare =
-      order.discountAmount > 0 && order.subtotal > 0
-        ? Math.round((grossReturnedPaise * order.discountAmount) / order.subtotal)
-        : 0;
-
-    return Math.max(grossReturnedPaise - discountShare, 0);
-  }
-
   async adminUpdateReturnRequest(
     adminUserId: string,
     returnRequestId: string,
@@ -6142,19 +6183,19 @@ export class OrdersService {
     // transition only), so a no-op re-save of an already-REFUNDED return plans nothing.
     type ReturnRefundPlan =
       | { kind: 'PROVIDER'; amountPaise: number }
-      | { kind: 'MANUAL'; amountPaise: number; reason: string };
+      | { kind: 'MANUAL'; amountPaise: number; reason: string }
+      /** All the money is already refunded or already owed: this return adds nothing to pay. */
+      | { kind: 'COVERED'; amountPaise: number };
     let refundPlan: ReturnRefundPlan | null = null;
+    let pricedItems: PricedReturnItem[] = [];
 
     if (shouldRestock) {
       const orderForRefund = await this.fastify.prisma.order.findUnique({
         where: { id: returnRequest.orderId },
         select: {
-          id: true,
+          ...RETURN_PRICING_SELECT,
           status: true,
           paymentMode: true,
-          subtotal: true,
-          discountAmount: true,
-          items: { select: { id: true, quantity: true, unitPrice: true } },
           payment: {
             select: {
               status: true,
@@ -6168,7 +6209,9 @@ export class OrdersService {
       });
 
       if (orderForRefund) {
-        const amountPaise = this.resolveReturnRefundAmountPaise(returnRequest.items, orderForRefund);
+        // Clamped below to what the payment can still give back.
+        pricedItems = priceReturn(orderForRefund, returnRequestId, returnRequest.items);
+        const amountPaise = pricedItems.reduce((total, item) => total + item.refundPaise, 0);
         const payment = orderForRefund.payment;
         const refundable = payment
           ? Math.max(payment.amount - payment.refundedAmountPaise - payment.refundPendingAmountPaise, 0)
@@ -6226,7 +6269,12 @@ export class OrdersService {
         // restock side of this transition.
         const claimed = await tx.returnRequest.updateMany({
           where: { id: returnRequestId, status: fromStatus },
-          data: { status: input.status, adminNote }
+          data: {
+            status: input.status,
+            adminNote,
+            // The price of each line stays with the return: its credit note credits exactly these.
+            ...(pricedItems.length > 0 ? { items: withReturnRefunds(returnRequest.items, pricedItems) } : {})
+          }
         });
         if (claimed.count === 0) {
           throw new AppError(ERROR_CODES.CONFLICT, 'Return request state changed concurrently', 409);
@@ -6246,12 +6294,20 @@ export class OrdersService {
           }
           if (recorded > 0) {
             refundPlan = { ...refundPlan, amountPaise: recorded };
-          } else if (refundPlan.kind === 'PROVIDER') {
-            refundPlan = {
-              kind: 'MANUAL',
-              amountPaise: refundPlan.amountPaise,
-              reason: 'the payment has no refundable balance left'
-            };
+          } else {
+            // Nothing was added. Either the money was never collected, or all of it is already
+            // refunded or owed — then asking for another manual refund would pay it twice.
+            const payment = await tx.payment.findUnique({
+              where: { orderId: returnRequest.orderId },
+              select: { status: true }
+            });
+            if (
+              payment?.status === PaymentStatus.CAPTURED ||
+              payment?.status === PaymentStatus.PARTIALLY_REFUNDED ||
+              payment?.status === PaymentStatus.REFUNDED
+            ) {
+              refundPlan = { kind: 'COVERED', amountPaise: 0 };
+            }
           }
         }
 
@@ -6299,7 +6355,9 @@ export class OrdersService {
               note:
                 refundPlan.kind === 'PROVIDER'
                   ? `Return refund requested for return request ${returnRequestId} (${refundPlan.amountPaise} paise) [admin:${adminUserId}]`
-                  : `${REFUND_NOTE.stillOwed} (${refundPlan.amountPaise} paise) for return request ${returnRequestId} — ${refundPlan.reason}. Refund the customer manually. [admin:${adminUserId}]`
+                  : refundPlan.kind === 'COVERED'
+                    ? `Return completed for return request ${returnRequestId} — nothing more to refund: the whole payment is already refunded or being refunded. [admin:${adminUserId}]`
+                    : `${REFUND_NOTE.stillOwed} (${refundPlan.amountPaise} paise) for return request ${returnRequestId} — ${refundPlan.reason}. Refund the customer manually. [admin:${adminUserId}]`
             }
           });
         }
@@ -6349,7 +6407,7 @@ export class OrdersService {
             'Failed to enqueue return-request refund initiation job'
           );
         }
-      } else if (refundPlan) {
+      } else if (refundPlan?.kind === 'MANUAL') {
         this.fastify.log.warn(
           {
             returnRequestId,
@@ -6402,10 +6460,14 @@ export class OrdersService {
           // genuinely on its way; a COD / unpriceable return needs a human, and the customer
           // must be told that rather than be left waiting 5-7 days for nothing.
           if (input.status === OrdersService.RETURN_RESTOCK_STATUS) {
+            // TypeScript does not see that the transaction above may have replaced the plan.
+            const settledPlan = refundPlan as ReturnRefundPlan | null;
             statusLines[input.status] =
-              refundPlan?.kind === 'PROVIDER'
+              settledPlan?.kind === 'PROVIDER'
                 ? 'refund approved and sent to your bank — it may take 5-7 business days to reflect'
-                : 'return accepted — our team will contact you shortly to arrange your refund';
+                : settledPlan?.kind === 'COVERED'
+                  ? 'return completed — it is covered by the refund already recorded for this order'
+                  : 'return accepted — our team will contact you shortly to arrange your refund';
           }
           await this.fastify.queues.notifications.add(
             'send-primary',
@@ -6604,7 +6666,7 @@ export class OrdersService {
       status: order.status,
       paymentMode:
         ((order as Record<string, unknown>)['paymentMode'] as string | undefined) ?? 'PREPAID',
-      paymentStatus: order.payment?.status ?? null,
+      payment: order.payment,
       shipmentStatus: order.shipment?.status ?? null,
       awbNumber: order.shipment?.awbNumber ?? null,
       hasCompleteShippingAddress: this.hasCompleteShippingAddress(order.shippingAddress),
@@ -7160,9 +7222,19 @@ export class OrdersService {
         select: {
           status: true,
           items: { select: { id: true, quantity: true } },
-          payment: { select: { status: true } }
+          payment: { select: { status: true } },
+          shipment: { select: { status: true } }
         }
       });
+      // The courier was already told the items and the cash to collect. The booking job takes the
+      // same row lock before it records its intent, so it cannot start behind this check.
+      if (current?.shipment && current.shipment.status !== ShipmentStatus.CANCELLED) {
+        throw new AppError(
+          ERROR_CODES.CONFLICT,
+          'A courier shipment has already been started for this order, so its items can no longer be changed. Cancel the order and place a corrected one.',
+          409
+        );
+      }
       const currentQuantities = new Map(current?.items.map((item) => [item.id, item.quantity]));
       if (
         !current ||
@@ -7284,6 +7356,16 @@ export class OrdersService {
           note: `Items updated by admin — order total ${order.total} → ${newTotal} paise`
         }
       });
+
+      // The invoice issued at confirmation bills the old items. This replaces it.
+      if (
+        order.status === OrderStatus.CONFIRMED &&
+        itemsToUpdate.some((item) => updateMap.get(item.id) !== item.quantity)
+      ) {
+        await tx.outboxMessage.create({
+          data: { queueName: 'orderProcessing', jobName: 'generate-invoice', payload: { orderId, orderEdited: true } }
+        });
+      }
 
       return {
         orderId,
@@ -7464,9 +7546,11 @@ export class OrdersService {
     // reachable from a webhook, which can arrive out of order.
     // A parcel that is lost or on its way back is not out for delivery either; back at
     // SHIPPED the merchant can cancel and refund it, which OUT_FOR_DELIVERY does not allow.
-    const courierStage: OrderStatus | null =
-      (nextShipmentStatus ? mapShipmentStatusToCourierOrderStage(nextShipmentStatus) : null) ??
-      (isParcelOffRoute(review) ? OrderStatus.SHIPPED : null);
+    const courierStage: OrderStatus | null = isParcelOffRoute(review)
+      ? OrderStatus.SHIPPED
+      : nextShipmentStatus
+        ? mapShipmentStatusToCourierOrderStage(nextShipmentStatus)
+        : null;
     const orderAhead =
       !orderLagging &&
       courierStage != null &&

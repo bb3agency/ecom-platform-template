@@ -29,7 +29,7 @@ All POST/PATCH/DELETE routes that mutate state support the `Idempotency-Key` hea
 **How it works:**
 1. Client generates a unique key (e.g., `crypto.randomUUID()`) for each distinct user intent
 2. Client sends `Idempotency-Key: <key>` header with the mutation request
-3. Backend records the key with request payload hash — retries with same key + same payload return cached response
+3. Backend records the key with request payload hash — retries with same key + same payload return cached response (see *What is stored*)
 4. Retries with **different payload** return `409 CONFLICT` — prevents accidental parameter changes on retry
 
 **Key lifetime:** 24 hours (cached responses expire after this)
@@ -41,7 +41,17 @@ All POST/PATCH/DELETE routes that mutate state support the `Idempotency-Key` hea
 
 **Response header on replay:** `Idempotent-Replayed: true`
 
-**Reuse vs new key (frontend rule, since 0.5.0):** a retry of the *same* request (timeout, network drop, 5xx/503, 401 refresh-and-retry, 409 "already processing") must send the **same** key, so the backend replays the first result instead of executing twice. Generate a new key only for a new user action or a changed payload. A 4xx answer (`VALIDATION_ERROR`, `PRICE_CHANGED`, …) is final for its key; the corrected next submit needs a new key. Storefront implementation: `frontend/lib/checkout-submit.ts` (`resolveSubmitAttemptKeys` / `settleSubmitAttemptKeys`, keyed by `buildCheckoutFingerprint`) and `frontend/lib/storefront-api-client.ts`.
+**What is stored:** a success and a final refusal (`VALIDATION_ERROR`, `PRICE_CHANGED`, `INSUFFICIENT_STOCK`, …) are replayed for 24 hours, and a replay never runs the action again. A 5xx, a `409 CONFLICT` refusal ("another refund is not finished yet", "changed concurrently, please retry") and a `429` raised by the action are **not** final: the same key with the same payload runs the action again.
+
+**Telling the two 409 `CONFLICT` answers apart:** read `error.details.hintKey`, never the message.
+
+| `hintKey` | Meaning | Key for the next try |
+|---|---|---|
+| `request_in_progress` (`retryable: true`, `retryAfterSeconds: 2`) | The same request is still running, its result is unknown | the **same** key |
+| `state_conflict`, or any other specific hint | Refused, nothing happened | a **new** key |
+| `request_failed` or missing | Backend from before this rule: cannot be told apart | the **same** key (safe) |
+
+**Reuse vs new key (frontend rule):** a retry of the *same* request (timeout, network drop, 5xx/503, 401 refresh-and-retry, 409 `request_in_progress`) must send the **same** key, so the backend replays the first result instead of executing twice. After such an unknown outcome, a `429` or `401` does not release the key either: both are answered before the key is looked up. Generate a new key only for a new user action, a changed payload, or after a refusal. Storefront implementation: `isRetryableCheckoutError` / `keepsIdempotencyKey` in `frontend/lib/checkout-submit.ts`, used by `settleSubmitAttemptKeys` and by `createRetryableAction` (`frontend/lib/retryable-action.ts`); 401 refresh in `frontend/lib/storefront-api-client.ts` and `frontend/lib/authenticated-api.ts`.
 
 **Usage examples:**
 - Creating an order: `POST /api/v1/orders` — prevents duplicate orders on network retry
@@ -364,7 +374,7 @@ Customer self-service cancel. **Allowed only from `CONFIRMED` or `PROCESSING`** 
 Track a shipment by AWB number. Public, no auth required. Returns courier status, tracking URL, estimated delivery date, and timeline events. Shows data from the linked order's shipment record.
 
 ### `POST /api/v1/orders/:id/return-requests`
-Create a return request for a delivered order. Body: `{ items: [{ orderItemId, quantity, reason? }], reason }`. Returns request with status `REQUESTED`. Guards: 400 when the merchant has disabled returns (`StoreSettings.returnsEnabled`, Admin → Settings); 409 `CONFLICT` while an earlier request for the same order is still open (`REQUESTED`/`APPROVED`/`PICKED_UP`).
+Create a return request for a delivered order. Body: `{ items: [{ orderItemId, quantity, reason? }], reason }`. Returns request with status `REQUESTED`. Guards: 400 when the merchant has disabled returns (`StoreSettings.returnsEnabled`, Admin → Settings); 409 `CONFLICT` while an earlier request for the same order is still open (`REQUESTED`/`APPROVED`/`PICKED_UP`). 400 when an item is requested for more units than were bought minus the units already returned and refunded.
 
 `409 DELIVERY_DISABLED` for an order placed without delivery (`order.deliveryEnabled === false`).
 
@@ -390,7 +400,7 @@ Shipping provider (Delhivery/Shiprocket) webhook. Verifies auth token and proces
   2. `x-shiprocket-token: <SHIPROCKET_WEBHOOK_TOKEN>` — alternate
   3. `Authorization: Bearer <SHIPROCKET_WEBHOOK_TOKEN>` — backward compat
 
-**Security:** IP allowlist via `SHIPPING_WEBHOOK_ALLOWLIST_CIDR`. Timestamp skew check (configurable via `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS` / `SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS`). Idempotent — duplicate AWB+status events are discarded via `WebhookInboxEvent`.
+**Security:** IP allowlist via `SHIPPING_WEBHOOK_ALLOWLIST_CIDR`. A Delhivery event dated more than `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS` in the future is refused; late events are accepted. Times without a zone are read as Indian time. Idempotent — duplicate AWB+status+time events are discarded via `WebhookInboxEvent`.
 
 **Notification context:**
 - `OrderShipped` email includes: order ID, AWB tracking number, tracking URL (linked), estimated delivery days, and a prominent "Track Your Order" button.
@@ -510,7 +520,7 @@ Manual stock adjustment for a variant. Body: `{ quantity, note? }`. Creates an a
 | Route | What it does |
 |---|---|
 | `PATCH /api/v1/admin/orders/:id/status` | Update order status. Body: `{ status, note? }`. Note is tagged with admin ID. Setting status to `REFUNDED` additionally requires `orders:refund` permission. |
-| `POST /api/v1/admin/orders/:id/ship` | Manually trigger shipment booking with the active courier provider. Uses the provider stored on the order's `selectedShippingProvider` field (chosen at checkout based on cheapest rate across all configured providers). Creates shipment, fetches AWB and estimated delivery days, updates order status to SHIPPED, and **immediately sends `OrderShipped` notification to customer** (email + SMS) with tracking URL and estimated delivery days. The `Shipment.provider` DB field records which provider (DELHIVERY or SHIPROCKET) fulfilled this specific order. Idempotent — if AWB already exists, skips external call and re-sends notification. |
+| `POST /api/v1/admin/orders/:id/ship` | Manually trigger shipment booking with the active courier provider. Uses the provider stored on the order's `selectedShippingProvider` field (chosen at checkout based on cheapest rate across all configured providers). Creates shipment, fetches AWB and estimated delivery days, updates order status to SHIPPED, and **immediately sends `OrderShipped` notification to customer** (email + SMS) with tracking URL and estimated delivery days. The `Shipment.provider` DB field records which provider (DELHIVERY or SHIPROCKET) fulfilled this specific order. Idempotent — if AWB already exists, skips external call and re-sends notification. **422** while the whole payment is being refunded or is owed back. |
 | `POST /api/v1/admin/orders/:id/schedule-pickup` | Schedule a courier pickup for a booked shipment. Idempotent. Pickup is warehouse-level: one courier visit collects every ready AWB, so a "pickup already arranged" response from the provider is treated as success. `pickupScheduledDate` is persisted whenever the provider confirms coverage — including the already-in-queue case where no slot time is returned (falls back to the request timestamp). Shiprocket nests the slot date under `response.pickup_scheduled_date` and reports success via top-level `pickup_status`; Delhivery returns the slot date directly. |
 | `POST /api/v1/admin/orders/:id/notifications/retrigger` | Resend notification for this order. Body: `{ template?, channels? }` — `template` is OPTIONAL: when omitted the backend derives it from the order's CURRENT status (SHIPPED → OrderShipped, DELIVERED → OrderDelivered, CANCELLED/REFUNDED → OrderCancelled, etc.), so the admin "Resend notification" button always reflects the live state. Requires `orders:notify` permission. Idempotent. |
 
