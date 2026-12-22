@@ -18,6 +18,7 @@ import {
   attachRedisErrorListener,
   buildStandardRedisOptions
 } from '@common/redis/redis-connection';
+import { AUDIT_CHAINS, verifyAuditChain } from '@common/audit/audit-chain';
 import { createQueueRegistry as createRealQueueRegistry, type QueueRegistry } from '@queues/queue-registry';
 
 /**
@@ -334,6 +335,40 @@ export function createCartCleanupWorker(
             lt: new Date()
           }
         });
+        return;
+      }
+
+      if (job.name === 'purge-old-notification-acceptances') {
+        // Only needed while the job that sent the message can still run again: failed jobs
+        // are kept for 7 days.
+        await prisma.notificationAcceptance.deleteMany({
+          where: { acceptedAt: { lt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) } }
+        });
+        return;
+      }
+
+      if (job.name === 'verify-audit-chains') {
+        for (const chain of AUDIT_CHAINS) {
+          const result = await verifyAuditChain(prisma, chain);
+          if (result.valid) {
+            log.info(result, 'Audit chain verified');
+            continue;
+          }
+          log.error(result, 'Audit chain is broken');
+          await sendTechnicalFailureAlert({
+            prisma,
+            template: 'AuditChainBroken',
+            channel: 'UNKNOWN',
+            recipient: chain,
+            errorMessage: `Audit chain "${chain}" is broken at entry ${result.firstBreak?.sequence ?? 'unknown'}: ${result.firstBreak?.reason ?? 'unknown'}`,
+            failureStage: 'WORKER_DELIVERY',
+            queueName: 'cart-cleanup',
+            jobName: job.name,
+            jobId: String(job.id ?? 'unknown'),
+            component: 'audit-chain',
+            terminalFailure: true
+          });
+        }
         return;
       }
 

@@ -68,6 +68,37 @@ describe('cart-cleanup worker', () => {
     );
   });
 
+  it('alerts when an audit chain is broken and stays quiet when both verify', async () => {
+    vi.stubEnv('JWT_SECRET', 'test-secret');
+    const alert = vi.spyOn(alertModule, 'sendTechnicalFailureAlert').mockResolvedValue({ status: 'sent' } as never);
+    let headMissing = false;
+    const prisma = {
+      auditChainHead: { findUnique: async () => null },
+      auditChainEntry: { findFirst: async () => (headMissing ? { sequence: 4 } : null) }
+    };
+    createCartCleanupWorker({}, { ...workerDeps, prisma: prisma as never });
+
+    await processor?.({ name: 'verify-audit-chains', data: {} });
+    expect(alert).not.toHaveBeenCalled();
+
+    headMissing = true;
+    await processor?.({ name: 'verify-audit-chains', data: {} });
+    expect(alert.mock.calls.map(([input]) => input.errorMessage)).toEqual([
+      expect.stringContaining('"admin" is broken at entry 4'),
+      expect.stringContaining('"analytics-replay" is broken at entry 4')
+    ]);
+    alert.mockRestore();
+    vi.unstubAllEnvs();
+  });
+
+  it('keeps notification acceptance records for longer than a failed job can be replayed', async () => {
+    const deleteMany = vi.fn(async (_args: { where: { acceptedAt: { lt: Date } } }) => ({ count: 0 }));
+    createCartCleanupWorker({}, { ...workerDeps, prisma: { notificationAcceptance: { deleteMany } } as never });
+    await processor?.({ name: 'purge-old-notification-acceptances', data: {} });
+    const cutoff = deleteMany.mock.calls[0]![0].where.acceptedAt.lt.getTime();
+    expect(Date.now() - cutoff).toBeGreaterThan(7 * 24 * 60 * 60 * 1000);
+  });
+
   it('purges expired idempotency records', async () => {
     createCartCleanupWorker({}, workerDeps);
     idempotencyDeleteMany.mockResolvedValue({ count: 5 });

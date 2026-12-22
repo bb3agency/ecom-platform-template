@@ -364,6 +364,8 @@ The worker cluster runs these recurring jobs automatically via BullMQ job schedu
 | `release-expired-reservations` | `cart-cleanup` | Every 60 seconds | Free inventory held by expired cart reservations |
 | `purge-expired-idempotency-records` | `cart-cleanup` | Daily 3 AM | Delete idempotency records past 24h TTL |
 | `purge-expired-refresh-tokens` | `cart-cleanup` | Daily 3 AM | Delete expired JWT refresh token rows |
+| `verify-audit-chains` | `cart-cleanup` | Daily 3:30 AM | Walk the admin and analytics-replay audit chains in Postgres; alert if one is broken |
+| `purge-old-notification-acceptances` | `cart-cleanup` | Daily 3:45 AM | Delete provider-acceptance records older than 30 days |
 | `purge-published-outbox-messages` | `cart-cleanup` | Weekly Sunday 4 AM | Delete outbox messages published >7 days ago |
 | `publish-pending` | `outbox-dispatch` | Every 10 seconds | Relay pending outbox messages to BullMQ |
 | `run-order-lifecycle-check` | `reconciliation` | Every 1 hour | Detect stuck orders and reconciliation anomalies |

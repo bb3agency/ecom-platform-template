@@ -80,6 +80,18 @@ export async function registerBullmqPlugin(fastify: FastifyInstance): Promise<vo
           { name: 'purge-expired-ops-otp-challenges', data: {} }
         );
 
+        await queues.cartCleanup.upsertJobScheduler(
+          'cart-cleanup:verify-audit-chains',
+          { pattern: '30 3 * * *' },
+          { name: 'verify-audit-chains', data: {} }
+        );
+
+        await queues.cartCleanup.upsertJobScheduler(
+          'cart-cleanup:purge-old-notification-acceptances',
+          { pattern: '45 3 * * *' },
+          { name: 'purge-old-notification-acceptances', data: {} }
+        );
+
         if (queues.outboxDispatch) {
           await queues.outboxDispatch.upsertJobScheduler(
             'outbox-dispatch:publish-pending',
