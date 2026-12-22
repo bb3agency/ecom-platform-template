@@ -39,6 +39,14 @@ import {
 } from '@common/orders/webhook-status-mappers';
 import { CartService } from '@modules/cart/cart.service';
 import { createPaymentProvider } from '@modules/payments/payment-provider';
+import { recordNewShipmentScans } from '@common/shipping/shipment-events';
+import {
+  isMerchantOnlyShipmentNote,
+  isParcelOffRoute,
+  resolveShipmentReview,
+  shipmentReviewJobId
+} from '@common/shipping/shipment-review';
+import { buildShipmentStatusNotification } from '@common/shipping/shipment-status-notification';
 import { createShippingAdapterForProvider } from '@modules/shipping/shipping-provider';
 import { createInvoiceStorageProvider } from '@modules/invoices/invoice-storage-provider';
 import {
@@ -6080,7 +6088,11 @@ export class OrdersService {
         };
       }),
       statusHistory: order.statusHistory
-        .filter((history) => exposeInternalReferences || !isMerchantOnlyRefundNote(history.note))
+        .filter(
+          (history) =>
+            exposeInternalReferences ||
+            (!isMerchantOnlyRefundNote(history.note) && !isMerchantOnlyShipmentNote(history.note))
+        )
         .map((history) => ({
         ...history,
         note: exposeInternalReferences
@@ -6712,6 +6724,31 @@ export class OrdersService {
   }
 
   /**
+   * Compare-and-set on the order status that reports a lost race instead of throwing, for
+   * callers that must keep what they already wrote in the same transaction.
+   */
+  private async tryClaimOrderStatus(
+    tx: Prisma.TransactionClient,
+    orderId: string,
+    fromStatus: OrderStatus,
+    toStatus: OrderStatus
+  ): Promise<boolean> {
+    try {
+      await this.updateOrderStatusWithCas({ tx, orderId, fromStatus, toStatus });
+      return true;
+    } catch (error) {
+      if (error instanceof AppError && error.code === ERROR_CODES.CONFLICT) {
+        this.fastify.log?.warn(
+          { orderId, fromStatus, toStatus },
+          'courier sync lost the order-status race; skipping its side-effects'
+        );
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  /**
    * Pull the latest status directly from the shipping provider and update our DB.
    * Used when a webhook was missed (e.g. configured after a status change already occurred).
    */
@@ -6728,7 +6765,7 @@ export class OrdersService {
             user: { select: { email: true, phone: true } },
             payment: { select: { status: true, providerPaymentId: true, amount: true } },
             items: { select: { variantId: true, quantity: true } },
-            statusHistory: { select: { triggeredBy: true } }
+            statusHistory: { select: { triggeredBy: true, note: true } }
           }
         }
       }
@@ -6767,7 +6804,18 @@ export class OrdersService {
     const latestStatus = tracking.status;
     const nextShipmentStatus = mapShipmentWebhookStatus(latestStatus);
 
-    if (!nextShipmentStatus) {
+    // Reports a person has to decide on (partial delivery, lost, returned): shown on the order
+    // timeline and emailed to the store. They never move money or stock.
+    const review = resolveShipmentReview({
+      statusText: latestStatus,
+      mappedStatus: nextShipmentStatus,
+      orderStatus: shipment.order.status,
+      awb: shipment.awbNumber
+    });
+    const newReview =
+      review && !shipment.order.statusHistory.some((entry) => entry.note === review.note) ? review : null;
+
+    if (!nextShipmentStatus && !newReview) {
       return {
         synced: false,
         message: `Provider status "${latestStatus}" has no mapped internal status`,
@@ -6776,8 +6824,8 @@ export class OrdersService {
       };
     }
 
-    const nextOrderStatus = mapShipmentStatusToOrderStatus(nextShipmentStatus);
-    const shipmentChanged = nextShipmentStatus !== shipment.status;
+    const nextOrderStatus = nextShipmentStatus ? mapShipmentStatusToOrderStatus(nextShipmentStatus) : null;
+    const shipmentChanged = nextShipmentStatus !== null && nextShipmentStatus !== shipment.status;
     // The order can lag behind the shipment (e.g. the DELIVERED webhook arrived while
     // a direct transition was disallowed) — sync must repair that even when the
     // shipment status itself is already up to date.
@@ -6792,14 +6840,18 @@ export class OrdersService {
     // the authority, so walk the order back to the stage the shipment is
     // actually at. Narrow by design (see ORDER_COURIER_CORRECTIONS) and never
     // reachable from a webhook, which can arrive out of order.
-    const courierStage = mapShipmentStatusToCourierOrderStage(nextShipmentStatus);
+    // A parcel that is lost or on its way back is not out for delivery either; back at
+    // SHIPPED the merchant can cancel and refund it, which OUT_FOR_DELIVERY does not allow.
+    const courierStage: OrderStatus | null =
+      (nextShipmentStatus ? mapShipmentStatusToCourierOrderStage(nextShipmentStatus) : null) ??
+      (isParcelOffRoute(review) ? OrderStatus.SHIPPED : null);
     const orderAhead =
       !orderLagging &&
       courierStage != null &&
       shipment.order.status !== courierStage &&
       canCorrectOrderFromCourierEvidence(shipment.order.status, courierStage);
 
-    if (!shipmentChanged && !orderLagging && !orderAhead) {
+    if (!shipmentChanged && !orderLagging && !orderAhead && !newReview) {
       return {
         synced: false,
         message: `Status already up to date: ${shipment.status}`,
@@ -6808,85 +6860,44 @@ export class OrdersService {
       };
     }
 
-    await this.fastify.prisma.$transaction(async (tx) => {
-      if (shipmentChanged) {
-        await tx.shipment.update({
-          where: { id: shipment.id },
+    // What THIS call changed. A webhook, the background poll or a second click may be applying
+    // the same courier status at the same time; whoever claims a transition owns everything
+    // that follows from it (refund, restock, COD, notifications), the others do nothing.
+    const outcome = await this.fastify.prisma.$transaction(async (tx) => {
+      let statusClaimed = false;
+      let correctionClaimed = false;
+
+      if (nextShipmentStatus && shipmentChanged) {
+        const claimed = await tx.shipment.updateMany({
+          where: { id: shipment.id, status: shipment.status, awbNumber: shipment.awbNumber },
           data: { status: nextShipmentStatus }
         });
+        if (claimed.count === 0) {
+          return { shipmentCurrent: false, statusClaimed, correctionClaimed };
+        }
       }
 
-      if (tracking.events.length > 0) {
-        await tx.shipmentEvent.createMany({
-          data: tracking.events.map((event) => {
-            // Guard against provider timestamps Date can't parse — an Invalid
-            // Date reaching Prisma throws and turns the whole sync into a 500.
-            const parsed = event.occurredAt ? new Date(event.occurredAt) : null;
-            return {
-              shipmentId: shipment.id,
-              status: event.status,
-              description: event.description,
-              location: event.location ?? null,
-              occurredAt: parsed && !Number.isNaN(parsed.getTime()) ? parsed : new Date()
-            };
-          }),
-          skipDuplicates: false
-        });
-      }
+      await recordNewShipmentScans(tx, shipment.id, tracking.events);
 
       if (orderAhead && courierStage) {
-        await tx.order.update({
-          where: { id: shipment.order.id },
-          data: { status: courierStage }
-        });
-        await tx.orderStatusHistory.create({
-          data: {
-            orderId: shipment.order.id,
-            fromStatus: shipment.order.status,
-            toStatus: courierStage,
-            triggeredBy: 'COURIER_SYNC_CORRECTION',
-            note:
-              `Corrected from ${shipment.provider} tracking: courier reports ${latestStatus}, ` +
-              `so the order was ahead of the shipment`
-          }
-        });
+        correctionClaimed = await this.tryClaimOrderStatus(tx, shipment.order.id, shipment.order.status, courierStage);
+        if (correctionClaimed) {
+          await tx.orderStatusHistory.create({
+            data: {
+              orderId: shipment.order.id,
+              fromStatus: shipment.order.status,
+              toStatus: courierStage,
+              triggeredBy: 'COURIER_SYNC_CORRECTION',
+              note:
+                `Corrected from ${shipment.provider} tracking: courier reports ${latestStatus}, ` +
+                `so the order was ahead of the shipment`
+            }
+          });
+        }
       }
 
-      if (
-        nextOrderStatus &&
-        shipment.order.status !== nextOrderStatus &&
-        canTransitionOrder(shipment.order.status, nextOrderStatus)
-      ) {
-        // Claim the transition with the same compare-and-set the customer/admin cancel
-        // paths use. Two concurrent manual syncs both read `CONFIRMED` off the snapshot
-        // above; without this gate both would flip the order and both would run the
-        // cancel side-effects (double restore, double refund). Exactly one claim wins —
-        // the loser leaves the status alone and skips the side-effects, but still keeps
-        // the tracking events it just wrote rather than rolling the whole sync back.
-        let statusClaimed = true;
-        try {
-          await this.updateOrderStatusWithCas({
-            tx,
-            orderId: shipment.order.id,
-            fromStatus: shipment.order.status as OrderStatus,
-            toStatus: nextOrderStatus
-          });
-        } catch (casError) {
-          if (casError instanceof AppError && casError.code === ERROR_CODES.CONFLICT) {
-            statusClaimed = false;
-            this.fastify.log?.warn(
-              {
-                shipmentId: shipment.id,
-                orderId: shipment.order.id,
-                fromStatus: shipment.order.status,
-                toStatus: nextOrderStatus
-              },
-              'courier sync lost the order-status race; skipping duplicate cancel side-effects'
-            );
-          } else {
-            throw casError;
-          }
-        }
+      if (nextOrderStatus && orderLagging) {
+        statusClaimed = await this.tryClaimOrderStatus(tx, shipment.order.id, shipment.order.status, nextOrderStatus);
 
         if (statusClaimed) {
           await tx.orderStatusHistory.create({
@@ -6931,51 +6942,59 @@ export class OrdersService {
         // COD collected on delivery — capture the payment (idempotent), matching
         // the webhook/poll behaviour.
         if (
+          statusClaimed &&
           nextOrderStatus === OrderStatus.DELIVERED &&
           shipment.order.paymentMode === 'COD' &&
-          shipment.order.payment &&
-          shipment.order.payment.status !== PaymentStatus.CAPTURED
+          shipment.order.payment
         ) {
           await tx.payment.updateMany({
-            where: { orderId: shipment.order.id, status: { not: PaymentStatus.CAPTURED } },
+            where: {
+              orderId: shipment.order.id,
+              status: {
+                notIn: [PaymentStatus.CAPTURED, PaymentStatus.REFUNDED, PaymentStatus.PARTIALLY_REFUNDED]
+              }
+            },
             data: { status: PaymentStatus.CAPTURED, capturedAt: new Date() }
           });
         }
       }
+
+      if (newReview) {
+        const statusNow = correctionClaimed && courierStage ? courierStage : shipment.order.status;
+        await tx.orderStatusHistory.create({
+          data: {
+            orderId: shipment.order.id,
+            fromStatus: statusNow,
+            toStatus: statusNow,
+            triggeredBy: 'SHIPPING_WEBHOOK',
+            note: newReview.note
+          }
+        });
+      }
+
+      return { shipmentCurrent: true, statusClaimed, correctionClaimed };
     });
+
+    if (!outcome.shipmentCurrent) {
+      return {
+        synced: false,
+        message: 'This shipment was updated at the same moment. Refresh the page to see its latest status.',
+        shipmentStatus: shipment.status,
+        orderStatus: shipment.order.status
+      };
+    }
+
+    const orderStatusNow: OrderStatus =
+      outcome.statusClaimed && nextOrderStatus
+        ? nextOrderStatus
+        : outcome.correctionClaimed && courierStage
+          ? courierStage
+          : shipment.order.status;
 
     // Post-transaction side-effects for a sync-detected transition (mirrors the
     // shipping worker; the outbox jobIds match the worker's so whichever path
     // runs first wins and the other dedups — no double notification/refund).
-    if (orderLagging && nextOrderStatus === OrderStatus.CANCELLED) {
-      const cancelEmail = shipment.order.user?.email ?? null;
-      const cancelPhone = shipment.order.user?.phone ?? null;
-      if (cancelEmail || cancelPhone) {
-        try {
-          await this.enqueueOutboxMessage(
-            'notifications',
-            'send-primary',
-            {
-              email: cancelEmail,
-              phone: cancelPhone,
-              template: 'OrderCancelled',
-              data: {
-                orderId: shipment.order.id,
-                orderNumber: shipment.order.orderNumber ?? shipment.order.id,
-                awb: shipment.awbNumber ?? ''
-              }
-            },
-            // Same dedup key as the shipping worker's cancel notification so a
-            // near-simultaneous poll/webhook can never double-notify.
-            `shipping:primary:${shipment.order.id}:cancelled-webhook`
-          );
-        } catch (error) {
-          this.fastify.log?.error(
-            { orderId: shipment.order.id, err: error },
-            'Failed to enqueue cancellation notification from manual sync'
-          );
-        }
-      }
+    if (outcome.statusClaimed && nextOrderStatus === OrderStatus.CANCELLED) {
       const payment = shipment.order.payment;
       const shouldRefund =
         payment != null &&
@@ -7002,49 +7021,81 @@ export class OrdersService {
         }
       }
     }
-    if (orderLagging && nextOrderStatus === OrderStatus.DELIVERED) {
-      const email = shipment.order.user?.email ?? null;
-      const phone = shipment.order.user?.phone ?? null;
-      if (email || phone) {
+    // Customer message for the transition, from the same builder and with the same dedup id as
+    // the webhook and the poll. Once this call has moved the shipment, those two see "no
+    // change" and stay silent, so every status has to be announced from here as well.
+    if (nextShipmentStatus && (shipmentChanged || outcome.statusClaimed)) {
+      const notification = buildShipmentStatusNotification(
+        {
+          id: shipment.order.id,
+          orderNumber: shipment.order.orderNumber,
+          status: orderStatusNow,
+          previousStatus: shipment.order.status,
+          email: shipment.order.user?.email ?? null,
+          phone: shipment.order.user?.phone ?? null,
+          estimatedDelivery: shipment.estimatedDelivery,
+          trackingUrl: shipment.trackingUrl
+        },
+        nextShipmentStatus,
+        shipment.awbNumber,
+        latestStatus
+      );
+      if (notification) {
         try {
-          await this.enqueueOutboxMessage(
-            'notifications',
-            'send-primary',
-            {
-              email,
-              phone,
-              template: 'OrderDelivered',
-              data: {
-                orderId: shipment.order.id,
-                orderNumber: shipment.order.orderNumber ?? shipment.order.id,
-                awb: shipment.awbNumber ?? ''
-              }
-            },
-            // Same dedup key as the shipping worker's delivered notification.
-            `shipping:primary:${shipment.order.id}:delivered`
-          );
+          await this.enqueueOutboxMessage('notifications', 'send-primary', notification.payload, notification.jobId);
         } catch (error) {
           this.fastify.log?.error(
             { orderId: shipment.order.id, err: error },
-            'Failed to enqueue delivered notification from manual sync'
+            'Failed to enqueue shipment notification from manual sync'
           );
         }
+      }
+    }
+    if (newReview?.email) {
+      try {
+        const settings = await this.fastify.prisma.storeSettings.findUnique({
+          where: { singletonKey: 'default' },
+          select: { contactEmail: true }
+        });
+        if (settings?.contactEmail) {
+          await this.enqueueOutboxMessage(
+            'notifications',
+            'send-email',
+            {
+              to: settings.contactEmail,
+              template: 'AdminShipmentReview',
+              data: {
+                orderId: shipment.order.id,
+                orderNumber: shipment.order.orderNumber ?? shipment.order.id,
+                awb: shipment.awbNumber,
+                headline: newReview.headline,
+                detail: newReview.detail
+              }
+            },
+            shipmentReviewJobId(shipment.order.id, shipment.awbNumber, newReview.kind)
+          );
+        }
+      } catch (error) {
+        this.fastify.log?.error(
+          { orderId: shipment.order.id, err: error },
+          'Failed to enqueue courier-report email from manual sync'
+        );
       }
     }
 
     return {
       synced: true,
-      message: shipmentChanged
-        ? `Synced: ${shipment.status} → ${nextShipmentStatus}`
-        : orderAhead
-          ? `Order status corrected to match the courier: ${shipment.order.status} → ${courierStage as string}`
-          : `Order status repaired: ${shipment.order.status} → ${nextOrderStatus}`,
-      shipmentStatus: nextShipmentStatus,
-      orderStatus: orderLagging
-        ? (nextOrderStatus as string)
-        : orderAhead
-          ? (courierStage as string)
-          : shipment.order.status
+      message: newReview
+        ? `${newReview.headline}. ${newReview.detail}`
+        : shipmentChanged
+          ? `Synced: ${shipment.status} → ${nextShipmentStatus}`
+          : outcome.correctionClaimed
+            ? `Order status corrected to match the courier: ${shipment.order.status} → ${orderStatusNow}`
+            : outcome.statusClaimed
+              ? `Order status repaired: ${shipment.order.status} → ${orderStatusNow}`
+              : 'This order was updated at the same moment. Refresh the page to see its latest status.',
+      shipmentStatus: nextShipmentStatus ?? shipment.status,
+      orderStatus: orderStatusNow
     };
   }
 
