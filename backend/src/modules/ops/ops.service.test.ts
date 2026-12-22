@@ -59,6 +59,7 @@ function createOpsServiceHarness() {
   const opsOtpChallengeCreate = vi.fn();
   const opsOtpChallengeUpdate = vi.fn();
   const opsOtpChallengeUpdateMany = vi.fn(async () => ({ count: 1 }));
+  const opsOtpChallengeUpdateManyAndReturn = vi.fn(async (): Promise<unknown[]> => []);
 
   const opsConfigSecretFindMany = vi.fn(async () => []);
   const opsConfigSecretUpsert = vi.fn();
@@ -107,7 +108,8 @@ function createOpsServiceHarness() {
         findUnique: opsOtpChallengeFindUnique,
         create: opsOtpChallengeCreate,
         update: opsOtpChallengeUpdate,
-        updateMany: opsOtpChallengeUpdateMany
+        updateMany: opsOtpChallengeUpdateMany,
+        updateManyAndReturn: opsOtpChallengeUpdateManyAndReturn
       },
       opsConfigSecret: {
         findMany: opsConfigSecretFindMany,
@@ -198,6 +200,7 @@ function createOpsServiceHarness() {
       opsOtpChallengeCreate,
       opsOtpChallengeUpdate,
       opsOtpChallengeUpdateMany,
+      opsOtpChallengeUpdateManyAndReturn,
       opsConfigSecretFindMany,
       opsConfigSecretUpsert,
       opsAuditLogFindFirst,
@@ -354,13 +357,11 @@ describe('OpsService failcase coverage', () => {
       statusCode: 401
     });
 
-    expect(mocks.opsOtpChallengeUpdateMany).toHaveBeenCalledWith({
-      where: { id: 'challenge_1', status: 'PENDING' },
-      data: {
-        failedAttempts: 3,
-        status: 'FAILED'
-      }
+    expect(mocks.opsOtpChallengeUpdateManyAndReturn).toHaveBeenCalledWith({
+      where: { id: 'challenge_1', failedAttempts: { lt: 3 } },
+      data: { failedAttempts: { increment: 1 } }
     });
+    expect(mocks.opsOtpChallengeUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { status: 'FAILED' } }));
   });
 
   it('verifyEmailOtp accepts OTP input with non-digit separators', async () => {
@@ -418,7 +419,7 @@ describe('OpsService failcase coverage', () => {
 
     await expect(use()).resolves.toEqual({ verified: true });
     expect(mocks.opsOtpChallengeUpdateMany).toHaveBeenCalledWith({
-      where: { id: 'challenge_verified', status: 'VERIFIED', consumedAt: null },
+      where: { id: 'challenge_verified', status: 'VERIFIED', consumedAt: null, failedAttempts: { lt: 3 } },
       data: { status: 'VERIFIED', consumedAt: expect.any(Date) }
     });
 
@@ -1805,7 +1806,11 @@ describe('OpsService OTP use, targets and audit', () => {
       where: Record<string, unknown>;
       data: Record<string, unknown>;
     }) => {
-      const matches = Object.entries(args.where).every(([key, value]) => row[key] === value);
+      const matches = Object.entries(args.where).every(([key, value]) =>
+        typeof (value as { lt?: unknown } | null)?.lt === 'number'
+          ? Number(row[key]) < (value as { lt: number }).lt
+          : row[key] === value
+      );
       if (matches) Object.assign(row, args.data);
       return { count: matches ? 1 : 0 };
     }) as never);

@@ -350,6 +350,7 @@ type OpsPrismaLike = {
     }): Promise<OpsOtpChallengeRecord[]>;
     update(args: { where: { id: string }; data: Record<string, unknown> }): Promise<OpsOtpChallengeRecord>;
     updateMany(args: { where: Record<string, unknown>; data: Record<string, unknown> }): Promise<{ count: number }>;
+    updateManyAndReturn(args: { where: Record<string, unknown>; data: Record<string, unknown> }): Promise<OpsOtpChallengeRecord[]>;
   };
   opsConfigSecret: {
     findMany(args: {
@@ -1301,7 +1302,7 @@ export class OpsService {
     await this.runAuditedMutation(async ({ tx, audit }) => {
       // Atomic CAS: only verify if still pending (prevents races with concurrent verification)
       const result = await (tx as unknown as OpsPrismaLike).opsOtpChallenge.updateMany({
-        where: { id: challenge.id, status: 'PENDING', consumedAt: null },
+        where: { id: challenge.id, status: 'PENDING', consumedAt: null, failedAttempts: { lt: OPS_OTP_MAX_ATTEMPTS } },
         data: { status: 'VERIFIED', verifiedAt: new Date() }
       });
       if (result.count === 0) throw this.otpUsedConcurrentlyError();
@@ -1341,7 +1342,8 @@ export class OpsService {
   ): Promise<void> {
     const now = new Date();
     const result = await (tx as unknown as OpsPrismaLike).opsOtpChallenge.updateMany({
-      where: { id: challenge.id, status: challenge.status, consumedAt: null },
+      // The attempts are checked again here: wrong codes sent at the same time may have used them up.
+      where: { id: challenge.id, status: challenge.status, consumedAt: null, failedAttempts: { lt: OPS_OTP_MAX_ATTEMPTS } },
       data: { status: 'VERIFIED', consumedAt: now, ...(challenge.status === 'PENDING' ? { verifiedAt: now } : {}) }
     });
     if (result.count === 0) throw this.otpUsedConcurrentlyError();
@@ -1410,6 +1412,7 @@ export class OpsService {
       Boolean(challenge.requestHash) && challenge.requestHash !== opsOtpRequestContext.getStore()?.requestHash;
     const usable =
       (challenge.status === 'PENDING' || challenge.status === 'VERIFIED') &&
+      challenge.failedAttempts < OPS_OTP_MAX_ATTEMPTS &&
       !challenge.consumedAt &&
       !reservedForOtherRequest;
     if (!usable) {
@@ -1442,21 +1445,25 @@ export class OpsService {
     }
 
     if (hashOpaqueToken(normalizedCode) !== challenge.codeHash) {
-      const attempts = challenge.failedAttempts + 1;
-      // Atomic CAS: only update if unchanged (prevents races with concurrent expiry).
-      await prisma.opsOtpChallenge.updateMany({
-        where: { id: challenge.id, status: challenge.status },
-        data: {
-          failedAttempts: attempts,
-          ...(attempts >= OPS_OTP_MAX_ATTEMPTS ? { status: 'FAILED' as OpsOtpChallengeStatus } : {})
-        }
+      // Counted by the database: codes tried at the same moment all read the same count above.
+      const [counted] = await prisma.opsOtpChallenge.updateManyAndReturn({
+        where: { id: challenge.id, failedAttempts: { lt: OPS_OTP_MAX_ATTEMPTS } },
+        data: { failedAttempts: { increment: 1 } }
       });
+      // No row: other attempts have already used up the limit.
+      const attempts = counted?.failedAttempts ?? OPS_OTP_MAX_ATTEMPTS;
+      if (attempts >= OPS_OTP_MAX_ATTEMPTS) {
+        await prisma.opsOtpChallenge.updateMany({
+          where: { id: challenge.id, status: { in: ['PENDING', 'VERIFIED'] }, consumedAt: null },
+          data: { status: 'FAILED' }
+        });
+      }
 
       await this.appendAuditLog({
         opsUserId: input.opsUserId,
         actionType: 'OTP_CHALLENGE_FAILED',
         actionStatus: 'FAILED',
-        requestId: `otp-failed:${challenge.id}:${attempts}`,
+        requestId: `otp-failed:${challenge.id}:${crypto.randomUUID()}`,
         requestIp: input.requestIp,
         requestPath: input.requestPath,
         method: input.method,
@@ -3096,7 +3103,7 @@ export class OpsService {
         opsUserId: systemActorId,
         actionType: 'OTP_CHALLENGE_FAILED',
         actionStatus: 'FAILED',
-        requestId: `ops-login-otp-fail:${opsUserId}:${Date.now()}`,
+        requestId: `ops-login-otp-fail:${opsUserId}:${crypto.randomUUID()}`,
         requestIp: input.requestIp,
         requestPath: input.requestPath,
         method: input.method,
