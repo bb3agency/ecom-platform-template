@@ -13,8 +13,12 @@ type Row = Record<string, unknown>;
 
 function matches(row: Row, where: Row): boolean {
   return Object.entries(where).every(([key, expected]) => {
-    const notIn = (expected as { notIn?: unknown[] } | null)?.notIn;
-    return notIn ? !notIn.includes(row[key]) : row[key] === expected;
+    if (expected === null || typeof expected !== 'object') return row[key] === expected;
+    const filter = expected as { in?: unknown[]; notIn?: unknown[]; not?: unknown };
+    if (filter.in) return filter.in.includes(row[key]);
+    if (filter.notIn) return !filter.notIn.includes(row[key]);
+    if ('not' in filter) return row[key] !== filter.not;
+    throw new Error(`Unsupported filter on ${key}`);
   });
 }
 
@@ -142,6 +146,18 @@ describe('adminSyncShipmentStatus', () => {
     await h.service.adminSyncShipmentStatus('s1');
     expect(h.db.payment.status).toBe('CREATED');
     expect(h.db.order.status).toBe('CANCELLED');
+  });
+
+  it.each(['REFUNDED', 'PARTIALLY_REFUNDED'])('never turns a %s COD payment back into captured', async (status) => {
+    report('Delivered');
+    const h = harness({
+      order: { paymentMode: 'COD', status: 'OUT_FOR_DELIVERY' },
+      shipment: { status: 'OUT_FOR_DELIVERY' },
+      payment: { status }
+    });
+    await h.service.adminSyncShipmentStatus('s1');
+    expect(h.db.order.status).toBe('DELIVERED');
+    expect(h.db.payment.status).toBe(status);
   });
 
   it('does not write the old parcel status onto a shipment that was re-booked meanwhile', async () => {

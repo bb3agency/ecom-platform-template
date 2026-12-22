@@ -6977,9 +6977,8 @@ export class OrdersService {
           await tx.payment.updateMany({
             where: {
               orderId: shipment.order.id,
-              status: {
-                notIn: [PaymentStatus.CAPTURED, PaymentStatus.REFUNDED, PaymentStatus.PARTIALLY_REFUNDED]
-              }
+              // Only a payment that never held money: a sync must not undo a refund.
+              status: { in: [PaymentStatus.CREATED, PaymentStatus.FAILED] }
             },
             data: { status: PaymentStatus.CAPTURED, capturedAt: new Date() }
           });

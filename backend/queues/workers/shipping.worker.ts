@@ -291,7 +291,8 @@ async function captureCodOnDelivery(
     return false;
   }
   const result = await tx.payment.updateMany({
-    where: { orderId: order.id, status: { notIn: ['CAPTURED', 'REFUNDED', 'PARTIALLY_REFUNDED'] } },
+    // Only a payment that never held money: a repeated "delivered" must not undo a refund.
+    where: { orderId: order.id, status: { in: ['CREATED', 'FAILED'] } },
     data: { status: 'CAPTURED', capturedAt: new Date() }
   });
   return result.count > 0;

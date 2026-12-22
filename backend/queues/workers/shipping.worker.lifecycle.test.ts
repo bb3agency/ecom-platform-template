@@ -323,6 +323,23 @@ describe('courier webhooks', () => {
     expect(store.state().payment.status).toBe('CAPTURED');
   });
 
+  it.each(['REFUNDED', 'PARTIALLY_REFUNDED'])('a delivery webhook never turns a %s COD payment back into captured', async (status) => {
+    const viaWebhook = cod();
+    viaWebhook.state().payment.status = status;
+    await boot(viaWebhook)('update-shipment-status', webhook('Delivered', '2026-12-01T10:00:00Z'));
+    expect(viaWebhook.state().order.status).toBe('DELIVERED');
+    expect(viaWebhook.state().payment.status).toBe(status);
+  });
+
+  it.each(['REFUNDED', 'PARTIALLY_REFUNDED'])('the status poll never turns a %s COD payment back into captured', async (status) => {
+    const viaPoll = cod();
+    viaPoll.state().payment.status = status;
+    adapter.trackShipment.mockResolvedValue({ status: 'Delivered', events: [], providerPayload: {} });
+    await boot(viaPoll)('poll-shipment-statuses');
+    expect(viaPoll.state().order.status).toBe('DELIVERED');
+    expect(viaPoll.state().payment.status).toBe(status);
+  });
+
   it('a delivery on a cancelled order collects nothing and tells the merchant', async () => {
     const store = cod({ status: 'CANCELLED' });
     await boot(store)('update-shipment-status', webhook('Delivered', '2026-12-01T10:00:00Z'));
