@@ -29,7 +29,7 @@ No schema change. The intent reuses the existing `Shipment` row:
 | `awbNumber` | `null` |
 | `provider` | the locked provider (or the env-default provider for legacy unlocked orders) |
 | `updatedAt` | heartbeat, bumped by every create-shipment attempt |
-| `webhookPayload.bookingIntent` | `{ clientReference, startedAt, sweepRequeues }` |
+| `webhookPayload.bookingIntent` | `{ clientReference, startedAt, sweepRequeues, contentKey }` (`contentKey`: fingerprint of the total, payment mode and items that were sent) |
 
 The successful booking write (Phase 2b) turns the same row into `BOOKED` with the AWB and overwrites `webhookPayload` with the provider payload.
 
@@ -44,7 +44,8 @@ create-shipment job
   ├─ shipment is a booking intent   → findShipmentByReference(orderNumber)
   │     ├─ found with AWB           → ADOPT: persist as BOOKED, Phase 3, no courier call
   │     ├─ found without AWB        → Shiprocket order exists, AWB never assigned:
-  │     │                               book with existingProviderOrder → assign AWB only
+  │     │                               same contentKey → book with existingProviderOrder → assign AWB only
+  │     │                               other or no contentKey → cancel it there, book under a new reference
   │     ├─ cancelled                → throw (sweep releases the intent)
   │     ├─ not_found                → continue and book
   │     └─ lookup throws            → throw; BullMQ retries; NOTHING is booked
@@ -55,6 +56,11 @@ create-shipment job
 ```
 
 A fresh first attempt does not look anything up (no intent exists yet), so courier lookup availability never blocks a normal booking.
+
+The intent is written under the order's row lock, after checking that the order is still what the job read. The two admin actions that could disagree with a running booking take the same lock:
+
+- **Edit items** is refused (409) while a shipment or an intent exists, unless the shipment is cancelled. The courier was already told the cash to collect.
+- **Attach AWB** is refused (409) while the order has a live AWB, or an intent touched in the last 15 minutes.
 
 ## 5. Stale-intent sweep (`reconcile-booking-intents`)
 
@@ -83,10 +89,12 @@ Re-enqueues are capped at **3** per intent (`sweepRequeues`). After that, with n
 Statuses reach the store by webhook, by the 30-minute poll and by the admin **Check courier** button. All three follow the same rules.
 
 - **Order of events.** A webhook may move a shipment backwards only when it carries a time later than the newest recorded scan (`common/shipping/shipment-progress.ts`). Late events are still stored in the tracking history. The poll and **Check courier** read the courier's current state, so they apply it directly.
+- **Times.** Delhivery and Shiprocket send Indian time without a zone. `common/shipping/courier-time.ts` is the only place that reads it.
+- **Late events are accepted.** Delhivery's token is static, so the age of an event proves nothing. Repeats are stopped by the webhook inbox. Only an event dated in the future (`DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS`) is refused.
 - **Every write is a compare-and-set.** Whoever loses a race changes nothing: no refund, no COD capture, no customer message.
 - **Only a completed cancellation or a full delivery moves money.** "Cancellation requested" (Shiprocket 16), partial delivery (23), lost, damaged, destroyed or disposed parcels, pickup errors and returns are recorded on the order timeline as a note starting *"Courier report, needs your decision"*. Most are also emailed to the store contact (`AdminShipmentReview`). The merchant decides. The customer never sees these notes.
 - **COD** is marked collected only when the order becomes `DELIVERED` through that event and the payment is still `CREATED` or `FAILED`. A refunded payment is never turned back into captured.
-- A parcel that is coming back while the order shows *Out for delivery*: **Check courier** returns the order to `SHIPPED`, from where it can be cancelled and refunded.
+- A parcel that is coming back, or that the courier cancelled, while the order shows *Out for delivery*: **Check courier** returns the order to `SHIPPED`, from where it can be cancelled and refunded.
 
 ## 8. Cancelling at the courier
 
