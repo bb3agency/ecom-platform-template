@@ -7240,6 +7240,16 @@ export class OrdersService {
         }
       });
 
+      // The invoice issued at confirmation bills the old items. This replaces it.
+      if (
+        order.status === OrderStatus.CONFIRMED &&
+        itemsToUpdate.some((item) => updateMap.get(item.id) !== item.quantity)
+      ) {
+        await tx.outboxMessage.create({
+          data: { queueName: 'orderProcessing', jobName: 'generate-invoice', payload: { orderId, orderEdited: true } }
+        });
+      }
+
       return {
         orderId,
         subtotal: newSubtotal,

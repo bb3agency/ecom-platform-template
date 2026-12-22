@@ -121,6 +121,8 @@ type PaymentWebhookJobData = CapturedAmountJobData & {
 
 type GenerateInvoiceJobData = {
   orderId: string;
+  /** Set by an admin edit of the order's items: the issued invoice has to follow. */
+  orderEdited?: boolean;
 };
 
 type ProcessOrderUpdateJobData = {
@@ -410,7 +412,24 @@ export function createOrderProcessingWorker(
 
       if (job.name === 'generate-invoice') {
         const invoiceData = job.data as GenerateInvoiceJobData;
-        await generateInvoiceForOrder(prisma, invoiceData.orderId, invoiceStorageAdapter);
+        const outcome = await generateInvoiceForOrder(prisma, invoiceData.orderId, invoiceStorageAdapter, {
+          orderEdited: invoiceData.orderEdited === true
+        });
+        if (outcome === 'OUT_OF_DATE') {
+          await alertFn({
+            prisma,
+            template: 'InvoiceOutOfDate',
+            channel: 'UNKNOWN',
+            recipient: invoiceData.orderId,
+            errorMessage:
+              'The items of this order were changed, but it was dispatched before its invoice could be replaced. The invoice still shows the old items. Ask your accountant whether a credit note or a debit note is needed.',
+            failureStage: 'CORE_LOGIC',
+            domain: 'orders',
+            component: 'invoice-replacement',
+            queueName: 'order-processing',
+            jobName: job.name
+          });
+        }
         return;
       }
 

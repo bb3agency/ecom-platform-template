@@ -436,6 +436,7 @@ function buildItemEditHarness(payment: { id: string; status: PaymentStatus; amou
     order: { findUnique: vi.fn().mockResolvedValue(order), update: orderUpdate },
     payment: { updateMany: paymentUpdateMany },
     orderStatusHistory: { create: historyCreate, findFirst: vi.fn().mockResolvedValue({ id: 'hist_deducted' }) },
+    outboxMessage: { create: vi.fn().mockResolvedValue({}) },
     inventory: {
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       findUnique: vi.fn().mockResolvedValue({ quantity: 9, lowStockThreshold: 0, lowStockAlerted: false })

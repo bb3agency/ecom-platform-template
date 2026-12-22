@@ -74,12 +74,19 @@ function buildStore() {
   const history: Row[] = [];
   const returnRequests: Row[] = [];
   const outbox: Row[] = [];
+  const cancelledInvoices: Row[] = [];
+  const shipment: { status: string; awbNumber: string | null } = { status: 'PENDING', awbNumber: null };
   const files = new Map<string, Buffer>();
+  /** Invoice numbers another order takes just before this one is written. */
+  const takenNumbers = new Set<string>();
   let openTransactions = 0;
 
   const loadOrder = () => ({
     ...order,
-    invoice: invoices[0] ? { ...invoices[0] } : null,
+    shipment,
+    invoice: invoices[0]
+      ? { ...invoices[0], creditNotes: notes.filter((note) => note.invoiceId === invoices[0]!.id) }
+      : null,
     returnRequests: returnRequests.filter((row) => row.status === 'REFUNDED').map((row) => ({ ...row })),
     items: items.map((item, index) => ({
       ...item,
@@ -143,7 +150,13 @@ function buildStore() {
       findUnique: async () => (invoices[0] ? { ...invoices[0] } : null),
       findMany: async () => invoices.map((row) => ({ invoiceNumber: row.invoiceNumber })),
       create: async ({ data }: { data: Row }) => insert(invoices, ['orderId', 'invoiceNumber'], data),
-      update: async ({ data }: { data: Row }) => Object.assign(invoices[0]!, data),
+      update: async ({ data }: { data: Row }) => {
+        if (takenNumbers.has(data.invoiceNumber as string)) {
+          takenNumbers.clear();
+          throw Object.assign(new Error('unique invoiceNumber'), { code: 'P2002' });
+        }
+        return Object.assign(invoices[0]!, structuredClone(data));
+      },
       updateMany: async ({ where, data }: { where: Row; data: Row }) => {
         expect(where.documentSnapshot).toEqual({ equals: Prisma.DbNull });
         const open = invoices.filter((row) => row.id === where.id && row.documentSnapshot == null);
@@ -151,6 +164,7 @@ function buildStore() {
         return { count: open.length };
       }
     },
+    cancelledInvoice: { create: async ({ data }: { data: Row }) => insert(cancelledInvoices, ['invoiceNumber'], data) },
     creditNote: {
       findUnique: async ({ where }: { where: Row }) => {
         const row = notes.find((note) => note.refundKey === where.refundKey);
@@ -225,7 +239,7 @@ function buildStore() {
       return file;
     })
   };
-  return { prisma: prisma as never, settings, products, order, items, invoices, notes, history, returnRequests, outbox, files, storage };
+  return { prisma: prisma as never, settings, products, order, items, invoices, notes, history, returnRequests, outbox, cancelledInvoices, shipment, takenNumbers, files, storage };
 }
 
 const documentOf = (note: Row | undefined) => note!.documentSnapshot as CreditNoteDocument;
@@ -421,6 +435,111 @@ describe('issued invoices and credit notes', () => {
     expect(parts.reduce((total, part) => total + part, 0)).toBe(50000);
   });
 
+  describe('an order whose items change after its invoice was issued', () => {
+    const invoiceNo = (sequence: number) => `INV-${new Date().getFullYear()}-0000${sequence}`;
+    const editFirstLineTo = (quantity: number) => {
+      Object.assign(store.items[0]!, { quantity, totalPrice: quantity * 30000 });
+      const subtotal = quantity * 30000 + 40000;
+      Object.assign(store.order, { subtotal, total: subtotal + 5000 });
+    };
+    const runJob = () => generateInvoiceForOrder(store.prisma, 'order_1', store.storage, { orderEdited: true });
+
+    beforeEach(async () => {
+      Object.assign(store.order, { status: 'CONFIRMED', paymentMode: 'COD' });
+      await issueInvoice();
+    });
+
+    it('gets a new invoice under the next number before dispatch, and keeps the cancelled one', async () => {
+      const issued = structuredClone(store.invoices[0]!);
+      editFirstLineTo(1);
+      store.takenNumbers.add(invoiceNo(2)); // the first attempt loses the number race
+
+      expect(await runJob()).toBe('CURRENT');
+      expect(await runJob()).toBe('CURRENT'); // redelivered
+
+      expect(store.invoices).toHaveLength(1);
+      expect(store.invoices[0]).toMatchObject({ id: issued.id, invoiceNumber: invoiceNo(2) });
+      expect(snapshotOf(store.invoices[0]).document).toMatchObject({
+        invoiceNumber: invoiceNo(2),
+        subtotalPaise: 70000,
+        totalPaise: 75000,
+        lineItems: [expect.objectContaining({ quantity: 1, lineTotalPaise: 30000 }), expect.objectContaining({ quantity: 1 })]
+      });
+      expect(store.files.has(store.invoices[0]!.pdfUrl as string)).toBe(true);
+      expect(store.cancelledInvoices).toEqual([
+        expect.objectContaining({
+          orderId: 'order_1',
+          invoiceNumber: issued.invoiceNumber,
+          replacedByInvoiceNumber: invoiceNo(2),
+          pdfUrl: issued.pdfUrl,
+          issuedAt: issued.issuedAt,
+          documentSnapshot: issued.documentSnapshot
+        })
+      ]);
+      expect(store.files.has(issued.pdfUrl as string)).toBe(true);
+      expect(store.history.map((row) => row.note)).toEqual([
+        `Invoice ${invoiceNo(1)} cancelled before dispatch because the order was changed. Replaced by invoice ${invoiceNo(2)}`
+      ]);
+    });
+
+    it('stores the new PDF on retry without taking another number', async () => {
+      editFirstLineTo(3);
+      store.storage.uploadInvoicePdf.mockRejectedValueOnce(new Error('disk full'));
+      await expect(runJob()).rejects.toThrow('disk full');
+      expect(store.invoices[0]).toMatchObject({ invoiceNumber: invoiceNo(2), pdfUrl: '' });
+
+      await issueInvoice(); // a download or the job's retry
+      expect(store.invoices[0]!.invoiceNumber).toBe(invoiceNo(2));
+      expect(store.files.has(store.invoices[0]!.pdfUrl as string)).toBe(true);
+    });
+
+    it.each([
+      ['shipped', () => Object.assign(store.order, { status: 'SHIPPED' })],
+      ['booked with a courier', () => Object.assign(store.shipment, { status: 'BOOKED', awbNumber: 'AWB1' })],
+      ['credited', () => store.notes.push({ id: 'n1', invoiceId: store.invoices[0]!.id })]
+    ])('never touches the invoice once the order was %s', async (_state, reach) => {
+      const issued = structuredClone(store.invoices[0]!);
+      editFirstLineTo(1);
+      reach();
+      expect(await runJob()).toBe('OUT_OF_DATE');
+      expect(store.invoices).toEqual([issued]);
+      expect(store.cancelledInvoices).toHaveLength(0);
+    });
+
+    it('runs from the generate-invoice job, which alerts when the edited order has already left', async () => {
+      const { process, alert } = startWorker();
+      const job = { id: 'j1', name: 'generate-invoice', data: { orderId: 'order_1', orderEdited: true } };
+      editFirstLineTo(1);
+      await process(job);
+      expect(store.invoices[0]!.invoiceNumber).toBe(invoiceNo(2));
+      expect(alert).not.toHaveBeenCalled();
+
+      editFirstLineTo(2);
+      store.order.status = 'SHIPPED';
+      await process(job);
+      expect(store.invoices[0]!.invoiceNumber).toBe(invoiceNo(2));
+      expect(alert).toHaveBeenCalledWith(expect.objectContaining({ template: 'InvoiceOutOfDate', recipient: 'order_1' }));
+    });
+
+    it('leaves the invoice alone when only the catalogue or the seller changed', async () => {
+      const issued = structuredClone(store.invoices[0]!);
+      Object.assign(store.products[0]!, { gstRate: 18, hsnCode: '9999' });
+      store.settings.gstin = '29ZZZZZ9999Z1Z1';
+      expect(await runJob()).toBe('CURRENT');
+      expect(store.invoices).toEqual([issued]);
+    });
+
+    it('replaces an invoice from before snapshots only when the job says the order was edited', async () => {
+      store.invoices[0]!.documentSnapshot = null;
+      await issueInvoice();
+      expect(store.invoices[0]!.invoiceNumber).toBe(invoiceNo(1));
+      editFirstLineTo(1);
+      await runJob();
+      expect(store.invoices[0]!.invoiceNumber).toBe(invoiceNo(2));
+      expect(store.cancelledInvoices).toHaveLength(1);
+    });
+  });
+
   it('gives a store that does not bill GST a plain note without tax', async () => {
     store.settings.gstBillingEnabled = false;
     await issueInvoice();
@@ -468,6 +587,22 @@ describe('issued invoices and credit notes', () => {
       notice: REISSUED_DOCUMENT_NOTICE
     });
   });
+
+  const startWorker = () => {
+    let process: ((job: Row) => Promise<void>) | undefined;
+    function FakeWorker(_name: string, processor: (job: Row) => Promise<void>) {
+      process = processor;
+      return { on: vi.fn() };
+    }
+    const queue = { add: vi.fn() } as never;
+    const alert = vi.fn();
+    createOrderProcessingWorker({} as never, queue, queue, store.storage, queue, queue, {
+      Worker: FakeWorker as never,
+      prisma: store.prisma,
+      sendTechnicalFailureAlert: alert
+    } as never);
+    return { process: process!, alert };
+  };
 
   /** What the previous release's worker writes when it issues a note after the migration ran. */
   const issuedByPreviousRelease = (providerRefundId: string) => {
@@ -523,24 +658,15 @@ describe('issued invoices and credit notes', () => {
     ['the job id when the refund has no id', {}, 'generate-credit-note-order_1-20000-20000']
   ])('runs from the generate-credit-note job, one note keyed by %s', async (_name, refundId, refundKey) => {
     await issueInvoice();
-    let process: ((job: Row) => Promise<void>) | undefined;
-    function FakeWorker(_name: string, processor: (job: Row) => Promise<void>) {
-      process = processor;
-      return { on: vi.fn() };
-    }
-    const queue = { add: vi.fn() } as never;
-    createOrderProcessingWorker({} as never, queue, queue, store.storage, queue, queue, {
-      Worker: FakeWorker as never,
-      prisma: store.prisma
-    } as never);
+    const { process } = startWorker();
     const job = {
       id: 'generate-credit-note-order_1-20000-20000',
       name: 'generate-credit-note',
       data: { orderId: 'order_1', reason: 'Refund processed (20000 paise)', refundAmountPaise: 20000, ...refundId }
     };
 
-    await process!(job);
-    await process!(job);
+    await process(job);
+    await process(job);
 
     expect(store.notes).toHaveLength(1);
     expect(store.notes[0]).toMatchObject({ refundKey, amountPaise: 20000, reason: 'Refund processed' });
