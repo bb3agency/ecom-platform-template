@@ -1,4 +1,4 @@
-import { ADMIN_CONTROL_POLICY_REGISTRY } from './admin-permissions';
+import { ADMIN_CONTROL_POLICY_REGISTRY, isAdminPermission } from './admin-permissions';
 import { ADMIN_ENDPOINT_POLICY_REGISTRY } from './admin-endpoint-policy-registry';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -118,7 +118,12 @@ export function assertAdminPolicyRegistryIntegrity(): void {
       throw new Error(`Duplicate admin endpoint policy mapping: ${key}`);
     }
     seen.add(key);
-    const expectedLayer = ADMIN_CONTROL_POLICY_REGISTRY[entry.permission].layer;
+    const expectedLayer = isAdminPermission(entry.permission)
+      ? ADMIN_CONTROL_POLICY_REGISTRY[entry.permission].layer
+      : 'C';
+    if ((expectedLayer === 'C') !== entry.path.startsWith('/api/v1/ops/')) {
+      throw new Error(`Ops permissions belong to /ops routes only: ${key} uses ${entry.permission}`);
+    }
     if (entry.layer !== expectedLayer) {
       throw new Error(
         `Policy layer mismatch for ${key}: endpoint=${entry.layer}, permission(${entry.permission})=${expectedLayer}`

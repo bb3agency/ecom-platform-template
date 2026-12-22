@@ -25,7 +25,6 @@ declare module 'fastify' {
       permission: AdminPermission;
       layer: 'A' | 'B' | 'C';
       role: AdminDutyRole;
-      requiresApproval: boolean;
     };
     opsUser?: {
       id: string;

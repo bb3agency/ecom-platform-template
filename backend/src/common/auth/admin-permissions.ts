@@ -1,4 +1,6 @@
 import { PrismaClient } from '@prisma/client';
+import { AppError } from '@common/errors/app-error';
+import { ERROR_CODES } from '@common/errors/error-codes';
 
 export const ADMIN_DUTY_ROLES = [
   'merchant',
@@ -9,6 +11,10 @@ export type AdminDutyRole = (typeof ADMIN_DUTY_ROLES)[number];
 export const CONTROL_LAYERS = ['A', 'B', 'C'] as const;
 export type ControlLayer = (typeof CONTROL_LAYERS)[number];
 
+/**
+ * Merchant admin permissions. The ops console has its own two (`ops:read`, `ops:write`, see
+ * `ops-permissions.ts`), held by ops accounts only; they are not grantable to a merchant admin.
+ */
 export const ADMIN_PERMISSIONS = [
   'products:read',
   'products:write',
@@ -34,9 +40,7 @@ export const ADMIN_PERMISSIONS = [
   'users:read',
   'users:write',
   'shipments:read',
-  'payments:read',
-  'ops:read',
-  'ops:write'
+  'payments:read'
 ] as const;
 
 export type AdminPermission = (typeof ADMIN_PERMISSIONS)[number];
@@ -67,12 +71,32 @@ export const MERCHANT_DEFAULT_PERMISSIONS: readonly AdminPermission[] = [
   'payments:read'
 ] as const;
 
+/** What ops may grant to a merchant admin, by invite or later: every merchant admin permission. */
+export const MERCHANT_GRANTABLE_PERMISSIONS: readonly AdminPermission[] = [
+  ...MERCHANT_DEFAULT_PERMISSIONS,
+  'orders:refund',
+  'analytics:replay'
+];
+
+/** Removes duplicates and refuses an empty list or anything a merchant admin may not hold. */
+export function normalizeMerchantGrantablePermissions(permissions: readonly string[]): AdminPermission[] {
+  const unique = [...new Set(permissions)];
+  if (unique.length === 0) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Choose at least one permission', 400);
+  }
+  for (const permission of unique) {
+    if (!(MERCHANT_GRANTABLE_PERMISSIONS as readonly string[]).includes(permission)) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Permission is not allowed for a merchant admin: ${permission}`, 400);
+    }
+  }
+  return unique as AdminPermission[];
+}
+
 export type AdminControlPolicy = {
   permission: AdminPermission;
   layer: ControlLayer;
   ownerRole: AdminDutyRole;
   riskLevel: 'low' | 'medium' | 'high' | 'critical';
-  requiresApproval: boolean;
 };
 
 export const ADMIN_CONTROL_POLICY_REGISTRY: Record<AdminPermission, AdminControlPolicy> = {
@@ -80,53 +104,47 @@ export const ADMIN_CONTROL_POLICY_REGISTRY: Record<AdminPermission, AdminControl
     permission: 'products:read',
     layer: 'A',
     ownerRole: 'merchant',
-    riskLevel: 'low',
-    requiresApproval: false
+    riskLevel: 'low'
   },
   'products:write': {
     permission: 'products:write',
     layer: 'A',
     ownerRole: 'merchant',
-    riskLevel: 'medium',
-    requiresApproval: false
+    riskLevel: 'medium'
   },
   'categories:read': {
     permission: 'categories:read',
     layer: 'A',
     ownerRole: 'merchant',
-    riskLevel: 'low',
-    requiresApproval: false
+    riskLevel: 'low'
   },
   'categories:write': {
     permission: 'categories:write',
     layer: 'A',
     ownerRole: 'merchant',
-    riskLevel: 'medium',
-    requiresApproval: false
+    riskLevel: 'medium'
   },
-  'inventory:read': { permission: 'inventory:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low', requiresApproval: false },
-  'inventory:write': { permission: 'inventory:write', layer: 'A', ownerRole: 'merchant', riskLevel: 'medium', requiresApproval: false },
-  'coupons:read': { permission: 'coupons:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low', requiresApproval: false },
-  'coupons:write': { permission: 'coupons:write', layer: 'A', ownerRole: 'merchant', riskLevel: 'medium', requiresApproval: false },
-  'settings:read': { permission: 'settings:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low', requiresApproval: false },
-  'settings:write': { permission: 'settings:write', layer: 'A', ownerRole: 'merchant', riskLevel: 'medium', requiresApproval: false },
-  'reviews:read': { permission: 'reviews:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low', requiresApproval: false },
-  'reviews:moderate': { permission: 'reviews:moderate', layer: 'A', ownerRole: 'merchant', riskLevel: 'medium', requiresApproval: false },
-  'dashboard:read': { permission: 'dashboard:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low', requiresApproval: false },
-  'analytics:read': { permission: 'analytics:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low', requiresApproval: false },
-  'orders:read': { permission: 'orders:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low', requiresApproval: false },
-  'orders:write': { permission: 'orders:write', layer: 'A', ownerRole: 'merchant', riskLevel: 'medium', requiresApproval: false },
-  'orders:export': { permission: 'orders:export', layer: 'A', ownerRole: 'merchant', riskLevel: 'low', requiresApproval: false },
-  'orders:refund': { permission: 'orders:refund', layer: 'B', ownerRole: 'merchant', riskLevel: 'high', requiresApproval: true },
-  'orders:notify': { permission: 'orders:notify', layer: 'A', ownerRole: 'merchant', riskLevel: 'medium', requiresApproval: false },
-  'analytics:export': { permission: 'analytics:export', layer: 'A', ownerRole: 'merchant', riskLevel: 'low', requiresApproval: false },
-  'analytics:replay': { permission: 'analytics:replay', layer: 'B', ownerRole: 'merchant', riskLevel: 'high', requiresApproval: true },
-  'users:read': { permission: 'users:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'medium', requiresApproval: false },
-  'users:write': { permission: 'users:write', layer: 'B', ownerRole: 'merchant', riskLevel: 'high', requiresApproval: true },
-  'shipments:read': { permission: 'shipments:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low', requiresApproval: false },
-  'payments:read': { permission: 'payments:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low', requiresApproval: false },
-  'ops:read': { permission: 'ops:read', layer: 'C', ownerRole: 'developer', riskLevel: 'high', requiresApproval: false },
-  'ops:write': { permission: 'ops:write', layer: 'C', ownerRole: 'developer', riskLevel: 'critical', requiresApproval: true }
+  'inventory:read': { permission: 'inventory:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low' },
+  'inventory:write': { permission: 'inventory:write', layer: 'A', ownerRole: 'merchant', riskLevel: 'medium' },
+  'coupons:read': { permission: 'coupons:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low' },
+  'coupons:write': { permission: 'coupons:write', layer: 'A', ownerRole: 'merchant', riskLevel: 'medium' },
+  'settings:read': { permission: 'settings:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low' },
+  'settings:write': { permission: 'settings:write', layer: 'A', ownerRole: 'merchant', riskLevel: 'medium' },
+  'reviews:read': { permission: 'reviews:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low' },
+  'reviews:moderate': { permission: 'reviews:moderate', layer: 'A', ownerRole: 'merchant', riskLevel: 'medium' },
+  'dashboard:read': { permission: 'dashboard:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low' },
+  'analytics:read': { permission: 'analytics:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low' },
+  'orders:read': { permission: 'orders:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low' },
+  'orders:write': { permission: 'orders:write', layer: 'A', ownerRole: 'merchant', riskLevel: 'medium' },
+  'orders:export': { permission: 'orders:export', layer: 'A', ownerRole: 'merchant', riskLevel: 'low' },
+  'orders:refund': { permission: 'orders:refund', layer: 'B', ownerRole: 'merchant', riskLevel: 'high' },
+  'orders:notify': { permission: 'orders:notify', layer: 'A', ownerRole: 'merchant', riskLevel: 'medium' },
+  'analytics:export': { permission: 'analytics:export', layer: 'A', ownerRole: 'merchant', riskLevel: 'low' },
+  'analytics:replay': { permission: 'analytics:replay', layer: 'B', ownerRole: 'merchant', riskLevel: 'high' },
+  'users:read': { permission: 'users:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'medium' },
+  'users:write': { permission: 'users:write', layer: 'B', ownerRole: 'merchant', riskLevel: 'high' },
+  'shipments:read': { permission: 'shipments:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low' },
+  'payments:read': { permission: 'payments:read', layer: 'A', ownerRole: 'merchant', riskLevel: 'low' }
 };
 
 const ROLE_SCOPE_HINTS: Record<AdminDutyRole, readonly string[]> = {
@@ -163,9 +181,6 @@ export function resolveAdminDutyRole(permissions: readonly string[] | undefined)
   if (entries.includes('merchant:*') || entries.includes('merchant:ops:*') || entries.includes('merchant:superadmin:*')) {
     return 'merchant';
   }
-  if (entries.includes('ops:write') || entries.includes('ops:read')) {
-    return 'developer';
-  }
   return 'merchant';
 }
 
@@ -178,13 +193,6 @@ export function hasAdminScope(permissions: readonly string[] | undefined, scope:
 
 export function resolveAdminControlPolicy(permission: AdminPermission): AdminControlPolicy {
   return ADMIN_CONTROL_POLICY_REGISTRY[permission];
-}
-
-export function roleHasOwnershipOrHigher(role: AdminDutyRole, policy: AdminControlPolicy): boolean {
-  if (role === 'developer') {
-    return true;
-  }
-  return role === policy.ownerRole;
 }
 
 export function resolveRoleScopeHints(role: AdminDutyRole): readonly string[] {
@@ -216,13 +224,10 @@ export function resolveAdminPermissionsFromEnv(): AdminPermission[] {
 // inserted.  This is intentional fail-closed behaviour — administrators must be explicitly granted
 // permissions before they can act.
 //
-// To provision a new admin:
-//   1. Insert one or more AdminPermissionGrant rows for the target userId.
-//      Example (SQL): INSERT INTO "AdminPermissionGrant" ("id","userId","permission","grantedBy","createdAt")
-//                     VALUES (gen_random_uuid(), '<userId>', 'orders:read', '<grantedByUserId>', now());
-//   2. The admin must log out and log back in (or wait for their refresh token to expire)
-//      so that `resolveAdminPermissions` runs again on the next token issuance.
-//   3. Alternatively, call POST /admin/auth/logout to force token revocation immediately.
+// Grants are created by accepting a merchant admin invite and changed from the ops console
+// (Ops > Merchant admins > Edit permissions, POST /ops/admin-users/:adminUserId/permissions). Do not
+// edit the table by hand: that leaves no audit entry. A change applies when the admin's access token
+// is next issued, at the latest when the current one expires.
 export async function resolveAdminPermissions(prisma: PrismaClient, userId: string): Promise<string[]> {
   const grants = await prisma.adminPermissionGrant.findMany({
     where: { userId },

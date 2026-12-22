@@ -2,7 +2,7 @@ import { FastifyReply, FastifyRequest } from 'fastify';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { OpsPermissionValue, normalizeStoredOpsPermissions } from '@common/auth/ops-permissions';
-import { OpsService, OPS_BROWSER_SESSION_COOKIE_NAME } from '@modules/ops/ops.service';
+import { OpsService, OPS_BROWSER_SESSION_COOKIE_NAME, opsIpNotAllowedError } from '@modules/ops/ops.service';
 
 export async function opsAuthGuard(request: FastifyRequest, _reply: FastifyReply): Promise<void> {
   // Browser httpOnly cookie session — the only supported auth mechanism.
@@ -28,15 +28,23 @@ export async function opsAuthGuard(request: FastifyRequest, _reply: FastifyReply
       });
     }
     // Live isActive check — deactivated users must not retain access via stale session tokens.
-    const prismaForSession = request.server.prisma as unknown as {
-      opsUser: { findUnique(args: { where: { id: string }; select: { isActive: true } }): Promise<{ isActive: boolean } | null> };
-    };
-    const liveUser = await prismaForSession.opsUser.findUnique({
+    const liveUser = await request.server.prisma.opsUser.findUnique({
       where: { id: session.opsUserId },
-      select: { isActive: true }
+      select: { isActive: true, ipAllowlist: true }
     });
     if (!liveUser?.isActive) {
       throw new AppError(ERROR_CODES.UNAUTHORISED, 'Ops account has been deactivated', 401);
+    }
+    if (
+      await opsService.isBlockedByIpAllowlist({
+        opsUserId: session.opsUserId,
+        ipAllowlist: liveUser.ipAllowlist,
+        requestIp: request.ip,
+        requestPath: request.url,
+        method: request.method
+      })
+    ) {
+      throw opsIpNotAllowedError();
     }
 
     (request as FastifyRequest & {

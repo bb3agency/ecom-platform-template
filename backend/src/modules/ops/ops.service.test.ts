@@ -2,10 +2,12 @@ import crypto from 'crypto';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import * as alertModule from '@modules/notifications/notification-failure-alert';
 import { LOAD_SHED_MODE_KEY } from '@common/reliability/load-shed.guard';
 import { encryptOpsConfigValue, maskSecretValue } from '@common/security/ops-config-crypto';
+import { hashOpsAuditEntryV2, type OpsAuditHashInput } from './ops-audit-chain';
 import { OpsService } from './ops.service';
 
 // Helper to compute OTP hash the same way the service does
@@ -64,8 +66,16 @@ function createOpsServiceHarness() {
   const opsAuditLogFindFirst = vi.fn(async () => null);
   const opsAuditLogCreate = vi.fn(async () => ({}));
 
-  const fastify = {
-    prisma: {
+  const adminPermissionGrantDeleteMany = vi.fn(async () => ({ count: 1 }));
+  const adminPermissionGrantCreateMany = vi.fn(async () => ({ count: 1 }));
+
+  const prisma = {
+      adminPermissionGrant: {
+        findMany: vi.fn(async () => [{ permission: 'orders:read' }, { permission: 'orders:refund' }]),
+        deleteMany: adminPermissionGrantDeleteMany,
+        createMany: adminPermissionGrantCreateMany
+      },
+      adminUserInvite: { findUnique: vi.fn(async () => null) },
       user: {
         findUnique: userFindUnique,
         findMany: userFindMany,
@@ -117,7 +127,12 @@ function createOpsServiceHarness() {
         findUnique: vi.fn(async () => null),
         upsert: vi.fn(async () => ({}))
       }
-    },
+  };
+  // No rollback here; ops.service.transactions.integration covers that against Postgres.
+  const transaction = vi.fn(async (run: (tx: typeof prisma) => Promise<unknown>) => run(prisma));
+
+  const fastify = {
+    prisma: { ...prisma, $transaction: transaction },
     redis: {
       get: redisGet,
       set: redisSet,
@@ -185,6 +200,9 @@ function createOpsServiceHarness() {
       opsConfigSecretUpsert,
       opsAuditLogFindFirst,
       opsAuditLogCreate,
+      adminPermissionGrantDeleteMany,
+      adminPermissionGrantCreateMany,
+      transaction,
       notificationsAdd: (fastify as unknown as { queues: { notifications: { add: ReturnType<typeof vi.fn> } } }).queues.notifications.add
     }
   };
@@ -370,21 +388,22 @@ describe('OpsService failcase coverage', () => {
     ).resolves.toEqual({ verified: true });
   });
 
-  it('verifyEmailOtp allows idempotent retry for already VERIFIED challenge when code still matches', async () => {
+  it('verifyEmailOtp uses a code confirmed earlier once, and refuses it after that', async () => {
     const { service, mocks } = createOpsServiceHarness();
-
-    const expectedCodeHash = crypto.createHash('sha256').update('654321').digest('hex');
-    mocks.opsOtpChallengeFindUnique.mockResolvedValue({
+    const challenge = {
       id: 'challenge_verified',
       opsUserId: 'ops_1',
       action: 'system-restart',
+      targetId: null,
       status: 'VERIFIED',
-      codeHash: expectedCodeHash,
+      codeHash: hashOtp('654321'),
+      consumedAt: null as Date | null,
+      requestHash: null,
       expiresAt: new Date(Date.now() + 60_000),
       failedAttempts: 0
-    });
-
-    await expect(
+    };
+    mocks.opsOtpChallengeFindUnique.mockImplementation(async () => ({ ...challenge }));
+    const use = () =>
       service.verifyEmailOtp({
         opsUserId: 'ops_1',
         challengeId: 'challenge_verified',
@@ -393,17 +412,33 @@ describe('OpsService failcase coverage', () => {
         requestIp: '127.0.0.1',
         requestPath: '/api/v1/ops/system/restart',
         method: 'POST'
-      })
-    ).resolves.toEqual({ verified: true });
+      });
 
-    // No status transition needed; we intentionally reuse the verified challenge.
-    expect(mocks.opsOtpChallengeUpdateMany).not.toHaveBeenCalled();
+    await expect(use()).resolves.toEqual({ verified: true });
+    expect(mocks.opsOtpChallengeUpdateMany).toHaveBeenCalledWith({
+      where: { id: 'challenge_verified', status: 'VERIFIED', consumedAt: null },
+      data: { status: 'VERIFIED', consumedAt: expect.any(Date) }
+    });
+
+    challenge.consumedAt = new Date();
+    await expect(use()).rejects.toMatchObject({
+      statusCode: 409,
+      details: expect.objectContaining({ hintKey: 'ops_otp_challenge_not_pending', currentStatus: 'USED' })
+    });
   });
 
   it('saveConfigDraft upserts only runtime overlay keys from contract', async () => {
     const { service, mocks } = createOpsServiceHarness();
 
-    vi.spyOn(service, 'verifyEmailOtp').mockResolvedValue({ verified: true });
+    mocks.opsOtpChallengeFindUnique.mockResolvedValue({
+      id: 'challenge_1',
+      opsUserId: 'ops_1',
+      action: 'config-save',
+      codeHash: hashOtp('123456'),
+      status: 'PENDING',
+      expiresAt: new Date(Date.now() + 60_000),
+      failedAttempts: 0
+    });
     vi.spyOn(service, 'validateConfigDraft').mockResolvedValue({
       valid: true,
       domain: 'payments',
@@ -517,6 +552,11 @@ describe('OpsService failcase coverage', () => {
     ).rejects.toThrow('queue-down');
 
     expect(mocks.opsUserInviteUpdate).not.toHaveBeenCalled();
+    // Otherwise the unsent invite would refuse the operator's next attempt for that address.
+    expect(mocks.opsUserInviteUpdateMany).toHaveBeenCalledWith({
+      where: { id: 'invite_1', status: 'CREATED' },
+      data: { status: 'CANCELLED' }
+    });
   });
 
   it('cleanupExpiredInvites bootstraps system audit actor when invite creator missing', async () => {
@@ -632,7 +672,6 @@ describe('OpsService failcase coverage', () => {
       email: 'ops@example.com',
       name: 'Ops User',
       permissions: ['OPS_READ'],
-      mfaEnabled: false,
       isActive: true,
       ipAllowlist: ['127.0.0.1/32'],
       lastLoginAt: null,
@@ -1680,5 +1719,300 @@ describe('OpsService.getStoredConfigSecrets', () => {
         where: expect.objectContaining({ domain: 'PAYMENTS' })
       })
     );
+  });
+});
+
+describe('OpsService OTP use, targets and audit', () => {
+  const requestMeta = { requestIp: '203.0.113.7', requestPath: '/api/v1/ops/x', method: 'POST' };
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  /** A challenge row that behaves like the real one: `updateMany` applies only when `where` matches. */
+  function withStoredChallenge(
+    mocks: ReturnType<typeof createOpsServiceHarness>['mocks'],
+    overrides: Record<string, unknown> = {}
+  ) {
+    const row: Record<string, unknown> = {
+      id: 'challenge_1',
+      opsUserId: 'ops_1',
+      action: 'system-restart',
+      targetId: null,
+      status: 'PENDING',
+      codeHash: hashOtp('123456'),
+      consumedAt: null,
+      requestHash: null,
+      expiresAt: new Date(Date.now() + 60_000),
+      failedAttempts: 0,
+      ...overrides
+    };
+    mocks.opsOtpChallengeFindUnique.mockImplementation(async () => ({ ...row }));
+    mocks.opsOtpChallengeUpdateMany.mockImplementation((async (args: {
+      where: Record<string, unknown>;
+      data: Record<string, unknown>;
+    }) => {
+      const matches = Object.entries(args.where).every(([key, value]) => row[key] === value);
+      if (matches) Object.assign(row, args.data);
+      return { count: matches ? 1 : 0 };
+    }) as never);
+    return row;
+  }
+
+  const permissionsInput = {
+    targetAdminUserId: 'admin_1',
+    requestorOpsUserId: 'ops_1',
+    permissions: ['orders:read', 'orders:write'],
+    reason: 'Joined the dispatch team',
+    challengeId: 'challenge_1',
+    otpCode: '123456',
+    ...requestMeta
+  };
+  const activeAdmin = { id: 'admin_1', email: 'merchant@example.com', role: 'ADMIN', isBanned: false };
+
+  it('uses a code for one action only', async () => {
+    const { service, mocks } = createOpsServiceHarness();
+    withStoredChallenge(mocks, { action: 'admin-permissions-update', targetId: 'admin_1' });
+    mocks.userFindUnique.mockResolvedValue(activeAdmin);
+
+    await expect(service.updateMerchantAdminPermissions(permissionsInput)).resolves.toEqual({
+      adminUserId: 'admin_1',
+      permissions: ['orders:read', 'orders:write']
+    });
+    await expect(service.updateMerchantAdminPermissions(permissionsInput)).rejects.toMatchObject({
+      statusCode: 409,
+      details: expect.objectContaining({ currentStatus: 'USED' })
+    });
+    expect(mocks.adminPermissionGrantCreateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a code requested for another record or another action', async () => {
+    const { service, mocks } = createOpsServiceHarness();
+    const row = withStoredChallenge(mocks, { action: 'admin-permissions-update', targetId: 'admin_2' });
+    mocks.userFindUnique.mockResolvedValue(activeAdmin);
+
+    await expect(service.updateMerchantAdminPermissions(permissionsInput)).rejects.toMatchObject({
+      statusCode: 403,
+      details: expect.objectContaining({ hintKey: 'ops_otp_target_mismatch' })
+    });
+    row.targetId = 'admin_1';
+    row.action = 'admin-user-deactivate';
+    await expect(service.updateMerchantAdminPermissions(permissionsInput)).rejects.toMatchObject({
+      statusCode: 403,
+      details: expect.objectContaining({ hintKey: 'ops_otp_action_mismatch' })
+    });
+    expect(mocks.adminPermissionGrantCreateMany).not.toHaveBeenCalled();
+    expect(row.consumedAt).toBeNull();
+  });
+
+  it('still accepts a code requested without a target, and records that it was not bound', async () => {
+    const { service, mocks } = createOpsServiceHarness();
+    withStoredChallenge(mocks, { action: 'admin-permissions-update' });
+    mocks.userFindUnique.mockResolvedValue(activeAdmin);
+
+    await expect(service.updateMerchantAdminPermissions(permissionsInput)).resolves.toBeDefined();
+    expect(mocks.opsAuditLogCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        actionType: 'OTP_CHALLENGE_VERIFIED',
+        summary: expect.objectContaining({ targetId: 'admin_1', targetWasBound: false })
+      })
+    });
+  });
+
+  it('updates grants to exactly the requested set and audits what changed', async () => {
+    const { service, mocks } = createOpsServiceHarness();
+    withStoredChallenge(mocks, { action: 'admin-permissions-update', targetId: 'admin_1' });
+    mocks.userFindUnique.mockResolvedValue(activeAdmin);
+
+    await service.updateMerchantAdminPermissions(permissionsInput);
+
+    expect(mocks.adminPermissionGrantDeleteMany).toHaveBeenCalledWith({
+      where: { userId: 'admin_1', permission: { notIn: ['orders:read', 'orders:write'] } }
+    });
+    expect(mocks.opsAuditLogCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        actionType: 'ADMIN_PERMISSIONS_UPDATED',
+        summary: expect.objectContaining({ added: ['orders:write'], removed: ['orders:refund'] })
+      })
+    });
+    await expect(
+      service.updateMerchantAdminPermissions({ ...permissionsInput, permissions: ['ops:write'] })
+    ).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it('changes nothing and leaves the code usable when the audit lock times out', async () => {
+    const { service, mocks } = createOpsServiceHarness();
+    const row = withStoredChallenge(mocks, { action: 'user-deactivate', targetId: 'ops_2' });
+    mocks.redisSet.mockResolvedValue(null as unknown as string);
+    const deactivate = () =>
+      service.deactivateOpsUser({
+        targetOpsUserId: 'ops_2',
+        requestorOpsUserId: 'ops_1',
+        reason: 'Left the company',
+        challengeId: 'challenge_1',
+        otpCode: '123456',
+        ...requestMeta
+      });
+
+    await expect(deactivate()).rejects.toMatchObject({
+      statusCode: 503,
+      details: expect.objectContaining({ hintKey: 'ops_audit_chain_lock_timeout', retryable: true })
+    });
+    expect(mocks.opsUserUpdateMany).not.toHaveBeenCalled();
+    expect(row.consumedAt).toBeNull();
+
+    // The console retries by itself with the same code.
+    mocks.redisSet.mockResolvedValue('OK');
+    mocks.opsUserFindUnique.mockResolvedValue({ id: 'ops_2', email: 'two@example.com', name: 'Two', isActive: true, permissions: [] });
+    await expect(deactivate()).resolves.toEqual({ opsUserId: 'ops_2', deactivated: true });
+  });
+
+  it('runOtpProtected lets only the identical request retry after a transient failure', async () => {
+    const { service, mocks } = createOpsServiceHarness();
+    const row = withStoredChallenge(mocks);
+    const request = (delayMinutes: number) => ({
+      method: 'POST',
+      url: '/api/v1/ops/system/restart',
+      body: { delayMinutes, challengeId: 'challenge_1', otpCode: '123456' }
+    });
+    const attempt = (delayMinutes: number, work: () => Promise<string>) =>
+      service.runOtpProtected(request(delayMinutes), 'ops_1', async () => {
+        await service.verifyEmailOtp({
+          opsUserId: 'ops_1',
+          challengeId: 'challenge_1',
+          code: '123456',
+          expectedAction: 'system-restart',
+          ...requestMeta
+        });
+        return work();
+      });
+    const transient = new AppError(ERROR_CODES.INTERNAL_ERROR, 'busy', 503, { retryable: true });
+    const used = { statusCode: 409, details: expect.objectContaining({ currentStatus: 'USED' }) };
+
+    await expect(attempt(5, () => Promise.reject(transient))).rejects.toBe(transient);
+    expect(row.requestHash).toEqual(expect.any(String));
+
+    await expect(attempt(0, async () => 'different request')).rejects.toMatchObject(used);
+    await expect(attempt(5, async () => 'done')).resolves.toBe('done');
+    await expect(attempt(5, async () => 'again')).rejects.toMatchObject(used);
+  });
+
+  it('runOtpProtected does not give the code back after a failure that is not transient', async () => {
+    const { service, mocks } = createOpsServiceHarness();
+    const row = withStoredChallenge(mocks);
+
+    await expect(
+      service.runOtpProtected({ method: 'POST', url: '/x', body: {} }, 'ops_1', async () => {
+        await service.verifyEmailOtp({
+          opsUserId: 'ops_1',
+          challengeId: 'challenge_1',
+          code: '123456',
+          expectedAction: 'system-restart',
+          ...requestMeta
+        });
+        throw new Error('boom');
+      })
+    ).rejects.toThrow('boom');
+    expect(row.consumedAt).toEqual(expect.any(Date));
+  });
+
+  it('names the target in the OTP email and refuses a target that does not exist', async () => {
+    const { service, mocks } = createOpsServiceHarness();
+    mocks.opsUserFindUnique.mockImplementation(async (args: { where: { id?: string } }) =>
+      args.where.id === 'ops_1'
+        ? { id: 'ops_1', email: 'one@example.com', name: 'One', isActive: true }
+        : args.where.id === 'ops_2'
+          ? { email: 'two@example.com' }
+          : null
+    );
+    mocks.opsOtpChallengeCreate.mockResolvedValue({ id: 'challenge_9' });
+    const send = (targetId: string) =>
+      service.requestEmailOtp({ opsUserId: 'ops_1', action: 'user-deactivate', targetId, ...requestMeta });
+
+    await send('ops_2');
+    expect(mocks.opsOtpChallengeCreate).toHaveBeenCalledWith({ data: expect.objectContaining({ targetId: 'ops_2' }) });
+    expect(mocks.notificationsAdd).toHaveBeenCalledWith(
+      'send-email',
+      expect.objectContaining({ data: expect.objectContaining({ action: 'user-deactivate (two@example.com)' }) }),
+      expect.anything()
+    );
+
+    await expect(send('ops_missing')).rejects.toMatchObject({ statusCode: 404 });
+  });
+
+  it('writes audit entries whose hash covers the actor, action and IP', async () => {
+    const { service, mocks } = createOpsServiceHarness();
+    mocks.opsAuditLogFindFirst.mockResolvedValue({ chainHash: 'previous', createdAt: new Date(Date.now() + 5_000) } as never);
+
+    await service.runAuditedMutation(({ audit }) =>
+      audit({
+        opsUserId: 'ops_1',
+        actionType: 'ENV_UPDATE',
+        actionStatus: 'EXECUTED',
+        requestId: 'request_1',
+        summary: { keys: ['A'] },
+        ...requestMeta
+      })
+    );
+
+    const { data } = (mocks.opsAuditLogCreate.mock.calls as unknown as Array<
+      [{ data: OpsAuditHashInput & { chainHash: string; previousChainHash: string; hashVersion: number } }]
+    >)[0]![0];
+    expect(data).toMatchObject({ hashVersion: 2, previousChainHash: 'previous' });
+    expect(data.chainHash).toBe(hashOpsAuditEntryV2('previous', data));
+    expect(data.chainHash).not.toBe(hashOpsAuditEntryV2('previous', { ...data, opsUserId: 'ops_2' }));
+    // Always later than the entry before it, even when the clock says otherwise.
+    expect(data.createdAt.getTime()).toBeGreaterThan(Date.now());
+  });
+
+  it.each([
+    ['', false, 'EXECUTED'],
+    ['true', true, 'FAILED']
+  ])('IP allowlist with enforcement "%s": blocked=%s, and records it once an hour', async (setting, blocked, status) => {
+    vi.stubEnv('OPS_IP_ALLOWLIST_ENFORCED', setting);
+    const { service, fastify, mocks } = createOpsServiceHarness();
+    const check = (requestIp: string, ipAllowlist: string[]) =>
+      service.isBlockedByIpAllowlist({ opsUserId: 'ops_1', ipAllowlist, ...requestMeta, requestIp });
+
+    expect(await check('203.0.113.7', [])).toBe(false);
+    expect(await check('203.0.113.7', ['203.0.113.0/24'])).toBe(false);
+    expect(mocks.opsAuditLogCreate).not.toHaveBeenCalled();
+
+    expect(await check('198.51.100.9', ['203.0.113.0/24'])).toBe(blocked);
+    expect(fastify.log.warn).toHaveBeenCalledTimes(1);
+    expect(mocks.opsAuditLogCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        actionType: 'IP_ALLOWLIST_VIOLATION',
+        actionStatus: status,
+        requestIp: '198.51.100.9',
+        summary: expect.objectContaining({ blocked, wouldBlock: true })
+      })
+    });
+
+    mocks.redisSet.mockResolvedValue(null as unknown as string);
+    expect(await check('198.51.100.9', ['203.0.113.0/24'])).toBe(blocked);
+    expect(mocks.opsAuditLogCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses sign-in from outside the allowlist while enforced, and creates no session', async () => {
+    vi.stubEnv('OPS_IP_ALLOWLIST_ENFORCED', 'true');
+    const { service, mocks } = createOpsServiceHarness();
+    mocks.redisGet.mockResolvedValueOnce(`ops_1||${hashOtp('654321')}`);
+    mocks.opsUserFindUnique.mockResolvedValue({
+      id: 'ops_1',
+      email: 'ops@example.com',
+      name: 'Ops',
+      permissions: ['OPS_READ'],
+      isActive: true,
+      ipAllowlist: ['10.0.0.0/8']
+    });
+
+    await expect(
+      service.verifyLoginOtp({ email: 'ops@example.com', otp: '654321', ...requestMeta })
+    ).rejects.toMatchObject({ statusCode: 403, details: expect.objectContaining({ hintKey: 'ops_ip_not_allowed' }) });
+    expect(mocks.redisSet.mock.calls.some((call: unknown[]) => String(call[0]).startsWith('ops:browser-session:'))).toBe(false);
   });
 });
