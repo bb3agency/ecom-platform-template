@@ -25,6 +25,8 @@ export const REFUND_NOTE = {
   failedAtProvider: 'Refund failed at provider',
   /** COD: the merchant paid the customer back by hand. Customer-visible. */
   paidOutside: 'Refund paid outside the gateway',
+  /** A refund request the worker would not pay on its own. Not a failure, not a debt. */
+  notSent: 'Refund not sent',
   /** A refund of ANOTHER capture on the same Razorpay order. This order's own money did not move. */
   duplicatePayment: 'Duplicate payment refund'
 } as const;
@@ -45,6 +47,7 @@ export function isMerchantOnlyRefundNote(note: string | null): boolean {
     note.startsWith(REFUND_NOTE.stillOwed) ||
     note.startsWith(REFUND_NOTE.failedAtProvider) ||
     note.startsWith(REFUND_NOTE.duplicatePayment) ||
+    note.startsWith(REFUND_NOTE.notSent) ||
     note.startsWith('Refund retry requested') ||
     // Legacy: written once per attempt, before the provider answered.
     note.startsWith('Refund initiated')

@@ -86,6 +86,10 @@ That is ~70 h in total (labelled "3 days"). Change it only in `REFUND_AUTO_RETRY
 
 **Double-refund safety:** every run goes through the CAS gate. If an admin retry, a `refund.failed` re-queue and a delayed automatic retry all exist at once, only the run that wins the reservation calls Razorpay. The others find a refundable balance of 0 and end. On an order that was **not** cancelled only part of the balance is owed, so the balance alone cannot stop a late retry: those jobs carry `recordedOwed: true` and are capped by the recorded debt.
 
+**Jobs queued before debts were recorded** have no `recordedOwed` and may wake days after the update. The queue does not need draining. On an order that was not cancelled, such a job:
+- pays when the payment has no refund at all (nothing refunded, in flight or owed). It then records its amount as owed, so every later attempt is capped;
+- otherwise sends nothing, writes `Refund not sent (N paise) …` and raises one terminal alert. Another refund was made or requested since, and it may be the same money. A person checks the Razorpay Dashboard and, if the customer is still owed, refunds it from the order page.
+
 ## 4. "Refund still owed"
 
 Two rules, one predicate (`refundOwedWhere` / `buildRefundOwed`).
@@ -157,6 +161,7 @@ Refund rows are **events, not status changes**: `fromStatus = toStatus = the ord
 | `Refund sent to provider` | Refund started |
 | `Refund failed` / `Refund failed at provider` | Refund failed |
 | `Refund still owed` | Refund still owed |
+| `Refund not sent` | Refund not sent (see §3) |
 | `Refund retry requested` | Refund retried |
 | `Refund paid outside the gateway` | Refund paid by hand |
 | `Partial refund processed` | Partial refund |
