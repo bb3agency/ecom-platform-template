@@ -3,6 +3,7 @@ import {
   createAuthenticatedApiClient,
   type AuthenticatedApiDeps,
 } from "@/lib/authenticated-api";
+import { createFileDownloader } from "@/lib/authenticated-download";
 
 /**
  * Refresh-aware client for customer (storefront) API calls.
@@ -30,6 +31,9 @@ const delegatingDeps: AuthenticatedApiDeps = {
 };
 
 const authenticatedClient = createAuthenticatedApiClient(delegatingDeps);
+
+/** Customer invoice PDFs: same session handling as the JSON client. */
+export const storefrontFiles = createFileDownloader(delegatingDeps);
 
 export function registerStorefrontAuth(deps: AuthenticatedApiDeps | null): void {
   registeredDeps = deps;

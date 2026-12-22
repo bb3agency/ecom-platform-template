@@ -708,7 +708,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
             // Product was created; images failed. Surface as a warning rather
             // than hiding the product. Admin can add images from the edit page.
             setError(
-              `Product created but image upload failed: ${uploadErr instanceof Error ? uploadErr.message : "unknown error"}. You can add images from the edit page.`,
+              `Product created but image upload failed: ${getApiErrorMessage(uploadErr)} You can add images from the edit page.`,
             );
             notifyAdminDataChanged(["products", "inventory", "dashboard"]);
             router.push(`/admin/products/${created.id}`);
@@ -1218,7 +1218,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
       setUploadTick(true);
       notifyAdminDataChanged(["products", "dashboard"]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : getApiErrorMessage(err));
+      setError(getApiErrorMessage(err));
     } finally {
       setSaving(false);
     }

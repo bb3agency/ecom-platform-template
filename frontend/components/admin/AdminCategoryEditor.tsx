@@ -113,7 +113,7 @@ export function AdminCategoryEditor({ categoryId }: AdminCategoryEditorProps) {
       setSuccess("Category image uploaded.");
       notifyAdminDataChanged(["categories", "products", "dashboard"]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Image upload failed");
+      setError(getApiErrorMessage(err));
     } finally {
       setUploadingImage(false);
     }
@@ -228,9 +228,7 @@ export function AdminCategoryEditor({ categoryId }: AdminCategoryEditorProps) {
             await uploadAdminCategoryImage(accessToken, created.id, pendingImageFile);
           } catch (uploadErr) {
             toast.error(
-              uploadErr instanceof Error
-                ? `Category created, but the image upload failed: ${uploadErr.message}`
-                : "Category created, but the image upload failed.",
+              `Category created, but the image upload failed: ${getApiErrorMessage(uploadErr)}`,
             );
           }
         }

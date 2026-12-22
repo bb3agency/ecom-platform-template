@@ -8,6 +8,8 @@ import { useOpsCanWrite } from "@/components/ops/OpsSessionProvider";
 import { OpsLinesSkeleton, OpsLoadError, OpsReadOnlyNotice } from "@/components/ops/ui/ops-ui";
 import { ConsolePage, Notice, PageHeader, Panel, StatusDot } from "@/components/ui/console";
 import { getApiErrorMessageWithHint } from "@/lib/error-messages";
+import { runLatest } from "@/lib/request-sequence";
+import { useRequestSequence } from "@/hooks/use-request-sequence";
 import { formatPrice } from "@/lib/format-price";
 import {
   getOpsConfigOverviewClient,
@@ -37,22 +39,22 @@ export function OpsConfigPagePanel({ initialShow = "all" }: OpsConfigPagePanelPr
   const [loading, setLoading] = useState(true);
   const [saved, setSaved] = useState<OpsConfigSaveResponse | null>(null);
 
+  const sequence = useRequestSequence();
   const load = useCallback(async () => {
-    try {
-      const [nextOverview, nextStored] = await Promise.all([getOpsConfigOverviewClient(), getOpsStoredConfigClient()]);
-      setOverview(nextOverview);
-      setStored(nextStored);
-      setError(null);
-    } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
-    } finally {
-      setLoading(false);
-    }
+    await runLatest(sequence, () => Promise.all([getOpsConfigOverviewClient(), getOpsStoredConfigClient()]), {
+      success: ([nextOverview, nextStored]) => {
+        setOverview(nextOverview);
+        setStored(nextStored);
+        setError(null);
+      },
+      error: (err) => setError(getApiErrorMessageWithHint(err)),
+      settled: () => setLoading(false),
+    });
     // Best effort — never blocks the page.
     getWhatsappOtpCostClient()
       .then(setWhatsappCost)
       .catch(() => setWhatsappCost(null));
-  }, []);
+  }, [sequence]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), 0);

@@ -25,6 +25,7 @@ import {
 import { formatAdminDate, formatPaise } from "@/lib/admin-format";
 import { DELIVERY_OFF_ORDER_SHORT, isDeliveryOrder } from "@/lib/delivery-mode";
 import { getApiErrorMessage } from "@/lib/error-messages";
+import { createRequestSequence, runLatest } from "@/lib/request-sequence";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { Badge } from "@/components/ui/badge";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -320,34 +321,36 @@ export function AdminOrderBoard() {
   const [board, setBoard] = useState<AdminOrderBoard | null>(null);
   const [loadedAt, setLoadedAt] = useState<Date | null>(null);
   const [mobileCol, setMobileCol] = useState<OrderBoardColumnKey>("CONFIRMED");
+  const [sequence] = useState(createRequestSequence);
 
   const load = useCallback(
     async (silent = false) => {
       if (silent) setRefreshing(true);
       else setLoading(true);
       setError(null);
-      try {
-        const response = await api<AdminOrderBoard>("/admin/orders/board");
-        const normalized: AdminOrderBoard = {
-          columns: Object.fromEntries(
-            ORDER_BOARD_COLUMNS.map((key) => [
-              key,
-              Array.isArray(response?.columns?.[key])
-                ? response.columns[key]
-                : [],
-            ]),
-          ) as Record<OrderBoardColumnKey, AdminBoardOrderItem[]>,
-        };
-        setBoard(normalized);
-        setLoadedAt(new Date());
-      } catch (err) {
-        setError(getApiErrorMessage(err));
-      } finally {
-        setLoading(false);
-        setRefreshing(false);
-      }
+      await runLatest(sequence, () => api<AdminOrderBoard>("/admin/orders/board"), {
+        success: (response) => {
+          const normalized: AdminOrderBoard = {
+            columns: Object.fromEntries(
+              ORDER_BOARD_COLUMNS.map((key) => [
+                key,
+                Array.isArray(response?.columns?.[key])
+                  ? response.columns[key]
+                  : [],
+              ]),
+            ) as Record<OrderBoardColumnKey, AdminBoardOrderItem[]>,
+          };
+          setBoard(normalized);
+          setLoadedAt(new Date());
+        },
+        error: (err) => setError(getApiErrorMessage(err)),
+        settled: () => {
+          setLoading(false);
+          setRefreshing(false);
+        },
+      });
     },
-    [api],
+    [api, sequence],
   );
 
   useEffect(() => {

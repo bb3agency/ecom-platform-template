@@ -19,10 +19,18 @@ interface CartState {
    * Never persisted (see `partialize`), so it always starts false after a reload.
    */
   isServerSynced: boolean;
+  /**
+   * Counts cart writes (`setCart`, `clearCart`). A background read notes it before it
+   * starts and passes it to `applySyncedCart`, so its older snapshot is dropped when a
+   * write landed first. Session state, never persisted.
+   */
+  cartRevision: number;
   setCart: (cart: Cart | null) => void;
+  /** Store a background `GET /cart` unless the cart was written since `sinceRevision`. */
+  applySyncedCart: (cart: Cart, sinceRevision: number) => void;
   setItems: (items: CartLineItem[]) => void;
   clearCart: () => void;
-  /** Called after login — Tier 6 wires POST /cart/merge */
+  /** A guest added items: lib/cart-sync.ts merges them after sign-in (POST /cart/merge). */
   markPendingMerge: () => void;
   clearPendingMerge: () => void;
   pendingMerge: boolean;
@@ -35,20 +43,38 @@ export const useCartStore = create<CartState>()(
       items: [],
       pendingMerge: false,
       isServerSynced: false,
+      cartRevision: 0,
       // Every caller of setCart is handling a real server cart response, so this is the
       // one place that marks the rehydrated snapshot as superseded.
       setCart: (cart) =>
-        set({ cart, items: cart?.items ?? [], isServerSynced: true }),
+        set((state) => ({
+          cart,
+          items: cart?.items ?? [],
+          isServerSynced: true,
+          cartRevision: state.cartRevision + 1,
+        })),
+      applySyncedCart: (cart, sinceRevision) =>
+        set((state) =>
+          state.cartRevision === sinceRevision
+            ? { cart, items: cart.items ?? [], isServerSynced: true }
+            : state,
+        ),
       setItems: (items) => set({ items }),
       clearCart: () =>
-        set({ cart: null, items: [], pendingMerge: false, isServerSynced: false }),
+        set((state) => ({
+          cart: null,
+          items: [],
+          pendingMerge: false,
+          isServerSynced: false,
+          cartRevision: state.cartRevision + 1,
+        })),
       markPendingMerge: () => set({ pendingMerge: true }),
       clearPendingMerge: () => set({ pendingMerge: false }),
     }),
     {
       name: `${STORAGE_PREFIX}-cart`,
       version: 2,
-      // `isServerSynced` is session state, not cart data — persisting it would defeat
+      // `isServerSynced` (and `cartRevision`) is session state, not cart data — persisting it would defeat
       // the whole point of the stale-snapshot guard.
       partialize: (state) => ({
         cart: state.cart,

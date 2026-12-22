@@ -4,7 +4,10 @@ import {
   getAdminLoginErrorMessage,
   getApiErrorMessage,
   getApiErrorMessageWithHint,
+  getCustomerOtpErrorMessage,
   getOpsLoginErrorMessage,
+  getResetPasswordErrorMessage,
+  getRetryAfterSeconds,
   isAuthFailureCode,
   isOpsOtpVerificationError,
   isOpsSessionAuthFailure,
@@ -41,7 +44,52 @@ describe("error-messages", () => {
 
   it("maps admin login INVALID_CREDENTIALS to password-specific copy", () => {
     const err = new ApiError("INVALID_CREDENTIALS", "Incorrect password", 401);
-    expect(getAdminLoginErrorMessage(err)).toBe("Incorrect password.");
+    expect(getAdminLoginErrorMessage(err, "credentials")).toBe("Incorrect password.");
+  });
+
+  // The backend sends the same bare INVALID_CREDENTIALS for an expired login code, so
+  // the step decides. The message text must not matter (it is reworded at will).
+  it.each(["Invalid or expired login OTP", "Code rejected", ""])(
+    "maps INVALID_CREDENTIALS on the admin code step to code copy (message %j)",
+    (message) => {
+      const err = new ApiError("INVALID_CREDENTIALS", message, 401);
+      expect(getAdminLoginErrorMessage(err, "otp")).toContain("login code");
+      expect(getOpsLoginErrorMessage(err)).toContain("login code");
+      expect(getCustomerOtpErrorMessage(err)).toContain("verification code");
+      expect(isOpsOtpVerificationError(err)).toBe(true);
+    },
+  );
+
+  it("does not call a wrong password a wrong code because of its wording", () => {
+    const err = new ApiError("INVALID_CREDENTIALS", "Wrong password, no OTP was sent", 401);
+    expect(getAdminLoginErrorMessage(err, "credentials")).toBe("Incorrect password.");
+  });
+
+  it("explains a dead reset link instead of blaming email or password", () => {
+    const err = new ApiError("INVALID_CREDENTIALS", "Invalid or expired reset token", 401);
+    expect(getResetPasswordErrorMessage(err)).toContain("reset link");
+  });
+
+  it("reads the wait from details.retryAfterSeconds, never from the message", () => {
+    const err = new ApiError("RATE_LIMIT_EXCEEDED", "retry after 99", 429, { retryAfterSeconds: 41.2 });
+    expect(getRetryAfterSeconds(err)).toBe(42);
+    expect(getRetryAfterSeconds(new ApiError("RATE_LIMIT_EXCEEDED", "retry after 99", 429))).toBeNull();
+    expect(getRetryAfterSeconds(new Error("retry after 99"))).toBeNull();
+  });
+
+  it("never shows a raw exception message", () => {
+    for (const err of [
+      new TypeError("Failed to fetch"),
+      new Error("NEXT_PUBLIC_API_BASE_URL is not configured."),
+      new SyntaxError("Unexpected token < in JSON"),
+    ]) {
+      expect(getApiErrorMessage(err)).not.toContain(err.message);
+      expect(getApiErrorMessageWithHint(err)).not.toContain(err.message);
+    }
+    expect(getApiErrorMessage(new TypeError("Failed to fetch"))).toContain("connection");
+    expect(getApiErrorMessage(new ApiError("REQUEST_TIMEOUT", "Request timed out", 408))).toContain(
+      "too long",
+    );
   });
 
   it("maps invalid ops OTP to verification copy instead of sign-in copy", () => {
@@ -88,10 +136,20 @@ describe("error-messages", () => {
     expect(getOpsLoginErrorMessage(err)).toContain("login code");
   });
 
-  it("maps legacy invalid OTP UNAUTHORISED to verification copy", () => {
+  // Replaces "maps legacy invalid OTP UNAUTHORISED…", which pinned branching on message
+  // text for a response no backend route sends any more (a bad OTP is INVALID_CREDENTIALS).
+  it("treats UNAUTHORISED as a session problem whatever its message says", () => {
     const err = new ApiError("UNAUTHORISED", "Invalid OTP code", 401);
-    expect(getApiErrorMessageWithHint(err)).toContain("verification code is incorrect");
-    expect(getApiErrorMessageWithHint(err)).not.toContain("sign in to continue");
+    expect(isOpsOtpVerificationError(err)).toBe(false);
+    expect(isOpsSessionAuthFailure(err)).toBe(true);
+  });
+
+  it("recognises an expired ops OTP by hintKey, not by message", () => {
+    const err = new ApiError("TOKEN_EXPIRED", "reworded", 401, { hintKey: "ops_otp_expired" });
+    expect(isOpsSessionAuthFailure(err)).toBe(false);
+    expect(getApiErrorMessageWithHint(err)).toContain("expired");
+    const invite = new ApiError("TOKEN_EXPIRED", "Invite otp challenge text", 401);
+    expect(isOpsSessionAuthFailure(invite)).toBe(true);
   });
 
   it("prefers specific backend message for CONFLICT in getApiErrorMessageWithHint", () => {

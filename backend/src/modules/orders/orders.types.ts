@@ -23,6 +23,8 @@ export type AdminOrderExportQuery = {
   status?: OrderStatus;
   search?: string;
   paymentMode?: 'PREPAID' | 'COD';
+  refund?: 'owed';
+  deliveryEnabled?: boolean;
 };
 
 export type UpdateOrderStatusInput = {

@@ -219,7 +219,7 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
         setImageUrl(uploadedUrl);
         notifyAdminDataChanged(["categories", "products", "dashboard"]);
       } catch (err) {
-        setSubmitError(err instanceof Error ? err.message : "Image upload failed");
+        setSubmitError(getApiErrorMessage(err));
       } finally {
         setUploadingImage(false);
       }
@@ -271,9 +271,7 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
             await uploadAdminCategoryImage(accessToken, created.id, pendingImageFile);
           } catch (uploadErr) {
             toast.error(
-              uploadErr instanceof Error
-                ? `Category created, but the image upload failed: ${uploadErr.message}`
-                : "Category created, but the image upload failed.",
+              `Category created, but the image upload failed: ${getApiErrorMessage(uploadErr)}`,
             );
           }
         }

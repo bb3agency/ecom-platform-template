@@ -49,10 +49,10 @@ export function Toaster() {
   return (
     <div
       className={cn(
-        "pointer-events-none fixed z-[100] flex flex-col gap-2",
+        "pointer-events-none fixed z-100 flex flex-col gap-2",
         // Top-right on every viewport; spans the top on mobile, fixed wider column on desktop.
         "top-[max(1rem,env(safe-area-inset-top))] left-4 right-4",
-        "sm:top-6 sm:right-6 sm:left-auto sm:w-[440px]",
+        "sm:top-6 sm:right-6 sm:left-auto sm:w-110",
       )}
       role="region"
       aria-label="Notifications"
@@ -84,11 +84,11 @@ export function Toaster() {
               <Icon className={cn("mt-0.5 size-4 shrink-0 sm:size-5", styles.icon)} aria-hidden />
               <div className="min-w-0 flex-1">
                 {t.title ? (
-                  <p className="text-[13px] font-bold leading-tight sm:text-[15px]">{t.title}</p>
+                  <p className="text-sm font-bold leading-tight sm:text-base">{t.title}</p>
                 ) : null}
                 <p
                   className={cn(
-                    "break-words text-xs leading-snug sm:text-[15px] sm:leading-normal",
+                    "break-words text-xs leading-snug sm:text-sm sm:leading-normal",
                     t.title ? "mt-0.5 opacity-90" : "font-medium",
                   )}
                 >

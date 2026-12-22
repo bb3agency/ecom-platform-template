@@ -1135,6 +1135,8 @@ export function buildOrdersExportQuery(params: {
   status?: string;
   search?: string;
   paymentMode?: string;
+  refund?: string;
+  deliveryEnabled?: string;
 }): string {
   return buildAdminQuery({
     from: toIsoDateRange(params.from, false),
@@ -1142,6 +1144,8 @@ export function buildOrdersExportQuery(params: {
     status: params.status,
     search: params.search,
     paymentMode: params.paymentMode,
+    refund: params.refund,
+    deliveryEnabled: params.deliveryEnabled,
   });
 }
 

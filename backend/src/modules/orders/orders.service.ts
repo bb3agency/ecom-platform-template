@@ -3418,13 +3418,14 @@ export class OrdersService {
       );
     }
 
-    const whereClause = {
+    const baseWhere = {
       createdAt: {
         gte: fromDate,
         lte: toDate
       },
       ...(query.status !== undefined ? { status: query.status } : {}),
       ...(query.paymentMode !== undefined ? { paymentMode: query.paymentMode } : {}),
+      ...(query.deliveryEnabled !== undefined ? { deliveryEnabled: query.deliveryEnabled } : {}),
       ...(query.search !== undefined && query.search.trim().length > 0
         ? {
             OR: [
@@ -3443,6 +3444,9 @@ export class OrdersService {
           }
         : {})
     };
+    // Same filters as adminListOrders, so the file matches the list on screen.
+    const whereClause: Prisma.OrderWhereInput =
+      query.refund === 'owed' ? { AND: [baseWhere, refundOwedWhere()] } : baseWhere;
 
     const orders = await this.fastify.prisma.order.findMany({
       where: whereClause,

@@ -8,9 +8,6 @@ const ERROR_MESSAGES: Record<string, string> = {
   UNAUTHORISED: "Please sign in to continue.",
   INVALID_CREDENTIALS: "Email or password is incorrect.",
   FORBIDDEN: "You do not have permission to perform this action.",
-  ADMIN_MFA_SETUP_REQUIRED:
-    "Multi-factor authentication must be enabled before you can sign in. If enforcement was just turned on, ask your operator to complete MFA enrollment or temporarily disable ADMIN_MFA_ENFORCE for first-time setup.",
-  ADMIN_MFA_CODE_REQUIRED: "Enter the 6-digit code from your authenticator app.",
   NOT_FOUND: "The requested item could not be found.",
   CONFLICT:
     "This action conflicts with the current state. Refresh the page and retry only if you are starting a new action.",
@@ -32,6 +29,9 @@ const ERROR_MESSAGES: Record<string, string> = {
     "Runtime configuration is incomplete. Save the missing keys below, then restart API and workers.",
   PAYMENT_VERIFICATION_FAILED:
     "We could not verify your payment. If money was debited, it will be refunded automatically — check your order history or contact support.",
+  /** Client-side codes: no response arrived (see lib/api.ts fetchWithTimeout). */
+  REQUEST_TIMEOUT: "The server took too long to respond. Check your connection and try again.",
+  NETWORK_ERROR: "We could not reach the server. Check your connection and try again.",
   INTERNAL_ERROR: "Something went wrong. Please try again.",
   UNKNOWN_ERROR: "Something went wrong. Please try again.",
 };
@@ -55,60 +55,82 @@ export function getErrorMessage(code: string): string {
   return ERROR_MESSAGES[code] ?? ERROR_MESSAGES.UNKNOWN_ERROR;
 }
 
+const LOGIN_CODE_REJECTED =
+  "That login code is invalid or has expired. Request a new code and try again.";
+const OTP_REJECTED =
+  "That verification code is invalid or has expired. Request a new code and try again.";
+
+/** For `POST /ops/auth/login/verify-otp`: the only credential in that request is the code. */
 export function getOpsLoginErrorMessage(error: unknown): string {
-  if (error instanceof ApiError) {
-    const opsOtpMessage = getOpsOtpErrorMessage(error);
-    if (opsOtpMessage) {
-      return opsOtpMessage;
-    }
-    if (error.code === "INVALID_CREDENTIALS") {
-      const message = (error.message ?? "").toLowerCase();
-      if (message.includes("otp") || message.includes("login code")) {
-        return "That login code is invalid or has expired. Request a new code and try again.";
-      }
-    }
+  if (error instanceof ApiError && error.code === "INVALID_CREDENTIALS") {
+    return getOpsOtpErrorMessage(error) ?? LOGIN_CODE_REJECTED;
   }
   return getApiErrorMessage(error);
 }
 
-export function getAdminLoginErrorMessage(error: unknown): string {
-  if (error instanceof ApiError) {
-    const otpMessage = getOpsOtpErrorMessage(error);
-    if (otpMessage) {
-      return otpMessage;
-    }
-    if (error.code === "INVALID_CREDENTIALS") {
-      const message = (error.message ?? "").toLowerCase();
-      if (message.includes("otp") || message.includes("login code") || message.includes("one-time")) {
-        return "That login code is invalid or has expired. Request a new code and try again.";
-      }
-      return "Incorrect password.";
-    }
-    if (
-      error.status === 403 &&
-      error.message.toLowerCase().includes("mfa setup is required")
-    ) {
-      return ERROR_MESSAGES.ADMIN_MFA_SETUP_REQUIRED;
-    }
-    if (
-      error.status === 401 &&
-      error.message.toLowerCase().includes("mfa code is required")
-    ) {
-      return ERROR_MESSAGES.ADMIN_MFA_CODE_REQUIRED;
-    }
-    if (error.status === 401 && error.message.toLowerCase().includes("mfa code")) {
-      return "The authenticator code is invalid. Try again.";
-    }
+/**
+ * The backend answers both admin sign-in steps with INVALID_CREDENTIALS, so the caller
+ * says which request failed: "credentials" (request/resend the code, password checked)
+ * or "otp" (verify the code).
+ */
+export function getAdminLoginErrorMessage(
+  error: unknown,
+  step: "credentials" | "otp",
+): string {
+  if (error instanceof ApiError && error.code === "INVALID_CREDENTIALS") {
+    return (
+      getOpsOtpErrorMessage(error) ??
+      (step === "otp" ? LOGIN_CODE_REJECTED : "Incorrect password.")
+    );
   }
   return getApiErrorMessage(error);
 }
+
+/**
+ * For customer requests whose only credential is a phone OTP (`/auth/verify-otp` and
+ * OTP signup). INVALID_CREDENTIALS there means the code, not "email or password".
+ */
+export function getCustomerOtpErrorMessage(error: unknown): string {
+  if (error instanceof ApiError && error.code === "INVALID_CREDENTIALS") {
+    return OTP_REJECTED;
+  }
+  return getApiErrorMessage(error);
+}
+
+/** For `POST /auth/reset-password`: INVALID_CREDENTIALS there means the emailed link. */
+export function getResetPasswordErrorMessage(error: unknown): string {
+  if (error instanceof ApiError && error.code === "INVALID_CREDENTIALS") {
+    return "This reset link is invalid or has expired. Request a new one from the sign-in page.";
+  }
+  return getApiErrorMessage(error);
+}
+
+/** Server-sent wait (seconds) on a 429, or null when it didn't say. */
+export function getRetryAfterSeconds(error: unknown): number | null {
+  if (!(error instanceof ApiError)) return null;
+  const seconds: unknown = error.details?.retryAfterSeconds;
+  return typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0
+    ? Math.ceil(seconds)
+    : null;
+}
+
+/**
+ * The backend sends Turnstile rejections as a bare VALIDATION_ERROR: no code or hintKey
+ * tells them apart from any other 400. Until it sends a `challenge_*` hintKey, these two
+ * exact strings are the only signal. This is the single place allowed to compare message
+ * text; an unknown string just falls through to the normal VALIDATION_ERROR handling.
+ */
+const CHALLENGE_BACKEND_MESSAGES = new Set([
+  "Challenge token is required",
+  "Challenge verification failed",
+]);
 
 function getAuthChallengeErrorMessage(error: ApiError): string | null {
-  const message = (error.message ?? "").toLowerCase();
-  if (
-    error.code !== "VALIDATION_ERROR" ||
-    (!message.includes("challenge") && !message.includes("turnstile"))
-  ) {
+  if (error.code !== "VALIDATION_ERROR") return null;
+  const isChallenge =
+    readHintKey(error)?.startsWith("challenge_") ||
+    CHALLENGE_BACKEND_MESSAGES.has((error.message ?? "").trim());
+  if (!isChallenge) {
     return null;
   }
   if (!isTurnstileConfigured()) {
@@ -157,8 +179,11 @@ export function getApiErrorMessage(error: unknown): string {
     }
     return getErrorMessage(error.code);
   }
-  if (error instanceof Error) {
-    return error.message;
+  // Anything else is an exception, not an API answer: its `message` is written for
+  // developers ("Failed to fetch", a zod dump, an env var name) and never shown.
+  if (error instanceof TypeError) {
+    // fetch() rejects with a TypeError when no response arrived at all.
+    return ERROR_MESSAGES.NETWORK_ERROR;
   }
   return ERROR_MESSAGES.UNKNOWN_ERROR;
 }
@@ -206,10 +231,9 @@ function readAttemptsRemaining(error: ApiError): number | undefined {
 
 function getOpsOtpErrorMessage(error: ApiError): string | null {
   const hintKey = readHintKey(error);
-  const serverMessage = (error.message ?? "").toLowerCase();
 
   if (hintKey === "otp_invalid" || hintKey === "admin_login_otp_invalid") {
-    return "That verification code is invalid or has expired. Request a new code and try again.";
+    return OTP_REJECTED;
   }
 
   if (hintKey === "ops_login_otp_invalid") {
@@ -217,7 +241,7 @@ function getOpsOtpErrorMessage(error: ApiError): string | null {
     if (remaining !== undefined && remaining > 0) {
       return `That login code is incorrect. ${remaining} attempt${remaining === 1 ? "" : "s"} remaining.`;
     }
-    return "That login code is invalid or has expired. Request a new code and try again.";
+    return LOGIN_CODE_REJECTED;
   }
 
   if (hintKey === "ops_otp_invalid") {
@@ -228,15 +252,11 @@ function getOpsOtpErrorMessage(error: ApiError): string | null {
     return 'The verification code is incorrect. Click "Send OTP to email" to request a new code.';
   }
 
-  if (hintKey === "ops_otp_expired" || (error.code === "TOKEN_EXPIRED" && serverMessage.includes("otp challenge"))) {
+  if (hintKey === "ops_otp_expired") {
     return 'Your verification code has expired. Click "Send OTP to email" to request a new code.';
   }
 
-  if (error.code === "UNAUTHORISED" && serverMessage.includes("invalid otp")) {
-    return "The verification code is incorrect. Check the latest email and try again, or request a new code.";
-  }
-
-  if (error.code === "UNAUTHORISED" && serverMessage.includes("ops authentication required")) {
+  if (hintKey === "ops_login_required" || hintKey === "ops_session_expired") {
     return "Your ops session expired. Sign in again, then request a new OTP and retry.";
   }
 
@@ -357,17 +377,10 @@ export function isOpsSessionAuthFailure(error: unknown): boolean {
     return false;
   }
 
-  const serverMessage = (error.message ?? "").toLowerCase();
-  if (error.code === "INVALID_CREDENTIALS") {
-    return false;
-  }
-  if (error.code === "TOKEN_EXPIRED" && serverMessage.includes("otp challenge")) {
-    return false;
-  }
-
   return error.code === "UNAUTHORISED" || error.code === "TOKEN_EXPIRED";
 }
 
+/** For errors from an OTP-protected ops request, where the code is the only credential. */
 export function isOpsOtpVerificationError(error: unknown): boolean {
   if (!(error instanceof ApiError)) {
     return false;
@@ -376,14 +389,7 @@ export function isOpsOtpVerificationError(error: unknown): boolean {
   if (hintKey && OPS_OTP_HINT_KEYS.has(hintKey)) {
     return true;
   }
-  if (error.code === "INVALID_CREDENTIALS") {
-    const serverMessage = (error.message ?? "").toLowerCase();
-    return serverMessage.includes("otp");
-  }
-  if (error.code === "UNAUTHORISED") {
-    return (error.message ?? "").toLowerCase().includes("invalid otp");
-  }
-  return false;
+  return error.code === "INVALID_CREDENTIALS";
 }
 
 export function isOpsOtpChallengeConsumed(error: unknown): boolean {

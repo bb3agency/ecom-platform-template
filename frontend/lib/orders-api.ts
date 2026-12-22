@@ -1,7 +1,5 @@
-import { parseApiErrorFromResponse } from "@/lib/api";
-import { storefrontApiClient } from "@/lib/storefront-api-client";
-import { getBrowserApiBaseUrl } from "@/lib/api-base";
-import { resolveDownloadFilename } from "@/lib/download-filename";
+import { saveFile } from "@/lib/authenticated-download";
+import { storefrontApiClient, storefrontFiles } from "@/lib/storefront-api-client";
 import { createIdempotencyKey } from "@/lib/idempotency";
 
 export type CheckoutPaymentMode = "PREPAID" | "COD";
@@ -238,11 +236,12 @@ export async function cancelMyOrder(
   id: string,
   accessToken: string,
   reason?: string,
+  idempotencyKey = createIdempotencyKey(),
 ): Promise<{ message: string }> {
   return storefrontApiClient<{ message: string }>(`/orders/${id}/cancel`, {
     method: "POST",
     accessToken,
-    idempotencyKey: createIdempotencyKey(),
+    idempotencyKey,
     body: JSON.stringify({ reason }),
   });
 }
@@ -262,11 +261,12 @@ export async function createReturnRequest(
   orderId: string,
   input: CreateReturnRequestInput,
   accessToken: string,
+  idempotencyKey = createIdempotencyKey(),
 ): Promise<{ id: string; status: string }> {
   return storefrontApiClient<{ id: string; status: string }>(`/orders/${orderId}/return-requests`, {
     method: "POST",
     accessToken,
-    idempotencyKey: createIdempotencyKey(),
+    idempotencyKey,
     body: JSON.stringify(input),
   });
 }
@@ -300,21 +300,8 @@ async function downloadPdf(
   filename: string,
   failureMessage: string,
 ): Promise<void> {
-  const response = await fetch(`${getBrowserApiBaseUrl()}${path}`, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-    credentials: "include",
-  });
-  if (!response.ok) {
-    throw await parseApiErrorFromResponse(response, failureMessage);
-  }
-  const blob = await response.blob();
-  const objectUrl = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = objectUrl;
-  // The server names the file after the invoice number it just rendered; the
-  // caller's `filename` is only a fallback (see resolveDownloadFilename).
-  anchor.download = resolveDownloadFilename(response, filename);
-  anchor.click();
-  // Deferred: revoking synchronously can abort the save in Firefox/Safari.
-  setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+  const response = await storefrontFiles.fetch(path, failureMessage, accessToken);
+  // The server names the file after the document number it just rendered; the
+  // caller's `filename` is only a fallback.
+  await saveFile(response, { fallback: filename });
 }

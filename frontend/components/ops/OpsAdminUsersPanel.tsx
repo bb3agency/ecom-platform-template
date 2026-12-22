@@ -22,6 +22,8 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { formatOpsDateTime } from "@/lib/ops-format";
 import { getApiErrorMessageWithHint } from "@/lib/error-messages";
+import { runLatest } from "@/lib/request-sequence";
+import { useRequestSequence } from "@/hooks/use-request-sequence";
 import {
   deactivateMerchantAdminUserClient,
   listMerchantAdminUsersClient,
@@ -43,18 +45,18 @@ export function OpsAdminUsersPanel() {
   const [target, setTarget] = useState<MerchantAdminUserListItem | null>(null);
   const [reason, setReason] = useState("");
 
+  const sequence = useRequestSequence();
   const load = useCallback(async () => {
     setLoading(true);
-    try {
-      const result = await listMerchantAdminUsersClient({ limit: 100 });
-      setUsers(Array.isArray(result.items) ? result.items : []);
-      setError(null);
-    } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    await runLatest(sequence, () => listMerchantAdminUsersClient({ limit: 100 }), {
+      success: (result) => {
+        setUsers(Array.isArray(result.items) ? result.items : []);
+        setError(null);
+      },
+      error: (err) => setError(getApiErrorMessageWithHint(err)),
+      settled: () => setLoading(false),
+    });
+  }, [sequence]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), 0);

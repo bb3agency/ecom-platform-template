@@ -836,7 +836,9 @@ export const adminExportOrdersCsvSchema = {
       to: { type: 'string', format: 'date-time', maxLength: 64 },
       status: { type: 'string', enum: orderStatusValues, maxLength: 40 },
       search: { type: 'string', maxLength: 100 },
-      paymentMode: { type: 'string', enum: ['PREPAID', 'COD'], maxLength: 10 }
+      paymentMode: { type: 'string', enum: ['PREPAID', 'COD'], maxLength: 10 },
+      refund: { type: 'string', enum: ['owed'], maxLength: 10 },
+      deliveryEnabled: { type: 'boolean' }
     }
   },
   response: {

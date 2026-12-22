@@ -12,11 +12,11 @@ import { ensureArray, type AdminOrderDetailFull, type AdminOrderTimeline } from 
 import { formatAdminWhen } from "@/lib/admin-format";
 import { notifyAdminDataChanged } from "@/lib/admin-data-refresh";
 import { getAdminOrderErrorMessage } from "@/lib/delivery-errors";
-import { createIdempotencyKey } from "@/lib/idempotency";
 import { isDeliveryOrder } from "@/lib/delivery-mode";
 import { buildOrderJourney, type JourneyStage } from "@/lib/order-journey";
 import type { OrderStatusValue } from "@/lib/order-state-machine";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
+import { createRetryableAction } from "@/lib/retryable-action";
 import { shippingProviderLabel } from "@/lib/shipping-provider-labels";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
@@ -56,6 +56,8 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  // A retry after a timeout replays the same move instead of requesting it twice.
+  const [moveAction] = useState(createRetryableAction);
 
   // The order's own flag, never the live switch: it was fixed when the order was placed.
   const deliveryOff = !isDeliveryOrder(order);
@@ -88,11 +90,14 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
   async function move(status: OrderStatusValue) {
     setSaving(true);
     try {
-      await api(`/admin/orders/${order.id}/status`, {
-        method: "PATCH",
-        idempotencyKey: createIdempotencyKey(),
-        body: JSON.stringify({ status, ...(note.trim() ? { note: note.trim() } : {}) }),
-      });
+      const body = { status, ...(note.trim() ? { note: note.trim() } : {}) };
+      await moveAction.run({ orderId: order.id, body }, (idempotencyKey) =>
+        api(`/admin/orders/${order.id}/status`, {
+          method: "PATCH",
+          idempotencyKey,
+          body: JSON.stringify(body),
+        }),
+      );
       if (status === "REFUNDED") {
         // The status changes only once the money has really gone back.
         toast.success(
@@ -121,8 +126,10 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
       const result = await api<{ synced: boolean; message: string }>(`/admin/shipments/${shipment.id}/sync`, {
         method: "POST",
       });
-      toast.success(result.message);
-      if (result.synced) {
+      if (!result.synced) {
+        toast.info(result.message); // Nothing changed: already up to date, or a status we don't map.
+      } else {
+        toast.success(result.message);
         onUpdated?.();
         notifyAdminDataChanged(["orders", "shipments", "dashboard"]);
       }
