@@ -15,6 +15,8 @@ describe('notifications worker', () => {
   const findStoreSettings = vi.fn();
   const findOpsConfigSecrets = vi.fn();
   const findOpsUsers = vi.fn();
+  /** NotificationAcceptance rows, with the table's unique key. */
+  const acceptances = new Set<string>();
   const findAdminUsers = vi.fn();
 
   let sendEmailSpy: ReturnType<typeof vi.spyOn>;
@@ -39,6 +41,14 @@ describe('notifications worker', () => {
       opsConfigSecret: {
         findMany: findOpsConfigSecrets
       },
+      notificationAcceptance: {
+        findUnique: async ({ where }: { where: { dedupeKey: string } }) =>
+          acceptances.has(where.dedupeKey) ? { id: where.dedupeKey } : null,
+        create: async ({ data }: { data: { dedupeKey: string } }) => {
+          if (acceptances.has(data.dedupeKey)) throw new Error('unique constraint');
+          acceptances.add(data.dedupeKey);
+        }
+      },
       opsUser: {
         findMany: findOpsUsers
       },
@@ -51,6 +61,7 @@ describe('notifications worker', () => {
   beforeEach(() => {
     processor = undefined;
     createLog.mockReset();
+    acceptances.clear();
     findStoreSettings.mockReset();
     findOpsConfigSecrets.mockReset();
     findOpsUsers.mockReset();
@@ -77,6 +88,58 @@ describe('notifications worker', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  describe('a job that runs again after the provider took the message', () => {
+    type RunnableJob = { id: string; timestamp: number; name: string; data: unknown };
+    const primary = (over: Partial<RunnableJob> = {}): RunnableJob => ({
+      id: '41',
+      timestamp: 1_000,
+      name: 'send-primary',
+      data: { email: 'a@example.com', phone: '9876543210', template: 'OrderConfirmed', data: { orderId: '1' } },
+      ...over
+    });
+    const run = (job: RunnableJob) => processor?.(job);
+
+    beforeEach(() => {
+      findStoreSettings.mockResolvedValue({
+        notifyEmailEnabled: true,
+        notifySmsEnabled: true,
+        notifyWhatsappEnabled: true,
+        primaryNotificationChannels: { OrderConfirmed: ['EMAIL', 'SMS', 'WHATSAPP'] },
+        storeName: 'Test Store',
+        smsTemplates: null
+      });
+      for (const spy of [sendEmailSpy, sendSmsSpy, sendWhatsappSpy]) {
+        (spy as import('vitest').Mock).mockResolvedValue({ messageId: 'm1', providerPayload: {} });
+      }
+      createNotificationsWorker({}, {
+        Worker: MockWorker as unknown as NotificationsWorkerType,
+        PrismaClient: MockPrismaClient as unknown as NotificationsPrismaType
+      });
+    });
+
+    it.each(['send-sms', 'send-whatsapp'])('%s is not sent or billed twice', async (name) => {
+      const job = primary({ name, data: { phone: '9876543210', template: 'OrderConfirmed', data: { orderId: '1' } } });
+      await run(job);
+      await run(job);
+      expect(name === 'send-sms' ? sendSmsSpy : sendWhatsappSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('sends only the channels the first run did not get to', async () => {
+      (sendSmsSpy as import('vitest').Mock).mockRejectedValueOnce(new Error('down'));
+      await run(primary());
+      await run(primary());
+      expect(sendEmailSpy).toHaveBeenCalledTimes(1);
+      expect(sendWhatsappSpy).toHaveBeenCalledTimes(1);
+      expect(sendSmsSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('still sends a new job that got the same id after a Redis flush', async () => {
+      await run(primary());
+      await run(primary({ timestamp: 2_000 }));
+      expect(sendSmsSpy).toHaveBeenCalledTimes(2);
+    });
   });
 
   it('routes send-primary using DB primaryNotificationChannels mapping', async () => {
@@ -397,7 +460,6 @@ describe('notifications worker', () => {
       boot();
       (sendEmailSpy as import('vitest').Mock).mockResolvedValue({ messageId: 'em_1', providerPayload: {} });
       createLog.mockRejectedValueOnce(new Error('too many clients already'));
-      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 
       await expect(
         processor?.({ name: 'send-email', data: { to: 'c@example.com', template: 'OrderConfirmed', data: {} } })
@@ -407,14 +469,12 @@ describe('notifications worker', () => {
       // No bogus FAILED row for a message the provider accepted.
       expect(createLog).toHaveBeenCalledTimes(1);
       expect(createLog).not.toHaveBeenCalledWith({ data: expect.objectContaining({ status: 'FAILED' }) });
-      expect(stderr).toHaveBeenCalled();
     });
 
     it('does not fail a WhatsApp delivery when only the SENT log write fails', async () => {
       boot();
       (sendWhatsappSpy as import('vitest').Mock).mockResolvedValue({ messageId: 'wa_1', providerPayload: {} });
       createLog.mockRejectedValueOnce(new Error('connection reset'));
-      vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 
       await expect(
         processor?.({ name: 'send-whatsapp', data: { phone: '9876543210', template: 'OrderConfirmed', data: {} } })

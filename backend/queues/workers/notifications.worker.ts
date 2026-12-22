@@ -1,4 +1,5 @@
-import { Worker, UnrecoverableError, type ConnectionOptions } from 'bullmq';
+import { Worker, UnrecoverableError, type ConnectionOptions, type Job } from 'bullmq';
+import pino from 'pino';
 import { NotificationChannel, NotificationStatus, type Prisma, PrismaClient as RealPrismaClient } from '@prisma/client';
 import { type SmsProviderAdapter } from '@common/interfaces/notification-provider.interface';
 import { decryptOpsConfigValue } from '@common/security/ops-config-crypto';
@@ -12,6 +13,8 @@ import type { createNotificationProviders } from '@modules/notifications/notific
 import { SmsTemplateRegistry } from '@modules/notifications/sms-template-registry';
 import { WhatsappTemplateRegistry } from '@modules/notifications/whatsapp-template-registry';
 import { supportedEmailTemplates } from '@modules/notifications/templates/email-templates';
+
+const logger = pino({ name: 'notifications-worker' });
 
 type SendEmailJobData = {
   to: string;
@@ -167,25 +170,58 @@ export function createNotificationsWorker(
   const WorkerCtor = deps?.Worker ?? Worker;
   const prisma = deps?.prisma ?? new PrismaClientCtor();
 
+  type SentJob = Pick<Job, 'id' | 'timestamp'>;
+
+  /** One message on one channel. The creation time is part of the key because automatic job ids restart from 1 after a Redis flush. */
+  const acceptanceKey = (job: SentJob, channel: NotificationChannel): string | null =>
+    job.id ? `${job.id}:${job.timestamp}:${channel}` : null;
+
+  /**
+   * True when a provider already took this message in an earlier run of the same job (the
+   * process died before the job completed, or an operator replayed it). MSG91, Fast2SMS and
+   * the Meta Cloud API document no idempotency key for sends, and Resend forgets its keys
+   * after 24 hours, so we keep our own record. What stays unknown is a send whose answer
+   * never arrived: that is still retried, because a lost OTP is worse than a second one.
+   */
+  async function wasAlreadyAccepted(job: SentJob, channel: NotificationChannel): Promise<boolean> {
+    const dedupeKey = acceptanceKey(job, channel);
+    if (!dedupeKey) return false;
+    const accepted = await prisma.notificationAcceptance.findUnique({ where: { dedupeKey }, select: { id: true } });
+    if (!accepted) return false;
+    logger.info({ jobId: job.id, channel }, 'Message was already accepted by the provider; not sending it again');
+    return true;
+  }
+
   /**
    * be-rel-09: the provider has ALREADY accepted the message when this runs. A
-   * failure to write the SENT row (DB blip, pool exhaustion) must not fall into
-   * the delivery catch — that would log a bogus provider failure, alert, and let
-   * BullMQ retry, re-sending the customer's email/SMS/WhatsApp. Log and move on.
+   * failed write here (DB blip, pool exhaustion) must not fall into the delivery
+   * catch — that would log a bogus provider failure, alert, and let BullMQ retry,
+   * re-sending the customer's email/SMS/WhatsApp. Log and move on.
    */
-  async function recordSentLog(data: Prisma.NotificationLogUncheckedCreateInput): Promise<void> {
+  async function recordSent(
+    job: SentJob,
+    data: Prisma.NotificationLogUncheckedCreateInput & { provider: string }
+  ): Promise<void> {
+    const context = { jobId: job.id, channel: data.channel, template: data.template };
+    const dedupeKey = acceptanceKey(job, data.channel);
+    if (dedupeKey) {
+      try {
+        await prisma.notificationAcceptance.create({
+          data: {
+            dedupeKey,
+            channel: data.channel,
+            provider: data.provider,
+            ...(data.providerMessageId ? { providerMessageId: data.providerMessageId } : {})
+          }
+        });
+      } catch (err) {
+        logger.error({ err, ...context }, 'Message delivered but the acceptance record was not written');
+      }
+    }
     try {
       await prisma.notificationLog.create({ data });
-    } catch (logError) {
-      process.stderr.write(
-        `${JSON.stringify({
-          level: 'error',
-          msg: 'Notification delivered but SENT log write failed',
-          channel: data.channel,
-          template: data.template,
-          err: logError instanceof Error ? logError.message : String(logError)
-        })}\n`
-      );
+    } catch (err) {
+      logger.error({ err, ...context }, 'Message delivered but the SENT log row was not written');
     }
   }
 
@@ -311,6 +347,7 @@ export function createNotificationsWorker(
           throw new UnrecoverableError(errorMessage);
         }
 
+        if (await wasAlreadyAccepted(job, NotificationChannel.EMAIL)) return;
         try {
           const emailAdapter = new ResendAdapter({
             apiKey: runtimeConfig.RESEND_API_KEY ?? '',
@@ -321,7 +358,7 @@ export function createNotificationsWorker(
             ...(job.id ? { idempotencyKey: `notifications:${job.id}:email` } : {})
           });
           onProviderSuccess('EMAIL', 'resend');
-          await recordSentLog({
+          await recordSent(job, {
             channel: NotificationChannel.EMAIL,
             recipient: data.to,
             template: data.template,
@@ -389,6 +426,7 @@ export function createNotificationsWorker(
           throw new UnrecoverableError(errorMessage);
         }
 
+        if (await wasAlreadyAccepted(job, NotificationChannel.SMS)) return;
         try {
           const smsAdapter = resolveSmsAdapter(runtimeConfig, flags.smsTemplates);
           const smsData: SendSmsJobData = {
@@ -397,7 +435,7 @@ export function createNotificationsWorker(
           };
           const sent = await smsAdapter.sendSms(smsData);
           onProviderSuccess('SMS', smsProvider);
-          await recordSentLog({
+          await recordSent(job, {
             channel: NotificationChannel.SMS,
             recipient: data.phone,
             template: data.template,
@@ -464,6 +502,7 @@ export function createNotificationsWorker(
           throw new UnrecoverableError(errorMessage);
         }
 
+        if (await wasAlreadyAccepted(job, NotificationChannel.WHATSAPP)) return;
         try {
           const whatsappAdapter = new MetaWhatsAppAdapter({
             accessToken: runtimeConfig.META_WHATSAPP_ACCESS_TOKEN ?? '',
@@ -475,7 +514,7 @@ export function createNotificationsWorker(
             data: WhatsappTemplateRegistry.composeTemplateData(data.data, flags.storeName)
           });
           onProviderSuccess('WHATSAPP', 'meta-whatsapp');
-          await recordSentLog({
+          await recordSent(job, {
             channel: NotificationChannel.WHATSAPP,
             recipient: data.phone,
             template: data.template,
@@ -597,6 +636,7 @@ export function createNotificationsWorker(
             throw new UnrecoverableError(configErrorMessage);
           }
 
+          if (await wasAlreadyAccepted(job, NotificationChannel.EMAIL)) return;
           try {
             const emailAdapter = new ResendAdapter({
               apiKey: runtimeConfig.RESEND_API_KEY ?? '',
@@ -609,7 +649,7 @@ export function createNotificationsWorker(
               ...(job.id ? { idempotencyKey: `notifications:${job.id}:primary-email` } : {})
             });
             onProviderSuccess('EMAIL', 'resend');
-            await recordSentLog({
+            await recordSent(job, {
               channel: NotificationChannel.EMAIL,
               recipient,
               template: data.template,
@@ -694,6 +734,7 @@ export function createNotificationsWorker(
             throw new UnrecoverableError(smsConfigError);
           }
 
+          if (await wasAlreadyAccepted(job, NotificationChannel.SMS)) return;
           try {
             const smsAdapter = resolveSmsAdapter(runtimeConfig, flags.smsTemplates);
             const sent = await smsAdapter.sendSms({
@@ -702,7 +743,7 @@ export function createNotificationsWorker(
               data: SmsTemplateRegistry.composeTemplateData(data.data, flags.storeName)
             });
             onProviderSuccess('SMS', smsProvider);
-            await recordSentLog({
+            await recordSent(job, {
               channel: NotificationChannel.SMS,
               recipient,
               template: data.template,
@@ -785,6 +826,7 @@ export function createNotificationsWorker(
           throw new UnrecoverableError(waConfigError);
         }
 
+        if (await wasAlreadyAccepted(job, NotificationChannel.WHATSAPP)) return;
         try {
           const whatsappAdapter = new MetaWhatsAppAdapter({
             accessToken: runtimeConfig.META_WHATSAPP_ACCESS_TOKEN ?? '',
@@ -797,7 +839,7 @@ export function createNotificationsWorker(
             data: WhatsappTemplateRegistry.composeTemplateData(data.data, flags.storeName)
           });
           onProviderSuccess('WHATSAPP', 'meta-whatsapp');
-          await recordSentLog({
+          await recordSent(job, {
             channel: NotificationChannel.WHATSAPP,
             recipient,
             template: data.template,
