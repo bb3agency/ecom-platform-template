@@ -1,3 +1,4 @@
+import { isDeliveryOrder, type DeliveryAwareOrder } from "@/lib/delivery-mode";
 import { formatPrice } from "@/lib/format-price";
 
 export type AdminStatusTone = "success" | "warning" | "destructive" | "default";
@@ -101,9 +102,17 @@ const ORDER_STATUS_DISPLAY: Record<string, { label: string; tone: AdminDotTone }
   REFUNDED: { label: "Refunded", tone: "neutral" },
 };
 
-/** Human label + dot tone for an order status. Unknown values degrade to sentence case. */
-export function orderStatusDisplay(status: string | null | undefined): { label: string; tone: AdminDotTone } {
+/**
+ * Human label + dot tone for an order status. Unknown values degrade to sentence case.
+ * Pass the order when there is one: a confirmed order placed while delivery was off is finished,
+ * so it must not read "To fulfil".
+ */
+export function orderStatusDisplay(
+  status: string | null | undefined,
+  order?: DeliveryAwareOrder,
+): { label: string; tone: AdminDotTone } {
   const key = (status ?? "").toUpperCase();
+  if (key === "CONFIRMED" && !isDeliveryOrder(order)) return { label: "Confirmed", tone: "success" };
   return ORDER_STATUS_DISPLAY[key] ?? { label: sentenceCaseEnum(key), tone: "neutral" };
 }
 

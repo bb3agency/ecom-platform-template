@@ -69,8 +69,8 @@ const STATUS_TABS: { value: "" | AdminOrderStatusKey; label: string }[] = [
 const PAYMENT_FILTERS = ["", "PREPAID", "COD"] as const;
 /** "owed" = cancelled orders whose refund never went through (dashboard "Refunds to retry"). */
 const REFUND_FILTERS = ["", "owed"] as const;
-/** Who delivers: "ours" = this store, "outside" = placed while delivery was off. */
-const DELIVERY_FILTERS = ["", "ours", "outside"] as const;
+/** Same values as the API filter: "false" = placed while delivery was off. */
+const DELIVERY_FILTERS = ["", "true", "false"] as const;
 const SORTS = ["newest", "oldest"] as const;
 
 type OrderListFilters = {
@@ -86,7 +86,7 @@ const ORDER_LIST_FILTERS: AdminListFilterSpecs<OrderListFilters> = {
   status: { defaultValue: "", allowed: ORDER_FILTER_STATUSES },
   payment: { defaultValue: "", allowed: PAYMENT_FILTERS },
   refund: { defaultValue: "", allowed: REFUND_FILTERS },
-  delivery: { defaultValue: "", allowed: DELIVERY_FILTERS },
+  delivery: { defaultValue: "", allowed: DELIVERY_FILTERS, param: "deliveryEnabled" },
   sort: { defaultValue: "newest", allowed: SORTS },
   search: { defaultValue: "", param: false },
 };
@@ -171,8 +171,7 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
           search: filters.search || undefined,
           paymentMode: filters.payment || undefined,
           refund: filters.refund || undefined,
-          deliveryEnabled:
-            filters.delivery === "ours" ? "true" : filters.delivery === "outside" ? "false" : undefined,
+          deliveryEnabled: filters.delivery || undefined,
           sort: filters.sort,
           from: fromISO,
           to: toISO,
@@ -320,7 +319,7 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
       header: "Status",
       hideOnMobile: true,
       cell: (o) => {
-        const d = orderStatusDisplay(o.status);
+        const d = orderStatusDisplay(o.status, o);
         return <StatusDot tone={d.tone}>{d.label}</StatusDot>;
       },
     },
@@ -465,8 +464,8 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
               onChange={(v) => setFilter("delivery", v)}
               options={[
                 { value: "", label: "Any delivery" },
-                { value: "ours", label: "Delivered by this store" },
-                { value: "outside", label: DELIVERY_OFF_ORDER_SHORT },
+                { value: "true", label: "Delivered by this store" },
+                { value: "false", label: DELIVERY_OFF_ORDER_SHORT },
               ]}
             />
           ) : null}
@@ -513,7 +512,7 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
             loading={loading}
             caption="Orders"
             mobileTitle={(o) => {
-              const d = orderStatusDisplay(o.status);
+              const d = orderStatusDisplay(o.status, o);
               const pay = paymentDisplay(o);
               return (
                 <div className="flex min-w-0 items-start justify-between gap-3">

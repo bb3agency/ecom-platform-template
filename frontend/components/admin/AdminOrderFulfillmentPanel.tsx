@@ -22,7 +22,8 @@ import { resolveDownloadFilename } from "@/lib/download-filename";
 import { parseApiErrorFromResponse } from "@/lib/api";
 import { createIdempotencyKey } from "@/lib/idempotency";
 import { notifyAdminDataChanged } from "@/lib/admin-data-refresh";
-import { getApiErrorMessageWithHint, getOpsErrorDetail } from "@/lib/error-messages";
+import { getAdminOrderErrorMessage } from "@/lib/delivery-errors";
+import { getOpsErrorDetail } from "@/lib/error-messages";
 import { deliveryOffOrderNotice } from "@/lib/delivery-mode";
 import { resolveOrderFulfilment } from "@/lib/order-fulfilment";
 import { isInvoiceEligibleOrderStatus } from "@/lib/order-status-ui";
@@ -130,7 +131,7 @@ export function AdminOrderFulfillmentPanel({
       const data = await api<AdminOrdersListResponse>("/admin/orders?page=1&limit=30");
       setOrders(getPaginatedItems(data));
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getAdminOrderErrorMessage(err));
     }
   }, [api]);
 
@@ -144,7 +145,7 @@ export function AdminOrderFulfillmentPanel({
         setDetail(data);
       } catch (err) {
         setDetail(null);
-        setError(getApiErrorMessageWithHint(err));
+        setError(getAdminOrderErrorMessage(err));
       } finally {
         setLoadingDetail(false);
       }
@@ -160,7 +161,7 @@ export function AdminOrderFulfillmentPanel({
         const data = await api<AdminOrdersListResponse>("/admin/orders?page=1&limit=30");
         if (!cancelled) setOrders(getPaginatedItems(data));
       } catch (err) {
-        if (!cancelled) setError(getApiErrorMessageWithHint(err));
+        if (!cancelled) setError(getAdminOrderErrorMessage(err));
       }
     })();
     return () => { cancelled = true; };
@@ -182,7 +183,7 @@ export function AdminOrderFulfillmentPanel({
         const data = await api<AdminOrderDetail>(`/admin/orders/${selectedOrderId}`);
         if (!cancelled) setDetail(data);
       } catch (err) {
-        if (!cancelled) { setDetail(null); setError(getApiErrorMessageWithHint(err)); }
+        if (!cancelled) { setDetail(null); setError(getAdminOrderErrorMessage(err)); }
       } finally {
         if (!cancelled) setLoadingDetail(false);
       }
@@ -311,7 +312,7 @@ export function AdminOrderFulfillmentPanel({
         notifyAdminDataChanged(["orders", "shipments", "dashboard"]);
       }
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getAdminOrderErrorMessage(err));
     } finally {
       setBusyAction(null);
     }
@@ -349,7 +350,7 @@ export function AdminOrderFulfillmentPanel({
       if (!hideOrderPicker) await loadOrders();
       notifyAdminDataChanged(["orders", "shipments", "dashboard"]);
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getAdminOrderErrorMessage(err));
     } finally {
       setBusyAction(null);
     }
@@ -393,7 +394,7 @@ export function AdminOrderFulfillmentPanel({
       await loadDetail(selectedOrderId);
       notifyAdminDataChanged(["orders", "shipments", "dashboard"]);
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getAdminOrderErrorMessage(err));
     } finally {
       setBusyAction(null);
     }
@@ -441,7 +442,7 @@ export function AdminOrderFulfillmentPanel({
       // gave nothing specific.
       const detail = getOpsErrorDetail(err);
       const specificReason = detail?.replace(/^Server:\s*/, "").trim();
-      setError(specificReason || getApiErrorMessageWithHint(err));
+      setError(specificReason || getAdminOrderErrorMessage(err));
     } finally {
       setBusyAction(null);
     }
@@ -484,7 +485,7 @@ export function AdminOrderFulfillmentPanel({
         }
       }
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getAdminOrderErrorMessage(err));
     } finally {
       setBusyAction(null);
     }
@@ -525,7 +526,7 @@ export function AdminOrderFulfillmentPanel({
       setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
       setSuccess("Invoice ready to print.");
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getAdminOrderErrorMessage(err));
     } finally {
       setBusyAction(null);
     }
@@ -580,7 +581,7 @@ export function AdminOrderFulfillmentPanel({
         await loadDetail(selectedOrderId!);
       }
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getAdminOrderErrorMessage(err));
     } finally {
       setBusyAction(null);
     }
@@ -871,7 +872,7 @@ export function AdminOrderFulfillmentPanel({
             {!hideOrderPicker ? (
               <>
                 <InfoChip label="Payment mode" value={sentenceCaseEnum(detail.paymentMode)} />
-                <InfoChip label="Order status" value={orderStatusDisplay(detail.status).label} />
+                <InfoChip label="Order status" value={orderStatusDisplay(detail.status, detail).label} />
                 <InfoChip label="Payment status" value={paymentStatusDisplay(detail.payment?.status).label} />
               </>
             ) : null}

@@ -92,7 +92,7 @@ export function AdminOrderDetailHeader({
   order: AdminOrderDetailFull;
   onChanged: () => void;
 }) {
-  const status = orderStatusDisplay(order.status);
+  const status = orderStatusDisplay(order.status, order);
   const invoice = useInvoiceDownload(order, onChanged);
   const canInvoice = Boolean(order.invoice?.hasPdf) || isInvoiceEligibleOrderStatus(order.status);
 
