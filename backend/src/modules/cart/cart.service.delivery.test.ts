@@ -513,6 +513,7 @@ describe('CartService dual-provider delivery rates', () => {
       new CartService({
         log: { warn: vi.fn(), info: vi.fn() },
         prisma: {
+          deliveryModeState: { findUnique: vi.fn().mockResolvedValue(null) },
           storeSettings: {
             findUnique: vi.fn(async ({ select }: { select?: Record<string, boolean> }) =>
               select?.pickupPincode ? { pickupPincode: '110001' } : null

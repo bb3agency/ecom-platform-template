@@ -86,7 +86,7 @@ function harness(options: {
     address: { findFirst: async () => null },
     cart: { findFirst: async () => cart, update: async () => undefined },
     cartItem: { update: async () => undefined, deleteMany: async () => undefined },
-    cartReservation: { aggregate: async () => ({ _sum: { quantity: 0 } }), updateMany: async () => undefined },
+    cartReservation: { aggregate: async () => ({ _sum: { quantity: 0 } }), updateMany: async () => undefined, upsert: async () => undefined },
     storeSettings: {
       findUnique: async () => ({ minOrderValuePaise: 0, isCodEnabled: true, couponsEnabled: true })
     },

@@ -207,8 +207,9 @@ function resolveWebhookPayload(data: CaptureRecoveryData): Prisma.InputJsonValue
   return {};
 }
 
+/** Pass the transaction client to make the job part of that transaction. */
 async function enqueueOutboxOrQueue(
-  prisma: RealPrismaClient,
+  prisma: RealPrismaClient | Prisma.TransactionClient,
   queueName: 'notifications' | 'orderProcessing' | 'analytics' | 'refunds',
   jobName: string,
   payload: Record<string, unknown>,
@@ -233,18 +234,23 @@ async function enqueueOutboxOrQueue(
   await queue.add(jobName, payload, safeJobId ? { jobId: safeJobId } : undefined);
 }
 
+type NotificationJob = {
+  name: 'send-email' | 'send-whatsapp' | 'send-sms';
+  payload: Record<string, unknown>;
+  jobId: string;
+};
+
 /**
  * Fans out an AdminNewOrder notification to every ADMIN user who opted in
  * (orderNotificationsEnabled), on each of their selected channels. Channels
  * are per-admin — deliberately NOT routed through send-primary (which uses the
  * store-wide per-template channel map).
  */
-async function enqueueAdminNewOrderNotifications(
-  prisma: RealPrismaClient,
-  notificationsQueue: { add: (name: string, data: Record<string, unknown>, opts?: { jobId?: string }) => Promise<unknown> },
+async function buildAdminNewOrderJobs(
+  tx: Prisma.TransactionClient,
   orderId: string
-): Promise<void> {
-  const order = await prisma.order.findUnique({
+): Promise<NotificationJob[]> {
+  const order = await tx.order.findUnique({
     where: { id: orderId },
     select: {
       id: true,
@@ -256,13 +262,13 @@ async function enqueueAdminNewOrderNotifications(
       user: { select: { firstName: true, lastName: true, email: true } }
     }
   });
-  if (!order) return;
+  if (!order) return [];
 
-  const admins = await prisma.user.findMany({
+  const admins = await tx.user.findMany({
     where: { role: 'ADMIN', isBanned: false, orderNotificationsEnabled: true },
     select: { id: true, email: true, phone: true, orderNotificationChannels: true }
   });
-  if (admins.length === 0) return;
+  if (admins.length === 0) return [];
 
   const shippingName =
     order.shippingAddress && typeof order.shippingAddress === 'object' && !Array.isArray(order.shippingAddress)
@@ -302,30 +308,32 @@ async function enqueueAdminNewOrderNotifications(
     ...(isLocalDelivery ? { deliveryAddress, customerPhone } : {})
   };
 
+  const jobs: NotificationJob[] = [];
   for (const admin of admins) {
     const channels = new Set(admin.orderNotificationChannels);
     if (channels.has('EMAIL') && admin.email?.trim()) {
-      await enqueueOutboxOrQueue(prisma, 'notifications', 'send-email', {
-        to: admin.email,
-        template,
-        data: payload
-      }, notificationsQueue, `admin-new-order-email-${order.id}-${admin.id}`);
+      jobs.push({
+        name: 'send-email',
+        payload: { to: admin.email, template, data: payload },
+        jobId: `admin-new-order-email-${order.id}-${admin.id}`
+      });
     }
     if (channels.has('WHATSAPP') && admin.phone?.trim()) {
-      await enqueueOutboxOrQueue(prisma, 'notifications', 'send-whatsapp', {
-        phone: admin.phone,
-        template,
-        data: payload
-      }, notificationsQueue, `admin-new-order-whatsapp-${order.id}-${admin.id}`);
+      jobs.push({
+        name: 'send-whatsapp',
+        payload: { phone: admin.phone, template, data: payload },
+        jobId: `admin-new-order-whatsapp-${order.id}-${admin.id}`
+      });
     }
     if (channels.has('SMS') && admin.phone?.trim()) {
-      await enqueueOutboxOrQueue(prisma, 'notifications', 'send-sms', {
-        phone: admin.phone,
-        template,
-        data: payload
-      }, notificationsQueue, `admin-new-order-sms-${order.id}-${admin.id}`);
+      jobs.push({
+        name: 'send-sms',
+        payload: { phone: admin.phone, template, data: payload },
+        jobId: `admin-new-order-sms-${order.id}-${admin.id}`
+      });
     }
   }
+  return jobs;
 }
 
 async function updateOrderStatusWithCasCompat(
@@ -896,15 +904,8 @@ async function handleProcessOrderUpdate(
     return;
   }
 
-  let orderForSideEffects:
-    | {
-        id: string;
-        orderNumber: string;
-        userId: string;
-        deliveryEnabled: boolean;
-        user: { email: string | null; phone: string | null };
-      }
-    | undefined;
+  let orderForSideEffects: { id: string } | undefined;
+  let adminNotifyError: Error | undefined;
 
   try {
     await prisma.$transaction(async (tx) => {
@@ -1075,16 +1076,56 @@ async function handleProcessOrderUpdate(
         { onLimitExceeded: hasLeftTheStore ? 'report' : 'throw' });
       }
 
-      orderForSideEffects = {
-        id: order.id,
-        orderNumber: order.orderNumber,
-        userId: order.userId,
-        deliveryEnabled: orderHasDelivery(order),
-        user: {
+      // Queued in this transaction, next to the marker row: either the sale and all of these
+      // exist, or none do and the retry starts over. Queued after the commit, a crash lost
+      // them for good, because the marker said the work was done.
+      if (order.user.email || order.user.phone) {
+        await enqueueOutboxOrQueue(tx, 'notifications', 'send-primary', {
           email: order.user.email,
-          phone: order.user.phone
-        }
-      };
+          phone: order.user.phone,
+          template: 'OrderConfirmed',
+          data: {
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+            providerOrderId: data.providerOrderId ?? '',
+            // Selects the wording that promises no dispatch or tracking.
+            ...(orderHasDelivery(order) ? {} : { deliveryEnabled: false })
+          }
+        }, notificationsQueue, `notifications-primary-${order.id}-OrderConfirmed`);
+      }
+
+      // Per-admin opt-in "new order" alerts: every ADMIN who enabled
+      // orderNotificationsEnabled gets an AdminNewOrder notification on each of
+      // their selected channels. Best-effort — an alert that cannot be built never
+      // blocks the sale (it is reported after the commit).
+      let adminJobs: NotificationJob[] = [];
+      try {
+        adminJobs = await buildAdminNewOrderJobs(tx, order.id);
+      } catch (buildError) {
+        adminNotifyError = buildError instanceof Error ? buildError : new Error('Unknown admin notify error');
+      }
+      for (const job of adminJobs) {
+        await enqueueOutboxOrQueue(tx, 'notifications', job.name, job.payload, notificationsQueue, job.jobId);
+      }
+
+      // Always enqueued (2026-08-10): every confirmed order gets a document. The GST flag
+      // only decides whether it renders as a TAX INVOICE or a plain INVOICE.
+      await enqueueOutboxOrQueue(tx, 'orderProcessing', 'generate-invoice', {
+        orderId: order.id
+      }, orderProcessingQueue, `generate-invoice-${order.id}`);
+
+      await enqueueOutboxOrQueue(tx, 'analytics', 'record-event', {
+        eventType: ANALYTICS_EVENT_TYPE.PURCHASE,
+        sessionId: `order-${order.id}`,
+        ...(order.userId ? { userId: order.userId } : {}),
+        payload: {
+          orderId: order.id,
+          providerOrderId: data.providerOrderId ?? ''
+        },
+        occurredAt: new Date().toISOString()
+      }, analyticsQueue, `analytics-${ANALYTICS_EVENT_TYPE.PURCHASE}-order-${order.id}`);
+
+      orderForSideEffects = { id: order.id };
     });
   } catch (error) {
       if (error instanceof AppError && error.code === ERROR_CODES.INSUFFICIENT_STOCK) {
@@ -1130,7 +1171,6 @@ async function handleProcessOrderUpdate(
   if (!orderForSideEffects) {
     return;
   }
-  const sideEffectsTarget = orderForSideEffects;
 
   // The sale committed, so the cached storefront product list is now stale (it carries
   // stock state). Invalidated AFTER the commit — never inside the transaction, where a
@@ -1141,41 +1181,19 @@ async function handleProcessOrderUpdate(
       await invalidateProductsListCache(cacheRedis);
     } catch (cacheError) {
       workerLog.warn(
-        { err: cacheError, orderId: sideEffectsTarget.id },
+        { err: cacheError, orderId: orderForSideEffects.id },
         'Failed to invalidate products-list cache after inventory deduction'
       );
     }
   }
 
-  if (sideEffectsTarget.user.email || sideEffectsTarget.user.phone) {
-    await enqueueOutboxOrQueue(prisma, 'notifications', 'send-primary', {
-      email: sideEffectsTarget.user.email,
-      phone: sideEffectsTarget.user.phone,
-      template: 'OrderConfirmed',
-      data: {
-        orderId: sideEffectsTarget.id,
-        orderNumber: sideEffectsTarget.orderNumber,
-        providerOrderId: data.providerOrderId ?? '',
-        // Selects the wording that promises no dispatch or tracking.
-        ...(sideEffectsTarget.deliveryEnabled ? {} : { deliveryEnabled: false })
-      }
-    }, notificationsQueue, `notifications-primary-${sideEffectsTarget.id}-OrderConfirmed`);
-  }
-
-  // Per-admin opt-in "new order" alerts: every ADMIN who enabled
-  // orderNotificationsEnabled gets an AdminNewOrder notification on each of
-  // their selected channels. Best-effort — a failure here never blocks the
-  // customer-facing side effects.
-  try {
-    await enqueueAdminNewOrderNotifications(prisma, notificationsQueue, sideEffectsTarget.id);
-  } catch (adminNotifyError) {
+  if (adminNotifyError) {
     await sendTechnicalFailureAlert({
       prisma,
       template: 'AdminNewOrder',
       channel: 'UNKNOWN',
-      recipient: sideEffectsTarget.id,
-      errorMessage:
-        adminNotifyError instanceof Error ? adminNotifyError.message : 'Unknown admin notify error',
+      recipient: orderForSideEffects.id,
+      errorMessage: adminNotifyError.message,
       failureStage: 'QUEUE_ENQUEUE',
       domain: 'orders',
       component: 'admin-new-order-notifications',
@@ -1183,23 +1201,6 @@ async function handleProcessOrderUpdate(
       jobName: 'admin-new-order'
     });
   }
-
-  // Always enqueued (2026-08-10): every confirmed order gets a document. The GST flag
-  // only decides whether it renders as a TAX INVOICE or a plain INVOICE.
-  await enqueueOutboxOrQueue(prisma, 'orderProcessing', 'generate-invoice', {
-    orderId: sideEffectsTarget.id
-  }, orderProcessingQueue, `generate-invoice-${sideEffectsTarget.id}`);
-
-  await enqueueOutboxOrQueue(prisma, 'analytics', 'record-event', {
-    eventType: ANALYTICS_EVENT_TYPE.PURCHASE,
-    sessionId: `order-${sideEffectsTarget.id}`,
-    ...(sideEffectsTarget.userId ? { userId: sideEffectsTarget.userId } : {}),
-    payload: {
-      orderId: sideEffectsTarget.id,
-      providerOrderId: data.providerOrderId ?? ''
-    },
-    occurredAt: new Date().toISOString()
-  }, analyticsQueue, `analytics-${ANALYTICS_EVENT_TYPE.PURCHASE}-order-${sideEffectsTarget.id}`);
 }
 
 /**
@@ -1285,7 +1286,7 @@ async function handleCodSideEffectsFailure(
   notificationsQueue: NotificationsQueue,
   reason: { cancelReason: string }
 ): Promise<void> {
-  const notifyTarget = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+  await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
     await lockOrderRow(tx, data.orderId);
     const order = await tx.order.findUnique({
       where: { id: data.orderId },
@@ -1307,7 +1308,7 @@ async function handleCodSideEffectsFailure(
       !NOT_YET_SHIPPED_STATUSES.has(order.status) ||
       (await sideEffectsAlreadyRan(tx, order.id, data.triggeredBy))
     ) {
-      return null;
+      return;
     }
 
     const cancelled = await tx.order.updateMany({
@@ -1320,7 +1321,7 @@ async function handleCodSideEffectsFailure(
       }
     });
     if (cancelled.count === 0) {
-      return null;
+      return;
     }
 
     await releaseReservationsForOrder(tx, order.id);
@@ -1334,28 +1335,22 @@ async function handleCodSideEffectsFailure(
         note: reason.cancelReason
       }
     });
-    return {
-      id: order.id,
-      email: order.user.email,
-      phone: order.user.phone
-    };
+    if (order.user.email || order.user.phone) {
+      await enqueueOutboxOrQueue(
+        tx,
+        'notifications',
+        'send-primary',
+        {
+          email: order.user.email,
+          phone: order.user.phone,
+          template: 'OrderCancelled',
+          data: { orderId: order.id }
+        },
+        notificationsQueue,
+        `notifications:primary:${order.id}:OrderCancelled:cod-failure`
+      );
+    }
   });
-
-  if (notifyTarget && (notifyTarget.email || notifyTarget.phone)) {
-    await enqueueOutboxOrQueue(
-      prisma,
-      'notifications',
-      'send-primary',
-      {
-        email: notifyTarget.email,
-        phone: notifyTarget.phone,
-        template: 'OrderCancelled',
-        data: { orderId: notifyTarget.id }
-      },
-      notificationsQueue,
-      `notifications:primary:${notifyTarget.id}:OrderCancelled:cod-failure`
-    );
-  }
 }
 
 async function handlePostCaptureRecovery(
@@ -1372,9 +1367,46 @@ async function handlePostCaptureRecovery(
     notificationsQueue?: NotificationsQueue;
   } = {}
 ): Promise<void> {
-  const recovery = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+  // Queued with the cancellation: a CANCELLED order is never picked up again, so a crash
+  // between the two would have kept the customer's money.
+  const queueOutcome = async (
+    tx: Prisma.TransactionClient,
+    orderId: string,
+    notify: { email: string | null; phone: string | null } | null
+  ): Promise<void> => {
+    if (notify && options.notificationsQueue && (notify.email || notify.phone)) {
+      await enqueueOutboxOrQueue(
+        tx,
+        'notifications',
+        'send-primary',
+        {
+          email: notify.email,
+          phone: notify.phone,
+          template: 'OrderCancelled',
+          data: { orderId }
+        },
+        options.notificationsQueue,
+        `notifications:primary:${orderId}:OrderCancelled:post-capture-recovery`
+      );
+    }
+    await enqueueOutboxOrQueue(
+      tx,
+      'refunds',
+      'initiate-razorpay-refund',
+      {
+        orderId,
+        reason: reason.refundReason,
+        initiatedBy: 'SYSTEM',
+        sourceStatus: ORDER_STATUS.CANCELLED
+      },
+      refundsQueue,
+      `auto-refund:${data.providerPaymentId ?? data.orderId ?? 'unknown'}`
+    );
+  };
+
+  await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
     if (!data.providerOrderId && !data.orderId) {
-      return null;
+      return;
     }
     const payment = await tx.payment.findFirst({
       where: data.providerOrderId
@@ -1387,7 +1419,7 @@ async function handlePostCaptureRecovery(
       }
     });
     if (!payment) {
-      return null;
+      return;
     }
 
     const order = await tx.order.findUnique({
@@ -1399,7 +1431,7 @@ async function handlePostCaptureRecovery(
       }
     });
     if (!order) {
-      return null;
+      return;
     }
 
     if (options.bornConfirmed) {
@@ -1412,7 +1444,7 @@ async function handlePostCaptureRecovery(
         !NOT_YET_SHIPPED_STATUSES.has(current.status) ||
         (await sideEffectsAlreadyRan(tx, order.id, 'PREPAID_CONFIRMED'))
       ) {
-        return null;
+        return;
       }
       // The deduction transaction rolled back, so no stock left the shelf and there is
       // nothing to restore. The coupon slot was finalized by confirmPrepaid — give it back.
@@ -1421,7 +1453,7 @@ async function handlePostCaptureRecovery(
         data: { status: ORDER_STATUS.CANCELLED }
       });
       if (cancelledConfirmed.count === 0) {
-        return null;
+        return;
       }
       await releaseReservationsForOrder(tx, order.id);
       await releaseCouponUsageForOrder(tx, order.id);
@@ -1434,10 +1466,8 @@ async function handlePostCaptureRecovery(
           note: reason.cancelReason
         }
       });
-      return {
-        orderId: order.id,
-        notify: { email: order.user?.email ?? null, phone: order.user?.phone ?? null }
-      };
+      await queueOutcome(tx, order.id, { email: order.user?.email ?? null, phone: order.user?.phone ?? null });
+      return;
     }
 
     if (payment.status !== PAYMENT_STATUS.CAPTURED) {
@@ -1462,7 +1492,7 @@ async function handlePostCaptureRecovery(
       }
     });
     if (cancelled.count === 0 && order.status !== ORDER_STATUS.CANCELLED) {
-      return null;
+      return;
     }
 
     if (cancelled.count > 0) {
@@ -1478,40 +1508,6 @@ async function handlePostCaptureRecovery(
       });
     }
 
-    return { orderId: order.id, notify: null };
+    await queueOutcome(tx, order.id, null);
   });
-
-  if (!recovery) {
-    return;
-  }
-
-  if (recovery.notify && options.notificationsQueue && (recovery.notify.email || recovery.notify.phone)) {
-    await enqueueOutboxOrQueue(
-      prisma,
-      'notifications',
-      'send-primary',
-      {
-        email: recovery.notify.email,
-        phone: recovery.notify.phone,
-        template: 'OrderCancelled',
-        data: { orderId: recovery.orderId }
-      },
-      options.notificationsQueue,
-      `notifications:primary:${recovery.orderId}:OrderCancelled:post-capture-recovery`
-    );
-  }
-
-  await enqueueOutboxOrQueue(
-    prisma,
-    'refunds',
-    'initiate-razorpay-refund',
-    {
-      orderId: recovery.orderId,
-      reason: reason.refundReason,
-      initiatedBy: 'SYSTEM',
-      sourceStatus: ORDER_STATUS.CANCELLED
-    },
-    refundsQueue,
-    `auto-refund:${data.providerPaymentId ?? data.orderId ?? 'unknown'}`
-  );
 }
