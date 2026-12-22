@@ -12,6 +12,29 @@ Each entry MUST carry the **Propagation** block (layers · migration · flag · 
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
+### Added
+- **Delivery on/off switch, set only from the ops console.** With delivery off, an order ends at payment and CONFIRMED: no courier, no pincode gate, no delivery fee, prepaid only. `GET`/`POST /api/v1/ops/delivery-mode` (one-time code, reason, audited, no restart). Stored in Postgres (`DeliveryModeState`); no row, or an unreadable one, means delivery is ON.
+- **Every order keeps the mode it was placed under** (`Order.deliveryEnabled`). Turning the switch never changes an existing order or a payment in progress: delivery orders keep shipping and collecting COD, no-delivery orders can only be cancelled or refunded.
+- `GET /store/config` returns `deliveryEnabled`; while off, `isCodEnabled` and `returnsEnabled` are false. Order responses carry `deliveryEnabled`. `GET /admin/orders` accepts a `deliveryEnabled` filter.
+- New error code `DELIVERY_DISABLED` (409).
+- Buyers can review a no-delivery order once it is CONFIRMED.
+
+### Changed
+- Dashboard "to fulfil" and "processing" counts cover delivery orders only.
+- `PRICE_CHANGED` can arrive without `details.items`, when a delivery charge appears that the customer was not shown.
+
+### Fixed
+- `schema.prisma` now declares the `ProductVariant(productId, sortOrder)` index and the `USER_KEY_ROTATED` enum value the database already has. Without them `prisma migrate dev` would generate a migration dropping the index.
+
+**Propagation:**
+- Severity: **MEDIUM** (feature) - Layers: Prisma, ops, orders, cart, reviews, settings, dashboard, notifications, shipping and reconciliation workers
+- Migration: **YES** - `20261223010000_add_delivery_mode`: one table, one enum value, one column with a constant default. Additive; existing orders read as delivery orders.
+- Flag: the switch itself. **Delivery stays ON for every client until an operator turns it off.** - Design impact: none - Breaking: NO.
+- **Before switching a store off:** get a reworded `order_confirmed` WhatsApp template approved in Meta (the documented one says "being prepared for dispatch"), check the MSG91 template text, and review the store's privacy and terms pages.
+- Rollback: revert the commit; the table and column can stay. If any order was placed with delivery off, the old code would treat it as a normal order waiting to ship.
+
 ## [0.6.3] - 2026-12-22
 
 ### Fixed

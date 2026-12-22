@@ -1,6 +1,6 @@
 # Delivery-disengaged mode — design
 
-**Status:** backend BUILT 2026-12-22 (see *As built*). The rest of this page is the original plan, kept for its reasoning; where the two differ, *As built* wins.
+**Status:** BUILT 2026-12-22 (backend-core 0.7.0, frontend-core 0.7.0) (see *As built*). The rest of this page is the original plan, kept for its reasoning; where the two differ, *As built* wins.
 **Date:** 2026-12-22 · **Researched against:** backend-core 0.6.2 / frontend-core 0.6.1
 
 ---
