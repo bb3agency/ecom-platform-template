@@ -91,6 +91,8 @@ type PaymentRow = {
   amount: number;
   refundedAmountPaise: number;
   refundPendingAmountPaise: number;
+  refundOwedPaise: number;
+  refundOwedSince: Date | null;
 };
 
 type NumericWrite = number | { increment?: number; decrement?: number };
@@ -119,6 +121,8 @@ function usePaymentRow(overrides: Partial<PaymentRow> = {}): { current: PaymentR
     amount: 100000,
     refundedAmountPaise: 0,
     refundPendingAmountPaise: 0,
+    refundOwedPaise: 0,
+    refundOwedSince: null,
     ...overrides
   };
   const handle = { current: row };
@@ -129,6 +133,8 @@ function usePaymentRow(overrides: Partial<PaymentRow> = {}): { current: PaymentR
       providerPaymentId?: string | null;
       refundedAmountPaise?: NumericWrite;
       refundPendingAmountPaise?: NumericWrite;
+      refundOwedPaise?: NumericWrite;
+      refundOwedSince?: Date | null;
     };
   }) => {
     const next: PaymentRow = {
@@ -142,7 +148,10 @@ function usePaymentRow(overrides: Partial<PaymentRow> = {}): { current: PaymentR
       refundPendingAmountPaise: applyNumericWrite(
         handle.current.refundPendingAmountPaise,
         args.data.refundPendingAmountPaise
-      )
+      ),
+      refundOwedPaise: applyNumericWrite(handle.current.refundOwedPaise, args.data.refundOwedPaise),
+      refundOwedSince:
+        args.data.refundOwedSince === undefined ? handle.current.refundOwedSince : args.data.refundOwedSince
     };
     handle.current = next;
     return { ...next };
@@ -743,6 +752,47 @@ describe('order-processing worker error and retry behavior', () => {
     expect(state.tx.orderStatusHistory.create).toHaveBeenCalledWith({
       data: expect.objectContaining({ fromStatus: 'CANCELLED', toStatus: 'REFUNDED' })
     });
+  });
+
+  it('refund.processed settles the recorded debt of a live order, and only by what was paid', async () => {
+    boot();
+    const payment = usePaymentRow({
+      refundPendingAmountPaise: 9000,
+      refundOwedPaise: 9000,
+      refundOwedSince: new Date(0)
+    });
+    state.tx.order.findUnique.mockResolvedValue({ id: 'order_1', status: 'DELIVERED', user: { email: null, phone: null } });
+    state.tx.orderStatusHistory.create.mockResolvedValue(undefined);
+    const paid = (providerRefundId: string, refundAmountPaise: number) =>
+      state.processor?.({
+        name: 'payment-webhook',
+        data: { providerOrderId: 'order_rzp_1', providerPaymentId: 'pay_1', providerRefundId, refundAmountPaise, event: 'refund.processed', payload: '{}' }
+      });
+
+    await paid('rfnd_1', 4000);
+    expect(payment.current).toMatchObject({ refundOwedPaise: 5000, refundOwedSince: new Date(0) });
+    await paid('rfnd_2', 5000);
+    expect(payment.current).toMatchObject({ refundOwedPaise: 0, refundOwedSince: null, refundedAmountPaise: 9000 });
+    // A refund nobody recorded as owed must not turn the debt negative.
+    await paid('rfnd_3', 1000);
+    expect(payment.current.refundOwedPaise).toBe(0);
+  });
+
+  it.each([
+    ['DELIVERED', true],
+    ['CANCELLED', undefined]
+  ])('refund.failed on a %s order re-queues with recordedOwed=%s and keeps the debt', async (status, recordedOwed) => {
+    boot();
+    const payment = usePaymentRow({ refundPendingAmountPaise: 9000, refundOwedPaise: 9000 });
+    state.tx.order.findUnique.mockResolvedValue({ id: 'order_1', status, user: { email: null, phone: null } });
+    state.tx.orderStatusHistory.create.mockResolvedValue(undefined);
+    await state.processor?.({
+      name: 'payment-webhook',
+      data: { providerOrderId: 'order_rzp_1', providerPaymentId: 'pay_1', providerRefundId: 'rfnd_1', refundAmountPaise: 9000, event: 'refund.failed', payload: '{}' }
+    });
+    expect(payment.current).toMatchObject({ refundOwedPaise: 9000, refundPendingAmountPaise: 0 });
+    const call = state.notificationsAdd.mock.calls.find(([name]) => name === 'initiate-razorpay-refund');
+    expect((call?.[1] as { recordedOwed?: boolean }).recordedOwed).toBe(recordedOwed);
   });
 
   it('refund.failed releases the reservation, notes it under the current status and re-queues the refund', async () => {

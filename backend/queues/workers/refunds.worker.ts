@@ -22,6 +22,12 @@ type InitiateRazorpayRefundJobData = {
   sourceStatus?: string;
   /** Slow auto-retry round (0 = first run). See refund-retry-policy.ts. */
   autoRetryRound?: number;
+  /**
+   * Pays a debt recorded in Payment.refundOwedPaise (return / admin refund on an order that
+   * was not cancelled). The gate then never reserves more than is still owed: part of the
+   * balance is NOT owed, so the balance alone cannot stop a late retry paying twice.
+   */
+  recordedOwed?: boolean;
 };
 
 type RefundsWorkerDeps = {
@@ -218,7 +224,10 @@ export function createRefundsWorker(
           requestedAmount > 0 && requestedAmount <= existing.payment.amount
             ? requestedAmount
             : existing.payment.amount;
-        const refundAmountPaise = Math.min(normalizedRequestedAmount, refundableBalance);
+        const owedBalance = data.recordedOwed
+          ? existing.payment.refundOwedPaise - existing.payment.refundPendingAmountPaise
+          : refundableBalance;
+        const refundAmountPaise = Math.min(normalizedRequestedAmount, refundableBalance, owedBalance);
         if (refundAmountPaise <= 0) {
           return null;
         }
@@ -233,7 +242,8 @@ export function createRefundsWorker(
             id: existing.payment.id,
             status: { in: [PaymentStatus.CAPTURED, PaymentStatus.PARTIALLY_REFUNDED] },
             refundPendingAmountPaise: existing.payment.refundPendingAmountPaise,
-            refundedAmountPaise: existing.payment.refundedAmountPaise
+            refundedAmountPaise: existing.payment.refundedAmountPaise,
+            ...(data.recordedOwed ? { refundOwedPaise: existing.payment.refundOwedPaise } : {})
           },
           data: {
             refundPendingAmountPaise: {

@@ -568,9 +568,10 @@ const adminOrderDetailSchema = {
         {
           type: 'object',
           additionalProperties: false,
-          required: ['amountPaise', 'autoRetrying', 'lastError', 'lastFailedAt'],
+          required: ['amountPaise', 'channel', 'autoRetrying', 'lastError', 'lastFailedAt'],
           properties: {
             amountPaise: { type: 'integer', minimum: 0, maximum: 1000000000 },
+            channel: { type: 'string', enum: ['GATEWAY', 'MANUAL'] },
             autoRetrying: { type: 'boolean' },
             lastError: { anyOf: [{ type: 'string', maxLength: 2000 }, { type: 'null' }] },
             lastFailedAt: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }] }
@@ -1238,6 +1239,32 @@ export const adminCancelOrderSchema = {
     properties: {
       reason: { type: 'string', maxLength: 500 },
       refundAmountPaise: { type: 'integer', minimum: 1, maximum: 1000000000 }
+    }
+  },
+  response: {
+    200: adminOrderDetailSchema,
+    ...standardAdminErrorResponses
+  }
+} as const;
+
+export const adminRecordManualRefundSchema = {
+  params: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['id'],
+    properties: {
+      id: { type: 'string', maxLength: 64 }
+    }
+  },
+  querystring: emptyQuerystringSchema,
+  body: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['amountPaise', 'method', 'reference'],
+    properties: {
+      amountPaise: { type: 'integer', minimum: 1, maximum: 1000000000 },
+      method: { type: 'string', enum: ['CASH', 'UPI', 'BANK_TRANSFER', 'OTHER'] },
+      reference: { type: 'string', minLength: 1, maxLength: 120, pattern: '\\S' }
     }
   },
   response: {

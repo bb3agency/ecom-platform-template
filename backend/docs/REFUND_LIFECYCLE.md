@@ -1,4 +1,4 @@
-# Refund Lifecycle (Razorpay / prepaid orders)
+# Refund Lifecycle (Razorpay and cash on delivery)
 
 > Canonical reference for how a prepaid refund moves from "order cancelled" to "money back with the customer", how failures are retried, and what the merchant sees. **Since backend-core / frontend-core 0.4.0 (2026-10-21).** Earlier behaviour is described under [History](#history-why-this-exists) so old order timelines make sense.
 
@@ -21,7 +21,8 @@ cancel (admin / customer / courier webhook / manual courier sync)
   └─ enqueue  refunds:initiate-razorpay-refund   (outbox → BullMQ)
        └─ refunds worker
             ├─ CAS gate: reserve amount  (payment.refundPendingAmountPaise += amount)
-            │     only if payment CAPTURED/PARTIALLY_REFUNDED and refundable balance > 0
+            │     only if payment CAPTURED/PARTIALLY_REFUNDED and refundable balance > 0;
+            │     a job with recordedOwed also never reserves more than refundOwedPaise − pending
             ├─ POST Razorpay /payments/:id/refund
             │     ├─ accepted → history "Refund sent to provider (N paise) — ref rfnd_…"
             │     │              … later webhook refund.processed → payment REFUNDED, order REFUNDED,
@@ -49,7 +50,8 @@ cancel (admin / customer / courier webhook / manual courier sync)
 | Orphan / missed-webhook captures (see §9) | `backend/queues/workers/razorpay-capture-reconcile.ts`, `refunds.worker.ts` (`refund-orphan-capture`) |
 | "Refund still owed" rule (detail + Prisma where) | `backend/src/modules/orders/refund-owed.ts` |
 | Admin retry action | `OrdersService.adminRetryRefund`, route `POST /api/v1/admin/orders/:id/refund/retry` |
-| Admin UI | `frontend/components/admin/AdminOrderRefundOwedNotice.tsx`, `AdminOrderTimelinePanel.tsx`, `AdminOrdersList.tsx` (Refund filter), `AdminDashboardPanels.tsx` (Needs attention) |
+| Record a refund paid by hand (COD) | `OrdersService.adminRecordManualRefund`, route `POST /api/v1/admin/orders/:id/refund/manual` |
+| Admin UI | `frontend/components/admin/AdminOrderRefundOwedNotice.tsx`, `AdminOrderManualRefundNotice.tsx`, `AdminOrderTimelinePanel.tsx`, `AdminOrdersList.tsx` (Refund filter), `AdminDashboardPanels.tsx` (Needs attention) |
 | History labels | `frontend/lib/order-history-event.ts` |
 
 ## 3. Automatic retry schedule
@@ -70,23 +72,39 @@ That is ~70 h in total (labelled "3 days"). Change it only in `REFUND_AUTO_RETRY
 - **After the last round:** `Refund still owed (N paise) — automatic retries stopped after 3 days. Last error: <reason>. Retry from the order page.` plus a **terminal** alert. The job completes; nothing else retries it.
 - **Success at any point:** `Refund sent to provider …`. The `refund.processed` webhook finalises it.
 
-**Double-refund safety:** every run goes through the CAS gate. If an admin retry, a `refund.failed` re-queue and a delayed automatic retry all exist at once, only the run that wins the reservation calls Razorpay. The others find a refundable balance of 0 and end.
+**Double-refund safety:** every run goes through the CAS gate. If an admin retry, a `refund.failed` re-queue and a delayed automatic retry all exist at once, only the run that wins the reservation calls Razorpay. The others find a refundable balance of 0 and end. On an order that was **not** cancelled only part of the balance is owed, so the balance alone cannot stop a late retry: those jobs carry `recordedOwed: true` and are capped by the recorded debt.
 
 ## 4. "Refund still owed"
 
-A **derived** state with no extra column, so it cannot drift:
+Two rules, one predicate (`refundOwedWhere` / `buildRefundOwed`).
+
+**Cancelled, provider-paid orders: derived.** The whole remaining balance is owed, so no extra column is needed:
 
 ```
 order.status = CANCELLED
-payment.providerPaymentId IS NOT NULL                     (provider-paid; excludes COD)
+payment.providerPaymentId IS NOT NULL                     (provider-paid)
 payment.status IN (CAPTURED, PARTIALLY_REFUNDED)           (not fully refunded)
 payment.refundPendingAmountPaise = 0                       (nothing currently with Razorpay)
 ```
 
 Plus a 10-minute grace period after the cancel, so the normal refund job (which runs within seconds) never appears as owed.
 
+**Every other order: recorded.** An approved return or an admin refund owes only part of the balance. Deriving it would over-report, and an over-reported debt is how a second payout happens. `Payment.refundOwedPaise` holds the exact outstanding amount and `refundOwedSince` when it last grew:
+
+| Event | Effect on `refundOwedPaise` |
+|---|---|
+| Return request → `REFUNDED` | + the returned lines (capped at what the payment can still give back), in the same transaction |
+| Admin sets status `REFUNDED` on an order that is not cancelled | + the amount. **409** while an earlier debt is still open, so a double-click cannot owe it twice |
+| `refund.processed` (also for refunds made in the Razorpay Dashboard) | − the amount that moved |
+| `refund.failed` / provider refusal | unchanged: still owed |
+| Admin records a COD refund (§5) | − the amount paid |
+
+It is listed when nothing is in flight and the debt is older than 10 minutes. **COD debts (`providerPaymentId` null) are listed at once**, because only a person can pay them. Existing rows start at 0: nothing recorded whether past COD returns were already paid by hand.
+
+A **full** refund of a `SHIPPED` or `OUT_FOR_DELIVERY` order is refused with 409, because those orders cannot become `REFUNDED`: cancel a shipped order instead. Part refunds are allowed at any stage.
+
 Where it surfaces:
-- **Admin order detail:** `refundOwed: { amountPaise, autoRetrying, lastError, lastFailedAt } | null`. `autoRetrying` and `lastError` come from the latest refund failure note.
+- **Admin order detail:** `refundOwed: { amountPaise, channel: GATEWAY | MANUAL, autoRetrying, lastError, lastFailedAt } | null`. `autoRetrying` and `lastError` come from the latest refund failure note.
 - **`GET /api/v1/admin/orders?refund=owed`:** the same predicate (`refundOwedWhere()`).
 - **`GET /api/v1/admin/dashboard/action-queue` → `refundsOwed`:** the same predicate, so the count always equals the list it links to.
 - **Admin UI:**
@@ -102,9 +120,19 @@ Known approximation: if an admin cancels with a **partial** refund and it fails 
 `POST /api/v1/admin/orders/:id/refund/retry`:
 - requires `orders:refund` and an idempotency key;
 - returns 409 `CONFLICT` when nothing is owed and 404 for an unknown order;
+- returns 409 for cash on delivery (`channel: MANUAL`): there is no online payment to refund;
 - writes `Refund retry requested (N paise) [admin:<id>]` and queues a job with a unique id (`…:admin-retry:<uuid>`).
 
 If that attempt fails it starts a fresh 3-day automatic schedule.
+
+### Cash on delivery: record a refund paid outside the gateway
+
+`POST /api/v1/admin/orders/:id/refund/manual` with `{ amountPaise, method: CASH | UPI | BANK_TRANSFER | OTHER, reference }`:
+- requires `orders:refund` and an `Idempotency-Key` header (**400** without one). A repeated key returns the first result; the same key with other details is a 409;
+- COD only, and only for cash that was collected. Nothing is sent to Razorpay, and the COD adapter refuses `initiateRefund`;
+- one conditional `UPDATE … WHERE refundOwedPaise >= amount` pays the debt, so concurrent calls can never record more than is owed (409);
+- can be used in parts. When the whole payment has been returned, the payment and the order become `REFUNDED` and the coupon use is released;
+- writes a `ManualRefund` row (who, when, how, reference), a history row the customer can see, and queues a credit note.
 
 ## 6. History rows
 
@@ -116,6 +144,7 @@ Refund rows are **events, not status changes**: `fromStatus = toStatus = the ord
 | `Refund failed` / `Refund failed at provider` | Refund failed |
 | `Refund still owed` | Refund still owed |
 | `Refund retry requested` | Refund retried |
+| `Refund paid outside the gateway` | Refund paid by hand |
 | `Partial refund processed` | Partial refund |
 | `Refund initiated` (pre-0.4.0) | Refund attempted (it does **not** prove the money moved) |
 | `Refund processed` (status change → REFUNDED) | Refunded |
@@ -135,7 +164,7 @@ Required: `payment.captured`, `payment.failed`, `refund.processed`, **`refund.fa
 ## 8. Operating it
 
 - **"Refunds still owed" is non-zero:**
-  1. Open each order; the banner shows the reason.
+  1. Open each order; the banner shows the reason. For a COD order, pay the customer and click **Record refund paid**; the steps below are for online payments.
   2. For a low balance, add funds in Razorpay → *Account & Settings / Balances* (or wait for new sales).
   3. Click **Retry refund**.
 - **Alert email "Refund for order … failed":** nothing to do if you are happy to wait. It retries for 3 days on its own.

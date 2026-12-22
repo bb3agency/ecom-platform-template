@@ -130,6 +130,20 @@
 
 ---
 
+## [2026-12-23] Refund debt is recorded, not derived, on orders that were not cancelled
+
+**Context:** "Refund still owed" was derived from the payment balance, which is right only for a cancelled order. A COD return, or a failed refund of a prepaid return, was owed but shown nowhere. The COD adapter answered refunds with a made-up success.
+
+**Decision:**
+1. `Payment.refundOwedPaise` holds the outstanding debt of orders that were not cancelled; cancelled orders keep the derived rule. It falls only when money has moved.
+2. COD refunds are paid by the merchant and recorded with `POST /admin/orders/:id/refund/manual`; one conditional UPDATE keeps the total within the debt.
+3. No backfill: past COD returns may already have been paid by hand, and inventing a debt invites a second payout.
+4. Payment provider failover was removed as a setting (`PAYMENT_PROVIDER_FAILOVER_ENABLED`). Razorpay is the only gateway implemented, so the toggle promised something that did not exist.
+
+**Canonical doc:** `REFUND_LIFECYCLE.md` §4, §5.
+
+---
+
 ## [2026-06-10] Reconciliation auto-heal defaults — three safe types; shipment mismatch manual
 
 **Context:** Default auto-heal included `ORDER_SHIPPED_WITHOUT_SHIPMENT`, which could auto-transition orders without operator review. Refund mismatch heal did not restore inventory or clear coupon links. Stale abandoned `PAYMENT_FAILED` orders were detected but not consistently cleaned up.

@@ -15,7 +15,6 @@ CREATE TABLE "ManualRefund" (
     "amountPaise" INTEGER NOT NULL,
     "method" "ManualRefundMethod" NOT NULL,
     "reference" TEXT NOT NULL,
-    "note" TEXT,
     "adminUserId" TEXT NOT NULL,
     "idempotencyKey" TEXT NOT NULL,
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,

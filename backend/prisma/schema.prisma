@@ -787,7 +787,6 @@ model ManualRefund {
   method         ManualRefundMethod
   /// UPI/UTR number, receipt number, or who handed over the cash.
   reference      String
-  note           String?
   adminUserId    String
   idempotencyKey String             @unique
   createdAt      DateTime           @default(now())

@@ -22,7 +22,9 @@ export const REFUND_NOTE = {
   sent: 'Refund sent to provider',
   failedRetrying: 'Refund failed',
   stillOwed: 'Refund still owed',
-  failedAtProvider: 'Refund failed at provider'
+  failedAtProvider: 'Refund failed at provider',
+  /** COD: the merchant paid the customer back by hand. Customer-visible. */
+  paidOutside: 'Refund paid outside the gateway'
 } as const;
 
 export function nextRefundRetryDelayMs(round: number): number | null {

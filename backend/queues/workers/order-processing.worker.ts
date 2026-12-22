@@ -561,7 +561,11 @@ export function createOrderProcessingWorker(
             orderId: order.id,
             reason: 'Retry after the provider failed a refund',
             refundAmountPaise: releasedAmount,
-            initiatedBy: 'PAYMENT_WEBHOOK'
+            initiatedBy: 'PAYMENT_WEBHOOK',
+            // A cancelled order owes its whole balance; any other order only what was recorded.
+            ...(payment.refundOwedPaise > 0 && order.status !== ORDER_STATUS.CANCELLED
+              ? { recordedOwed: true }
+              : {})
           };
           const retryJobId = `initiate-razorpay-refund-${order.id}-provider-failed-${data.providerRefundId ?? Date.now()}`;
           const outboxDelegate = (tx as unknown as { outboxMessage?: Prisma.TransactionClient['outboxMessage'] }).outboxMessage;
@@ -610,6 +614,9 @@ export function createOrderProcessingWorker(
           // concurrently, and absolute writes made each of them overwrite the
           // other (two 500-paise refunds left refundedAmountPaise at 500).
           const releasedPending = Math.min(processedRefundAmount, Math.max(pendingRefundAmount, 0));
+          // The money has moved, so a recorded debt shrinks by it, whoever started the refund
+          // (this platform or the Razorpay Dashboard).
+          const settledOwed = payment.refundOwedPaise > 0 ? Math.min(processedRefundAmount, payment.refundOwedPaise) : 0;
           const updatedPayment = await tx.payment.update({
             where: { id: payment.id },
             data: {
@@ -618,7 +625,8 @@ export function createOrderProcessingWorker(
               refundedAmountPaise: { increment: processedRefundAmount },
               ...(releasedPending > 0
                 ? { refundPendingAmountPaise: { decrement: releasedPending } }
-                : {})
+                : {}),
+              ...(settledOwed > 0 ? { refundOwedPaise: { decrement: settledOwed } } : {})
             }
           });
 
@@ -647,6 +655,9 @@ export function createOrderProcessingWorker(
                 refundPendingAmountPaise: clampedPending
               }
             });
+          }
+          if (settledOwed > 0 && updatedPayment.refundOwedPaise <= 0) {
+            await tx.payment.update({ where: { id: payment.id }, data: { refundOwedSince: null } });
           }
 
           if (isFullyRefunded && order.status !== ORDER_STATUS.REFUNDED && canTransitionOrder(order.status, ORDER_STATUS.REFUNDED)) {
