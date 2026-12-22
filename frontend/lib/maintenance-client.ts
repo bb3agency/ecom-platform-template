@@ -60,11 +60,23 @@ export function secondsUntilMaintenance(status: MaintenanceStatus | null): numbe
     return 0;
   }
   // Align with server clock so a wrong device clock doesn't show the wrong
-  // countdown. We use the difference between status.serverTime and pendingUntil,
-  // then subtract local elapsed time since the response landed.
+  // countdown: this is the time left at the moment the response was sent.
   const serverNow = new Date(status.serverTime).getTime();
   const deadline = new Date(status.pendingUntil).getTime();
   if (!Number.isFinite(serverNow) || !Number.isFinite(deadline)) return 0;
   const diffMs = deadline - serverNow;
   return Math.max(0, Math.ceil(diffMs / 1000));
+}
+
+/**
+ * Seconds left right now: the server's figure minus the local time elapsed since that
+ * response landed. Only the elapsed time comes from the device, so a wrong clock is fine.
+ */
+export function remainingMaintenanceSeconds(
+  status: MaintenanceStatus | null,
+  receivedAtMs: number,
+  nowMs: number,
+): number {
+  const elapsed = Math.max(0, Math.floor((nowMs - receivedAtMs) / 1000));
+  return Math.max(0, secondsUntilMaintenance(status) - elapsed);
 }

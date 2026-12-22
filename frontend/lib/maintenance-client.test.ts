@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  remainingMaintenanceSeconds,
   shouldShowMaintenanceBanner,
   secondsUntilMaintenance,
   type MaintenanceStatus,
@@ -86,5 +87,33 @@ describe("maintenance-client / secondsUntilMaintenance", () => {
       pendingUntil: "not-a-date",
     });
     expect(secondsUntilMaintenance(s)).toBe(0);
+  });
+});
+
+describe("maintenance-client / remainingMaintenanceSeconds", () => {
+  const T0 = 1_000_000;
+  const at = (elapsedSec: number) =>
+    status({
+      mode: "maintenance",
+      phase: "pending",
+      serverTime: new Date(Date.parse("2030-01-01T00:00:00.000Z") + elapsedSec * 1000).toISOString(),
+      pendingUntil: "2030-01-01T00:02:00.000Z",
+    });
+
+  it("counts one second per second across polls (it used to run about twice as fast)", () => {
+    // Polled every 5s; the display must depend on real elapsed time only, not on how
+    // many ticks happened since the page loaded.
+    for (let second = 0; second <= 120; second += 1) {
+      const lastPoll = Math.floor(second / 5) * 5;
+      expect(
+        remainingMaintenanceSeconds(at(lastPoll), T0 + lastPoll * 1000, T0 + second * 1000),
+      ).toBe(120 - second);
+    }
+  });
+
+  it("never goes negative and tolerates a clock stepping back", () => {
+    expect(remainingMaintenanceSeconds(at(0), T0, T0 + 500_000)).toBe(0);
+    expect(remainingMaintenanceSeconds(at(0), T0, T0 - 5_000)).toBe(120);
+    expect(remainingMaintenanceSeconds(null, T0, T0)).toBe(0);
   });
 });
