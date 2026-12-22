@@ -9,6 +9,7 @@ import {
   ServerCog,
   Settings2,
   Store,
+  Truck,
   Users,
 } from "lucide-react";
 
@@ -27,6 +28,7 @@ export interface OpsNavGroup {
 
 const overview: OpsNavItem = { href: "/ops", label: "Overview", icon: LayoutDashboard };
 const traffic: OpsNavItem = { href: "/ops/load-shed", label: "Traffic mode", shortLabel: "Traffic", icon: Gauge };
+const delivery: OpsNavItem = { href: "/ops/delivery-mode", label: "Delivery", icon: Truck };
 const config: OpsNavItem = { href: "/ops/config", label: "Configuration", shortLabel: "Config", icon: Settings2 };
 const audit: OpsNavItem = { href: "/ops/audit", label: "Audit log", shortLabel: "Audit", icon: ScrollText };
 const queues: OpsNavItem = { href: "/ops/queues", label: "Queues", icon: Layers };
@@ -38,7 +40,7 @@ const invites: OpsNavItem = { href: "/ops/invites", label: "Invites", icon: Mail
 
 /** Sidebar and "More" sheet, grouped by job. */
 export const OPS_NAV_GROUPS: OpsNavGroup[] = [
-  { label: "Platform", items: [overview, traffic, config, queues, system, metrics] },
+  { label: "Platform", items: [overview, traffic, delivery, config, queues, system, metrics] },
   { label: "Activity", items: [audit] },
   { label: "Access", items: [operators, admins, invites] },
 ];
