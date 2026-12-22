@@ -65,42 +65,23 @@ export class CouponsService {
     );
   }
 
-  private async applyCouponCasUpdate(input: {
-    where: Record<string, unknown>;
-    data: Record<string, unknown>;
-    fallbackId: string;
-  }): Promise<{ fallbackResult: Coupon | null }> {
-    const couponDelegate = this.fastify.prisma.coupon as unknown as {
-      update: (args: { where: { id: string }; data: Record<string, unknown> }) => Promise<unknown>;
-      updateMany?: (args: {
-        where: Record<string, unknown>;
-        data: Record<string, unknown>;
-      }) => Promise<{ count: number }>;
-    };
-
-    const preferUpdateForMock =
-      typeof couponDelegate.update === 'function' &&
-      'mock' in (couponDelegate.update as unknown as Record<string, unknown>);
-
-    if (couponDelegate.updateMany && !preferUpdateForMock) {
-      const updateResult = await couponDelegate.updateMany({
-        where: input.where,
-        data: input.data
-      });
-
-      if (updateResult.count === 0) {
-        throw new AppError(ERROR_CODES.CONFLICT, 'Coupon state changed concurrently', 409);
-      }
-
-      return { fallbackResult: null };
-    }
-
-    const fallbackResult = await couponDelegate.update({
-      where: { id: input.fallbackId },
-      data: input.data
+  /**
+   * Write the coupon only if it is still the row the caller read, and return the written row.
+   * The `updatedAt` match makes the audit entry's `previousState` the true predecessor of
+   * `newState`; a lost race is a 409, not a diff computed against somebody else's edit.
+   */
+  private async applyCouponCasUpdate(
+    existing: Coupon,
+    data: Prisma.CouponUncheckedUpdateManyInput
+  ): Promise<Coupon> {
+    const [updated] = await this.fastify.prisma.coupon.updateManyAndReturn({
+      where: { id: existing.id, updatedAt: existing.updatedAt, deletedAt: existing.deletedAt },
+      data
     });
-
-    return { fallbackResult: fallbackResult as Coupon };
+    if (!updated) {
+      throw new AppError(ERROR_CODES.CONFLICT, 'Coupon state changed concurrently', 409);
+    }
+    return updated;
   }
 
   /**
@@ -297,8 +278,7 @@ export class CouponsService {
   }
 
   async adminUpdateCoupon(id: string, input: UpdateCouponInput, adminUserId: string, metadata?: AuditMetadata) {
-    const cachedExisting = this.getFromCache(`id:${id}`);
-    const existing = cachedExisting ?? (await this.fastify.prisma.coupon.findUnique({ where: { id } }));
+    const existing = await this.fastify.prisma.coupon.findUnique({ where: { id } });
     if (!existing) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Coupon not found', 404);
     }
@@ -342,34 +322,21 @@ export class CouponsService {
     const previousState = this.serializeCouponWithAudit(existing);
 
     try {
-      const casUpdateResult = await this.applyCouponCasUpdate({
-        where: {
-          id,
-          deletedAt: null
-        },
-        data: {
-          ...(input.code !== undefined ? { code: input.code.trim().toUpperCase() } : {}),
-          ...(input.type !== undefined ? { type: input.type } : {}),
-          ...(input.value !== undefined ? { value: Math.floor(input.value) } : {}),
-          ...(input.minOrderPaise !== undefined ? { minOrderPaise: Math.floor(input.minOrderPaise) } : {}),
-          ...(input.maxUsesTotal !== undefined ? { maxUsesTotal: Math.floor(input.maxUsesTotal) } : {}),
-          ...(input.maxUsesPerUser !== undefined
-            ? { maxUsesPerUser: input.maxUsesPerUser === null ? null : Math.floor(input.maxUsesPerUser) }
-            : {}),
-          ...(validFrom !== undefined ? { validFrom } : {}),
-          ...(validUntil !== undefined ? { validUntil } : {}),
-          ...(input.applicableTo !== undefined ? { applicableTo: this.normalizeScope(input.applicableTo) } : {}),
-          ...(input.isActive !== undefined ? { isActive: input.isActive } : {}),
-          updatedBy: adminUserId
-        },
-        fallbackId: id
+      const updated = await this.applyCouponCasUpdate(existing, {
+        ...(input.code !== undefined ? { code: input.code.trim().toUpperCase() } : {}),
+        ...(input.type !== undefined ? { type: input.type } : {}),
+        ...(input.value !== undefined ? { value: Math.floor(input.value) } : {}),
+        ...(input.minOrderPaise !== undefined ? { minOrderPaise: Math.floor(input.minOrderPaise) } : {}),
+        ...(input.maxUsesTotal !== undefined ? { maxUsesTotal: Math.floor(input.maxUsesTotal) } : {}),
+        ...(input.maxUsesPerUser !== undefined
+          ? { maxUsesPerUser: input.maxUsesPerUser === null ? null : Math.floor(input.maxUsesPerUser) }
+          : {}),
+        ...(validFrom !== undefined ? { validFrom } : {}),
+        ...(validUntil !== undefined ? { validUntil } : {}),
+        ...(input.applicableTo !== undefined ? { applicableTo: this.normalizeScope(input.applicableTo) } : {}),
+        ...(input.isActive !== undefined ? { isActive: input.isActive } : {}),
+        updatedBy: adminUserId
       });
-
-      const updated =
-        casUpdateResult.fallbackResult ?? (await this.fastify.prisma.coupon.findUnique({ where: { id } }));
-      if (!updated) {
-        throw new AppError(ERROR_CODES.CONFLICT, 'Coupon state changed concurrently', 409);
-      }
 
       const newState = this.serializeCouponWithAudit(updated);
       const changes = this.calculateChanges(previousState, newState);
@@ -404,8 +371,7 @@ export class CouponsService {
   }
 
   async adminUpdateCouponStatus(id: string, input: UpdateCouponStatusInput, adminUserId: string, metadata?: AuditMetadata) {
-    const cachedExisting = this.getFromCache(`id:${id}`);
-    const existing = cachedExisting ?? (await this.fastify.prisma.coupon.findUnique({ where: { id } }));
+    const existing = await this.fastify.prisma.coupon.findUnique({ where: { id } });
     if (!existing) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Coupon not found', 404);
     }
@@ -418,23 +384,10 @@ export class CouponsService {
     const previousState = this.serializeCouponWithAudit(existing);
     const action = input.isActive ? 'ACTIVATE' : 'PAUSE';
 
-    const casUpdateResult = await this.applyCouponCasUpdate({
-      where: {
-        id,
-        deletedAt: null
-      },
-      data: {
-        isActive: input.isActive,
-        updatedBy: adminUserId
-      },
-      fallbackId: id
+    const updated = await this.applyCouponCasUpdate(existing, {
+      isActive: input.isActive,
+      updatedBy: adminUserId
     });
-
-    const updated =
-      casUpdateResult.fallbackResult ?? (await this.fastify.prisma.coupon.findUnique({ where: { id } }));
-    if (!updated) {
-      throw new AppError(ERROR_CODES.CONFLICT, 'Coupon state changed concurrently', 409);
-    }
 
     const newState = this.serializeCouponWithAudit(updated);
 
@@ -459,8 +412,7 @@ export class CouponsService {
   }
 
   async adminDeleteCoupon(id: string, adminUserId: string, metadata?: AuditMetadata) {
-    const cachedExisting = this.getFromCache(`id:${id}`);
-    const existing = cachedExisting ?? (await this.fastify.prisma.coupon.findUnique({ where: { id } }));
+    const existing = await this.fastify.prisma.coupon.findUnique({ where: { id } });
     if (!existing) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Coupon not found', 404);
     }
@@ -474,25 +426,12 @@ export class CouponsService {
 
     // Soft delete - set deletedAt and deletedBy
     const deletedAt = new Date();
-    const casDeleteResult = await this.applyCouponCasUpdate({
-      where: {
-        id,
-        deletedAt: null
-      },
-      data: {
-        deletedAt,
-        deletedBy: adminUserId,
-        updatedBy: adminUserId,
-        isActive: false // Ensure it's inactive when deleted
-      },
-      fallbackId: id
+    const deleted = await this.applyCouponCasUpdate(existing, {
+      deletedAt,
+      deletedBy: adminUserId,
+      updatedBy: adminUserId,
+      isActive: false // Ensure it's inactive when deleted
     });
-
-    const deleted =
-      casDeleteResult.fallbackResult ?? (await this.fastify.prisma.coupon.findUnique({ where: { id } }));
-    if (!deleted) {
-      throw new AppError(ERROR_CODES.CONFLICT, 'Coupon state changed concurrently', 409);
-    }
 
     // Log audit trail
     await this.logAuditLog({
@@ -514,8 +453,7 @@ export class CouponsService {
   }
 
   async adminRestoreCoupon(id: string, adminUserId: string, metadata?: AuditMetadata) {
-    const cachedExisting = this.getFromCache(`id:${id}`);
-    const existing = cachedExisting ?? (await this.fastify.prisma.coupon.findUnique({ where: { id } }));
+    const existing = await this.fastify.prisma.coupon.findUnique({ where: { id } });
     if (!existing) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Coupon not found', 404);
     }
@@ -528,27 +466,12 @@ export class CouponsService {
     const previousState = this.serializeCouponWithAudit(existing);
 
     // Restore - clear deletedAt and deletedBy
-    const casRestoreResult = await this.applyCouponCasUpdate({
-      where: {
-        id,
-        deletedAt: {
-          not: null
-        }
-      },
-      data: {
-        deletedAt: null,
-        deletedBy: null,
-        updatedBy: adminUserId,
-        isActive: true // Reactivate by default
-      },
-      fallbackId: id
+    const restored = await this.applyCouponCasUpdate(existing, {
+      deletedAt: null,
+      deletedBy: null,
+      updatedBy: adminUserId,
+      isActive: true // Reactivate by default
     });
-
-    const restored =
-      casRestoreResult.fallbackResult ?? (await this.fastify.prisma.coupon.findUnique({ where: { id } }));
-    if (!restored) {
-      throw new AppError(ERROR_CODES.CONFLICT, 'Coupon state changed concurrently', 409);
-    }
 
     const newState = this.serializeCouponWithAudit(restored);
 

@@ -34,6 +34,7 @@ const state = {
       findMany: vi.fn().mockResolvedValue([])
     },
     coupon: {
+      findUnique: vi.fn(),
       update: vi.fn(),
       updateMany: vi.fn().mockResolvedValue({ count: 1 })
     },
@@ -41,6 +42,7 @@ const state = {
       findUnique: vi.fn().mockResolvedValue(null),
       create: vi.fn().mockResolvedValue(undefined),
       findMany: vi.fn().mockResolvedValue([]),
+      count: vi.fn().mockResolvedValue(0),
       delete: vi.fn().mockResolvedValue(undefined)
     },
     cart: {
@@ -201,6 +203,9 @@ describe('order-processing worker error and retry behavior', () => {
     state.tx.orderStatusHistory.findMany.mockResolvedValue([]);
     state.tx.coupon.update.mockReset();
     state.tx.coupon.updateMany.mockReset();
+    state.tx.coupon.updateMany.mockResolvedValue({ count: 1 });
+    state.tx.coupon.findUnique.mockReset();
+    state.tx.coupon.findUnique.mockResolvedValue({ usesCount: 2, maxUsesTotal: null, maxUsesPerUser: null });
     state.tx.couponUsage.findUnique.mockReset();
     state.tx.couponUsage.create.mockReset();
     state.tx.couponUsage.findMany.mockReset();
@@ -548,14 +553,16 @@ describe('order-processing worker error and retry behavior', () => {
     state.tx.inventory.updateMany.mockResolvedValue({ count: 1 });
     state.tx.payment.update.mockResolvedValue(undefined);
     state.tx.orderStatusHistory.create.mockResolvedValue(undefined);
-    state.tx.coupon.update.mockResolvedValue(undefined);
 
     await state.processor?.({
       name: 'process-order-update',
       data: { orderId: 'order_1', toStatus: 'CONFIRMED', triggeredBy: 'PAYMENT_WEBHOOK', providerPaymentId: 'pay_1' }
     });
 
-    expect(state.tx.coupon.update).toHaveBeenCalledOnce();
+    expect(state.tx.coupon.updateMany).toHaveBeenCalledExactlyOnceWith({
+      where: { id: 'coupon_1', usesCount: 2 },
+      data: { usesCount: { increment: 1 } }
+    });
     expect(state.tx.couponUsage.create).toHaveBeenCalledWith({
       data: {
         couponId: 'coupon_1',

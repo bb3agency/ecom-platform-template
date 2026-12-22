@@ -27,7 +27,7 @@ function createMockFastify(overrides: {
         create: vi.fn().mockResolvedValue(overrides.couponCreate ?? {}),
         findUnique: vi.fn().mockResolvedValue(overrides.couponFindUnique ?? null),
         findFirst: vi.fn().mockResolvedValue(overrides.couponFindFirst ?? null),
-        update: vi.fn().mockResolvedValue(overrides.couponUpdate ?? {})
+        updateManyAndReturn: vi.fn().mockResolvedValue([overrides.couponUpdate ?? {}])
       },
       couponAuditLog: {
         create: vi.fn().mockResolvedValue(overrides.auditLogCreate ?? {}),
@@ -114,8 +114,8 @@ describe('CouponsService', () => {
       const service = CouponsService.getInstance(fastify);
       await service.adminDeleteCoupon('coupon-1', 'admin-1', { ipAddress: '127.0.0.1' });
 
-      expect(fastify.prisma.coupon.update).toHaveBeenCalledWith({
-        where: { id: 'coupon-1' },
+      expect(fastify.prisma.coupon.updateManyAndReturn).toHaveBeenCalledWith({
+        where: expect.objectContaining({ id: 'coupon-1' }),
         data: expect.objectContaining({
           deletedAt: expect.any(Date),
           deletedBy: 'admin-1',
@@ -190,8 +190,8 @@ describe('CouponsService', () => {
       const service = CouponsService.getInstance(fastify);
       const result = await service.adminRestoreCoupon('coupon-1', 'admin-2', { ipAddress: '127.0.0.1' });
 
-      expect(fastify.prisma.coupon.update).toHaveBeenCalledWith({
-        where: { id: 'coupon-1' },
+      expect(fastify.prisma.coupon.updateManyAndReturn).toHaveBeenCalledWith({
+        where: expect.objectContaining({ id: 'coupon-1' }),
         data: expect.objectContaining({
           deletedAt: null,
           deletedBy: null,
@@ -639,8 +639,8 @@ describe('CouponsService', () => {
       const service = CouponsService.getInstance(fastify);
       await service.adminUpdateCoupon('coupon-1', { value: 20 }, 'admin-456');
 
-      expect(fastify.prisma.coupon.update).toHaveBeenCalledWith({
-        where: { id: 'coupon-1' },
+      expect(fastify.prisma.coupon.updateManyAndReturn).toHaveBeenCalledWith({
+        where: expect.objectContaining({ id: 'coupon-1' }),
         data: expect.objectContaining({
           updatedBy: 'admin-456'
         })
@@ -677,8 +677,8 @@ describe('CouponsService', () => {
       const service = CouponsService.getInstance(fastify);
       await service.adminDeleteCoupon('coupon-1', 'admin-789');
 
-      expect(fastify.prisma.coupon.update).toHaveBeenCalledWith({
-        where: { id: 'coupon-1' },
+      expect(fastify.prisma.coupon.updateManyAndReturn).toHaveBeenCalledWith({
+        where: expect.objectContaining({ id: 'coupon-1' }),
         data: expect.objectContaining({
           deletedBy: 'admin-789',
           updatedBy: 'admin-789'

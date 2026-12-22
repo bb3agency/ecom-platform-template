@@ -65,7 +65,7 @@ function createMockFastify(row: CouponRow | null = null): FastifyInstance {
         create: vi.fn().mockResolvedValue(couponRow()),
         findUnique: vi.fn().mockResolvedValue(row),
         findFirst: vi.fn().mockResolvedValue(null),
-        update: vi.fn().mockResolvedValue(couponRow())
+        updateManyAndReturn: vi.fn().mockResolvedValue([couponRow()])
       },
       couponAuditLog: {
         create: vi.fn().mockResolvedValue({}),
@@ -147,7 +147,7 @@ describe('PERCENTAGE_OFF value cap', () => {
         return true;
       }
     );
-    expect(fastify.prisma.coupon.update).not.toHaveBeenCalled();
+    expect(fastify.prisma.coupon.updateManyAndReturn).not.toHaveBeenCalled();
   });
 
   it('rejects an UPDATE that only flips the TYPE onto a stored paise value', async () => {
@@ -160,7 +160,7 @@ describe('PERCENTAGE_OFF value cap', () => {
       expectPercentageRejection(error);
       return true;
     });
-    expect(fastify.prisma.coupon.update).not.toHaveBeenCalled();
+    expect(fastify.prisma.coupon.updateManyAndReturn).not.toHaveBeenCalled();
   });
 
   it('rejects a CLONE of a pre-existing out-of-range percentage coupon', async () => {
