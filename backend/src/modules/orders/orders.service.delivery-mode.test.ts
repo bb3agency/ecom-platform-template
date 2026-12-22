@@ -152,6 +152,10 @@ const courierCharge = vi.fn();
 const localQuote = vi.fn();
 
 beforeEach(() => {
+  // No courier account, whatever the machine or CI has set: these tests never call one.
+  for (const key of ['DELHIVERY_API_KEY', 'SHIPROCKET_EMAIL', 'SHIPROCKET_PASSWORD', 'SHIPPING_PROVIDER']) {
+    vi.stubEnv(key, '');
+  }
   invalidateStorefrontCouponsCache();
   courierGate.mockReset().mockResolvedValue({ pincode: ADDRESS.pincode, serviceable: true });
   courierCharge.mockReset().mockResolvedValue({ shippingChargePaise: 5000, estimatedDays: 3 });
@@ -165,6 +169,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   invalidateStorefrontCouponsCache();
 });
 
