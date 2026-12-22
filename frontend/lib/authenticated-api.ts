@@ -16,6 +16,33 @@ type AuthenticatedOptions = ApiClientOptions & {
 
 const RATE_LIMIT_RETRY_DELAY_MS = 1200;
 
+/**
+ * Refresh the session after a 401 and store the new token. Rejects with the error the
+ * caller should see: the refresh problem itself when it was transient (the session may be
+ * fine, so the user stays signed in), otherwise `originalError` after ending the session.
+ */
+export async function refreshSessionToken(
+  deps: AuthenticatedApiDeps,
+  originalError: unknown,
+): Promise<string> {
+  let refreshedToken: string;
+  try {
+    // Single-flight: concurrent 401s (parallel admin GETs at token expiry)
+    // collapse into ONE /auth/refresh call — see refreshAccessTokenOnce.
+    refreshedToken = (await refreshAccessTokenOnce()).accessToken;
+  } catch (refreshError) {
+    // A timeout, 429 or 5xx on /auth/refresh does not mean the session is gone:
+    // keep it and report the real problem, so the caller can simply retry.
+    if (isTransientRequestError(refreshError)) {
+      throw refreshError;
+    }
+    deps.onAuthFailure();
+    throw originalError;
+  }
+  deps.setAccessToken(refreshedToken);
+  return refreshedToken;
+}
+
 export function createAuthenticatedApiClient(deps: AuthenticatedApiDeps) {
   return async function authenticatedApiClient<T>(
     endpoint: string,
@@ -38,24 +65,10 @@ export function createAuthenticatedApiClient(deps: AuthenticatedApiDeps) {
         shouldAttemptTokenRefresh(error) &&
         !_retryAfterRefresh
       ) {
-        let refreshedToken: string;
-        try {
-          // Single-flight: concurrent 401s (parallel admin GETs at token expiry)
-          // collapse into ONE /auth/refresh call — see refreshAccessTokenOnce.
-          refreshedToken = (await refreshAccessTokenOnce()).accessToken;
-        } catch (refreshError) {
-          // A timeout, 429 or 5xx on /auth/refresh does not mean the session is gone:
-          // keep it and report the real problem, so the caller can simply retry.
-          if (isTransientRequestError(refreshError)) {
-            throw refreshError;
-          }
-          deps.onAuthFailure();
-          throw error;
-        }
-        deps.setAccessToken(refreshedToken);
-        // Outside the try above on purpose: an error from the retried request (409
-        // PRICE_CHANGED, 422, timeout…) belongs to the caller. It is not a refresh
-        // failure, so it must neither sign the user out nor be masked by the 401.
+        const refreshedToken = await refreshSessionToken(deps, error);
+        // An error from the retried request (409 PRICE_CHANGED, 422, timeout…) belongs
+        // to the caller. It is not a refresh failure, so it must neither sign the user
+        // out nor be masked by the 401.
         return authenticatedApiClient<T>(endpoint, {
           ...rest,
           accessToken: refreshedToken,

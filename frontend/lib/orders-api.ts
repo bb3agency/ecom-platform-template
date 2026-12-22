@@ -1,7 +1,5 @@
-import { parseApiErrorFromResponse } from "@/lib/api";
-import { storefrontApiClient } from "@/lib/storefront-api-client";
-import { getBrowserApiBaseUrl } from "@/lib/api-base";
-import { resolveDownloadFilename } from "@/lib/download-filename";
+import { saveFile } from "@/lib/authenticated-download";
+import { storefrontApiClient, storefrontFiles } from "@/lib/storefront-api-client";
 import { createIdempotencyKey } from "@/lib/idempotency";
 
 export type CheckoutPaymentMode = "PREPAID" | "COD";
@@ -275,22 +273,11 @@ export async function downloadCustomerInvoicePdf(
   accessToken: string,
   filename: string,
 ): Promise<void> {
-  const url = `${getBrowserApiBaseUrl()}/orders/${orderId}/invoice.pdf`;
-  const response = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-    credentials: "include",
-  });
-  if (!response.ok) {
-    throw await parseApiErrorFromResponse(response, "Unable to download invoice.");
-  }
-  const blob = await response.blob();
-  const objectUrl = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = objectUrl;
-  // The server names the file after the invoice number it just rendered; the
-  // caller's `filename` is only a fallback (see resolveDownloadFilename).
-  anchor.download = resolveDownloadFilename(response, filename);
-  anchor.click();
-  // Deferred: revoking synchronously can abort the save in Firefox/Safari.
-  setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+  const response = await storefrontFiles.fetch(
+    `/orders/${orderId}/invoice.pdf`,
+    "Unable to download invoice.",
+    accessToken,
+  );
+  // The server names the file after the invoice number it just rendered.
+  await saveFile(response, { fallback: filename });
 }

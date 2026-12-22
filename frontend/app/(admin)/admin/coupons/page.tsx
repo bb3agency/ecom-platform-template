@@ -27,7 +27,9 @@ import {
 import { AdminPageHeader } from "@/components/admin/AdminPageHeader";
 import { useAdminShell } from "@/contexts/admin-shell-context";
 import { formatPaise } from "@/lib/admin-format";
+import { getApiErrorMessage } from "@/lib/error-messages";
 import { localDay } from "@/lib/local-day";
+import { toast } from "@/lib/toast";
 
 // ---------- KPI card ----------
 
@@ -281,8 +283,8 @@ export default function AdminCouponsPage() {
       anchor.download = `coupons-all-${localDay()}.csv`;
       anchor.click();
       URL.revokeObjectURL(objectUrl);
-    } catch {
-      // silently fail — user can retry
+    } catch (err) {
+      toast.error(getApiErrorMessage(err));
     } finally {
       setExporting(false);
     }
