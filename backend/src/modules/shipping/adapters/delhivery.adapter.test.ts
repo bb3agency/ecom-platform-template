@@ -460,7 +460,7 @@ describe('DelhiveryAdapter', () => {
       });
 
     await book('+91 98765 43210');
-    const sent = decodeURIComponent(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)).replace(/\+/g, ' ');
+    const sent = decodeURIComponent((fetchMock.mock.calls[0] as [string, { body: string }])[1].body).replace(/\+/g, ' ');
     expect(sent).toContain('"phone":"9876543210"');
 
     await expect(book('12345')).rejects.toThrow('10-digit');

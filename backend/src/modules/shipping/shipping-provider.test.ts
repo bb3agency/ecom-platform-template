@@ -187,8 +187,11 @@ describe('no-op provider on a live store', () => {
 
   it.each(['production', 'staging'])('refuses to quote free delivery in %s', async (env) => {
     vi.stubEnv('NODE_ENV', env);
-    await expect(noop().checkServiceability('500001')).rejects.toMatchObject({ code: 'CONFIG_NOT_READY' });
-    await expect(noop().calculateDeliveryRate(rate)).rejects.toMatchObject({ code: 'CONFIG_NOT_READY' });
+    await expect(noop().checkServiceability('500001')).resolves.toMatchObject({ serviceable: false });
+    await expect(noop().calculateDeliveryRate(rate)).rejects.toMatchObject({
+      code: 'PINCODE_NOT_SERVICEABLE',
+      message: expect.stringContaining('no courier is configured')
+    });
   });
 
   it.each(['development', 'test'])('still answers in %s', async (env) => {

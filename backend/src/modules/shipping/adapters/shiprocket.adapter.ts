@@ -737,7 +737,7 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
       // `order_id` only: `channel_order_id` is OUR reference, and cancelling by it would hit
       // nothing, or somebody else's order.
       const orderId = firstIdLike(entry, ['order_id']);
-      if (SHIPROCKET_CANCELLED_STATUS_PATTERN.test(String(entry?.current_status ?? ''))) {
+      if (typeof entry?.current_status === 'string' && SHIPROCKET_CANCELLED_STATUS_PATTERN.test(entry.current_status)) {
         return { state: 'cancelled', awbNumber: wanted, providerPayload: { matchedBy: 'track-awb' } };
       }
       if (shipmentId) {
@@ -906,7 +906,8 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
       const payload = await this.request<{ data?: { status?: unknown } }>(
         `/orders/show/${encodeURIComponent(orderId)}`
       );
-      if (SHIPROCKET_CANCELLED_STATUS_PATTERN.test(String(payload.data?.status ?? ''))) {
+      const status = payload.data?.status;
+      if (typeof status === 'string' && SHIPROCKET_CANCELLED_STATUS_PATTERN.test(status)) {
         return true;
       }
     }
