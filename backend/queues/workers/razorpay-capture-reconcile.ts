@@ -5,6 +5,7 @@ import type {
   ProviderCapturedPayment
 } from '@common/interfaces/payment-provider.interface';
 import type { sendTechnicalFailureAlert } from '../../src/modules/notifications/notification-failure-alert';
+import { CAPTURED_AMOUNT_MISMATCH_ISSUE, capturedAmountIssueRef, checkCapturedAmount } from './captured-amount-check';
 
 /**
  * Scheduled Razorpay capture reconciliation.
@@ -17,6 +18,7 @@ import type { sendTechnicalFailureAlert } from '../../src/modules/notifications/
  *
  *   local Payment row is CAPTURED / PARTIALLY_REFUNDED / REFUNDED → nothing to do
  *     (a DIFFERENT captured payment on the same Razorpay order → duplicate-capture issue)
+ *     (captured amount differs from the order → captured-amount issue, order untouched)
  *   local Payment row is CREATED / FAILED → re-drive the `payment-webhook` job with a
  *     synthetic `payment.captured` event, exactly what the missing webhook would do
  *   no local Payment row, older than the orphan grace → `refund-orphan-capture`
@@ -85,7 +87,10 @@ type LocalPaymentRow = {
   providerOrderId: string;
   providerPaymentId: string | null;
   status: PaymentStatus;
-  order: { status: string } | null;
+  orderId: string;
+  amount: number;
+  currency: string;
+  order: { status: string; total: number } | null;
 };
 
 export function buildCaptureHealJobId(providerPaymentId: string, nowMs: number): string {
@@ -192,6 +197,20 @@ export async function runRazorpayCaptureReconcile(
             terminalFailure: false
           });
         }
+      } else {
+        await checkCapturedAmount({
+          prisma,
+          alert,
+          providerPaymentId: payment.providerPaymentId,
+          providerOrderId: payment.providerOrderId,
+          captured: { amountPaise: payment.amount, currency: payment.currency, feePaise: payment.fee ?? null },
+          recorded: {
+            orderId: local.orderId,
+            paymentAmountPaise: local.amount,
+            orderTotalPaise: local.order?.total ?? null,
+            currency: local.currency
+          }
+        });
       }
       return;
     }
@@ -219,6 +238,9 @@ export async function runRazorpayCaptureReconcile(
             event: 'payment.captured',
             providerOrderId: local.providerOrderId,
             providerPaymentId: payment.providerPaymentId,
+            capturedAmountPaise: payment.amount,
+            capturedCurrency: payment.currency,
+            ...(payment.fee !== undefined ? { capturedFeePaise: payment.fee } : {}),
             payloadMetadata: {
               source: 'razorpay-capture-reconcile',
               amountPaise: payment.amount,
@@ -296,7 +318,10 @@ export async function runRazorpayCaptureReconcile(
           providerOrderId: true,
           providerPaymentId: true,
           status: true,
-          order: { select: { status: true } }
+          orderId: true,
+          amount: true,
+          currency: true,
+          order: { select: { status: true, total: true } }
         }
       });
       const byPaymentId = new Map(
@@ -385,6 +410,33 @@ async function resolveClearedIssues(
       RAZORPAY_RECONCILE_ISSUE.webhookMissing,
       settled.flatMap(({ providerPaymentId }) => (providerPaymentId ? [providerPaymentId] : []))
     );
+  }
+
+  // An amount mismatch settles only when the whole payment went back to the customer.
+  const mismatched = await prisma.reconciliationIssue.findMany({
+    where: { issueType: CAPTURED_AMOUNT_MISMATCH_ISSUE, isResolved: false },
+    select: { aggregateRef: true },
+    orderBy: { detectedAt: 'asc' },
+    take: ISSUE_RESOLVE_PAGE_SIZE
+  });
+  const mismatchedIds = mismatched.flatMap(({ aggregateRef }) => {
+    const id = paymentIdFromIssueRef(aggregateRef, CAPTURED_AMOUNT_MISMATCH_ISSUE);
+    return id ? [id] : [];
+  });
+  if (mismatchedIds.length > 0) {
+    const refunded = await prisma.payment.findMany({
+      where: { providerPaymentId: { in: mismatchedIds }, status: { in: [PaymentStatus.REFUNDED] } },
+      select: { providerPaymentId: true }
+    });
+    const refs = refunded.flatMap(({ providerPaymentId }) =>
+      providerPaymentId ? [capturedAmountIssueRef(providerPaymentId)] : []
+    );
+    if (refs.length > 0) {
+      await prisma.reconciliationIssue.updateMany({
+        where: { issueType: CAPTURED_AMOUNT_MISMATCH_ISSUE, isResolved: false, aggregateRef: { in: refs } },
+        data: { isResolved: true, resolvedAt: new Date() }
+      });
+    }
   }
 
   if (!scanComplete) {

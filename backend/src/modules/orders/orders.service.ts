@@ -2214,6 +2214,9 @@ export class OrdersService {
           entity?: {
             id?: string;
             order_id?: string;
+            amount?: number;
+            currency?: string;
+            fee?: number | null;
           };
         };
         refund?: {
@@ -2271,6 +2274,17 @@ export class OrdersService {
       typeof refundEntity?.amount === 'number' && Number.isInteger(refundEntity.amount) && refundEntity.amount > 0
         ? refundEntity.amount
         : null;
+    // What Razorpay says it captured (paise), compared with the order by the worker.
+    // https://razorpay.com/docs/webhooks/payloads/payments/
+    const paymentEntity = parsed.payload?.payment?.entity;
+    const capturedMoney =
+      normalizedEvent === 'payment.captured' && Number.isInteger(paymentEntity?.amount)
+        ? {
+            capturedAmountPaise: paymentEntity?.amount,
+            ...(typeof paymentEntity?.currency === 'string' ? { capturedCurrency: paymentEntity.currency } : {}),
+            ...(typeof paymentEntity?.fee === 'number' ? { capturedFeePaise: paymentEntity.fee } : {})
+          }
+        : {};
     const markerEvent = providerRefundId ? `${normalizedEvent}#${providerRefundId}` : normalizedEvent;
     const normalizedEventId = eventIdHeader?.trim();
     let eventIdKey: string | null = null;
@@ -2310,6 +2324,7 @@ export class OrdersService {
         providerPaymentId,
         ...(providerRefundId ? { providerRefundId } : {}),
         ...(refundAmountPaise !== null ? { refundAmountPaise } : {}),
+        ...capturedMoney,
         payloadMetadata: {
           source: 'razorpay-webhook',
           payloadHash,

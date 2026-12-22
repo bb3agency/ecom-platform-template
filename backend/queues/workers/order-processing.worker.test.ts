@@ -63,8 +63,11 @@ function MockWorker(_name: string, processor: (job: { name: string; data: unknow
   return { on: (event: string, handler: (job: unknown, error: Error) => void) => { if (event === 'failed') failedHandler = handler; } };
 }
 
+const reconciliationIssue = { findFirst: vi.fn(), create: vi.fn() };
+
 function MockPrismaClient() {
   return {
+    reconciliationIssue,
     $transaction<T>(fn: (tx: typeof state.tx) => Promise<T>) {
       return fn(state.tx);
     },
@@ -1355,6 +1358,74 @@ describe('order-processing worker error and retry behavior', () => {
 
     expect(state.notificationsAdd).not.toHaveBeenCalled();
     expect(sendTechnicalFailureAlert).not.toHaveBeenCalled();
+  });
+
+  describe('captured amount check', () => {
+    const paid = { orderId: 'order_1', amount: 9000, currency: 'INR', order: { total: 9000 } };
+    const captured = {
+      event: 'payment.captured',
+      providerOrderId: 'order_rzp_1',
+      providerPaymentId: 'pay_1',
+      capturedAmountPaise: 100,
+      capturedCurrency: 'INR'
+    };
+
+    beforeEach(() => {
+      reconciliationIssue.findFirst.mockReset().mockResolvedValue(null);
+      reconciliationIssue.create.mockReset().mockResolvedValue({ id: 'issue_1' });
+    });
+
+    it.each(['deduct-inventory', 'payment-webhook'])(
+      '%s: a wrong captured amount raises an issue and the order is still processed',
+      async (name) => {
+        boot();
+        state.paymentFindFirst.mockResolvedValue(paid);
+
+        await state.processor?.({ name, data: captured });
+
+        expect(state.notificationsAdd).toHaveBeenCalledWith(
+          'process-order-update',
+          expect.objectContaining({ orderId: 'order_1', toStatus: 'CONFIRMED' }),
+          expect.anything()
+        );
+        expect(reconciliationIssue.create).toHaveBeenCalledWith({
+          data: expect.objectContaining({
+            issueType: 'CAPTURED_AMOUNT_MISMATCH',
+            details: expect.objectContaining({ orderId: 'order_1', capturedPaise: 100, orderTotalPaise: 9000 })
+          })
+        });
+        expect(sendTechnicalFailureAlert).toHaveBeenCalledWith(
+          expect.objectContaining({ template: 'CapturedAmountMismatch' })
+        );
+      }
+    );
+
+    it('stays quiet when the amounts agree', async () => {
+      boot();
+      state.paymentFindFirst.mockResolvedValue(paid);
+      await state.processor?.({ name: 'deduct-inventory', data: { ...captured, capturedAmountPaise: 9000 } });
+      expect(reconciliationIssue.create).not.toHaveBeenCalled();
+    });
+
+    it('a failing check never blocks the paid order', async () => {
+      boot();
+      state.paymentFindFirst.mockResolvedValue(paid);
+      reconciliationIssue.findFirst.mockRejectedValue(new Error('db blip'));
+      await expect(state.processor?.({ name: 'deduct-inventory', data: captured })).resolves.toBeUndefined();
+      expect(state.notificationsAdd).toHaveBeenCalledWith('process-order-update', expect.anything(), expect.anything());
+    });
+
+    it('carries the amount through the orphan check, so a webhook that beat confirm-prepaid is still compared', async () => {
+      boot();
+      state.paymentFindFirst.mockResolvedValue(null);
+      await state.processor?.({ name: 'deduct-inventory', data: captured });
+      const orphan = state.notificationsAdd.mock.calls.find(([name]) => name === 'orphan-capture-check');
+      expect(orphan?.[1]).toMatchObject({ capturedAmountPaise: 100, capturedCurrency: 'INR' });
+
+      state.paymentFindFirst.mockResolvedValue({ id: 'payment_late', ...paid });
+      await state.processor?.({ name: 'orphan-capture-check', data: orphan?.[1] });
+      expect(reconciliationIssue.create).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('two concurrent refund.processed events for distinct refund ids add up instead of overwriting each other', async () => {

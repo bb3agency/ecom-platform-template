@@ -27,6 +27,7 @@ import {
   type StockMovementInput
 } from '@common/inventory/apply-stock-movement';
 import { invalidateProductsListCache } from '@common/cache/products-list-cache';
+import { checkCapturedAmount } from './captured-amount-check';
 
 type OrderStatus =
   | 'PENDING_PAYMENT'
@@ -84,7 +85,14 @@ type OrderProcessingWorkerDeps = {
   redis?: Redis;
 };
 
-type PaymentWebhookJobData = {
+/** payment.captured only: what the gateway says it captured (paise). */
+type CapturedAmountJobData = {
+  capturedAmountPaise?: number;
+  capturedCurrency?: string;
+  capturedFeePaise?: number;
+};
+
+type PaymentWebhookJobData = CapturedAmountJobData & {
   event: string;
   providerOrderId: string;
   providerPaymentId: string;
@@ -144,14 +152,22 @@ export const ORPHAN_CAPTURE_CHECK_JOB = 'orphan-capture-check';
  */
 async function scheduleOrphanCaptureCheck(
   queue: { add: (name: string, data: unknown, opts?: { jobId?: string; delay?: number }) => Promise<unknown> },
-  data: { providerOrderId?: string | null; providerPaymentId?: string | null }
+  data: { providerOrderId?: string | null; providerPaymentId?: string | null } & CapturedAmountJobData
 ): Promise<void> {
   if (!data.providerOrderId || !data.providerPaymentId) {
     return;
   }
   const orphanCheck: OrphanCaptureCheckJobData = {
     providerOrderId: data.providerOrderId,
-    providerPaymentId: data.providerPaymentId
+    providerPaymentId: data.providerPaymentId,
+    // Carried along so the amount is still checked once confirm-prepaid creates the order.
+    ...(data.capturedAmountPaise !== undefined
+      ? {
+          capturedAmountPaise: data.capturedAmountPaise,
+          ...(data.capturedCurrency !== undefined ? { capturedCurrency: data.capturedCurrency } : {}),
+          ...(data.capturedFeePaise !== undefined ? { capturedFeePaise: data.capturedFeePaise } : {})
+        }
+      : {})
   };
   await queue.add(ORPHAN_CAPTURE_CHECK_JOB, orphanCheck, {
     jobId: `orphan-capture-check-${data.providerPaymentId}`,
@@ -162,7 +178,7 @@ export const ORPHAN_CAPTURE_CHECK_DELAY_MS = 45 * 60 * 1000;
 /** Refunds-queue job that refunds a capture with no local order (see refunds.worker.ts). */
 export const REFUND_ORPHAN_CAPTURE_JOB = 'refund-orphan-capture';
 
-type OrphanCaptureCheckJobData = {
+type OrphanCaptureCheckJobData = CapturedAmountJobData & {
   providerOrderId: string;
   providerPaymentId: string;
 };
@@ -370,7 +386,7 @@ export function createOrderProcessingWorker(
       }
 
       if (job.name === ORPHAN_CAPTURE_CHECK_JOB) {
-        await handleOrphanCaptureCheck(prisma, job.data as OrphanCaptureCheckJobData, refundsQueue);
+        await handleOrphanCaptureCheck(prisma, job.data as OrphanCaptureCheckJobData, refundsQueue, alertFn);
         return;
       }
 
@@ -425,6 +441,7 @@ export function createOrderProcessingWorker(
           orderProcessingQueue,
           `process-order-update:confirmed:${resolvedOrderId}`
         );
+        await verifyCapturedAmount(prisma, data, alertFn);
         return;
       }
 
@@ -463,6 +480,7 @@ export function createOrderProcessingWorker(
           orderProcessingQueue,
           `process-order-update:confirmed:${resolvedOrderId}`
         );
+        await verifyCapturedAmount(prisma, data, alertFn);
         return;
       }
 
@@ -1117,10 +1135,57 @@ async function handleProcessOrderUpdate(
   }, analyticsQueue, `analytics-${ANALYTICS_EVENT_TYPE.PURCHASE}-order-${sideEffectsTarget.id}`);
 }
 
+/**
+ * Compare what the gateway captured with what the order was sold for. Never throws: the
+ * order must be processed either way, and the 30-minute capture reconciliation repeats
+ * the comparison for every recent payment.
+ */
+async function verifyCapturedAmount(
+  prisma: RealPrismaClient,
+  data: { providerOrderId: string; providerPaymentId: string } & CapturedAmountJobData,
+  alertFn: typeof sendTechnicalFailureAlert
+): Promise<void> {
+  if (data.capturedAmountPaise === undefined) {
+    return;
+  }
+  try {
+    const payment = await prisma.payment.findFirst({
+      where: { providerOrderId: data.providerOrderId },
+      select: { orderId: true, amount: true, currency: true, order: { select: { total: true } } }
+    });
+    if (!payment) {
+      return;
+    }
+    await checkCapturedAmount({
+      prisma,
+      alert: alertFn,
+      providerPaymentId: data.providerPaymentId,
+      providerOrderId: data.providerOrderId,
+      captured: {
+        amountPaise: data.capturedAmountPaise,
+        currency: data.capturedCurrency ?? payment.currency,
+        feePaise: data.capturedFeePaise ?? null
+      },
+      recorded: {
+        orderId: payment.orderId,
+        paymentAmountPaise: payment.amount,
+        orderTotalPaise: payment.order.total,
+        currency: payment.currency
+      }
+    });
+  } catch (error) {
+    workerLog.warn(
+      { err: error, providerPaymentId: data.providerPaymentId },
+      'Captured amount check failed; the scheduled capture reconciliation repeats it'
+    );
+  }
+}
+
 async function handleOrphanCaptureCheck(
   prisma: RealPrismaClient,
   data: OrphanCaptureCheckJobData,
-  refundsQueue: RefundsQueue
+  refundsQueue: RefundsQueue,
+  alertFn: typeof sendTechnicalFailureAlert
 ): Promise<void> {
   const payment = await prisma.payment.findFirst({
     where: {
@@ -1130,6 +1195,7 @@ async function handleOrphanCaptureCheck(
   });
   if (payment) {
     // confirm-prepaid (or the old flow) recorded it in the meantime — nothing is orphaned.
+    await verifyCapturedAmount(prisma, data, alertFn);
     return;
   }
 
