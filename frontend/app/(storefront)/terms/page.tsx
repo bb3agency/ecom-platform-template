@@ -1,10 +1,11 @@
 import Link from "next/link";
 import { ChevronRight, FileText, ShoppingBag, CreditCard, AlertCircle, Scale, Mail, type LucideIcon } from "lucide-react";
-import { APP_NAME } from "@/lib/constants";
+import { mainAddress } from "@/components/storefront/page-metadata";
 import { getPublicStoreConfig } from "@/lib/storefront-settings";
 
 export const metadata = {
-  title: `Terms & Conditions — ${APP_NAME}`,
+  title: "Terms & Conditions",
+  alternates: mainAddress("/terms"),
   description:
     "Terms and conditions governing the use of the Raghava Organics storefront, placing orders, and purchasing chemical-free produce.",
 };

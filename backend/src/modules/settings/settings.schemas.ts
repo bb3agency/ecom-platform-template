@@ -1,6 +1,10 @@
 import { standardAdminErrorResponses, standardErrorResponses } from '@common/errors/error-response.schema';
 import { SELF_DELIVERY_CHARGE_MAX_PAISE } from '@common/shipping/self-delivery';
 
+// A request field that may be cleared must be declared as `type: ['integer', 'null']`, not
+// `anyOf: [integer, null]`: request bodies are type-coerced, and with `anyOf` a null
+// becomes 0 (or '') before the null branch is looked at.
+
 const emptyParamsSchema = {
   type: 'object',
   additionalProperties: false,
@@ -132,7 +136,8 @@ export const updateShippingSettingsSchema = {
   body: {
     type: 'object',
     additionalProperties: false,
-    required: ['pickupPincode', 'minOrderValuePaise'],
+    minProperties: 1,
+    // Leave a key out to keep its saved value.
     properties: {
       pickupPincode: { type: 'string', minLength: 6, maxLength: 6, pattern: '^[0-9]{6}$' },
       minOrderValuePaise: { type: 'integer', minimum: 0, maximum: 1000000000 },
@@ -140,7 +145,7 @@ export const updateShippingSettingsSchema = {
         type: 'integer',
         minimum: 0,
         maximum: SELF_DELIVERY_CHARGE_MAX_PAISE,
-        description: 'Flat delivery charge per order while the ops delivery switch is off. Omit to keep it.'
+        description: 'Flat delivery charge per order while the ops delivery switch is off.'
       }
     }
   },
@@ -211,18 +216,20 @@ export const updateStoreProfileSchema = {
     additionalProperties: false,
     minProperties: 1,
     properties: {
-      storeName: { type: 'string', maxLength: 150 },
-      websiteUrl: { type: 'string', maxLength: 1000 },
-      logoUrl: { anyOf: [{ type: 'string', maxLength: 1000 }, { type: 'null' }] },
-      contactEmail: { type: 'string', format: 'email', maxLength: 200 },
-      contactPhone: { type: 'string', maxLength: 30 },
-      gstin: { type: 'string', maxLength: 30 },
-      fssaiNumber: { type: 'string', maxLength: 30 },
-      sellerLegalName: { type: 'string', maxLength: 200 },
-      sellerAddress: { type: 'string', maxLength: 500 },
-      sellerState: { anyOf: [{ type: 'string', maxLength: 100 }, { type: 'null' }] },
-      facebookUrl: { anyOf: [{ type: 'string', maxLength: 1000 }, { type: 'null' }] },
-      instagramUrl: { anyOf: [{ type: 'string', maxLength: 1000 }, { type: 'null' }] }
+      // Null (or an empty string) clears a field; leave a field out to keep it.
+      // The service checks the form of the GSTIN, FSSAI number, phone and links.
+      storeName: { type: ['string', 'null'], maxLength: 150 },
+      websiteUrl: { type: ['string', 'null'], maxLength: 1000 },
+      logoUrl: { type: ['string', 'null'], maxLength: 1000 },
+      contactEmail: { type: ['string', 'null'], format: 'email', maxLength: 200 },
+      contactPhone: { type: ['string', 'null'], maxLength: 30 },
+      gstin: { type: ['string', 'null'], maxLength: 30 },
+      fssaiNumber: { type: ['string', 'null'], maxLength: 30 },
+      sellerLegalName: { type: ['string', 'null'], maxLength: 200 },
+      sellerAddress: { type: ['string', 'null'], maxLength: 500 },
+      sellerState: { type: ['string', 'null'], maxLength: 100 },
+      facebookUrl: { type: ['string', 'null'], maxLength: 1000 },
+      instagramUrl: { type: ['string', 'null'], maxLength: 1000 }
     }
   },
   response: {
@@ -349,7 +356,7 @@ export const updateCodSettingsSchema = {
       gstInvoicingEnabled: { type: 'boolean' },
       gstBillingEnabled: { type: 'boolean' },
       cancellationWindowHours: { type: 'integer', minimum: 1, maximum: 720 },
-      sellerState: { anyOf: [{ type: 'string', maxLength: 100 }, { type: 'null' }] }
+      sellerState: { type: ['string', 'null'], maxLength: 100 }
     }
   },
   response: {
@@ -395,7 +402,7 @@ const localDeliveryPincodeEntrySchema = {
   properties: {
     pincode: { type: 'string', minLength: 6, maxLength: 6, pattern: '^[1-9][0-9]{5}$' },
     // Per-pincode fee in paise; null/absent → store default fee applies.
-    feePaise: { anyOf: [{ type: 'integer', minimum: 0, maximum: 10000000 }, { type: 'null' }] }
+    feePaise: { type: ['integer', 'null'], minimum: 0, maximum: 10000000 }
   }
 } as const;
 
@@ -432,7 +439,7 @@ export const updateLocalDeliverySettingsSchema = {
       pincodes: { type: 'array', items: localDeliveryPincodeEntrySchema, maxItems: 500 },
       defaultFeePaise: { type: 'integer', minimum: 0, maximum: 10000000 },
       // Omit to leave unchanged; null to disable the free-above threshold.
-      freeAbovePaise: { anyOf: [{ type: 'integer', minimum: 1, maximum: 100000000 }, { type: 'null' }] },
+      freeAbovePaise: { type: ['integer', 'null'], minimum: 1, maximum: 100000000 },
       estimatedDays: { type: 'integer', minimum: 1, maximum: 7 }
     }
   },
@@ -465,7 +472,7 @@ export const updateBoxPresetsSchema = {
         maxItems: 20
       },
       // Omit to leave unchanged; send null to clear back to automatic estimation.
-      packagingWeightGrams: { anyOf: [{ type: 'integer', minimum: 1, maximum: 100000 }, { type: 'null' }] }
+      packagingWeightGrams: { type: ['integer', 'null'], minimum: 1, maximum: 100000 }
     }
   },
   response: {

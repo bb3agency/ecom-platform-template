@@ -11,7 +11,8 @@ export default defineConfig({
   },
   test: {
     environment: 'node',
-    pool: 'vmForks',
+    // As in vitest.config.ts: under vmForks a vi.mock is lost when an earlier file of the same worker loaded the module.
+    pool: 'forks',
     include: ['src/**/*.integration.test.ts', 'src/**/*.e2e.test.ts']
   }
 });

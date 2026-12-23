@@ -1,16 +1,13 @@
 "use client";
 
-import { useState } from "react";
 import { AdminShipmentsList } from "@/components/admin/AdminShipmentsList";
 import { AdminDeliveryOffNotice } from "@/components/admin/AdminDeliveryOffNotice";
 import { AdminPageHeader } from "@/components/admin/AdminPageHeader";
-import {
-  defaultDateRange,
-  type DateRange,
-} from "@/components/admin/AdminDateRangePicker";
+import { defaultDateRange } from "@/components/admin/AdminDateRangePicker";
+import { useAdminDateRange } from "@/hooks/use-admin-date-range";
 
 export default function AdminShipmentsPage() {
-  const [range, setRange] = useState<DateRange>(defaultDateRange);
+  const [range, setRange] = useAdminDateRange(defaultDateRange);
 
   return (
     <div className="flex flex-col gap-6">

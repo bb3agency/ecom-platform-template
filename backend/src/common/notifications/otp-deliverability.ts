@@ -70,13 +70,35 @@ export function isOtpChannelDeliverable(
   return toggles.whatsappEnabled && hasWhatsappCredentials(runtime);
 }
 
+/**
+ * The channels that can carry a sign-in code now. Codes by WhatsApp need the ops switch
+ * `OTP_WHATSAPP_ENABLED` as well: they use a paid template that a store may not have.
+ */
 export function getDeliverableOtpChannels(
   storeFlags: OtpChannelFlags | undefined,
   runtime: NodeJS.ProcessEnv
 ): OtpChannel[] {
   const toggles = resolveOtpNotifyToggles(storeFlags, runtime);
+  const whatsappCodesOn = parseEnabledFlag(runtime.OTP_WHATSAPP_ENABLED, false);
   const candidates = getAvailableOtpChannels(storeFlags);
-  return candidates.filter((channel) => isOtpChannelDeliverable(channel, toggles, runtime));
+  return candidates.filter(
+    (channel) => (channel !== 'whatsapp' || whatsappCodesOn) && isOtpChannelDeliverable(channel, toggles, runtime)
+  );
+}
+
+/**
+ * The Email switch in the store settings is for customer notifications. A sign-in code still goes by
+ * email: always for admins (`preferEmail`), and for customers when no other channel can carry it.
+ */
+function signInFlags(input: {
+  storeFlags?: OtpChannelFlags | undefined;
+  runtime: NodeJS.ProcessEnv;
+  preferEmail?: boolean;
+}): OtpChannelFlags | undefined {
+  if (!input.preferEmail && getDeliverableOtpChannels(input.storeFlags, input.runtime).length > 0) {
+    return input.storeFlags;
+  }
+  return { ...input.storeFlags, emailEnabled: true };
 }
 
 export function resolveOtpChannelForTemplate(input: {
@@ -87,13 +109,14 @@ export function resolveOtpChannelForTemplate(input: {
   /** Merchant admin login always uses email when it can be delivered. */
   preferEmail?: boolean;
 }): { channel: OtpChannel; availableChannels: OtpChannel[]; toggles: OtpNotifyToggles } {
-  const toggles = resolveOtpNotifyToggles(input.storeFlags, input.runtime);
-  const availableChannels = getDeliverableOtpChannels(input.storeFlags, input.runtime);
+  const flags = signInFlags(input);
+  const toggles = resolveOtpNotifyToggles(flags, input.runtime);
+  const availableChannels = getDeliverableOtpChannels(flags, input.runtime);
 
   if (availableChannels.length === 0) {
     throw new AppError(
       ERROR_CODES.VALIDATION_ERROR,
-      'OTP delivery is not configured. Enable Email in Admin → Settings → Notifications, set RESEND_API_KEY and a verified RESEND_FROM domain, ensure NOTIFY_EMAIL_ENABLED=true on API and workers, and run the notifications worker process.',
+      'OTP delivery is not configured. Set RESEND_API_KEY and a verified RESEND_FROM domain, and run the notifications worker process.',
       400
     );
   }
@@ -114,9 +137,10 @@ export function resolveOtpChannelForTemplate(input: {
  * The merchant selects a SET of channels per OTP template in Admin → Settings → Notifications
  * (`primaryNotificationChannels[templateKey]` = e.g. `['EMAIL','WHATSAPP']`). We keep the ones that
  * are actually deliverable (enabled + provider credentials present). WhatsApp for OTP carries an
- * ADDITIONAL platform kill-switch: it is only included when the ops `OTP_WHATSAPP_ENABLED` flag is
- * on (a paid-feature gate) — so a merchant toggling WhatsApp for OTP has no effect until ops enables
- * it. If nothing is configured/deliverable, we fall back to the first deliverable channel (email-first).
+ * ADDITIONAL platform kill-switch: it only counts as deliverable when the ops `OTP_WHATSAPP_ENABLED`
+ * flag is on (a paid-feature gate) — so a merchant toggling WhatsApp for OTP has no effect until ops
+ * enables it. If nothing is configured/deliverable, we fall back to the first deliverable channel
+ * (SMS, then WhatsApp, then email).
  * The same OTP (one hash) is sent to every returned channel; verifying it once consumes it.
  */
 export function resolveOtpDeliveryChannels(input: {
@@ -126,14 +150,12 @@ export function resolveOtpDeliveryChannels(input: {
   runtime: NodeJS.ProcessEnv;
   preferEmail?: boolean;
 }): { channels: OtpChannel[]; primaryChannel: OtpChannel; toggles: OtpNotifyToggles } {
-  const toggles = resolveOtpNotifyToggles(input.storeFlags, input.runtime);
-  const deliverable = getDeliverableOtpChannels(input.storeFlags, input.runtime);
-  const otpWhatsappEnabled = parseEnabledFlag(input.runtime.OTP_WHATSAPP_ENABLED, false);
+  const flags = signInFlags(input);
+  const toggles = resolveOtpNotifyToggles(flags, input.runtime);
+  const deliverable = getDeliverableOtpChannels(flags, input.runtime);
 
   const configured = resolveChannelListForTemplate(input.primaryChannels, input.templateKey);
-  let channels = configured.filter(
-    (ch) => deliverable.includes(ch) && (ch !== 'whatsapp' || otpWhatsappEnabled)
-  );
+  let channels = configured.filter((ch) => deliverable.includes(ch));
 
   // Admin login OTP (`preferEmail`) always includes email when deliverable — a security floor so a
   // misconfigured routing can never lock an admin out of their email OTP; configured extras stay.
@@ -150,7 +172,7 @@ export function resolveOtpDeliveryChannels(input: {
     if (!fallback) {
       throw new AppError(
         ERROR_CODES.VALIDATION_ERROR,
-        'OTP delivery is not configured. Enable Email in Admin → Settings → Notifications, set RESEND_API_KEY and a verified RESEND_FROM domain, ensure NOTIFY_EMAIL_ENABLED=true on API and workers, and run the notifications worker process.',
+        'OTP delivery is not configured. Set RESEND_API_KEY and a verified RESEND_FROM domain, and run the notifications worker process.',
         400
       );
     }

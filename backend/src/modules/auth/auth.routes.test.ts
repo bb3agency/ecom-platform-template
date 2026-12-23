@@ -1,14 +1,17 @@
-import Fastify from 'fastify';
+import Fastify, { type InjectOptions } from 'fastify';
 import { Role } from '@prisma/client';
 import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
 import crypto from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { registerRateLimitPlugin } from '@common/plugins/rate-limit.plugin';
 import { registerAuthRoutes } from './auth.routes';
 import { AuthService } from './auth.service';
 import { adminInviteCreateSchema } from './auth.schemas';
+import { fakeCounterMulti } from '@common/redis/window-counter.fake';
 
 interface MockError {
   statusCode?: number;
@@ -37,6 +40,10 @@ function createApp() {
   const refreshFindMany = vi.fn(async () => []);
   const refreshUpdateMany = vi.fn(async () => ({ count: 1 }));
   app.decorate('prisma', {
+    $queryRaw: async () => [],
+    async $transaction(run: (tx: unknown) => Promise<unknown>) {
+      return run(this);
+    },
     refreshToken: {
       findMany: refreshFindMany,
       updateMany: refreshUpdateMany
@@ -55,6 +62,9 @@ function createApp() {
     set: vi.fn(async () => 'OK'),
     del: vi.fn(async () => 1),
     ttl: vi.fn(async () => -1),
+    multi() {
+      return fakeCounterMulti(this);
+    },
     incr: vi.fn(async () => 1),
     expire: vi.fn(async () => 1)
   } as unknown as NonNullable<Parameters<typeof app.decorate>[1]>);
@@ -101,6 +111,10 @@ function createAdminLoginApp(userRecord: Record<string, unknown> | null) {
   });
 
   app.decorate('prisma', {
+    $queryRaw: async () => [],
+    async $transaction(run: (tx: unknown) => Promise<unknown>) {
+      return run(this);
+    },
     user: {
       findUnique: userFindUnique,
       findFirst: vi.fn(async () => null)
@@ -132,6 +146,9 @@ function createAdminLoginApp(userRecord: Record<string, unknown> | null) {
     set: redisSet,
     del: redisDel,
     ttl: vi.fn(async () => -1),
+    multi() {
+      return fakeCounterMulti(this);
+    },
     incr: vi.fn(async () => 1),
     expire: vi.fn(async () => 1)
   } as unknown as NonNullable<Parameters<typeof app.decorate>[1]>);
@@ -230,6 +247,38 @@ describe('auth routes logout role handling', () => {
     expect(response.json()).toEqual({ message: 'Logged out successfully' });
     expect(response.headers['set-cookie']).toContain('refresh_token=');
 
+    await app.close();
+  });
+
+  it('signs out after the access token has expired: ends that session and clears the cookie', async () => {
+    vi.stubEnv('JWT_REFRESH_SECRET', 'logout-test-secret');
+    const { app, mocks } = createApp();
+    app.addHook('onRequest', async (request) => {
+      (request as unknown as { jwtVerify: () => Promise<void> }).jwtVerify = async () => {
+        throw new Error('token expired');
+      };
+    });
+    await registerAuthRoutes(app);
+    const cookie = jwt.sign({ sub: 'user-1', sid: 'session-1', jti: 'j' }, 'logout-test-secret', { algorithm: 'HS256' });
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/logout',
+      headers: { cookie: `refresh_token=${cookie}` },
+      payload: {}
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['set-cookie']).toContain('Max-Age=0');
+    expect(mocks.refreshUpdateMany).toHaveBeenCalledTimes(1);
+    expect(mocks.refreshUpdateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { userId: 'user-1', sessionId: 'session-1', revokedAt: null } })
+    );
+
+    const withoutCookie = await app.inject({ method: 'POST', url: '/api/v1/auth/logout', payload: {} });
+    expect(withoutCookie.statusCode).toBe(200);
+    expect(withoutCookie.headers['set-cookie']).toContain('Max-Age=0');
+    expect(mocks.refreshUpdateMany).toHaveBeenCalledTimes(1);
     await app.close();
   });
 
@@ -619,6 +668,28 @@ describe('auth routes admin login OTP (deactivated admin)', () => {
   });
 });
 
+describe('auth routes limits per address', () => {
+  it('reading how codes are sent is not counted with the few sign-ins of an address (L9-1)', async () => {
+    const { app } = createApp();
+    await registerRateLimitPlugin(app);
+    await registerAuthRoutes(app);
+    vi.spyOn(AuthService.prototype, 'getCustomerOtpChannelConfig').mockResolvedValue({ channel: 'sms', availableChannels: ['sms'] });
+    vi.spyOn(AuthService.prototype, 'sendOtp').mockResolvedValue({ expiresAt: new Date().toISOString() } as never);
+    const refused = async (times: number, request: InjectOptions) => {
+      let count = 0;
+      for (let i = 0; i < times; i += 1) {
+        if ((await app.inject(request)).statusCode === 429) count += 1;
+      }
+      return count;
+    };
+    expect(await refused(305, { method: 'GET', url: '/api/v1/auth/otp-channel' })).toBe(5);
+    // Asking for a code keeps its own.
+    expect(await refused(8, { method: 'POST', url: '/api/v1/auth/send-otp', payload: { phone: '9876543210' } })).toBe(2);
+    vi.restoreAllMocks();
+    await app.close();
+  });
+});
+
 describe('auth routes password reset', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -681,7 +752,8 @@ describe('auth routes password reset', () => {
       adminUserInvite: { findMany: vi.fn(async () => []), count: vi.fn(async () => 0) },
       adminPermissionGrant: { findMany: vi.fn(async () => []) },
       opsUser: { findMany: vi.fn(async () => []) },
-      opsConfigSecret: { findMany: vi.fn(async () => []) }
+      opsConfigSecret: { findMany: vi.fn(async () => []) },
+      $queryRaw: vi.fn(async () => [])
     };
 
     const app = Fastify();
@@ -709,6 +781,9 @@ describe('auth routes password reset', () => {
       set: vi.fn(async () => 'OK'),
       del: vi.fn(async () => 1),
       ttl: vi.fn(async () => -1),
+      multi() {
+        return fakeCounterMulti(this);
+      },
       incr: vi.fn(async () => 1),
       expire: vi.fn(async () => 1)
     } as unknown as NonNullable<Parameters<typeof app.decorate>[1]>);

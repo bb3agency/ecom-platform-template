@@ -4,6 +4,7 @@ import {
   computeRequiredOpsConfigKeys,
   findMissingStrictOpsConfigKeys,
   isOpsConfigBootstrapKey,
+  isOpsConfigKnownKey,
   isOpsConfigMutableKey,
   isOpsConfigRuntimeOverlayKey,
   isOpsConfigSecretKey,
@@ -29,14 +30,22 @@ describe('ops config contract', () => {
     expect(isOpsConfigRuntimeOverlayKey('CLIENT_ID')).toBe(false);
   });
 
+  it.each([
+    'DELHIVERY_WEBHOOK_ALLOWLIST_CIDR',
+    'SHIPROCKET_WEBHOOK_ALLOWLIST_CIDR',
+    'SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS',
+    'SHIPPING_PROVIDER_FAILOVER_ENABLED',
+    'EMAIL_PROVIDER'
+  ])('%s is not offered: no code reads it', (key) => {
+    expect(isOpsConfigKnownKey(key)).toBe(false);
+  });
+
   it('SHIPPING_PROVIDER is not mutable via ops (routing is credential-based)', () => {
     expect(isOpsConfigMutableKey('SHIPPING_PROVIDER')).toBe(false);
     expect(isOpsConfigRuntimeOverlayKey('SHIPPING_PROVIDER')).toBe(false);
   });
 
   it('newly added dbOverlay keys are correctly classified as mutable runtime overlay keys', () => {
-    expect(isOpsConfigMutableKey('EMAIL_PROVIDER')).toBe(true);
-    expect(isOpsConfigRuntimeOverlayKey('EMAIL_PROVIDER')).toBe(true);
     expect(isOpsConfigMutableKey('REPLAY_AUDIT_RETENTION_DAYS')).toBe(true);
     expect(isOpsConfigRuntimeOverlayKey('REPLAY_AUDIT_RETENTION_DAYS')).toBe(true);
     expect(isOpsConfigMutableKey('TRUSTED_PROXY_ALLOWLIST_CIDR')).toBe(true);
@@ -44,6 +53,13 @@ describe('ops config contract', () => {
     // WhatsApp-notification shipping surcharge is operator-tunable via Ops UI (DB overlay, restart to apply)
     expect(isOpsConfigMutableKey('SHIPPING_NOTIFICATION_SURCHARGE_PAISE')).toBe(true);
     expect(isOpsConfigRuntimeOverlayKey('SHIPPING_NOTIFICATION_SURCHARGE_PAISE')).toBe(true);
+  });
+
+  it('says that Delhivery updates need the webhook token (K6-4)', () => {
+    const items = OPS_CONFIG_OVERVIEW_GROUPS.flatMap((group) => group.items);
+    const note = items.find((item) => item.key === 'DELHIVERY_WEBHOOK_TOKEN')?.note;
+    expect(note).toMatch(/^Required for Delhivery status updates/);
+    expect(note).toContain('every update from Delhivery is refused');
   });
 
   it('exposes expected mutable keys in allowlist', () => {
@@ -317,7 +333,6 @@ describe('ops config contract', () => {
     // Ops UI editor can prefill the field with the saved value.
     it.each([
       ['SHIPPING_PROVIDER'],
-      ['SHIPPING_PROVIDER_FAILOVER_ENABLED'],
       ['SHIPPING_CB_FAILURE_THRESHOLD'],
       ['SHIPPING_CB_COOLDOWN_MS'],
       ['SHIPPING_WEBHOOK_ALLOWLIST_CIDR'],
@@ -329,17 +344,13 @@ describe('ops config contract', () => {
       ['RAZORPAY_WEBHOOK_MAX_SKEW_SECONDS'],
       ['DELHIVERY_BASE_URL'],
       ['DELHIVERY_PICKUP_PINCODE'],
-      ['DELHIVERY_WEBHOOK_ALLOWLIST_CIDR'],
       ['DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS'],
       ['SHIPROCKET_BASE_URL'],
       ['SHIPROCKET_PICKUP_PINCODE'],
       ['SHIPROCKET_PICKUP_LOCATION'],
-      ['SHIPROCKET_WEBHOOK_ALLOWLIST_CIDR'],
-      ['SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS'],
       ['NOTIFY_EMAIL_ENABLED'],
       ['NOTIFY_SMS_ENABLED'],
       ['NOTIFY_WHATSAPP_ENABLED'],
-      ['EMAIL_PROVIDER'],
       ['SMS_PROVIDER'],
       ['MSG91_SENDER_ID'],
       ['MSG91_ROUTE'],
@@ -377,7 +388,6 @@ describe('ops config contract', () => {
     // integer threshold ending in `_SECONDS` must NOT be confused with the
     // `_SECRET` substring matcher.
     it('does NOT confuse _SECONDS suffix with _SECRET pattern', () => {
-      expect(isOpsConfigSecretKey('SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS')).toBe(false);
       expect(isOpsConfigSecretKey('DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS')).toBe(false);
       expect(isOpsConfigSecretKey('RAZORPAY_WEBHOOK_MAX_SKEW_SECONDS')).toBe(false);
       expect(isOpsConfigSecretKey('OPS_BROWSER_SESSION_TTL_SECONDS')).toBe(false);

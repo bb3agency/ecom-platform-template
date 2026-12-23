@@ -4,6 +4,7 @@ import Link from "next/link";
 import { Suspense, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { AlertCircle, CheckCircle, Package, ArrowRight, ShoppingBag } from "lucide-react";
+import { AccountScope } from "@/components/auth/AccountScope";
 import { useAuthStore } from "@/stores/auth";
 import { getMyOrder, type OrderSummary } from "@/lib/orders-api";
 import { formatPrice } from "@/lib/format-price";
@@ -13,21 +14,22 @@ import {
   CHECKOUT_OUTCOME_PARAM,
   getNotCompletedCopy,
   getOrderRefundNotice,
+  isOrderDetailLoading,
   resolveCheckoutOutcome,
   shouldTrackPurchase,
   type OrderLoadState,
 } from "@/lib/checkout-outcome";
 
 interface OrderNotCompletedProps {
-  orderId: string | null;
   order: OrderSummary | null;
+  loading: boolean;
 }
 
 /**
  * Paid, but the order could not be completed (coupon or stock ran out after
  * payment). The backend cancelled it and started a full refund automatically.
  */
-function OrderNotCompleted({ orderId, order }: OrderNotCompletedProps) {
+function OrderNotCompleted({ order, loading }: OrderNotCompletedProps) {
   const refundAmount = order
     ? (getOrderRefundNotice(order)?.amountPaise ?? order.payment?.amount ?? order.total)
     : null;
@@ -60,7 +62,7 @@ function OrderNotCompleted({ orderId, order }: OrderNotCompletedProps) {
             </div>
           ) : null}
         </div>
-      ) : orderId ? (
+      ) : loading ? (
         <div className="mb-8 rounded-2xl border border-border bg-muted p-5">
           <p className="text-sm text-muted-foreground">Loading order details…</p>
         </div>
@@ -75,6 +77,7 @@ function SuccessContent() {
   const outcomeParam = searchParams.get(CHECKOUT_OUTCOME_PARAM);
   const accessToken = useAuthStore((s) => s.accessToken);
   const userId = useAuthStore((s) => s.user?.id);
+  const hasEmail = useAuthStore((s) => Boolean(s.user?.email));
   const sessionStatus = useAuthStore((s) => s.storefrontSessionStatus);
   const [order, setOrder] = useState<OrderSummary | null>(null);
   const [orderLoad, setOrderLoad] = useState<OrderLoadState>("loading");
@@ -83,6 +86,8 @@ function SuccessContent() {
     orderStatus: order?.status,
     orderLoad,
   });
+
+  const detailLoading = isOrderDetailLoading(orderId, orderLoad);
 
   // Once per order, after the session check settles (userId undefined → set
   // on a hard load used to send PURCHASE twice) and only once the order is
@@ -120,7 +125,7 @@ function SuccessContent() {
     <div className="flex flex-col bg-secondary min-h-screen items-center justify-center py-16 px-4">
       <div className="mx-auto w-full max-w-lg rounded-[24px] bg-card p-8 shadow-sm text-center">
         {outcome === "not-completed" ? (
-          <OrderNotCompleted orderId={orderId} order={order} />
+          <OrderNotCompleted order={order} loading={detailLoading} />
         ) : (
           <>
             {/* Success icon */}
@@ -134,7 +139,10 @@ function SuccessContent() {
               Order Placed!
             </h1>
             <p className="mb-6 text-sm font-medium text-muted-foreground">
-              Thank you for your order. We&apos;ll send you a confirmation email shortly.
+              Thank you for your order.{" "}
+              {hasEmail
+                ? "We'll send you a confirmation email shortly."
+                : "You can follow it under My orders."}
             </p>
 
             {order ? (
@@ -175,7 +183,7 @@ function SuccessContent() {
                   </div>
                 </div>
               </div>
-            ) : orderId ? (
+            ) : detailLoading ? (
               <div className="mb-8 rounded-[16px] border border-border bg-muted p-5">
                 <p className="text-sm text-muted-foreground">Loading order details…</p>
               </div>
@@ -215,7 +223,9 @@ export default function CheckoutSuccessPage() {
         </div>
       }
     >
-      <SuccessContent />
+      <AccountScope>
+        <SuccessContent />
+      </AccountScope>
     </Suspense>
   );
 }

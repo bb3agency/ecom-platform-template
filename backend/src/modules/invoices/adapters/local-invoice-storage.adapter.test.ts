@@ -6,9 +6,9 @@ const readFileMock = vi.fn();
 
 vi.mock('fs', () => ({
   promises: {
-    mkdir: (...args: unknown[]) => mkdirMock(...args),
-    writeFile: (...args: unknown[]) => writeFileMock(...args),
-    readFile: (...args: unknown[]) => readFileMock(...args)
+    mkdir: (...args: unknown[]) => mkdirMock(...args) as unknown,
+    writeFile: (...args: unknown[]) => writeFileMock(...args) as unknown,
+    readFile: (...args: unknown[]) => readFileMock(...args) as unknown
   }
 }));
 

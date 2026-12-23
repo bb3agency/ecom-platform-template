@@ -91,7 +91,8 @@ describe('OrdersService createOrder — COD', () => {
       orderItem: { create: vi.fn().mockResolvedValue(undefined) },
       outboxMessage: { create: vi.fn().mockResolvedValue(undefined) },
       orderStatusHistory: { create: vi.fn().mockResolvedValue(undefined), findFirst: vi.fn().mockResolvedValue(null) },
-      cartItem: { deleteMany: vi.fn().mockResolvedValue(undefined) },
+      cartItem: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+      inventory: { findMany: vi.fn().mockResolvedValue([{ variantId: 'v1', quantity: 5 }]) },
       payment: { create: vi.fn().mockResolvedValue({ id: 'pay_1' }) }
     };
   }
@@ -101,6 +102,7 @@ describe('OrdersService createOrder — COD', () => {
     const fastify = {
       prisma: {
         order: { count: vi.fn().mockResolvedValue(0) },
+        cart: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ minOrderValuePaise: 0 }) },
         address: { findFirst: vi.fn().mockResolvedValue({ id: 'addr_1', userId: 'user_1', pincode: '500001', fullName: 'Test', phone: '9999999999', line1: 'L1', city: 'Hyd', state: 'TG', line2: null }) },
         $transaction: vi.fn().mockImplementation(async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx))
@@ -121,6 +123,7 @@ describe('OrdersService createOrder — COD', () => {
     const fastify = {
       prisma: {
         order: { count: vi.fn().mockResolvedValue(0) },
+        cart: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ minOrderValuePaise: 0 }) },
         address: { findFirst: vi.fn().mockResolvedValue({ id: 'addr_1', userId: 'user_1', pincode: '500001', fullName: 'Test', phone: '9999999999', line1: 'L1', city: 'Hyd', state: 'TG', line2: null }) },
         $transaction: vi.fn().mockImplementation(async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx))
@@ -145,6 +148,7 @@ describe('OrdersService createOrder — COD', () => {
       new OrdersService({
         prisma: {
           order: { count: vi.fn().mockResolvedValue(0) },
+          cart: { findUnique: vi.fn().mockResolvedValue(null) },
           storeSettings: { findUnique: vi.fn().mockResolvedValue({ minOrderValuePaise: 0 }) },
           address: tx.address,
           $transaction: vi.fn().mockImplementation(async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx))
@@ -224,6 +228,7 @@ describe('OrdersService createOrder — COD', () => {
       const fastify = {
         prisma: {
           order: { count: vi.fn().mockResolvedValue(0) },
+          cart: { findUnique: vi.fn().mockResolvedValue(null) },
           storeSettings: { findUnique: mockStoreSettingsFindUnique({ minOrderValuePaise: 0 }, true) },
           address: {
             findFirst: vi.fn().mockResolvedValue({
@@ -266,6 +271,7 @@ describe('OrdersService createOrder — COD', () => {
     const fastify = {
       prisma: {
         order: { count: vi.fn().mockResolvedValue(0) },
+        cart: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ minOrderValuePaise: 0 }) },
         address: { findFirst: vi.fn().mockResolvedValue({ id: 'addr_1', userId: 'user_1', pincode: '500001', fullName: 'Test', phone: '9999999999', line1: 'L1', city: 'Hyd', state: 'TG', line2: null }) },
         $transaction: vi.fn().mockImplementation(async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx))
@@ -375,15 +381,16 @@ describe('OrdersService retryPayment', () => {
         cart: {
           findFirst: vi.fn().mockResolvedValue({ id: 'cart_1', items: [] })
         },
-        inventory: { findUnique: vi.fn().mockResolvedValue({ quantity: 5 }) },
-        cartReservation: {
-          aggregate: vi.fn().mockResolvedValue({ _sum: { quantity: null } }),
-          upsert: reservationUpsert
-        },
         $transaction: vi.fn().mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
           fn({
             order: { updateMany: orderUpdateMany },
-            orderStatusHistory: { create: historyCreate }
+            orderStatusHistory: { create: historyCreate },
+            $queryRaw: vi.fn().mockResolvedValue([]),
+            inventory: { findUnique: vi.fn().mockResolvedValue({ quantity: 5 }) },
+            cartReservation: {
+              aggregate: vi.fn().mockResolvedValue({ _sum: { quantity: null } }),
+              upsert: reservationUpsert
+            }
           })
         ),
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ minOrderValuePaise: 0 }) }
@@ -459,16 +466,22 @@ describe('OrdersService retryPayment', () => {
             .mockResolvedValueOnce({
               coupons: [],
               items: [{ variantId: 'variant_2', quantity: 1 }]
-            })
+            }),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 })
         },
         cart: {
           findFirst: vi.fn().mockResolvedValue({ id: 'cart_1', items: [] })
         },
-        inventory: { findUnique: vi.fn().mockResolvedValue({ quantity: 5 }) },
-        cartReservation: {
-          aggregate: vi.fn().mockResolvedValue({ _sum: { quantity: null } }),
-          upsert: reservationUpsert
-        },
+        $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) =>
+          fn({
+            $queryRaw: vi.fn().mockResolvedValue([]),
+            inventory: { findUnique: vi.fn().mockResolvedValue({ quantity: 5 }) },
+            cartReservation: {
+              aggregate: vi.fn().mockResolvedValue({ _sum: { quantity: null } }),
+              upsert: reservationUpsert
+            }
+          })
+        ),
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ minOrderValuePaise: 0 }) }
       },
       log: baseLog(),
@@ -513,8 +526,8 @@ describe('OrdersService createReturnRequest', () => {
     userId: 'user_1',
     status: OrderStatus.DELIVERED,
     items: [
-      { id: 'oi_1', quantity: 2 },
-      { id: 'oi_2', quantity: 1 }
+      { id: 'oi_1', quantity: 2, productName: 'Rice' },
+      { id: 'oi_2', quantity: 1, productName: 'Oil' }
     ],
     payment: { id: 'pay_1', status: PaymentStatus.CAPTURED }
   };
@@ -584,7 +597,11 @@ describe('OrdersService createReturnRequest', () => {
     const request = (quantity: number) =>
       service.createReturnRequest('user_1', 'order_1', { items: [{ orderItemId: 'oi_1', quantity }], reason: 'damaged' });
 
-    await expect(request(2)).rejects.toMatchObject({ code: 'VALIDATION_ERROR', statusCode: 400 });
+    await expect(request(2)).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+      statusCode: 400,
+      message: 'You cannot return 2 of Rice. 1 can still be returned.'
+    });
     expect(returnRequestCreate).not.toHaveBeenCalled();
     await expect(request(1)).resolves.toMatchObject({ id: 'rr_2' });
   });
@@ -727,15 +744,26 @@ describe('OrdersService createReturnRequest', () => {
 describe('OrdersService admin return-request operations', () => {
   beforeEach(() => vi.clearAllMocks());
 
+  const outboxCreate = vi.fn(async (_args: { data: { queueName: string; jobName: string; payload: unknown } }) => undefined);
+  /** The decision and its message are saved in one transaction. */
+  const inTransaction = (delegates: Record<string, unknown>) => {
+    const prisma = {
+      ...delegates,
+      outboxMessage: { create: outboxCreate },
+      $transaction: async (run: (tx: unknown) => Promise<unknown>) => run(prisma)
+    };
+    return prisma;
+  };
+
   it('rejects invalid status transitions (terminal states are immutable)', async () => {
     const returnRequestUpdate = vi.fn();
     const fastify = {
-      prisma: {
+      prisma: inTransaction({
         returnRequest: {
           findUnique: vi.fn().mockResolvedValue({ id: 'rr_1', orderId: 'order_1', status: 'REJECTED' }),
-          update: returnRequestUpdate
+          updateMany: returnRequestUpdate
         }
-      },
+      }),
       log: baseLog(),
       queues: baseQueues(),
       redis: { set: vi.fn() }
@@ -748,12 +776,12 @@ describe('OrdersService admin return-request operations', () => {
   });
 
   it('notifies the customer via multi-channel routing when the return status changes', async () => {
-    const queues = baseQueues();
     const fastify = {
-      prisma: {
+      prisma: inTransaction({
         returnRequest: {
           findUnique: vi.fn().mockResolvedValue({ id: 'rr_1', orderId: 'order_1', status: 'REQUESTED' }),
-          update: vi.fn().mockResolvedValue({
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+          findUniqueOrThrow: vi.fn().mockResolvedValue({
             id: 'rr_1',
             orderId: 'order_1',
             status: 'APPROVED',
@@ -767,30 +795,119 @@ describe('OrdersService admin return-request operations', () => {
             user: { email: 'c@example.com', phone: '9999999999' }
           })
         }
-      },
+      }),
       log: baseLog(),
-      queues,
+      queues: baseQueues(),
       redis: { set: vi.fn() }
     } as unknown as FastifyInstance;
     const service = new OrdersService(fastify);
     await service.adminUpdateReturnRequest('admin_1', 'rr_1', { status: 'APPROVED', adminNote: 'ok' });
     // send-primary honours the merchant's per-template channel toggles (email/WhatsApp/SMS)
     // and carries BOTH identifiers so any enabled channel can deliver.
-    expect(queues.notifications.add).toHaveBeenCalledWith(
-      'send-primary',
-      expect.objectContaining({
-        email: 'c@example.com',
-        phone: '9999999999',
-        template: 'ReturnRequestUpdate',
-        data: expect.objectContaining({
-          orderNumber: 'ORD-K4MQ-2F9X',
-          returnStatus: 'APPROVED',
-          returnStatusLine: expect.stringContaining('approved'),
-          note: 'ok'
-        })
+    expect(outboxCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        queueName: 'notifications',
+        jobName: 'send-primary',
+        jobId: expect.stringMatching(/^return-request-update-rr_1-APPROVED-\d+$/),
+        payload: {
+          email: 'c@example.com',
+          phone: '9999999999',
+          template: 'ReturnRequestUpdate',
+          data: {
+            orderNumber: 'ORD-K4MQ-2F9X',
+            orderId: 'ORD-K4MQ-2F9X',
+            returnStatus: 'APPROVED',
+            returnStatusLine: expect.stringContaining('approved'),
+            note: 'ok'
+          }
+        }
+      })
+    });
+  });
+
+  it.each([
+    ['the stored note when the request leaves it out', { stored: 'Bring the box [admin:admin_9]', sent: undefined, mailed: 'Bring the box' }],
+    ['no note once it was cleared', { stored: 'Bring the box [admin:admin_9]', sent: '', mailed: undefined }],
+    ['no note when none was ever written', { stored: 'Updated by admin [admin:admin_9]', sent: undefined, mailed: undefined }]
+  ])('mails %s (F7-3)', async (_name, { stored, sent, mailed }) => {
+    const row = { id: 'rr_1', orderId: 'order_1', adminNote: stored, updatedAt: new Date() };
+    const service = new OrdersService({
+      prisma: inTransaction({
+        returnRequest: {
+          findUnique: vi.fn().mockResolvedValue({ ...row, status: 'REQUESTED' }),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+          findUniqueOrThrow: vi.fn().mockResolvedValue({ ...row, status: 'APPROVED' })
+        },
+        order: { findUnique: vi.fn().mockResolvedValue({ orderNumber: 'ORD-1', user: { email: 'c@example.com', phone: null } }) }
       }),
-      expect.anything()
-    );
+      log: baseLog(),
+      queues: baseQueues(),
+      redis: { set: vi.fn() }
+    } as unknown as FastifyInstance);
+    await service.adminUpdateReturnRequest('admin_1', 'rr_1', {
+      status: 'APPROVED',
+      ...(sent === undefined ? {} : { adminNote: sent })
+    });
+    const message = outboxCreate.mock.calls[0]![0].data.payload as { data: { note?: string } };
+    expect(message.data.note).toBe(mailed);
+  });
+
+  it.each([
+    ['ok [admin:admin_1]', 'ok [admin:admin_2]'],
+    ['ok [admin:admin_1] [admin:admin_1]', 'ok [admin:admin_2]'],
+    ['Updated by admin [admin:admin_1]', 'Updated by admin [admin:admin_2]'],
+    ['[admin:admin_1]', 'Updated by admin [admin:admin_2]'],
+    ['ok', 'ok [admin:admin_2]']
+  ])('saving the note "%s" again stores one admin tag', async (submitted, stored) => {
+    const updateMany = vi.fn(async (_args: { data: { adminNote: string } }) => ({ count: 1 }));
+    const service = new OrdersService({
+      prisma: inTransaction({
+        returnRequest: {
+          findUnique: vi.fn().mockResolvedValue({ id: 'rr_1', orderId: 'order_1', status: 'APPROVED' }),
+          updateMany,
+          findUniqueOrThrow: vi.fn(async () => ({
+            id: 'rr_1',
+            orderId: 'order_1',
+            status: 'APPROVED',
+            updatedAt: new Date()
+          }))
+        },
+        order: { findUnique: vi.fn().mockResolvedValue({ orderNumber: 'ORD-1', user: { email: 'c@example.com' } }) }
+      }),
+      log: baseLog(),
+      queues: baseQueues(),
+      redis: { set: vi.fn() }
+    } as unknown as FastifyInstance);
+
+    await service.adminUpdateReturnRequest('admin_2', 'rr_1', { status: 'APPROVED', adminNote: submitted });
+
+    expect(updateMany.mock.calls[0]?.[0].data.adminNote).toBe(stored);
+  });
+
+  it.each([
+    ['left out', undefined, 'Refund by UPI [admin:admin_1]', 'Refund by UPI [admin:admin_2]'],
+    ['left out while none is stored', undefined, null, 'Updated by admin [admin:admin_2]'],
+    ['sent empty', '', 'Refund by UPI [admin:admin_1]', 'Updated by admin [admin:admin_2]']
+  ])('a note that is %s keeps or clears the stored one (B5-5)', async (_label, adminNote, before, after) => {
+    const row = { id: 'rr_1', orderId: 'order_1', status: 'REQUESTED', adminNote: before as string | null, updatedAt: new Date() };
+    const service = new OrdersService({
+      prisma: inTransaction({
+        returnRequest: {
+          findUnique: vi.fn(async () => ({ ...row })),
+          updateMany: vi.fn(async ({ data }: { data: Partial<typeof row> }) => ({ count: Object.assign(row, data) ? 1 : 0 })),
+          findUniqueOrThrow: vi.fn(async () => ({ ...row }))
+        },
+        order: { findUnique: vi.fn().mockResolvedValue({ orderNumber: 'ORD-1', user: { email: 'c@example.com' } }) }
+      }),
+      log: baseLog(),
+      queues: baseQueues(),
+      redis: { set: vi.fn() }
+    } as unknown as FastifyInstance);
+    await service.adminUpdateReturnRequest('admin_2', 'rr_1', {
+      status: 'APPROVED',
+      ...(adminNote !== undefined ? { adminNote } : {})
+    });
+    expect(row).toMatchObject({ status: 'APPROVED', adminNote: after });
   });
 
   it('throws NOT_FOUND when admin updates missing return request', async () => {
@@ -812,7 +929,8 @@ describe('OrdersService admin return-request operations', () => {
   });
 
   it('updates return request status with admin attribution', async () => {
-    const returnRequestUpdate = vi.fn().mockResolvedValue({
+    const returnRequestUpdate = vi.fn().mockResolvedValue({ count: 1 });
+    const stored = vi.fn().mockResolvedValue({
       id: 'rr_1',
       orderId: 'order_1',
       status: 'APPROVED',
@@ -820,13 +938,14 @@ describe('OrdersService admin return-request operations', () => {
       updatedAt: new Date()
     });
     const fastify = {
-      prisma: {
+      prisma: inTransaction({
         returnRequest: {
           findUnique: vi.fn().mockResolvedValue({ id: 'rr_1', orderId: 'order_1', status: 'REQUESTED' }),
-          update: returnRequestUpdate
+          updateMany: returnRequestUpdate,
+          findUniqueOrThrow: stored
         },
         order: { findUnique: vi.fn().mockResolvedValue({ orderNumber: 'ORD-1', user: { email: 'c@example.com' } }) }
-      },
+      }),
       log: baseLog(),
       queues: baseQueues(),
       redis: { set: vi.fn() }
@@ -841,13 +960,35 @@ describe('OrdersService admin return-request operations', () => {
     expect(result.status).toBe('APPROVED');
     expect(returnRequestUpdate).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { id: 'rr_1' },
+        where: { id: 'rr_1', status: 'REQUESTED' },
         data: expect.objectContaining({
           status: 'APPROVED',
           adminNote: expect.stringContaining('[admin:admin_1]')
         })
       })
     );
+  });
+
+  it('refuses to save over a return that another admin settled meanwhile', async () => {
+    const service = new OrdersService({
+      prisma: inTransaction({
+        returnRequest: {
+          findUnique: vi.fn().mockResolvedValue({ id: 'rr_1', orderId: 'order_1', status: 'PICKED_UP' }),
+          // The row is REFUNDED by now, so nothing matches the status that was read.
+          updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+          update: vi.fn().mockResolvedValue({ id: 'rr_1', orderId: 'order_1', status: 'PICKED_UP', updatedAt: new Date() })
+        },
+        order: { findUnique: vi.fn().mockResolvedValue({ orderNumber: 'ORD-1', user: { email: 'c@example.com' } }) }
+      }),
+      log: baseLog(),
+      queues: baseQueues(),
+      redis: { set: vi.fn() }
+    } as unknown as FastifyInstance);
+
+    await expect(
+      service.adminUpdateReturnRequest('admin_1', 'rr_1', { status: 'PICKED_UP', adminNote: 'late note' })
+    ).rejects.toMatchObject({ code: 'CONFLICT', statusCode: 409 });
+    expect(outboxCreate).not.toHaveBeenCalled();
   });
 
   it('lists return requests with mapped customer payload', async () => {
@@ -931,7 +1072,7 @@ describe('OrdersService cancelMyOrder — cancellation window', () => {
           .fn()
           .mockResolvedValue({ quantity: 5, lowStockThreshold: 0, lowStockAlerted: false })
       },
-      inventoryAdjustment: { create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
+      inventoryAdjustment: { findUnique: async () => null, create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
       couponUsage: {
         findMany: vi.fn().mockResolvedValue([]),
         delete: vi.fn().mockResolvedValue(undefined)

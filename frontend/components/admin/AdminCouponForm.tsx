@@ -18,14 +18,26 @@ import { useAdminAuth } from "@/contexts/admin-auth-context";
 import { useAdminDelivery } from "@/contexts/admin-delivery-context";
 import { shouldOfferFreeShippingCoupon } from "@/lib/delivery-mode";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
+import { useModalFocus } from "@/hooks/use-modal-focus";
 import type {
   AdminCouponListItem,
   AdminCreateCouponInput,
   AdminUpdateCouponInput,
 } from "@/lib/admin-api";
+import {
+  couponUpdateLimits,
+  couponValueError,
+  MAX_COUPON_PERCENTAGE,
+  minOrderError,
+  usageLimitError,
+} from "@/lib/admin-coupon-form";
+import { changedFields } from "@/lib/admin-changed-fields";
+import { parseRupeesToPaise } from "@/lib/admin-product-pricing";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { createIdempotencyKey } from "@/lib/idempotency";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
+import { createRetryableAction } from "@/lib/retryable-action";
+import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -42,21 +54,83 @@ function fromLocalDatetimeValue(value: string): string {
   return new Date(value).toISOString();
 }
 
-/** Parse rupees string → paise integer */
-function rupeesToPaise(val: string): number {
-  const n = parseFloat(val.replace(/,/g, ""));
-  return Number.isNaN(n) ? 0 : Math.round(n * 100);
-}
-
 /** Paise → display rupees string (no symbol) */
 function paiseToRupees(paise: number): string {
   if (!paise) return "";
   return (paise / 100).toFixed(paise % 100 === 0 ? 0 : 2);
 }
 
+/**
+ * The inputs of the form as they stand. The number boxes are text boxes: a number box hands over
+ * text it cannot read as "", which here means "no minimum" or "unlimited".
+ */
+interface CouponInputs {
+  code: string;
+  type: AdminCreateCouponInput["type"];
+  value: string;
+  minOrderRupees: string;
+  maxUsesTotal: string;
+  maxUsesPerUser: string;
+  validFrom: string;
+  validUntil: string;
+  isActive: boolean;
+}
+
+/** What the inputs show for a saved coupon. */
+function couponInputsOf(coupon: AdminCouponListItem): CouponInputs {
+  return {
+    code: coupon.code,
+    type: coupon.type as AdminCreateCouponInput["type"],
+    value: coupon.type === "FLAT_AMOUNT_OFF" ? paiseToRupees(coupon.value) : String(coupon.value),
+    minOrderRupees: paiseToRupees(coupon.minOrderPaise),
+    maxUsesTotal: coupon.maxUsesTotal ? String(coupon.maxUsesTotal) : "",
+    maxUsesPerUser: coupon.maxUsesPerUser ? String(coupon.maxUsesPerUser) : "",
+    validFrom: toLocalDatetimeValue(coupon.validFrom),
+    validUntil: toLocalDatetimeValue(coupon.validUntil),
+    isActive: coupon.isActive,
+  };
+}
+
+/** The inputs in the server's units. */
+function couponFieldsOf(inputs: CouponInputs) {
+  return {
+    code: inputs.code.trim().toUpperCase(),
+    type: inputs.type,
+    value:
+      inputs.type === "FREE_SHIPPING"
+        ? 0
+        : inputs.type === "FLAT_AMOUNT_OFF"
+          ? (parseRupeesToPaise(inputs.value) ?? 0)
+          : Number(inputs.value),
+    minOrderPaise: parseRupeesToPaise(inputs.minOrderRupees) ?? 0,
+    validFrom: inputs.validFrom ? fromLocalDatetimeValue(inputs.validFrom) : undefined,
+    ...couponUpdateLimits({
+      maxUsesTotal: inputs.maxUsesTotal,
+      maxUsesPerUser: inputs.maxUsesPerUser,
+      validUntil: inputs.validUntil ? fromLocalDatetimeValue(inputs.validUntil) : "",
+    }),
+    isActive: inputs.isActive,
+  };
+}
+
+/**
+ * The PATCH body: only what differs from the coupon the form was filled from, so a pause or a
+ * limit another admin saved meanwhile is not undone. Type and value go together, because the
+ * type says whether the number is a percentage or paise.
+ */
+function couponChanges(coupon: AdminCouponListItem, inputs: CouponInputs): AdminUpdateCouponInput {
+  const fields = couponFieldsOf(inputs);
+  const changes = changedFields(couponFieldsOf(couponInputsOf(coupon)), fields);
+  return changes.type !== undefined || changes.value !== undefined
+    ? { ...changes, type: fields.type, value: fields.value }
+    : changes;
+}
+
 // ── Sub-components ───────────────────────────────────────────────────────────
 
 interface FieldProps {
+  /** Id of the one box this label belongs to. Left out for a group of buttons. */
+  inputId?: string;
   label: string;
   hint?: string;
   required?: boolean;
@@ -64,13 +138,23 @@ interface FieldProps {
   children: React.ReactNode;
 }
 
-function Field({ label, hint, required, error, children }: FieldProps) {
+function Field({ inputId, label, hint, required, error, children }: FieldProps) {
+  const text = (
+    <>
+      {label}
+      {required && <span className="text-destructive">*</span>}
+    </>
+  );
+  const textClass = "flex items-center gap-1 text-sm font-medium text-foreground";
   return (
-    <div className="flex flex-col gap-1.5">
-      <label className="flex items-center gap-1 text-sm font-medium text-foreground">
-        {label}
-        {required && <span className="text-destructive">*</span>}
-      </label>
+    <div className="flex flex-col gap-1.5" {...(inputId ? {} : { role: "group", "aria-label": label })}>
+      {inputId ? (
+        <label htmlFor={inputId} className={textClass}>
+          {text}
+        </label>
+      ) : (
+        <span className={textClass}>{text}</span>
+      )}
       {children}
       {hint && !error && (
         <p className="text-xs text-muted-foreground">{hint}</p>
@@ -146,6 +230,7 @@ export function AdminCouponForm({
   const canWrite = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.couponsWrite);
   const isEdit = Boolean(coupon);
   const firstInputRef = useRef<HTMLInputElement>(null);
+  const { panelRef, trapFocus } = useModalFocus<HTMLElement>(canWrite && open);
 
   // Form state
   const [code, setCode] = useState("");
@@ -166,6 +251,8 @@ export function AdminCouponForm({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  // Pressing Create again after a timeout or a server error repeats the same create request.
+  const [createAction] = useState(() => createRetryableAction());
 
   // Populate on edit
   useEffect(() => {
@@ -174,19 +261,16 @@ export function AdminCouponForm({
     setErrors({});
     setSubmitError(null);
     if (coupon) {
-      setCode(coupon.code);
-      setType(coupon.type as AdminCreateCouponInput["type"]);
-      setValue(
-        coupon.type === "FLAT_AMOUNT_OFF"
-          ? paiseToRupees(coupon.value)
-          : String(coupon.value),
-      );
-      setMinOrderRupees(paiseToRupees(coupon.minOrderPaise));
-      setMaxUsesTotal(coupon.maxUsesTotal ? String(coupon.maxUsesTotal) : "");
-      setMaxUsesPerUser(coupon.maxUsesPerUser ? String(coupon.maxUsesPerUser) : "");
-      setValidFrom(toLocalDatetimeValue(coupon.validFrom));
-      setValidUntil(toLocalDatetimeValue(coupon.validUntil));
-      setIsActive(coupon.isActive);
+      const inputs = couponInputsOf(coupon);
+      setCode(inputs.code);
+      setType(inputs.type);
+      setValue(inputs.value);
+      setMinOrderRupees(inputs.minOrderRupees);
+      setMaxUsesTotal(inputs.maxUsesTotal);
+      setMaxUsesPerUser(inputs.maxUsesPerUser);
+      setValidFrom(inputs.validFrom);
+      setValidUntil(inputs.validUntil);
+      setIsActive(inputs.isActive);
     } else {
       setCode("");
       setType("PERCENTAGE_OFF");
@@ -215,79 +299,71 @@ export function AdminCouponForm({
     const next: Record<string, string> = {};
     if (!code.trim()) next.code = "Coupon code is required";
     else if (code.trim().length < 3) next.code = "Code must be at least 3 characters";
-    if (type !== "FREE_SHIPPING") {
-      if (!value.trim()) {
-        next.value = "Discount value is required";
-      } else {
-        const num = parseFloat(value);
-        if (Number.isNaN(num) || num <= 0) next.value = "Enter a valid positive number";
-        if (type === "PERCENTAGE_OFF" && num > 100) next.value = "Percentage cannot exceed 100%";
-      }
-    }
+    const valueError = couponValueError(type, value);
+    if (valueError) next.value = valueError;
     if (!validFrom.trim()) next.validFrom = "Start date is required";
     if (validUntil && validFrom && new Date(validUntil) <= new Date(validFrom)) {
       next.validUntil = "End date must be after start date";
     }
-    if (maxUsesTotal.trim() && (isNaN(Number(maxUsesTotal)) || Number(maxUsesTotal) < 1)) {
-      next.maxUsesTotal = "Enter a valid number ≥ 1";
-    }
-    if (maxUsesPerUser.trim() && (isNaN(Number(maxUsesPerUser)) || Number(maxUsesPerUser) < 1)) {
-      next.maxUsesPerUser = "Enter a valid number ≥ 1";
-    }
+    const minimumError = minOrderError(minOrderRupees);
+    if (minimumError) next.minOrder = minimumError;
+    const maxUsesTotalError = usageLimitError(maxUsesTotal);
+    if (maxUsesTotalError) next.maxUsesTotal = maxUsesTotalError;
+    const maxUsesPerUserError = usageLimitError(maxUsesPerUser);
+    if (maxUsesPerUserError) next.maxUsesPerUser = maxUsesPerUserError;
     setErrors(next);
     return Object.keys(next).length === 0;
   }
 
   async function onSubmit() {
     if (!validate()) return;
+    const inputs: CouponInputs = {
+      code,
+      type,
+      value,
+      minOrderRupees,
+      maxUsesTotal,
+      maxUsesPerUser,
+      validFrom,
+      validUntil,
+      isActive,
+    };
+    const changes = coupon ? couponChanges(coupon, inputs) : null;
+    if (changes && Object.keys(changes).length === 0) {
+      setSubmitError(null);
+      toast.info("No changes to save.");
+      return;
+    }
     setSaving(true);
     setSubmitError(null);
 
-    // Compute value in backend units
-    const numericValue =
-      type === "FREE_SHIPPING"
-        ? 0
-        : type === "FLAT_AMOUNT_OFF"
-          ? rupeesToPaise(value)
-          : Number(value);
-
-    const minOrderPaise = minOrderRupees.trim() ? rupeesToPaise(minOrderRupees) : 0;
-
     try {
-      if (isEdit && coupon) {
-        const payload: AdminUpdateCouponInput = {
-          code: code.trim().toUpperCase(),
-          type,
-          value: numericValue,
-          minOrderPaise,
-          maxUsesTotal: maxUsesTotal.trim() ? Number(maxUsesTotal) : undefined,
-          maxUsesPerUser: maxUsesPerUser.trim() ? Number(maxUsesPerUser) : null,
-          validFrom: validFrom ? fromLocalDatetimeValue(validFrom) : undefined,
-          validUntil: validUntil ? fromLocalDatetimeValue(validUntil) : null,
-          isActive,
-        };
+      if (coupon) {
         await api(`/admin/coupons/${coupon.id}`, {
           method: "PATCH",
           idempotencyKey: createIdempotencyKey(),
-          body: JSON.stringify(payload),
+          body: JSON.stringify(changes),
         });
       } else {
+        const fields = couponFieldsOf(inputs);
         const payload: AdminCreateCouponInput = {
-          code: code.trim().toUpperCase(),
+          code: fields.code,
           type,
-          value: numericValue,
+          value: fields.value,
           validFrom: fromLocalDatetimeValue(validFrom),
-          minOrderPaise,
+          minOrderPaise: fields.minOrderPaise,
           isActive,
           ...(maxUsesTotal.trim() ? { maxUsesTotal: Number(maxUsesTotal) } : {}),
           ...(maxUsesPerUser.trim() ? { maxUsesPerUser: Number(maxUsesPerUser) } : {}),
           ...(validUntil ? { validUntil: fromLocalDatetimeValue(validUntil) } : {}),
         };
-        await api("/admin/coupons", {
-          method: "POST",
-          idempotencyKey: createIdempotencyKey(),
-          body: JSON.stringify(payload),
-        });
+        await createAction.run(payload, (idempotencyKey) =>
+          api("/admin/coupons", {
+            method: "POST",
+            idempotencyKey,
+            body: JSON.stringify(payload),
+          }),
+        );
       }
       setSaved(true);
       setTimeout(() => {
@@ -310,7 +386,7 @@ export function AdminCouponForm({
         : "Discount Value";
   const valueHint =
     type === "PERCENTAGE_OFF"
-      ? "Enter a number between 1 and 100"
+      ? `Enter a whole number from 1 to ${MAX_COUPON_PERCENTAGE}`
       : type === "FLAT_AMOUNT_OFF"
         ? "Enter amount in rupees — will be converted to paise"
         : null;
@@ -326,6 +402,8 @@ export function AdminCouponForm({
 
       {/* Drawer — slides from right on desktop, bottom sheet on mobile */}
       <aside
+        ref={panelRef}
+        onKeyDown={trapFocus}
         className={cn(
           "fixed z-50 flex flex-col bg-card shadow-2xl",
           // Mobile: full-width bottom sheet
@@ -359,6 +437,14 @@ export function AdminCouponForm({
           </button>
         </div>
 
+        <form
+          noValidate
+          className="flex min-h-0 flex-1 flex-col"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void onSubmit();
+          }}
+        >
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-5">
           {/* ── Submit error ── */}
@@ -389,9 +475,10 @@ export function AdminCouponForm({
                 </h3>
               </div>
               <div className="flex flex-col gap-4">
-                <Field label="Coupon Code" required error={errors.code}
+                <Field inputId="coupon-code" label="Coupon Code" required error={errors.code}
                   hint="Customers enter this code at checkout — will be uppercased automatically">
                   <input
+                    id="coupon-code"
                     ref={firstInputRef}
                     className={cn(inputCls(Boolean(errors.code)), "font-mono tracking-widest uppercase placeholder:normal-case placeholder:tracking-normal")}
                     placeholder="e.g. SUMMER20"
@@ -445,16 +532,15 @@ export function AdminCouponForm({
               <div className="grid grid-cols-2 gap-4">
                 {type !== "FREE_SHIPPING" && (
                   <div className="col-span-2">
-                    <Field label={valueLabel} required error={errors.value} hint={valueHint ?? undefined}>
+                    <Field inputId="coupon-value" label={valueLabel} required error={errors.value} hint={valueHint ?? undefined}>
                       <div className="relative">
                         <span className="absolute inset-y-0 left-3 flex items-center text-sm font-medium text-muted-foreground pointer-events-none">
                           {type === "PERCENTAGE_OFF" ? "%" : "₹"}
                         </span>
                         <input
-                          type="number"
-                          min={0}
-                          max={type === "PERCENTAGE_OFF" ? 100 : undefined}
-                          step={type === "FLAT_AMOUNT_OFF" ? 0.01 : 1}
+                          id="coupon-value"
+                          type="text"
+                          inputMode={type === "FLAT_AMOUNT_OFF" ? "decimal" : "numeric"}
                           className={cn(inputCls(Boolean(errors.value)), "pl-8")}
                           placeholder={valuePlaceholder}
                           value={value}
@@ -468,30 +554,33 @@ export function AdminCouponForm({
                   </div>
                 )}
 
-                <Field label="Min Order Amount (₹)" hint="Leave blank for no minimum">
+                <Field inputId="coupon-min-order" label="Min Order Amount (₹)" hint="Leave blank for no minimum" error={errors.minOrder}>
                   <div className="relative">
                     <span className="absolute inset-y-0 left-3 flex items-center text-sm font-medium text-muted-foreground pointer-events-none">₹</span>
                     <input
-                      type="number"
-                      min={0}
-                      step={0.01}
-                      className={cn(inputCls(), "pl-8")}
+                      id="coupon-min-order"
+                      type="text"
+                      inputMode="decimal"
+                      className={cn(inputCls(Boolean(errors.minOrder)), "pl-8")}
                       placeholder="0"
                       value={minOrderRupees}
-                      onChange={(e) => setMinOrderRupees(e.target.value)}
+                      onChange={(e) => {
+                        setMinOrderRupees(e.target.value);
+                        if (errors.minOrder) setErrors((p) => ({ ...p, minOrder: "" }));
+                      }}
                     />
                   </div>
                 </Field>
 
-                <Field label="Max Uses Total" hint="Leave blank for unlimited" error={errors.maxUsesTotal}>
+                <Field inputId="coupon-max-uses-total" label="Max Uses Total" hint="Leave blank for unlimited" error={errors.maxUsesTotal}>
                   <div className="relative">
                     <span className="absolute inset-y-0 left-3 flex items-center pointer-events-none">
                       <Users className="h-3.5 w-3.5 text-muted-foreground" />
                     </span>
                     <input
-                      type="number"
-                      min={1}
-                      step={1}
+                      id="coupon-max-uses-total"
+                      type="text"
+                      inputMode="numeric"
                       className={cn(inputCls(Boolean(errors.maxUsesTotal)), "pl-8")}
                       placeholder="∞"
                       value={maxUsesTotal}
@@ -503,11 +592,11 @@ export function AdminCouponForm({
                   </div>
                 </Field>
 
-                <Field label="Max Uses Per User" hint="Leave blank for unlimited" error={errors.maxUsesPerUser}>
+                <Field inputId="coupon-max-uses-per-user" label="Max Uses Per User" hint="Leave blank for unlimited" error={errors.maxUsesPerUser}>
                   <input
-                    type="number"
-                    min={1}
-                    step={1}
+                    id="coupon-max-uses-per-user"
+                    type="text"
+                    inputMode="numeric"
                     className={cn(inputCls(Boolean(errors.maxUsesPerUser)))}
                     placeholder="∞"
                     value={maxUsesPerUser}
@@ -529,8 +618,9 @@ export function AdminCouponForm({
                 </h3>
               </div>
               <div className="grid grid-cols-2 gap-4">
-                <Field label="Start Date & Time" required error={errors.validFrom}>
+                <Field inputId="coupon-valid-from" label="Start Date & Time" required error={errors.validFrom}>
                   <input
+                    id="coupon-valid-from"
                     type="datetime-local"
                     className={inputCls(Boolean(errors.validFrom))}
                     value={validFrom}
@@ -540,8 +630,9 @@ export function AdminCouponForm({
                     }}
                   />
                 </Field>
-                <Field label="End Date & Time" hint="Leave blank for no expiry" error={errors.validUntil}>
+                <Field inputId="coupon-valid-until" label="End Date & Time" hint="Leave blank for no expiry" error={errors.validUntil}>
                   <input
+                    id="coupon-valid-until"
                     type="datetime-local"
                     className={inputCls(Boolean(errors.validUntil))}
                     value={validUntil}
@@ -609,15 +700,14 @@ export function AdminCouponForm({
               Cancel
             </Button>
             <Button
-              type="button"
+              type="submit"
               size="lg"
               className={cn(
                 "flex-1 font-semibold",
                 saved && "bg-success text-white hover:bg-success",
               )}
               loading={saving}
-              disabled={saved}
-              onClick={() => void onSubmit()}
+              disabled={saving || saved}
             >
               {saving ? (
                 "Saving…"
@@ -634,6 +724,7 @@ export function AdminCouponForm({
             </Button>
           </div>
         </div>
+        </form>
       </aside>
     </>
   );

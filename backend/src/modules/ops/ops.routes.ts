@@ -1593,7 +1593,7 @@ export async function registerOpsRoutes(fastify: FastifyInstance): Promise<void>
                     actionStatus: { type: 'string', maxLength: 32 },
                     requestPath: { type: 'string', maxLength: 300 },
                     method: { type: 'string', maxLength: 16 },
-                    summary: { anyOf: [{ type: 'object' }, { type: 'null' }] },
+                    summary: { anyOf: [{ type: 'object', additionalProperties: true }, { type: 'null' }] },
                     createdAt: { type: 'string', maxLength: 40 },
                     actor: opsAuditActorSchema
                   }

@@ -46,7 +46,7 @@ function mapAdminUser(admin: AdminLoginApiUser, accessToken: string): User {
     lastName: admin.lastName,
     isVerified: admin.isVerified,
     role: admin.role,
-    permissions: claims?.permissions ?? [],
+    permissions: claims?.permissions,
   };
 }
 

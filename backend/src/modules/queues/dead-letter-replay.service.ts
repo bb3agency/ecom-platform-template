@@ -1,6 +1,7 @@
 import type { Job, Queue } from 'bullmq';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { isOneTimeCodeMessage, messageExpiresAt } from '@common/notifications/message-expiry';
 import { readDeadLetterPayload, type DeadLetterPayload } from '@common/queues/dead-letter';
 
 export type DeadLetterStatus = 'REPLAYABLE' | 'IN_PROGRESS' | 'DONE' | 'GONE' | 'NOT_ALLOWED';
@@ -10,7 +11,12 @@ export interface DeadLetterEntry extends DeadLetterPayload {
   status: DeadLetterStatus;
   /** Why it cannot be replayed, in words for the operator. Null when it can. */
   note: string | null;
+  /** The order the job is about, so the operator can tell which one it is. Null when it is about none, or the order is gone. */
+  orderNumber: string | null;
 }
+
+/** Order numbers by order id, for the ids that exist. */
+export type FindOrderNumbers = (orderIds: string[]) => Promise<ReadonlyMap<string, string>>;
 
 type Assessment = { status: DeadLetterStatus; note: string | null; sourceJob: Job | null };
 
@@ -20,16 +26,25 @@ type Assessment = { status: DeadLetterStatus; note: string | null; sourceJob: Jo
  * provider only recognises a repeat by job id, so a replay could pay it twice.
  */
 const BLOCKED_JOBS: Readonly<Record<string, string>> = {
-  'initiate-razorpay-refund': 'Use "Retry refund" on the order page. It works out what is still owed.',
+  'initiate-razorpay-refund': 
+    'Use "Retry refund" on the order page. It works out what is still owed. If it answers that the refund is already with Razorpay, open the payment in the Razorpay Dashboard. Refund the customer there only if no refund is shown.',
   'scheduled-process-restart': 'Schedule a new restart from Ops > System.',
   'maintenance-activation': 'Set maintenance again from Ops > System.',
   'replay-dead-letter': 'Replay the outbox message itself from the reliability screen.'
 };
 
-/** Messages that carry a one-time code; hours later the code is useless. */
-const EXPIRING_TEMPLATES = new Set(['OtpVerification', 'OpsActionOtp']);
-
 const DONE_NOTE = 'A later attempt already completed this job.';
+
+/** The order a job names, in its own data or in that of the message it sends. */
+function readOrderReference(entryData: unknown): { orderNumber: string | undefined; orderId: string | undefined } {
+  const record = (value: unknown): Record<string, unknown> =>
+    typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
+  const job = record(record(entryData).originalData);
+  const message = record(job.data);
+  const read = (key: string): string | undefined =>
+    [job[key], message[key]].find((value): value is string => typeof value === 'string' && value.length > 0);
+  return { orderNumber: read('orderNumber'), orderId: read('orderId') };
+}
 
 /**
  * Lists the dead-letter queue and puts jobs back on the queue they came from.
@@ -44,24 +59,37 @@ const DONE_NOTE = 'A later attempt already completed this job.';
  * nothing to retry in place, and the replay is refused.
  */
 export class DeadLetterReplayService {
-  constructor(private readonly queues: Readonly<Record<string, Queue | undefined>>) {}
+  constructor(
+    private readonly queues: Readonly<Record<string, Queue | undefined>>,
+    private readonly findOrderNumbers: FindOrderNumbers
+  ) {}
 
   async list(input: { page: number; limit: number }): Promise<{ items: DeadLetterEntry[]; total: number }> {
     const deadLetter = this.queues.deadLetter;
     if (!deadLetter) return { items: [], total: 0 };
     const start = (input.page - 1) * input.limit;
-    const [jobs, counts] = await Promise.all([
+    const [found, counts] = await Promise.all([
       deadLetter.getJobs(['completed'], start, start + input.limit - 1),
       deadLetter.getJobCounts('completed')
     ]);
+    const jobs = found.filter((job): job is Job => Boolean(job));
+    const orders = jobs.map((job) => readOrderReference(job.data));
+    const orderIds = new Set(orders.flatMap(({ orderNumber, orderId }) => (!orderNumber && orderId ? [orderId] : [])));
+    const orderNumbers = orderIds.size > 0 ? await this.findOrderNumbers([...orderIds]) : new Map<string, string>();
     const items = await Promise.all(
-      jobs
-        .filter((job): job is Job => Boolean(job))
-        .map(async (job): Promise<DeadLetterEntry> => {
-          const payload = readDeadLetterPayload(job.data);
-          const { status, note } = await this.assess(payload);
-          return { ...payload, errorMessage: payload.errorMessage.slice(0, 500), id: String(job.id), status, note };
-        })
+      jobs.map(async (job, index): Promise<DeadLetterEntry> => {
+        const payload = readDeadLetterPayload(job.data);
+        const { status, note } = await this.assess(payload);
+        const order = orders[index];
+        return {
+          ...payload,
+          errorMessage: payload.errorMessage.slice(0, 500),
+          id: String(job.id),
+          status,
+          note,
+          orderNumber: order?.orderNumber ?? orderNumbers.get(order?.orderId ?? '') ?? null
+        };
+      })
     );
     return { items, total: counts.completed ?? 0 };
   }
@@ -112,8 +140,11 @@ export class DeadLetterReplayService {
       return refuse('GONE', 'The queue holds a newer job under the same id.');
     }
     const template = (sourceJob.data as { template?: unknown } | null)?.template;
-    if (typeof template === 'string' && EXPIRING_TEMPLATES.has(template)) {
+    if (typeof template === 'string' && isOneTimeCodeMessage(template)) {
       return refuse('NOT_ALLOWED', 'The one-time code in this message has expired.');
+    }
+    if ((messageExpiresAt(sourceJob.data) ?? Infinity) <= Date.now()) {
+      return refuse('NOT_ALLOWED', 'The link in this message has expired. The person has to ask for a new one.');
     }
 
     const state = await sourceJob.getState();

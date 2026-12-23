@@ -68,6 +68,20 @@ export async function checkCapturedAmount(input: {
   if (known) {
     return true;
   }
+  const result = await input.alert({
+    prisma,
+    template: 'CapturedAmountMismatch',
+    channel: 'UNKNOWN',
+    recipient: recorded.orderId,
+    errorMessage: `Payment ${providerPaymentId} captured ${captured.amountPaise} ${captured.currency} (smallest unit) but order ${recorded.orderId} is recorded as ${recorded.orderTotalPaise ?? recorded.paymentAmountPaise} ${recorded.currency}. The order was kept. Compare it with the payment in the gateway dashboard, then refund or collect the difference.`,
+    failureStage: 'CORE_LOGIC',
+    domain: 'payments',
+    component: 'captured-amount-check',
+    queueName: 'order-processing',
+    terminalFailure: false
+  });
+  // An issue on record is not mailed again, so the scheduled reconciliation has to find it new.
+  if (result === 'failed') return true;
   await prisma.reconciliationIssue.create({
     data: {
       aggregateRef,
@@ -86,18 +100,6 @@ export async function checkCapturedAmount(input: {
         healPolicy: 'manual_review'
       } as Prisma.InputJsonValue
     }
-  });
-  void input.alert({
-    prisma,
-    template: 'CapturedAmountMismatch',
-    channel: 'UNKNOWN',
-    recipient: recorded.orderId,
-    errorMessage: `Payment ${providerPaymentId} captured ${captured.amountPaise} ${captured.currency} (smallest unit) but order ${recorded.orderId} is recorded as ${recorded.orderTotalPaise ?? recorded.paymentAmountPaise} ${recorded.currency}. The order was kept. Compare it with the payment in the gateway dashboard, then refund or collect the difference.`,
-    failureStage: 'CORE_LOGIC',
-    domain: 'payments',
-    component: 'captured-amount-check',
-    queueName: 'order-processing',
-    terminalFailure: false
   });
   return true;
 }

@@ -1,11 +1,13 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AdminCategoryForm } from "@/components/admin/AdminCategoryForm";
 import { AdminPagination } from "@/components/admin/AdminPagination";
 import { AdminTableScroll } from "@/components/admin/AdminTableScroll";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { AdminLoadError } from "@/components/admin/ui/admin-ui";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useConfirm } from "@/components/ui/confirm-dialog";
@@ -80,6 +82,8 @@ export function AdminCategoriesList() {
       fetchPage,
       refreshScopes: "categories",
     });
+
+  const filtered = Boolean(filters.search) || filters.status === "inactive";
 
   const [isActioning, setIsActioning] = useState<string | null>(null);
   const { confirm, confirmDialog } = useConfirm();
@@ -336,11 +340,7 @@ export function AdminCategoriesList() {
             </div>
           </div>
 
-          {error && (
-            <div className="p-4 text-sm text-destructive bg-destructive/10 border-b border-border">
-              {error}
-            </div>
-          )}
+          {error ? <AdminLoadError message={error} onRetry={() => void reload()} className="m-4" /> : null}
 
           <AdminTableScroll>
             <table className="w-full min-w-[640px] text-left text-sm">
@@ -374,13 +374,13 @@ export function AdminCategoriesList() {
                       </td>
                     </tr>
                   ))
-                ) : items.length === 0 ? (
+                ) : items.length === 0 && error ? null : items.length === 0 ? (
                   <tr>
                     <td colSpan={colSpan} className="p-4">
                       <EmptyState
                         icon={Layers}
-                        headline="No categories found"
-                        description="Create your first category."
+                        headline={filtered ? "No categories match" : "No categories found"}
+                        description={filtered ? "Try another search or status." : "Create your first category."}
                         className="border-0"
                         action={
                           canWrite ? (
@@ -402,16 +402,25 @@ export function AdminCategoriesList() {
                   items.map((cat) => (
                     <tr key={cat.id} className="group hover:bg-muted/50 transition-colors">
                       <td className="px-4 py-3">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingCategory(cat);
-                            setFormOpen(true);
-                          }}
-                          className="font-medium text-foreground hover:text-primary hover:underline text-left"
-                        >
-                          {cat.name}
-                        </button>
+                        {canWrite ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingCategory(cat);
+                              setFormOpen(true);
+                            }}
+                            className="font-medium text-foreground hover:text-primary hover:underline text-left"
+                          >
+                            {cat.name}
+                          </button>
+                        ) : (
+                          <Link
+                            href={`/admin/categories/${cat.id}`}
+                            className="font-medium text-foreground hover:text-primary hover:underline text-left"
+                          >
+                            {cat.name}
+                          </Link>
+                        )}
                       </td>
                       <td className="px-4 py-3 font-mono text-xs text-muted-foreground">
                         {cat.slug}

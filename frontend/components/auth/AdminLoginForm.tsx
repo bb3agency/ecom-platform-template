@@ -15,6 +15,7 @@ import {
   isApiErrorWithCode,
 } from "@/lib/error-messages";
 import { createCountdown } from "@/lib/countdown";
+import { createMutationGate } from "@/lib/mutation-gate";
 import { isCompleteOtpCode, normalizeOtpCodeInput } from "@/lib/otp-code";
 import { getServerClockOffsetMs } from "@/lib/server-clock";
 import { emailSchema, otpSchema, passwordSchema } from "@/lib/validators";
@@ -108,6 +109,9 @@ export function AdminLoginForm({ onSuccess, enrollmentHint }: AdminLoginFormProp
   });
   const [otp, setOtp] = useState("");
   const [devOtpHint, setDevOtpHint] = useState<string | null>(null);
+  /** "verify" or "resend" while one runs: a code works once, and a new code ends the old one. */
+  const [codeStep, setCodeStep] = useState<string | null>(null);
+  const [codeGate] = useState(() => createMutationGate(setCodeStep));
   const {
     required: turnstileRequired,
     ready: turnstileReady,
@@ -222,6 +226,7 @@ export function AdminLoginForm({ onSuccess, enrollmentHint }: AdminLoginFormProp
       } else {
         setError(getApiErrorMessageWithHint(err));
       }
+      bumpTurnstileWidget(); // the token was used up by this request
     }
   });
 
@@ -242,7 +247,6 @@ export function AdminLoginForm({ onSuccess, enrollmentHint }: AdminLoginFormProp
       const response = await requestAdminLoginOtp({ email, password, ...turnstileField });
       setExpiresAt(response.expiresAt);
       applyDevOtpHint(response.devOtp);
-      bumpTurnstileWidget();
       setCodesSent((n) => n + 1);
     } catch (err) {
       if (isApiErrorWithCode(err, "UNAUTHORISED")) {
@@ -258,11 +262,17 @@ export function AdminLoginForm({ onSuccess, enrollmentHint }: AdminLoginFormProp
       } else {
         setError(getApiErrorMessageWithHint(err));
       }
+    } finally {
+      bumpTurnstileWidget(); // the token was used up by this request
     }
   }
 
-  async function handleVerifyOtp(event: React.FormEvent) {
+  function handleVerifySubmit(event: React.FormEvent) {
     event.preventDefault();
+    void codeGate.run("verify", handleVerifyOtp);
+  }
+
+  async function handleVerifyOtp() {
     const email = credentialsForm.getValues("email");
     const parsed = verifySchema.safeParse({ email, otp });
     if (!parsed.success) {
@@ -297,7 +307,7 @@ export function AdminLoginForm({ onSuccess, enrollmentHint }: AdminLoginFormProp
       ) : null}
 
       {step === "credentials" ? (
-        <form onSubmit={handleRequestOtp} className="grid gap-4">
+        <form method="post" onSubmit={handleRequestOtp} className="grid gap-4">
           <div className="grid gap-1">
             <label htmlFor="admin-email" className="text-sm font-medium">
               Admin email
@@ -377,7 +387,7 @@ export function AdminLoginForm({ onSuccess, enrollmentHint }: AdminLoginFormProp
           </button>
         </form>
       ) : (
-        <form onSubmit={handleVerifyOtp} className="grid gap-4">
+        <form method="post" onSubmit={handleVerifySubmit} className="grid gap-4">
           {devOtpHint ? (
             <p
               className="rounded-md border border-warning-soft bg-warning-soft px-3 py-2 text-sm text-warning"
@@ -435,23 +445,26 @@ export function AdminLoginForm({ onSuccess, enrollmentHint }: AdminLoginFormProp
             </button>
             <button
               type="button"
-              disabled={resendCooldown > 0 || (turnstileRequired && !turnstileReady)}
-              onClick={() => void handleResendOtp()}
+              disabled={codeStep !== null || resendCooldown > 0 || (turnstileRequired && !turnstileReady)}
+              onClick={() => void codeGate.run("resend", handleResendOtp)}
               className="text-sm text-primary underline-offset-4 hover:underline disabled:text-muted-foreground disabled:no-underline"
             >
-              {resendCooldown > 0
-                ? `Resend in ${resendCooldown}s`
-                : turnstileRequired && !turnstileReady
-                  ? "Complete security check to resend"
-                  : "Resend code"}
+              {codeStep === "resend"
+                ? "Sending code…"
+                : resendCooldown > 0
+                  ? `Resend in ${resendCooldown}s`
+                  : turnstileRequired && !turnstileReady
+                    ? "Complete security check to resend"
+                    : "Resend code"}
             </button>
           </div>
           <button
             type="submit"
             className="inline-flex h-11 items-center justify-center gap-2 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground disabled:opacity-60"
-            disabled={!isCompleteOtpCode(otp)}
+            disabled={codeStep !== null || !isCompleteOtpCode(otp)}
           >
-            Verify and sign in
+            {codeStep === "verify" ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : null}
+            {codeStep === "verify" ? "Signing in…" : "Verify and sign in"}
           </button>
         </form>
       )}

@@ -117,4 +117,128 @@ describe('otp-deliverability', () => {
     });
     expect(channels).toEqual(['email']);
   });
+
+  describe('with the Email switch turned off in the store settings', () => {
+    const emailOff = { emailEnabled: false, smsEnabled: true, whatsappEnabled: false };
+    const runtime = { RESEND_API_KEY: 're_test', SMS_PROVIDER: 'msg91', MSG91_AUTH_KEY: 'msg91' };
+
+    it('still sends admin sign-in codes by email', () => {
+      const input = {
+        templateKey: 'OtpVerification' as const,
+        storeFlags: emailOff,
+        primaryChannels: { OtpVerification: ['EMAIL'] },
+        runtime,
+        preferEmail: true
+      };
+      const { channels, primaryChannel, toggles } = resolveOtpDeliveryChannels(input);
+      expect(channels).toEqual(['email']);
+      expect(isOtpChannelDeliverable(primaryChannel, toggles, runtime)).toBe(true);
+      expect(resolveOtpChannelForTemplate(input).channel).toBe('email');
+    });
+
+    it('sends customer sign-in codes by SMS when the store can, as before', () => {
+      const input = {
+        templateKey: 'CustomerOtpVerification' as const,
+        storeFlags: emailOff,
+        primaryChannels: { CustomerOtpVerification: ['EMAIL', 'SMS'] },
+        runtime
+      };
+      expect(resolveOtpDeliveryChannels(input).channels).toEqual(['sms']);
+      expect(resolveOtpChannelForTemplate(input).availableChannels).toEqual(['sms']);
+    });
+
+    it('sends customer sign-in codes by email when nothing else can carry them', () => {
+      const input = {
+        templateKey: 'CustomerOtpVerification' as const,
+        storeFlags: { ...emailOff, smsEnabled: false },
+        primaryChannels: { CustomerOtpVerification: ['EMAIL'] },
+        runtime
+      };
+      expect(resolveOtpDeliveryChannels(input).channels).toEqual(['email']);
+      expect(resolveOtpChannelForTemplate(input).channel).toBe('email');
+    });
+
+    it('still refuses when there is no Resend key either', () => {
+      expect(() =>
+        resolveOtpDeliveryChannels({
+          templateKey: 'OtpVerification',
+          storeFlags: { ...emailOff, smsEnabled: false },
+          primaryChannels: null,
+          runtime: {},
+          preferEmail: true
+        })
+      ).toThrow('OTP delivery is not configured');
+    });
+  });
+
+  describe('every combination of store switches, chosen channels and the ops switch for WhatsApp codes', () => {
+    const credentials = {
+      RESEND_API_KEY: 're_test',
+      SMS_PROVIDER: 'msg91',
+      MSG91_AUTH_KEY: 'msg91',
+      META_WHATSAPP_ACCESS_TOKEN: 'tok',
+      META_WHATSAPP_PHONE_NUMBER_ID: 'pid'
+    };
+    const both = [false, true];
+    const names = { EMAIL: 'email', SMS: 'sms', WHATSAPP: 'whatsapp' } as const;
+    const lists = both.flatMap((email) =>
+      both.flatMap((sms) =>
+        both.map((whatsapp) => [
+          ...(email ? (['EMAIL'] as const) : []),
+          ...(sms ? (['SMS'] as const) : []),
+          ...(whatsapp ? (['WHATSAPP'] as const) : [])
+        ])
+      )
+    );
+    const cases = both.flatMap((emailEnabled) =>
+      both.flatMap((smsEnabled) =>
+        both.flatMap((whatsappEnabled) =>
+          both.flatMap((opsSwitch) =>
+            lists.map((list) => ({ storeFlags: { emailEnabled, smsEnabled, whatsappEnabled }, opsSwitch, list }))
+          )
+        )
+      )
+    );
+    const resolve = (input: (typeof cases)[number], admin: boolean) => {
+      const templateKey = admin ? ('OtpVerification' as const) : ('CustomerOtpVerification' as const);
+      const args = {
+        templateKey,
+        storeFlags: input.storeFlags,
+        primaryChannels: input.list.length > 0 ? { [templateKey]: input.list } : null,
+        runtime: { ...credentials, OTP_WHATSAPP_ENABLED: String(input.opsSwitch) },
+        ...(admin ? { preferEmail: true } : {})
+      };
+      return { ...resolveOtpDeliveryChannels(args), single: resolveOtpChannelForTemplate(args) };
+    };
+
+    it('covers 128 customer and 128 admin cases', () => {
+      expect(cases).toHaveLength(128);
+    });
+
+    it.each(cases)('customer: %j', (input) => {
+      const { channels, single } = resolve(input, false);
+      const usable = [
+        ...(input.storeFlags.smsEnabled ? ['sms'] : []),
+        ...(input.storeFlags.whatsappEnabled && input.opsSwitch ? ['whatsapp'] : []),
+        ...(input.storeFlags.emailEnabled ? ['email'] : [])
+      ];
+      // Email carries the code when the store has nothing else that can.
+      const deliverable = usable.length > 0 ? usable : ['email'];
+      const chosen = input.list.map((name) => names[name]).filter((name) => deliverable.includes(name));
+      expect(channels).toEqual(chosen.length > 0 ? chosen : [deliverable[0]]);
+      expect(single.availableChannels).toEqual(deliverable);
+      expect(deliverable).toContain(single.channel);
+    });
+
+    it.each(cases)('admin: %j', (input) => {
+      const { channels, primaryChannel, single } = resolve(input, true);
+      expect(primaryChannel).toBe('email');
+      expect(channels[0]).toBe('email');
+      expect(single.channel).toBe('email');
+      expect(channels.includes('whatsapp')).toBe(
+        input.opsSwitch && input.storeFlags.whatsappEnabled && input.list.includes('WHATSAPP')
+      );
+      expect(single.availableChannels.includes('whatsapp')).toBe(input.opsSwitch && input.storeFlags.whatsappEnabled);
+    });
+  });
 });

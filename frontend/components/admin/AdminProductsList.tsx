@@ -28,6 +28,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
 import { useAdminDataRefreshEffect } from "@/hooks/use-admin-data-refresh-effect";
 import { useAdminList } from "@/hooks/use-admin-list";
+import { useListSearchBox } from "@/hooks/use-list-search-box";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import {
   buildAdminQuery,
@@ -63,7 +64,7 @@ type ProductListFilters = { status: string; category: string; search: string };
 const PRODUCT_LIST_FILTERS: AdminListFilterSpecs<ProductListFilters> = {
   status: { defaultValue: "active", allowed: STATUS_TABS.map((t) => t.value) },
   category: { defaultValue: "" },
-  search: { defaultValue: "", param: false },
+  search: { defaultValue: "" },
 };
 
 interface Counts {
@@ -99,13 +100,9 @@ export function AdminProductsList() {
   >({ filters: PRODUCT_LIST_FILTERS, fetchPage, refreshScopes: ["products"] });
   const { status, search, category: categoryFilter } = filters;
 
-  const [searchInput, setSearchInput] = useState("");
-  useEffect(() => {
-    const next = searchInput.trim();
-    if (next === search) return;
-    const id = window.setTimeout(() => setFilter("search", next), 400);
-    return () => window.clearTimeout(id);
-  }, [searchInput, search, setFilter]);
+  // Sent after a 400ms pause so typing doesn't refetch (and dim the table) on every keystroke.
+  const onSearch = useCallback((next: string) => setFilter("search", next), [setFilter]);
+  const { input: searchInput, setInput: setSearchInput } = useListSearchBox(search, onSearch, 400);
 
   const [categories, setCategories] = useState<AdminCategoryListItem[]>([]);
   const loadCategories = useCallback(async () => {
@@ -302,7 +299,7 @@ export function AdminProductsList() {
         <div className="flex min-w-0 items-center gap-3">
           {thumb(p)}
           <div className="min-w-0">
-            <p className="truncate font-medium text-foreground">{p.name}</p>
+            <p className="line-clamp-2 font-medium wrap-anywhere text-foreground">{p.name}</p>
             <p className="text-xs text-muted-foreground">
               {p.variants.length} {p.variants.length === 1 ? "variant" : "variants"}
               {p.isLocalDeliveryOnly ? " · Local delivery only" : ""}

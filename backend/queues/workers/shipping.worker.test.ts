@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const { workerWarn, workerError } = vi.hoisted(() => ({ workerWarn: vi.fn(), workerError: vi.fn() }));
+vi.mock('pino', () => ({
+  default: () => ({ debug: vi.fn(), info: vi.fn(), warn: workerWarn, error: workerError })
+}));
+
 let failedHandler: ((job: unknown, error: Error) => void) | undefined;
 
 const state = {
@@ -33,7 +38,8 @@ const state = {
       create: vi.fn()
     },
     shipmentEvent: {
-      create: vi.fn()
+      create: vi.fn(),
+      findMany: async () => []
     },
     productVariant: {
       findMany: vi.fn()
@@ -59,6 +65,7 @@ const state = {
       findUnique: vi.fn()
     },
     inventoryAdjustment: {
+      findUnique: async () => null,
       create: vi.fn()
     },
     couponUsage: {
@@ -81,7 +88,7 @@ function MockPrismaClient() {
         lastOrderRead = (await state.tx.order.findUnique(args)) as unknown;
         return lastOrderRead;
       },
-      // Used outside $transaction to record a terminal booking failure on the order.
+      // Used outside $transaction to retire a reference the courier holds as cancelled.
       update: state.orderUpdateTopLevel
     },
     storeSettings: {
@@ -102,13 +109,17 @@ function MockPrismaClient() {
       // The transactional outbox is only exposed when a test opts in; without it the
       // worker falls back to the direct notifications-queue add the older tests assert.
       const base = state.outboxEnabled ? { ...state.tx, outboxMessage: { create: state.outboxCreate } } : { ...state.tx };
-      // The booking intent is the only transaction that takes the order's row lock. These doubles
-      // hold one unchanged order, so it reads back what the job read, and its shipment writes are
-      // recorded on `state.shipment`. An order that did change: shipping.worker.lifecycle.test.ts.
+      // The booking intent takes the order's row lock and then reads the order. These doubles hold
+      // one unchanged order, so it reads back what the job read, and its shipment writes are
+      // recorded on `state.shipment`. Storing the booking takes the lock too, but reads the shipment.
+      // An order that did change: shipping.worker.lifecycle.test.ts.
       const tx = Object.assign(base, {
         $queryRaw: async () => {
-          tx.order = { ...tx.order, findUnique: vi.fn(async () => lastOrderRead) };
-          tx.shipment = { ...tx.shipment, updateMany: state.shipment.updateMany, create: state.shipment.create };
+          const findUnique = vi.fn(async () => {
+            tx.shipment = { ...tx.shipment, updateMany: state.shipment.updateMany, create: state.shipment.create };
+            return lastOrderRead;
+          });
+          tx.order = { ...tx.order, findUnique };
           return [];
         }
       });
@@ -184,6 +195,8 @@ describe('shipping worker error and retry behavior', () => {
     featureFlags.gstInvoicing = true;
     failedHandler = undefined;
     sendTechnicalFailureAlert.mockReset();
+    workerWarn.mockReset();
+    workerError.mockReset();
     process.env.DELHIVERY_PICKUP_PINCODE = '500001';
     state.processor = undefined;
     state.createShipment.mockReset();
@@ -191,8 +204,12 @@ describe('shipping worker error and retry behavior', () => {
     state.cancelShipmentShiprocket.mockReset();
     state.trackShipmentDelhivery.mockReset();
     state.trackShipmentShiprocket.mockReset();
+    // Asked again when a cancellation was not confirmed: the parcel is still on its way.
+    state.trackShipmentDelhivery.mockResolvedValue({ status: 'In Transit', events: [], providerPayload: {} });
+    state.trackShipmentShiprocket.mockResolvedValue({ status: 'In Transit', events: [], providerPayload: {} });
     state.shipment.findFirst.mockReset();
     state.shipment.findMany.mockReset();
+    state.shipment.findMany.mockResolvedValue([]);
     state.shipment.updateMany.mockReset();
     state.shipment.create.mockReset();
     state.shipment.deleteMany.mockReset();
@@ -496,7 +513,7 @@ describe('shipping worker error and retry behavior', () => {
       state.processor?.({ name: 'create-shipment', data: { orderId: 'order_fail' } })
     ).rejects.toThrow(/Insufficient wallet balance/);
 
-    expect(state.orderUpdateTopLevel).toHaveBeenCalledWith(
+    expect(state.tx.order.update).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { id: 'order_fail' },
         data: expect.objectContaining({
@@ -696,7 +713,7 @@ describe('shipping worker error and retry behavior', () => {
         name: 'create-shipment',
         data: { orderId: 'order_bad_phone' }
       })
-    ).rejects.toThrow('Invalid shipping phone for shipment booking');
+    ).rejects.toThrow('Order ORD-2026-00006: The phone number of the delivery address is not a valid');
     expect(state.createShipment).not.toHaveBeenCalled();
   });
 
@@ -1433,6 +1450,91 @@ describe('shipping worker error and retry behavior', () => {
     );
   });
 
+  it('stops asking a courier that fails three times in a row, and still asks the other one', async () => {
+    boot();
+    const parcel = (provider: string, n: number) => ({
+      id: `${provider}-${n}`,
+      provider,
+      status: 'IN_TRANSIT',
+      awbNumber: `${provider}-AWB-${n}`,
+      order: { id: `order-${provider}-${n}`, status: 'SHIPPED', user: null, payment: null, items: [], statusHistory: [] }
+    });
+    state.shipment.findMany.mockResolvedValue([
+      ...Array.from({ length: 10 }, (_, n) => parcel('DELHIVERY', n)),
+      parcel('SHIPROCKET', 1),
+      parcel('SHIPROCKET', 2)
+    ]);
+    state.shipment.updateMany.mockResolvedValue({ count: 1 });
+    state.trackShipmentDelhivery.mockRejectedValue(new Error('did not respond within 12s'));
+    state.trackShipmentShiprocket.mockResolvedValue({ status: 'In Transit', events: [], providerPayload: {} });
+
+    await state.processor?.({ name: 'poll-shipment-statuses', data: {} });
+
+    expect(state.trackShipmentDelhivery).toHaveBeenCalledTimes(3);
+    expect(state.trackShipmentShiprocket).toHaveBeenCalledTimes(2);
+    expect(workerWarn).toHaveBeenCalledExactlyOnceWith(
+      { provider: 'DELHIVERY', error: 'did not respond within 12s' },
+      expect.stringContaining('courier')
+    );
+    // Last write of the run: the failing parcels go behind the skipped ones, so the next run
+    // starts with parcels this one did not ask about.
+    expect(state.shipment.updateMany).toHaveBeenLastCalledWith({
+      where: { id: { in: ['DELHIVERY-0', 'DELHIVERY-1', 'DELHIVERY-2'] } },
+      data: { updatedAt: expect.any(Date) }
+    });
+  });
+
+  it.each([
+    ['a courier status', 'IN_TRANSIT'],
+    ['the delivery of a parcel already stored as delivered', 'DELIVERED']
+  ])('logs which order it was when %s could not be stored, and goes on with the next', async (_label, status) => {
+    boot();
+    state.shipment.findMany.mockResolvedValue(
+      ['a', 'b'].map((id) => ({
+        id,
+        provider: 'DELHIVERY',
+        status,
+        awbNumber: `AWB-${id}`,
+        order: { id: `order-${id}`, status: 'SHIPPED', user: null, payment: null, items: [], statusHistory: [] }
+      }))
+    );
+    state.trackShipmentDelhivery.mockResolvedValue({ status: 'Delivered', events: [], providerPayload: {} });
+    state.tx.order.update.mockRejectedValue(new Error('deadlock detected'));
+
+    await state.processor?.({ name: 'poll-shipment-statuses', data: {} });
+
+    expect(workerError.mock.calls.map(([fields]) => fields as unknown)).toEqual(
+      ['a', 'b'].map((id) => ({
+        err: expect.objectContaining({ message: 'deadlock detected' }),
+        orderId: `order-${id}`,
+        awb: `AWB-${id}`
+      }))
+    );
+  });
+
+  it('keeps asking a courier that only fails now and then', async () => {
+    boot();
+    state.shipment.findMany.mockResolvedValue(
+      Array.from({ length: 6 }, (_, n) => ({
+        id: `s${n}`,
+        provider: 'DELHIVERY',
+        status: 'IN_TRANSIT',
+        awbNumber: `AWB-${n}`,
+        order: { id: `o${n}`, status: 'SHIPPED', user: null, payment: null, items: [], statusHistory: [] }
+      }))
+    );
+    let call = 0;
+    state.trackShipmentDelhivery.mockImplementation(async () => {
+      if (++call % 3 !== 0) throw new Error('hiccup');
+      return { status: 'In Transit', events: [], providerPayload: {} };
+    });
+
+    await state.processor?.({ name: 'poll-shipment-statuses', data: {} });
+
+    expect(state.trackShipmentDelhivery).toHaveBeenCalledTimes(6);
+    expect(workerWarn).not.toHaveBeenCalled();
+  });
+
   it('runs cancellation side-effects when a courier reports the shipment CANCELLED', async () => {
     boot();
     // Courier-dashboard cancellation surfaced via webhook: order flips to CANCELLED,
@@ -1492,30 +1594,9 @@ describe('shipping worker error and retry behavior', () => {
     );
   });
 
-  it('sends terminal failure alert when shipping job exhausts all attempts', () => {
+  it('leaves the mail about a lost job to the handler that covers every queue', () => {
     boot();
-
-    const terminalJob = { name: 'create-shipment', id: 'job_s1', opts: { attempts: 3 }, attemptsMade: 3 };
-    failedHandler?.(terminalJob, new Error('provider unreachable'));
-
-    expect(sendTechnicalFailureAlert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        queueName: 'shipping',
-        jobName: 'create-shipment',
-        jobId: 'job_s1',
-        terminalFailure: true,
-        errorMessage: 'provider unreachable'
-      })
-    );
-  });
-
-  it('does NOT send alert when shipping job still has remaining attempts', () => {
-    boot();
-
-    const retryJob = { name: 'create-shipment', id: 'job_s2', opts: { attempts: 3 }, attemptsMade: 1 };
-    failedHandler?.(retryJob, new Error('transient error'));
-
-    expect(sendTechnicalFailureAlert).not.toHaveBeenCalled();
+    expect(failedHandler).toBeUndefined();
   });
 
   // ── Dual-shipping provider routing ──────────────────────────────────────────
@@ -1645,6 +1726,7 @@ describe('shipping worker error and retry behavior', () => {
     // Simulate: order gets cancelled mid-flight after AWB was created by Delhivery.
     // The compensating cancel must use the Delhivery adapter, not the global one.
     boot();
+    state.outboxEnabled = true;
     state.tx.order.findUnique.mockResolvedValue({
       id: 'order_comp',
       orderNumber: 'ORD-COMP-001',
@@ -1708,6 +1790,11 @@ describe('shipping worker error and retry behavior', () => {
       name: 'create-shipment',
       data: { orderId: 'order_comp' }
     });
+    expect(state.outboxCreate).toHaveBeenCalledExactlyOnceWith({
+      data: { queueName: 'shipping', jobName: 'cancel-shipment', payload: { orderId: 'order_comp', awbNumber: 'DEL-COMP-AWB' } }
+    });
+    state.shipment.findFirst.mockResolvedValue({ provider: 'DELHIVERY', status: 'BOOKED', awbNumber: 'DEL-COMP-AWB', order: {} });
+    await state.processor?.({ name: 'cancel-shipment', data: { orderId: 'order_comp', awbNumber: 'DEL-COMP-AWB' } });
 
     // Compensating cancel must use Delhivery (the provider that created the AWB)
     expect(state.cancelShipmentDelhivery).toHaveBeenCalledWith('DEL-COMP-AWB');
@@ -1945,6 +2032,7 @@ describe('shipping worker error and retry behavior', () => {
 
   it('be-rel-06: Shiprocket compensating cancel uses the Shiprocket ORDER id, not the AWB, and marks the shipment CANCELLED', async () => {
     boot();
+    state.outboxEnabled = true;
     const order = {
       id: 'order_sr_comp',
       orderNumber: 'ORD-SR-COMP',
@@ -1980,6 +2068,16 @@ describe('shipping worker error and retry behavior', () => {
     state.shipment.updateMany.mockResolvedValue({ count: 1 });
 
     await state.processor?.({ name: 'create-shipment', data: { orderId: 'order_sr_comp' } });
+    expect(state.outboxCreate).toHaveBeenCalledExactlyOnceWith({
+      data: { queueName: 'shipping', jobName: 'cancel-shipment', payload: { orderId: 'order_sr_comp', awbNumber: 'SR-AWB-1' } }
+    });
+    state.shipment.findFirst.mockResolvedValue({
+      provider: 'SHIPROCKET',
+      status: 'BOOKED',
+      awbNumber: 'SR-AWB-1',
+      order: { shiprocketOrderId: '998877' }
+    });
+    await state.processor?.({ name: 'cancel-shipment', data: { orderId: 'order_sr_comp', awbNumber: 'SR-AWB-1' } });
 
     expect(state.cancelShipmentShiprocket).toHaveBeenCalledWith('998877');
     expect(state.cancelShipmentShiprocket).not.toHaveBeenCalledWith('SR-AWB-1');
@@ -2229,7 +2327,7 @@ describe('shipping worker error and retry behavior', () => {
 
       it('only examines stale PENDING intents without an AWB', async () => {
         boot();
-        state.shipment.findMany.mockResolvedValue([]);
+        state.shipment.findMany.mockResolvedValueOnce([]);
 
         await state.processor?.({ name: 'reconcile-booking-intents', data: {} });
 
@@ -2242,7 +2340,7 @@ describe('shipping worker error and retry behavior', () => {
 
       it('adopts a booking that exists at the courier and ships the order', async () => {
         boot();
-        state.shipment.findMany.mockResolvedValue([staleIntent()]);
+        state.shipment.findMany.mockResolvedValueOnce([staleIntent()]);
         state.findShipmentByReference.mockResolvedValue({ state: 'found', awbNumber: 'AWB-SWEPT', providerPayload: {} });
         state.tx.order.findUnique.mockResolvedValueOnce({ id: 'order_flight', status: 'PROCESSING', shipment: null });
         state.tx.order.update.mockResolvedValue(undefined);
@@ -2260,22 +2358,23 @@ describe('shipping worker error and retry behavior', () => {
 
       it('adopted booking for an order cancelled meanwhile is cancelled at the courier', async () => {
         boot();
-        state.shipment.findMany.mockResolvedValue([staleIntent({}, { status: 'CANCELLED' })]);
+        state.outboxEnabled = true;
+        state.shipment.findMany.mockResolvedValueOnce([staleIntent({}, { status: 'CANCELLED' })]);
         state.findShipmentByReference.mockResolvedValue({ state: 'found', awbNumber: 'AWB-ORPHAN', providerPayload: {} });
         state.tx.order.findUnique.mockResolvedValueOnce({ id: 'order_flight', status: 'CANCELLED', shipment: null });
-        state.cancelShipmentDelhivery.mockResolvedValue({ cancelled: true, providerPayload: {} });
-        state.shipment.updateMany.mockResolvedValue({ count: 1 });
 
         await state.processor?.({ name: 'reconcile-booking-intents', data: {} });
 
-        expect(state.cancelShipmentDelhivery).toHaveBeenCalledWith('AWB-ORPHAN');
+        expect(state.outboxCreate).toHaveBeenCalledExactlyOnceWith({
+          data: { queueName: 'shipping', jobName: 'cancel-shipment', payload: { orderId: 'order_flight', awbNumber: 'AWB-ORPHAN' } }
+        });
         expect(state.tx.order.update).not.toHaveBeenCalled();
       });
 
       it('no booking on a shippable order: re-enqueues create-shipment via the outbox and counts the requeue', async () => {
         boot();
         state.outboxEnabled = true;
-        state.shipment.findMany.mockResolvedValue([staleIntent()]);
+        state.shipment.findMany.mockResolvedValueOnce([staleIntent()]);
         state.findShipmentByReference.mockResolvedValue({ state: 'not_found', providerPayload: {} });
         state.tx.shipment.updateMany.mockResolvedValue({ count: 1 });
 
@@ -2291,14 +2390,14 @@ describe('shipping worker error and retry behavior', () => {
             queueName: 'shipping',
             jobName: 'create-shipment',
             payload: { orderId: 'order_flight' },
-            jobId: 'create-shipment-order_flight-intent-sweep-1'
+            jobId: `create-shipment-order_flight-intent-sweep-${Date.parse('2026-11-01T00:00:00.000Z')}-1`
           })
         });
       });
 
       it('releases the intent and alerts once the requeue budget is spent with nothing at the courier', async () => {
         boot();
-        state.shipment.findMany.mockResolvedValue([
+        state.shipment.findMany.mockResolvedValueOnce([
           staleIntent({
             webhookPayload: {
               bookingIntent: { clientReference: 'ORD-FLIGHT-001', startedAt: '2026-11-01T00:00:00.000Z', sweepRequeues: 3 }
@@ -2321,7 +2420,7 @@ describe('shipping worker error and retry behavior', () => {
 
       it('releases the intent without re-booking when the order is no longer shippable', async () => {
         boot();
-        state.shipment.findMany.mockResolvedValue([staleIntent({}, { status: 'CANCELLED' })]);
+        state.shipment.findMany.mockResolvedValueOnce([staleIntent({}, { status: 'CANCELLED' })]);
         state.findShipmentByReference.mockResolvedValue({ state: 'not_found', providerPayload: {} });
         state.shipment.deleteMany.mockResolvedValue({ count: 1 });
 
@@ -2335,7 +2434,7 @@ describe('shipping worker error and retry behavior', () => {
       it('lookup failure: books nothing, releases nothing, alerts, and continues with the next intent', async () => {
         boot();
         state.outboxEnabled = true;
-        state.shipment.findMany.mockResolvedValue([
+        state.shipment.findMany.mockResolvedValueOnce([
           staleIntent(),
           staleIntent({ id: 'ship_intent_2' }, { id: 'order_two', orderNumber: 'ORD-TWO' })
         ]);
@@ -2359,7 +2458,7 @@ describe('shipping worker error and retry behavior', () => {
 
       it('releases an intent whose reference is cancelled at the courier', async () => {
         boot();
-        state.shipment.findMany.mockResolvedValue([staleIntent()]);
+        state.shipment.findMany.mockResolvedValueOnce([staleIntent()]);
         state.findShipmentByReference.mockResolvedValue({ state: 'cancelled', providerPayload: {} });
         state.shipment.deleteMany.mockResolvedValue({ count: 1 });
 

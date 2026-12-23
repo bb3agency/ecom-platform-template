@@ -14,9 +14,11 @@ import {
   type AdminUpdateCategoryInput,
   type PaginatedResponse,
 } from "@/lib/admin-api";
-import { getApiErrorMessage } from "@/lib/error-messages";
+import { changedFields } from "@/lib/admin-changed-fields";
+import { getApiErrorMessage, getImageUploadErrorMessage } from "@/lib/error-messages";
 import { toast } from "@/lib/toast";
 import { createIdempotencyKey } from "@/lib/idempotency";
+import { createRetryableAction } from "@/lib/retryable-action";
 import { notifyAdminDataChanged } from "@/lib/admin-data-refresh";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { useAdminDataRefreshEffect } from "@/hooks/use-admin-data-refresh-effect";
@@ -37,7 +39,32 @@ function slugify(value: string): string {
     .trim()
     .replace(/[^\w\s-]/g, "")
     .replace(/\s+/g, "-")
-    .replace(/-+/g, "-");
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+}
+
+/** What the inputs show for a saved category. */
+function categoryInputsOf(category: AdminCategoryListItem) {
+  return {
+    name: category.name,
+    slug: category.slug,
+    parentId: category.parentId ?? "",
+    imageUrl: category.imageUrl ?? "",
+    isActive: category.isActive,
+  };
+}
+
+type CategoryInputs = ReturnType<typeof categoryInputsOf>;
+
+/** The inputs as the server stores them. */
+function categoryFieldsOf(inputs: CategoryInputs) {
+  return {
+    name: inputs.name.trim(),
+    slug: inputs.slug.trim(),
+    isActive: inputs.isActive,
+    parentId: inputs.parentId.trim() || null,
+    imageUrl: inputs.imageUrl.trim() || null,
+  };
 }
 
 interface AdminCategoryEditorProps {
@@ -52,9 +79,12 @@ export function AdminCategoryEditor({ categoryId }: AdminCategoryEditorProps) {
   const canWrite = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.categoriesWrite);
 
   const [categories, setCategories] = useState<AdminCategoryListItem[]>([]);
+  /** The saved category the inputs were filled from. A save sends only what differs from it. */
   const [category, setCategory] = useState<AdminCategoryListItem | null>(null);
   const [loading, setLoading] = useState(!isCreate);
   const [saving, setSaving] = useState(false);
+  // Pressing Save again after a timeout or a server error repeats the same create request.
+  const [createAction] = useState(() => createRetryableAction());
   const { confirm, confirmDialog } = useConfirm();
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -104,28 +134,48 @@ export function AdminCategoryEditor({ categoryId }: AdminCategoryEditorProps) {
     try {
       const uploadedUrl = await uploadAdminCategoryImage(api, categoryId, file);
       setImageUrl(uploadedUrl);
+      setCategory((prev) => (prev ? { ...prev, imageUrl: uploadedUrl } : prev));
       setSuccess("Category image uploaded.");
       notifyAdminDataChanged(["categories", "products", "dashboard"]);
     } catch (err) {
-      setError(getApiErrorMessage(err));
+      setError(getImageUploadErrorMessage(err));
     } finally {
       setUploadingImage(false);
     }
   }
+
+  /**
+   * Fill the inputs from the server. After a save, `sent` is what they held then: an input
+   * changed since keeps what was typed.
+   */
+  const showCategory = useCallback((saved: AdminCategoryListItem, sent?: CategoryInputs) => {
+    const next = categoryInputsOf(saved);
+    const fill =
+      <K extends keyof CategoryInputs>(key: K) =>
+      (current: CategoryInputs[K]) =>
+        !sent || current === sent[key] ? next[key] : current;
+    setCategory(saved);
+    setName(fill("name"));
+    setSlug(fill("slug"));
+    setParentId(fill("parentId"));
+    setImageUrl(fill("imageUrl"));
+    setIsActive(fill("isActive"));
+  }, []);
 
   const loadCategories = useCallback(async () => {
     try {
       const all = await fetchAllPaginatedItems<AdminCategoryListItem>(
         async (page, limit) =>
           api<PaginatedResponse<AdminCategoryListItem>>(
-            `/admin/categories${buildAdminQuery({ page, limit, isActive: true })}`,
+            // A new category goes under an active one; an existing one may have a deactivated parent.
+            `/admin/categories${buildAdminQuery({ page, limit, ...(isCreate ? { isActive: true } : {}) })}`,
           ),
       );
       setCategories(all);
     } catch {
       // non-fatal
     }
-  }, [api]);
+  }, [api, isCreate]);
 
   const loadCategory = useCallback(async () => {
     if (!categoryId) return;
@@ -141,20 +191,15 @@ export function AdminCategoryEditor({ categoryId }: AdminCategoryEditorProps) {
         ),
       ]);
       setCategories(all);
-      setCategory(found);
-      setName(found.name);
-      setSlug(found.slug);
+      showCategory(found);
       setSlugTouched(true);
-      setParentId(found.parentId ?? "");
-      setImageUrl(found.imageUrl ?? "");
-      setIsActive(found.isActive);
     } catch (err) {
       setError(getApiErrorMessage(err));
       setCategory(null);
     } finally {
       setLoading(false);
     }
-  }, [api, categoryId]);
+  }, [api, categoryId, showCategory]);
 
   useEffect(() => {
     if (isCreate) {
@@ -164,13 +209,9 @@ export function AdminCategoryEditor({ categoryId }: AdminCategoryEditorProps) {
     }
   }, [isCreate, loadCategories, loadCategory]);
 
-  useAdminDataRefreshEffect(() => {
-    if (isCreate) {
-      void loadCategories();
-    } else {
-      void loadCategory();
-    }
-  }, "categories");
+  // Only the parent list: reloading the category itself would drop unsaved input, and this
+  // form's own image upload sends the signal too.
+  useAdminDataRefreshEffect(loadCategories, "categories");
 
   useEffect(() => {
     if (isCreate && !canWrite && adminUser) {
@@ -210,11 +251,13 @@ export function AdminCategoryEditor({ categoryId }: AdminCategoryEditorProps) {
           ...(parentId.trim() ? { parentId: parentId.trim() } : {}),
           ...(imageUrl.trim() ? { imageUrl: imageUrl.trim() } : {}),
         };
-        const created = await api<AdminCategoryListItem>("/admin/categories", {
-          method: "POST",
-          idempotencyKey: createIdempotencyKey(),
-          body: JSON.stringify(payload),
-        });
+        const created = await createAction.run(payload, (idempotencyKey) =>
+          api<AdminCategoryListItem>("/admin/categories", {
+            method: "POST",
+            idempotencyKey,
+            body: JSON.stringify(payload),
+          }),
+        );
         // Upload the held image file now that the category has an id. A failed
         // upload must not roll back the created category — surface it instead.
         if (pendingImageFile && created?.id) {
@@ -222,29 +265,32 @@ export function AdminCategoryEditor({ categoryId }: AdminCategoryEditorProps) {
             await uploadAdminCategoryImage(api, created.id, pendingImageFile);
           } catch (uploadErr) {
             toast.error(
-              `Category created, but the image upload failed: ${getApiErrorMessage(uploadErr)}`,
+              `Category created, but the image upload failed: ${getImageUploadErrorMessage(uploadErr)}`,
             );
           }
         }
         notifyAdminDataChanged(["categories", "products", "dashboard"]);
         router.push("/admin/categories");
-      } else if (categoryId) {
-        const payload: AdminUpdateCategoryInput = {
-          name: name.trim(),
-          slug: slug.trim(),
-          isActive,
-          parentId: parentId.trim() ? parentId.trim() : null,
-          imageUrl: imageUrl.trim() ? imageUrl.trim() : null,
-        };
+      } else if (category) {
+        const inputs: CategoryInputs = { name, slug, parentId, imageUrl, isActive };
+        // Only what was changed here, so a value or picture someone else saved meanwhile stays.
+        const changes: AdminUpdateCategoryInput = changedFields(
+          categoryFieldsOf(categoryInputsOf(category)),
+          categoryFieldsOf(inputs),
+        );
+        if (Object.keys(changes).length === 0) {
+          toast.info("No changes to save.");
+          return;
+        }
         const updated = await api<AdminCategoryListItem>(
-          `/admin/categories/${categoryId}`,
+          `/admin/categories/${category.id}`,
           {
             method: "PATCH",
             idempotencyKey: createIdempotencyKey(),
-            body: JSON.stringify(payload),
+            body: JSON.stringify(changes),
           },
         );
-        setCategory(updated);
+        showCategory(updated, inputs);
         setSuccess("Category saved.");
         notifyAdminDataChanged(["categories", "products", "dashboard"]);
       }

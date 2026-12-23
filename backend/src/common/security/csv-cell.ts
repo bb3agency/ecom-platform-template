@@ -10,6 +10,9 @@
 const FORMULA_TRIGGER = /^[=+\-@\t\r]/;
 const PLAIN_NUMBER = /^-?\d+(\.\d+)?$/;
 
+/** First character of a downloaded CSV file: without it Excel does not read the file as UTF-8. */
+export const CSV_BYTE_ORDER_MARK = '\uFEFF';
+
 export function escapeCsvCell(value: string): string {
   const neutralised = FORMULA_TRIGGER.test(value) && !PLAIN_NUMBER.test(value) ? `'${value}` : value;
   return `"${neutralised.replace(/"/g, '""')}"`;

@@ -81,6 +81,14 @@ describe('nginx multipart upload coverage', () => {
     ).toEqual([]);
   });
 
+  it('waits as long for a large CSV import as the admin page does', () => {
+    const upload = readFileSync(nginxTemplate, 'utf8')
+      .split(/\n {2}(?=location )/)
+      .find((block) => block.includes('products/import-csv)$ {'));
+    // UPLOAD_TIMEOUT_MS in frontend/lib/api.ts; nginx gives up after 60 s when it is not told.
+    expect(upload).toMatch(/^ {4}proxy_read_timeout 300s;$/m);
+  });
+
   it('does not exempt ordinary (non-upload) admin routes from the maintenance gate', () => {
     const matcher = readNginxUploadMatcher();
     for (const ordinary of [

@@ -16,6 +16,8 @@ interface AdminPageHeaderProps {
   breadcrumb?: ReactNode;
   range?: DateRange;
   onRangeChange?: (range: DateRange) => void;
+  /** Set only by a page that registers an export (`registerExportHandler`) this admin may use. */
+  canExport?: boolean;
   /** Page actions (board view, create…). Sit beside the date range. */
   actions?: ReactNode;
   className?: string;
@@ -33,6 +35,7 @@ export function AdminPageHeader({
   breadcrumb,
   range,
   onRangeChange,
+  canExport = false,
   actions,
   className,
 }: AdminPageHeaderProps) {
@@ -48,8 +51,6 @@ export function AdminPageHeader({
     }
   }
 
-  const hasRange = Boolean(range && onRangeChange);
-
   return (
     <div className={className}>
       {breadcrumb ? <div className="mb-1 text-sm text-muted-foreground">{breadcrumb}</div> : null}
@@ -57,12 +58,12 @@ export function AdminPageHeader({
         title={title}
         description={description}
         actions={
-          hasRange || actions ? (
+          (range && onRangeChange) || canExport || actions ? (
             <>
               {range && onRangeChange ? (
                 <AdminDateRangePicker from={range.from} to={range.to} onChange={onRangeChange} menuAlign="end" />
               ) : null}
-              {hasRange ? (
+              {canExport ? (
                 <Button type="button" variant="outline" size="lg" onClick={handleExport} disabled={exporting} aria-label="Export CSV">
                   {exporting ? <Loader2 className="animate-spin" aria-hidden /> : <Download aria-hidden />}
                   <span className="sr-only sm:not-sr-only">Export</span>

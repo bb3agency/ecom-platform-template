@@ -9,6 +9,7 @@ import { rolesGuard } from '@common/guards/roles.guard';
 import { idempotencyOnSend, idempotencyPreHandler } from '@common/idempotency/idempotency';
 import { routeRateLimitProfiles } from '@common/rate-limit/rate-limit-policies';
 import { loadShedGuard } from '@common/reliability/load-shed.guard';
+import { CSV_BYTE_ORDER_MARK } from '@common/security/csv-cell';
 import { hasAdminPermission } from '@common/auth/admin-permissions';
 import {
   adminCancelOrderSchema,
@@ -53,7 +54,7 @@ import {
 } from './orders.schemas';
 import { CheckoutRiskService } from './checkout-risk.service';
 import { OrdersService } from './orders.service';
-import { CancelOrderInput, RecordManualRefundInput, ReturnRequestStatus } from './orders.types';
+import { CancelOrderInput, RecordManualRefundInput, ReturnRequestStatus, UpdateReturnRequestInput } from './orders.types';
 import {
   isIpAllowlisted,
   isProductionWithoutAllowlist,
@@ -70,8 +71,9 @@ import {
  */
 export async function requireRefundPermission(request: FastifyRequest): Promise<void> {
   const body = request.body as { status?: string };
-  if (body.status === 'REFUNDED' && !hasAdminPermission(request.user?.permissions, 'orders:refund')) {
-    throw new AppError(ERROR_CODES.FORBIDDEN, 'Insufficient permissions: orders:refund required to set REFUNDED status', 403);
+  const movesMoney = body.status === 'REFUNDED' || body.status === 'CANCELLED';
+  if (movesMoney && !hasAdminPermission(request.user?.permissions, 'orders:refund')) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, `Insufficient permissions: orders:refund required to set ${body.status} status`, 403);
   }
 }
 
@@ -405,7 +407,7 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
       const csv = await ordersService.adminExportOrdersCsv(request.query as never);
       reply.header('content-type', 'text/csv; charset=utf-8');
       reply.header('content-disposition', 'attachment; filename="orders-export.csv"');
-      return reply.send(csv);
+      return reply.send(CSV_BYTE_ORDER_MARK + csv);
     }
   );
 
@@ -480,10 +482,10 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
     async (request) => {
       const adminUser = getCurrentUser(request);
       const params = request.params as { id: string };
-      const body = request.body as { note?: string };
-      const taggedNote = body.note?.trim()
-        ? `${body.note.trim()} [admin:${adminUser.sub}]`
-        : `[admin:${adminUser.sub}]`;
+      const body = request.body as { status: string; note?: string };
+      // Without a note a cancellation reads like the one of the cancel route.
+      const note = body.note?.trim() || (body.status === 'CANCELLED' ? 'Cancelled by admin' : '');
+      const taggedNote = `${note} [admin:${adminUser.sub}]`.trim();
       return ordersService.adminUpdateOrderStatus(params.id, {
         ...(request.body as Record<string, unknown>),
         note: taggedNote
@@ -585,8 +587,10 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
       const params = request.params as { id: string };
       const body = request.body as {
         awbNumber: string;
+        provider?: 'DELHIVERY' | 'SHIPROCKET';
         trackingUrl?: string;
         shiprocketShipmentId?: string;
+        confirmDuplicateAwb?: boolean;
       };
       return ordersService.adminAttachAwb(params.id, body);
     }
@@ -747,7 +751,7 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
     async (request) => {
       const adminUser = getCurrentUser(request);
       const params = request.params as { id: string };
-      const body = request.body as { status: ReturnRequestStatus; adminNote?: string };
+      const body = request.body as UpdateReturnRequestInput;
       return ordersService.adminUpdateReturnRequest(adminUser.sub, params.id, body);
     }
   );

@@ -54,7 +54,7 @@ export function SearchInput({ defaultValue = "", className }: SearchInputProps) 
 
   return (
     <div ref={containerRef} className={cn("relative", className)}>
-      <form onSubmit={handleSubmit} role="search" className="relative flex items-center">
+      <form action="/search" onSubmit={handleSubmit} role="search" className="relative flex items-center">
         {loading && panelOpen ? (
           <Loader2
             className="pointer-events-none absolute left-4 size-4 animate-spin text-[#ec6e55]"
@@ -68,6 +68,7 @@ export function SearchInput({ defaultValue = "", className }: SearchInputProps) 
         )}
         <input
           type="search"
+          name="q"
           value={value}
           onChange={(e) => {
             setValue(e.target.value);

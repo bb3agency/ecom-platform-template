@@ -197,6 +197,24 @@ describe('OrdersService adminUpdateOrderStatus', () => {
     expect(tx.order.update).not.toHaveBeenCalled();
   });
 
+  // Store-delivered: on a courier order another check answers first for some of these.
+  it.each([
+    [OrderStatus.DELIVERED, OrderStatus.PROCESSING],
+    [OrderStatus.DELIVERED, OrderStatus.CANCELLED],
+    [OrderStatus.CANCELLED, OrderStatus.PROCESSING],
+    [OrderStatus.REFUNDED, OrderStatus.DELIVERED],
+    [OrderStatus.OUT_FOR_DELIVERY, OrderStatus.CANCELLED]
+  ])('refuses to move an order from %s to %s', async (from, to) => {
+    const { tx, service } = buildHarness(buildOrder({ status: from, selectedShippingProvider: 'LOCAL' }));
+
+    await expect(service.adminUpdateOrderStatus('order_1', { status: to })).rejects.toMatchObject({
+      code: ERROR_CODES.INVALID_STATUS_TRANSITION,
+      statusCode: 409
+    });
+    expect(tx.order.update).not.toHaveBeenCalled();
+    expect(tx.orderStatusHistory.create).not.toHaveBeenCalled();
+  });
+
   it('still allows local delivery to be advanced through its own stages', async () => {
     const { tx, service } = buildHarness(
       buildOrder({ status: OrderStatus.PROCESSING, selectedShippingProvider: 'LOCAL' })

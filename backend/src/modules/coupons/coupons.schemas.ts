@@ -65,7 +65,7 @@ const couponSchema = {
     isActive: { type: 'boolean' },
     validFrom: { type: 'string', maxLength: 64 },
     validUntil: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }] },
-    status: { type: 'string', enum: ['active', 'expired', 'paused', 'deleted'], maxLength: 20 },
+    status: { type: 'string', enum: ['active', 'scheduled', 'expired', 'paused', 'deleted'], maxLength: 20 },
     applicableTo: { anyOf: [couponScopeSchema, { type: 'null' }] },
     // Audit fields
     createdBy: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }] },
@@ -90,6 +90,13 @@ const couponInputProperties = {
   isActive: { type: 'boolean' }
 } as const;
 
+/** null clears the value. A type list, not `anyOf`: Ajv coerces null to "" or 0 for the first branch. */
+const couponUpdateProperties = {
+  ...couponInputProperties,
+  maxUsesTotal: { ...couponInputProperties.maxUsesTotal, type: ['integer', 'null'] },
+  validUntil: { ...couponInputProperties.validUntil, type: ['string', 'null'] }
+} as const;
+
 export const adminListCouponsSchema = {
   params: emptyParamsSchema,
   querystring: {
@@ -99,7 +106,7 @@ export const adminListCouponsSchema = {
       page: { type: 'integer', minimum: 1, maximum: 100000, default: 1 },
       limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
       code: { type: 'string', maxLength: 50 },
-      status: { type: 'string', enum: ['active', 'expired', 'paused', 'deleted'], maxLength: 20 },
+      status: { type: 'string', enum: ['active', 'scheduled', 'expired', 'paused', 'deleted'], maxLength: 20 },
       type: { type: 'string', enum: ['PERCENTAGE_OFF', 'FLAT_AMOUNT_OFF', 'FREE_SHIPPING', 'BUY_X_GET_Y'], maxLength: 20 },
       from: { type: 'string', format: 'date-time', maxLength: 64 },
       to: { type: 'string', format: 'date-time', maxLength: 64 }
@@ -161,7 +168,7 @@ export const adminUpdateCouponSchema = {
     type: 'object',
     additionalProperties: false,
     minProperties: 1,
-    properties: couponInputProperties
+    properties: couponUpdateProperties
   },
   response: {
     200: couponSchema,

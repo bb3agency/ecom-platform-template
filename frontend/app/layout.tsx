@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { connection } from "next/server";
 import { interFont } from "@/lib/fonts";
 import { APP_NAME, BRAND_LOGO_SRC } from "@/lib/constants";
+import { HOME_META_DESCRIPTION } from "@/lib/content";
 import { getSiteUrl } from "@/lib/seo";
 import { MaintenanceBanner } from "@/components/maintenance/MaintenanceBanner";
 import { Toaster } from "@/components/ui/Toaster";
@@ -14,7 +15,7 @@ export const metadata: Metadata = {
     default: APP_NAME,
     template: `%s | ${APP_NAME}`,
   },
-  description: `Premium naturally grown, lab-tested products from ${APP_NAME}.`,
+  description: HOME_META_DESCRIPTION,
   icons: {
     icon: BRAND_LOGO_SRC,
     shortcut: BRAND_LOGO_SRC,

@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
+  Banknote,
   CheckCircle2,
   XCircle,
   Truck,
@@ -24,8 +25,12 @@ import {
 import { AdminLoadingBlock } from "@/components/admin/ui/admin-ui";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Notice } from "@/components/ui/console";
 import { ensureArray, type AdminReturnRequestDetail, type AdminReturnRequestItem } from "@/lib/admin-api";
+import { readAdminNote } from "@/lib/admin-return-note";
+import { manualRefundOwedPaise, returnRefundHint, type ReturnOrder } from "@/lib/admin-return-refund";
 import { formatAdminDate, formatPaise } from "@/lib/admin-format";
+import { ApiError } from "@/lib/api";
 import { getApiErrorMessageWithHint } from "@/lib/error-messages";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
@@ -154,25 +159,35 @@ export function AdminReturnDetailPanel({ returnId }: AdminReturnDetailPanelProps
   const canWrite = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.ordersWrite);
 
   const [detail, setDetail] = useState<AdminReturnRequestDetail | null>(null);
+  /** How the order was paid and what is still owed. Null when it could not be read. */
+  const [order, setOrder] = useState<ReturnOrder | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
-  const [adminNote, setAdminNote] = useState("");
+  /** The note as edited here; null while the box shows the stored one. */
+  const [editedNote, setEditedNote] = useState<string | null>(null);
   const [nextStatus, setNextStatus] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
+  const storedNote = readAdminNote(detail?.adminNote);
+  const adminNote = editedNote ?? storedNote;
+  const noteChanged = adminNote.trim() !== storedNote;
+
+  /** Resolves to the status read, or null when the return could not be read. An edited note stays in the box. */
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const response = await api<AdminReturnRequestDetail>(`/admin/return-requests/${returnId}`);
+      setOrder(await api<ReturnOrder>(`/admin/orders/${response.orderId}`).catch(() => null));
       const enriched = { ...response, items: ensureArray(response.items) as AdminReturnRequestItem[] };
       setDetail(enriched);
-      setAdminNote(response.adminNote ?? "");
       setNextStatus(response.status);
+      return response.status;
     } catch (err) {
       setError(getApiErrorMessageWithHint(err));
       setDetail(null);
+      return null;
     } finally {
       setLoading(false);
     }
@@ -181,7 +196,7 @@ export function AdminReturnDetailPanel({ returnId }: AdminReturnDetailPanelProps
   useEffect(() => { void load(); }, [load]);
 
   async function handleUpdate() {
-    if (!canWrite) return;
+    if (!canWrite || !detail) return;
     setSubmitting(true);
     setError(null);
     setSuccessMsg(null);
@@ -189,12 +204,29 @@ export function AdminReturnDetailPanel({ returnId }: AdminReturnDetailPanelProps
       await api(`/admin/return-requests/${returnId}`, {
         method: "PATCH",
         idempotencyKey: createIdempotencyKey(),
-        body: JSON.stringify({ status: nextStatus, adminNote: adminNote || undefined }),
+        body: JSON.stringify({
+          status: nextStatus,
+          // The status on screen: the server refuses the change when another admin has moved the return on.
+          expectedStatus: detail.status,
+          // Only a note edited here: one that is left out stays as it is stored, an empty one clears it.
+          adminNote: noteChanged ? adminNote.trim() : undefined,
+        }),
       });
       setSuccessMsg("Return request updated successfully.");
+      setEditedNote(null);
       await load();
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      // Show how the return stands now, then why the change was refused.
+      if (err instanceof ApiError && err.status === 409) {
+        const status = await load();
+        if (status && status !== detail.status) {
+          setError("This return was changed meanwhile. This is how it stands now.");
+        } else if (status) {
+          setError(getApiErrorMessageWithHint(err));
+        }
+      } else {
+        setError(getApiErrorMessageWithHint(err));
+      }
     } finally {
       setSubmitting(false);
     }
@@ -221,6 +253,8 @@ export function AdminReturnDetailPanel({ returnId }: AdminReturnDetailPanelProps
 
   if (!detail) return null;
 
+  const owedPaise = detail.status === "REFUNDED" ? manualRefundOwedPaise(order) : 0;
+
   return (
     <div className="flex flex-col gap-5">
       {/* ── Back + header ── */}
@@ -241,6 +275,28 @@ export function AdminReturnDetailPanel({ returnId }: AdminReturnDetailPanelProps
           <p className="text-xs text-muted-foreground mt-0.5">Return request</p>
         </div>
       </div>
+
+      {owedPaise > 0 && (
+        <Notice
+          tone="danger"
+          icon={Banknote}
+          title={`You owe the customer ${formatPaise(owedPaise)}`}
+          action={
+            <Link
+              href={`/admin/orders/${detail.orderId}`}
+              className="inline-flex min-h-10 items-center gap-1 font-medium text-primary hover:underline"
+            >
+              Open the order
+              <ChevronRight className="h-3.5 w-3.5" aria-hidden />
+            </Link>
+          }
+        >
+          <p>
+            This order can&apos;t be refunded online. Pay the customer by UPI, bank transfer or cash, then record it on
+            the order.
+          </p>
+        </Notice>
+      )}
 
       {/* ── Status timeline ── */}
       <div className="flex items-center justify-start rounded-xl border border-border/40 bg-card px-4 py-4 shadow-sm overflow-x-auto">
@@ -275,10 +331,10 @@ export function AdminReturnDetailPanel({ returnId }: AdminReturnDetailPanelProps
               <span className="leading-relaxed">{detail.reason || "—"}</span>
             </InfoRow>
           </div>
-          {detail.adminNote && (
+          {readAdminNote(detail.adminNote) && (
             <div className="sm:col-span-2">
-              <InfoRow icon={StickyNote} label="Admin Note">
-                <span className="leading-relaxed text-muted-foreground">{detail.adminNote}</span>
+              <InfoRow icon={StickyNote} label="Note to the customer">
+                <span className="leading-relaxed text-muted-foreground">{readAdminNote(detail.adminNote)}</span>
               </InfoRow>
             </div>
           )}
@@ -368,14 +424,16 @@ export function AdminReturnDetailPanel({ returnId }: AdminReturnDetailPanelProps
         <div className="rounded-xl border border-border/40 bg-card shadow-sm">
           <div className="border-b border-border/40 px-4 py-3">
             <h2 className="text-sm font-semibold text-foreground">Update Request</h2>
-            <p className="mt-0.5 text-xs text-muted-foreground">Change status or add an admin note</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">Change status or add a note for the customer</p>
           </div>
           <div className="p-4 flex flex-col gap-4">
             {/* Success / error banners */}
             {successMsg && (
               <div className="flex items-center gap-2 rounded-lg border border-success/30 bg-success/10 px-3 py-2.5">
                 <CheckCircle2 className="h-4 w-4 text-success shrink-0" />
-                <p className="text-sm text-success font-medium">{successMsg}</p>
+                <p className="text-sm text-success font-medium">
+                  {owedPaise > 0 ? "Return saved. The customer still has to be paid by hand." : successMsg}
+                </p>
               </div>
             )}
             {error && (
@@ -420,28 +478,37 @@ export function AdminReturnDetailPanel({ returnId }: AdminReturnDetailPanelProps
                   );
                 })}
               </div>
+              {nextStatus === "REFUNDED" && detail.status !== "REFUNDED" && (
+                <Notice tone="warning" icon={Banknote}>
+                  <p>{returnRefundHint(order)}</p>
+                </Notice>
+              )}
             </div>
 
-            {/* Admin note */}
+            {/* Note to the customer */}
             <div className="flex flex-col gap-1.5">
-              <label htmlFor="return-admin-note" className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Admin Note</label>
+              <label htmlFor="return-admin-note" className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Note to the customer</label>
               <textarea
                 id="return-admin-note"
                 value={adminNote}
-                onChange={(e) => setAdminNote(e.target.value)}
-                placeholder="Optional internal note (e.g. reason for rejection, refund amount, etc.)"
+                onChange={(e) => setEditedNote(e.target.value === storedNote ? null : e.target.value)}
+                placeholder="Optional, e.g. why the return was declined"
+                aria-describedby="return-admin-note-hint"
                 rows={3}
                 maxLength={1000}
                 className="w-full resize-none rounded-lg border border-border bg-background px-3 py-2.5 text-sm text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20 transition-colors"
               />
-              <p className="text-xs text-muted-foreground text-right">{adminNote.length}/1000</p>
+              <div className="flex items-start justify-between gap-3 text-xs text-muted-foreground">
+                <p id="return-admin-note-hint">Shown to the customer in the email and on the order page.</p>
+                <p className="shrink-0">{adminNote.length}/1000</p>
+              </div>
             </div>
 
             {/* Submit */}
             <Button
               variant={nextStatus === "REJECTED" ? "destructive" : "default"}
               loading={submitting}
-              disabled={nextStatus === detail.status && !adminNote.trim()}
+              disabled={nextStatus === detail.status && !noteChanged}
               onClick={() => void handleUpdate()}
               className="w-full sm:w-auto sm:min-w-40 px-5"
             >

@@ -68,6 +68,8 @@ export type CreateReturnRequestInput = {
 
 export type UpdateReturnRequestInput = {
   status: ReturnRequestStatus;
+  /** The status the admin saw. Refused when the return has moved on since. */
+  expectedStatus?: ReturnRequestStatus;
   adminNote?: string;
 };
 
@@ -115,7 +117,6 @@ export type RecordManualRefundInput = {
 
 export type CancelOrderInput = {
   reason?: string;
-  refundAmountPaise?: number;
 };
 
 export type ShippingTrackParams = {
@@ -128,7 +129,7 @@ export type AdminShipmentListQuery = {
   status?: string;
   awbNumber?: string;
   orderId?: string;
-  /** Matches AWB or order number (case-insensitive contains). */
+  /** Every word must match the AWB, the order number, or the customer's name or phone. */
   search?: string;
   from?: string;
   to?: string;
@@ -142,6 +143,7 @@ export type AdminPaymentListQuery = {
   orderId?: string;
   /** Matches order number, provider payment ID, or customer name */
   search?: string;
+  /** Range of the day the money came in, or of the day of creation while none has. */
   from?: string;
   to?: string;
 };

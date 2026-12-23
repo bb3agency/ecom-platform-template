@@ -1,14 +1,21 @@
 "use client";
 
 import Image from "next/image";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRefetchKey } from "@/hooks/use-refetch-key";
+import { SettingsLoadError } from "@/components/admin/SettingsLoadError";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
 import { useAdminDelivery } from "@/contexts/admin-delivery-context";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { createIdempotencyKey } from "@/lib/idempotency";
 import type { AdminStoreProfile } from "@/lib/admin-api";
+import {
+  buildStoreProfileUpdate,
+  checkStoreProfileUpdate,
+  type StoreProfileField,
+} from "@/lib/admin-store-profile";
+import { useAdminFormValidation } from "@/hooks/use-admin-form-validation";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { toast } from "@/lib/toast";
 import {
@@ -119,10 +126,40 @@ export function StoreSettingsPanel() {
   const [logoPreviewFailed, setLogoPreviewFailed] = useState(false);
   const [facebookUrl, setFacebookUrl] = useState("");
   const [instagramUrl, setInstagramUrl] = useState("");
-  const [loaded, setLoaded] = useState(false);
+  /** The profile as last loaded or saved; null until it has loaded. */
+  const [savedProfile, setSavedProfile] = useState<AdminStoreProfile | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  /** Set by typing, cleared by saving: a reload must not replace unsaved input. */
+  const edited = useRef(false);
+
+  const { applyFieldErrors, clearFieldError, clearFieldErrors, fieldClassName, getFieldError, handleSubmitError } =
+    useAdminFormValidation();
+
+  const showSaved = useCallback((result: AdminStoreProfile) => {
+    const savedName = result.storeName?.trim() ?? "";
+    setStoreName(savedName || DEPLOYED_STORE_NAME);
+    setStoreNameSaved(savedName !== "");
+    setGstin(result.gstin ?? "");
+    setFssaiNumber(result.fssaiNumber ?? "");
+    setSellerLegalName(result.sellerLegalName ?? "");
+    setSellerAddress(result.sellerAddress ?? "");
+    setSellerState(result.sellerState ?? "");
+    setContactPhone(result.contactPhone ?? "");
+    setContactEmail(result.contactEmail ?? "");
+    setLogoUrl(result.logoUrl ?? "");
+    setHasUploadedLogo(result.hasUploadedLogo === true);
+    setFacebookUrl(result.facebookUrl ?? "");
+    setInstagramUrl(result.instagramUrl ?? "");
+    setSavedProfile(result);
+  }, []);
+
+  function retryLoad() {
+    setError(null);
+    setLoadAttempt((attempt) => attempt + 1);
+  }
   // Merchant GST invoicing toggle (StoreSettings.gstInvoicingEnabled via the COD settings
   // endpoint). Turning it on/off takes effect live — no backend restart.
   const [gstInvoicingEnabled, setGstInvoicingEnabled] = useState(false);
@@ -153,13 +190,13 @@ export function StoreSettingsPanel() {
           setGstToggleLoaded(true);
         }
       })
-      .catch(() => {
-        if (!cancelled) setGstToggleLoaded(true);
+      .catch((err) => {
+        if (!cancelled) setError(getApiErrorMessage(err));
       });
     return () => {
       cancelled = true;
     };
-  }, [api, refetchKey]);
+  }, [api, refetchKey, loadAttempt]);
 
   async function onToggleGstInvoicing(next: boolean) {
     if (!canWrite || gstToggleSaving) return;
@@ -294,23 +331,7 @@ export function StoreSettingsPanel() {
     let cancelled = false;
     void api<AdminStoreProfile>("/admin/settings/store")
       .then((result) => {
-        if (!cancelled) {
-          const savedName = result.storeName?.trim() ?? "";
-          setStoreName(savedName || DEPLOYED_STORE_NAME);
-          setStoreNameSaved(savedName !== "");
-          setGstin(result.gstin ?? "");
-          setFssaiNumber(result.fssaiNumber ?? "");
-          setSellerLegalName(result.sellerLegalName ?? "");
-          setSellerAddress(result.sellerAddress ?? "");
-          setSellerState(result.sellerState ?? "");
-          setContactPhone(result.contactPhone ?? "");
-          setContactEmail(result.contactEmail ?? "");
-          setLogoUrl(result.logoUrl ?? "");
-          setHasUploadedLogo(result.hasUploadedLogo === true);
-          setFacebookUrl(result.facebookUrl ?? "");
-          setInstagramUrl(result.instagramUrl ?? "");
-          setLoaded(true);
-        }
+        if (!cancelled && !edited.current) showSaved(result);
       })
       .catch((err) => {
         if (!cancelled) setError(getApiErrorMessage(err));
@@ -318,41 +339,49 @@ export function StoreSettingsPanel() {
     return () => {
       cancelled = true;
     };
-  }, [api, refetchKey]);
+  }, [api, refetchKey, loadAttempt, showSaved]);
 
   async function onSave() {
-    if (!canWrite) return;
+    if (!canWrite || !savedProfile) return;
+    const update = buildStoreProfileUpdate(savedProfile, {
+      storeName,
+      sellerLegalName,
+      sellerAddress,
+      sellerState,
+      contactPhone,
+      contactEmail,
+      gstin,
+      fssaiNumber,
+      facebookUrl,
+      instagramUrl,
+    });
+    clearFieldErrors();
+    if (Object.keys(update).length === 0) {
+      edited.current = false;
+      toast.info("No changes to save.");
+      return;
+    }
+    const problems = checkStoreProfileUpdate(update);
+    if (Object.keys(problems).length > 0) {
+      applyFieldErrors(problems);
+      toast.error(Object.values(problems).join(" "));
+      return;
+    }
     setIsSubmitting(true);
     setError(null);
     setSuccess(null);
     try {
-      await api<AdminStoreProfile>("/admin/settings/store", {
+      const saved = await api<AdminStoreProfile>("/admin/settings/store", {
         method: "PATCH",
         idempotencyKey: createIdempotencyKey(),
-        body: JSON.stringify({
-          // Empty string CLEARS the column (both registrations are optional and must be
-          // removable — e.g. a surrendered GSTIN); undefined would silently keep the old
-          // value while the UI shows the field as empty.
-          gstin: gstin.trim(),
-          fssaiNumber: fssaiNumber.trim(),
-          storeName: storeName.trim() || undefined,
-          sellerLegalName: sellerLegalName.trim() || undefined,
-          sellerAddress: sellerAddress.trim() || undefined,
-          sellerState: sellerState.trim() ? sellerState.trim() : null,
-          contactPhone: contactPhone.trim() || undefined,
-          contactEmail: contactEmail.trim() || undefined,
-          // null clears the link (hides the footer icon); undefined would leave it unchanged.
-          facebookUrl: facebookUrl.trim() ? facebookUrl.trim() : null,
-          instagramUrl: instagramUrl.trim() ? instagramUrl.trim() : null,
-          // logoUrl is intentionally NOT sent here — the logo is managed by the
-          // upload/remove controls above (legacy URL values are cleared by Remove).
-        }),
+        body: JSON.stringify(update),
       });
-      if (storeName.trim()) setStoreNameSaved(true);
+      edited.current = false;
+      showSaved(saved);
       setSuccess("Store settings saved successfully.");
       setTimeout(() => setSuccess(null), 4000);
     } catch (err) {
-      setError(getApiErrorMessage(err));
+      setError(handleSubmitError(err));
     } finally {
       setIsSubmitting(false);
     }
@@ -361,6 +390,18 @@ export function StoreSettingsPanel() {
   const inputClass =
     "block w-full rounded-lg border border-border bg-background/50 px-3.5 py-2 text-sm text-foreground placeholder-muted-foreground/60 transition-all focus:border-primary focus:bg-background focus:ring-2 focus:ring-primary/20 focus:outline-hidden disabled:opacity-50";
 
+  /** Class, name and error state of a field the server checks. */
+  const checked = (field: StoreProfileField) => ({
+    className: fieldClassName(field, inputClass),
+    "data-admin-field": field,
+    "aria-invalid": getFieldError(field) ? true : undefined,
+  });
+  const fieldError = (field: StoreProfileField) => {
+    const message = getFieldError(field);
+    return message ? <span className="text-xs font-normal text-destructive">{message}</span> : null;
+  };
+
+  const loaded = savedProfile !== null && gstToggleLoaded;
   const missingSellerDetails =
     (!sellerLegalName.trim() && !storeName.trim()) || !sellerAddress.trim() || !sellerState.trim();
 
@@ -412,7 +453,11 @@ export function StoreSettingsPanel() {
       {/* ------------------------------------------------------------------ */}
       {/* Editable: Compliance IDs (GSTIN + FSSAI)                           */}
       {/* ------------------------------------------------------------------ */}
+      {!loaded && error ? (
+        <SettingsLoadError message={error} onRetry={retryLoad} />
+      ) : (
       <form
+        onChange={() => { edited.current = true; }}
         onSubmit={(e) => {
           e.preventDefault();
           void onSave();
@@ -431,7 +476,7 @@ export function StoreSettingsPanel() {
             </span>
           </h4>
 
-          {!loaded && !error ? (
+          {!loaded ? (
             <div className="space-y-3">
               <div className="h-14 animate-pulse rounded-lg bg-muted/60" />
               <div className="h-20 animate-pulse rounded-lg bg-muted/60" />
@@ -492,11 +537,15 @@ export function StoreSettingsPanel() {
                   inputMode="tel"
                   placeholder="+91 98765 43210"
                   maxLength={30}
-                  className={inputClass}
+                  {...checked("contactPhone")}
                   value={contactPhone}
-                  onChange={(e) => setContactPhone(e.target.value)}
+                  onChange={(e) => {
+                    setContactPhone(e.target.value);
+                    clearFieldError("contactPhone");
+                  }}
                   disabled={!canWrite}
                 />
+                {fieldError("contactPhone")}
                 <span className="text-xs font-normal text-muted-foreground">
                   Shown as the &ldquo;Call Us&rdquo; number in the storefront header &amp; footer.
                   Leave blank to hide it.
@@ -635,11 +684,15 @@ export function StoreSettingsPanel() {
                   inputMode="url"
                   placeholder="https://facebook.com/yourpage"
                   maxLength={1000}
-                  className={inputClass}
+                  {...checked("facebookUrl")}
                   value={facebookUrl}
-                  onChange={(e) => setFacebookUrl(e.target.value)}
+                  onChange={(e) => {
+                    setFacebookUrl(e.target.value);
+                    clearFieldError("facebookUrl");
+                  }}
                   disabled={!canWrite}
                 />
+                {fieldError("facebookUrl")}
                 <span className="text-xs font-normal text-muted-foreground">
                   Shown as the Facebook icon in the storefront footer. Leave blank to hide it.
                 </span>
@@ -652,11 +705,15 @@ export function StoreSettingsPanel() {
                   inputMode="url"
                   placeholder="https://instagram.com/yourhandle"
                   maxLength={1000}
-                  className={inputClass}
+                  {...checked("instagramUrl")}
                   value={instagramUrl}
-                  onChange={(e) => setInstagramUrl(e.target.value)}
+                  onChange={(e) => {
+                    setInstagramUrl(e.target.value);
+                    clearFieldError("instagramUrl");
+                  }}
                   disabled={!canWrite}
                 />
+                {fieldError("instagramUrl")}
                 <span className="text-xs font-normal text-muted-foreground">
                   Shown as the Instagram icon in the storefront footer. The WhatsApp icon needs no
                   link — it opens a chat with the Contact Phone above. Leave blank to hide it.
@@ -688,11 +745,25 @@ export function StoreSettingsPanel() {
             type="checkbox"
             className="h-5 w-5 accent-primary"
             checked={gstInvoicingEnabled}
-            disabled={!canWrite || !gstToggleLoaded || gstToggleSaving}
+            disabled={!canWrite || !loaded || gstToggleSaving}
             onChange={(e) => void onToggleGstInvoicing(e.target.checked)}
             aria-label="Enable GST invoicing"
           />
         </label>
+
+        {/* Shown with GST invoicing on or off: every invoice needs the seller identity.
+            GSTIN and FSSAI are OPTIONAL — they print on invoices when provided but never
+            block generation. */}
+        {loaded && missingSellerDetails && (
+          <div className="flex min-w-0 items-start gap-2.5 rounded-lg border border-warning-soft bg-warning-soft p-3.5 text-xs text-warning overflow-hidden">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-warning" aria-hidden />
+            <span>
+              <strong>Invoices cannot be created yet.</strong> Fill in the store name (or seller
+              legal name), store address and operating state above, then save. (GSTIN and FSSAI
+              are optional.)
+            </span>
+          </div>
+        )}
 
         {/* ------------------------------------------------------------------ */}
         {/* GST-only: Compliance IDs (GSTIN + FSSAI) — gated by invoicing flag  */}
@@ -721,25 +792,11 @@ export function StoreSettingsPanel() {
             type="checkbox"
             className="h-5 w-5 accent-primary"
             checked={gstBillingEnabled}
-            disabled={!canWrite || !gstToggleLoaded || gstBillingSaving}
+            disabled={!canWrite || !loaded || gstBillingSaving}
             onChange={(e) => void onToggleGstBilling(e.target.checked)}
             aria-label="Enable GST billing on invoices"
           />
         </label>
-        {/* Fail-case warning when GST invoicing is on but the seller identity is missing.
-            GSTIN and FSSAI are OPTIONAL — they print on invoices when provided but never
-            block generation. */}
-        {loaded && missingSellerDetails && (
-          <div className="flex min-w-0 items-start gap-2.5 rounded-lg border border-warning-soft bg-warning-soft p-3.5 text-xs text-warning overflow-hidden">
-            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-warning" aria-hidden />
-            <span>
-              <strong>Invoices cannot be created yet.</strong> Fill in the store name (or seller
-              legal name), store address and operating state above, then save. (GSTIN and FSSAI
-              are optional.)
-            </span>
-          </div>
-        )}
-
         <div className="rounded-xl border border-border bg-muted/10 p-4 sm:p-5 space-y-4">
           <h4 className="flex flex-wrap items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
             <FileText className="h-4 w-4 text-primary" aria-hidden />
@@ -749,7 +806,7 @@ export function StoreSettingsPanel() {
             </span>
           </h4>
 
-          {!loaded && !error ? (
+          {!loaded ? (
             <div className="space-y-3">
               <div className="h-14 animate-pulse rounded-lg bg-muted/60" />
               <div className="h-14 animate-pulse rounded-lg bg-muted/60" />
@@ -762,11 +819,15 @@ export function StoreSettingsPanel() {
                   type="text"
                   placeholder="29AAAAA1111A1Z1"
                   maxLength={15}
-                  className={inputClass}
+                  {...checked("gstin")}
                   value={gstin}
-                  onChange={(e) => setGstin(e.target.value.toUpperCase())}
+                  onChange={(e) => {
+                    setGstin(e.target.value.toUpperCase());
+                    clearFieldError("gstin");
+                  }}
                   disabled={!canWrite}
                 />
+                {fieldError("gstin")}
                 <span className="text-xs text-muted-foreground/80">
                   15-character Goods &amp; Services Tax Identification Number. Printed on every
                   GST invoice.
@@ -779,13 +840,15 @@ export function StoreSettingsPanel() {
                   type="text"
                   placeholder="14-digit number"
                   maxLength={14}
-                  className={inputClass}
+                  {...checked("fssaiNumber")}
                   value={fssaiNumber}
-                  onChange={(e) =>
-                    setFssaiNumber(e.target.value.replace(/\D/g, ""))
-                  }
+                  onChange={(e) => {
+                    setFssaiNumber(e.target.value.replace(/\D/g, ""));
+                    clearFieldError("fssaiNumber");
+                  }}
                   disabled={!canWrite}
                 />
+                {fieldError("fssaiNumber")}
                 <span className="text-xs text-muted-foreground/80">
                   Food Safety and Standards Authority of India license. Optional — printed on
                   invoices when provided; leaving it blank never blocks invoice generation.
@@ -810,7 +873,7 @@ export function StoreSettingsPanel() {
           <div className="flex justify-end pt-2 border-t border-border">
             <button
               type="submit"
-              disabled={isSubmitting}
+              disabled={isSubmitting || !loaded}
               className="flex w-full sm:w-auto min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-5 py-2.5 text-sm font-medium text-primary-foreground transition-all hover:bg-primary/95 focus:outline-hidden focus:ring-2 focus:ring-primary/20 disabled:opacity-50 cursor-pointer"
             >
               {isSubmitting ? (
@@ -831,6 +894,7 @@ export function StoreSettingsPanel() {
           </p>
         )}
       </form>
+      )}
     </div>
   );
 }

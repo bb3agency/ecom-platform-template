@@ -71,3 +71,37 @@ describe("safeAdminNextPath", () => {
     expect(safeAdminNextPath("/admin/orders\u0000")).toBe("/admin");
   });
 });
+
+describe("sign-in after the session ended", () => {
+  const assign = vi.fn();
+  const search = () => new URL(String(assign.mock.lastCall![0]), "http://localhost").searchParams;
+
+  beforeEach(() => {
+    vi.resetModules(); // each case is a page of its own
+    assign.mockClear();
+    vi.stubGlobal("window", { location: { assign, pathname: "/admin/products/p1", search: "" } } as unknown as Window);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("is marked, also when the session restore redirects again", async () => {
+    const nav = await import("@/lib/admin-auth-navigation");
+    nav.redirectToAdminLogin({ sessionEnded: true });
+    nav.redirectToAdminLoginIfNeeded();
+    expect(assign).toHaveBeenCalledTimes(2);
+    expect(nav.isSessionEndedSignIn(search())).toBe(true);
+    expect(search().get("next")).toBe("/admin/products/p1");
+  });
+
+  it("is not marked after signing out, whatever fails afterwards", async () => {
+    const nav = await import("@/lib/admin-auth-navigation");
+    nav.redirectToAdminLogin();
+    nav.redirectToAdminLogin({ sessionEnded: true });
+    expect(nav.isSessionEndedSignIn(search())).toBe(false);
+  });
+
+  it("is not marked when a page is opened without a session", async () => {
+    const nav = await import("@/lib/admin-auth-navigation");
+    nav.redirectToAdminLoginIfNeeded();
+    expect(nav.isSessionEndedSignIn(search())).toBe(false);
+  });
+});

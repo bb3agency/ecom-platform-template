@@ -4,6 +4,9 @@ import type { ReactNode } from "react";
 import { useEffect } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import { useAccountSessionRestore } from "@/hooks/use-account-session-restore";
+import { useSessionBootstrap } from "@/hooks/use-session-bootstrap";
+import { useAuthStore } from "@/stores/auth";
+import { AccountScope } from "./AccountScope";
 
 interface AccountGuardProps {
   children: ReactNode;
@@ -12,16 +15,20 @@ interface AccountGuardProps {
 export function AccountGuard({ children }: AccountGuardProps) {
   const router = useRouter();
   const pathname = usePathname();
+  useSessionBootstrap();
   const { status, accessToken } = useAccountSessionRestore();
+  const storefrontSessionStatus = useAuthStore((s) => s.storefrontSessionStatus);
+  // The server gave no clear answer (offline, busy): the bootstrap is about to ask once more.
+  const retrying = status === "failed" && storefrontSessionStatus === "checking";
 
   useEffect(() => {
-    if (status === "failed") {
+    if (status === "failed" && !retrying) {
       const redirect = encodeURIComponent(pathname ?? "/dashboard");
       router.replace(`/login?redirect=${redirect}`);
     }
-  }, [status, router, pathname]);
+  }, [status, retrying, router, pathname]);
 
-  if (status === "checking" || status === "restoring") {
+  if (status === "checking" || status === "restoring" || retrying) {
     return (
       <div className="flex min-h-[40vh] items-center justify-center">
         <div className="flex flex-col items-center gap-3">
@@ -44,5 +51,5 @@ export function AccountGuard({ children }: AccountGuardProps) {
     );
   }
 
-  return <>{children}</>;
+  return <AccountScope>{children}</AccountScope>;
 }

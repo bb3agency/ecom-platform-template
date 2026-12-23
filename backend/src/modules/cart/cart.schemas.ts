@@ -16,6 +16,7 @@ const cartItemSchema = {
       required: ['name', 'metaDescription', 'imageUrl', 'imageAlt'],
       properties: {
         name: { type: 'string', maxLength: 200 },
+        slug: { anyOf: [{ type: 'string', maxLength: 255 }, { type: 'null' }] },
         metaDescription: { anyOf: [{ type: 'string', maxLength: 500 }, { type: 'null' }] },
         imageUrl: { anyOf: [{ type: 'string', maxLength: 2048 }, { type: 'null' }] },
         imageAlt: { anyOf: [{ type: 'string', maxLength: 200 }, { type: 'null' }] }

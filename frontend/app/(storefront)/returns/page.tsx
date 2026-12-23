@@ -1,12 +1,13 @@
 import Link from "next/link";
 import { ChevronRight, RotateCcw, Clock, CreditCard, Camera, CheckCircle, XCircle } from "lucide-react";
-import { APP_NAME } from "@/lib/constants";
+import { mainAddress } from "@/components/storefront/page-metadata";
 import { getPublicStoreConfig } from "@/lib/storefront-settings";
 
 export async function generateMetadata() {
   const { deliveryEnabled } = await getPublicStoreConfig();
   return {
-    title: `${deliveryEnabled ? "Return" : "Refund"} Policy — ${APP_NAME}`,
+    title: `${deliveryEnabled ? "Return" : "Refund"} Policy`,
+    alternates: mainAddress("/returns"),
     description: deliveryEnabled
       ? "How to raise a return request, what qualifies for a return, and how we process refunds for chemical-free produce orders."
       : "How to report a problem with an order and how refunds are paid.",

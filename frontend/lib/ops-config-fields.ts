@@ -45,7 +45,6 @@ const SELECT_OPTIONS: Record<string, Array<{ value: string; label: string }>> = 
     { value: "fast2sms", label: "Fast2SMS" },
     { value: "noop", label: "Noop (dev only)" },
   ],
-  EMAIL_PROVIDER: [{ value: "resend", label: "Resend" }],
   MEDIA_STORAGE_PROVIDER: [
     { value: "r2", label: "Cloudflare R2 (production)" },
     { value: "local", label: "Local VPS disk (development)" },
@@ -57,7 +56,6 @@ const BOOLEAN_KEYS = new Set([
   "NOTIFY_SMS_ENABLED",
   "NOTIFY_WHATSAPP_ENABLED",
   "OTP_WHATSAPP_ENABLED",
-  "SHIPPING_PROVIDER_FAILOVER_ENABLED",
 ]);
 
 /**

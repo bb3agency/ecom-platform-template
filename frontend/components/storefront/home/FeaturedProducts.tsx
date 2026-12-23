@@ -1,18 +1,10 @@
-import {
-  fetchStorefrontProducts,
-  prioritizeFeaturedProducts,
-} from "@/lib/storefront-products";
+import { fetchFeaturedStorefrontProducts } from "@/lib/storefront-products";
 import { ProductCarousel } from "@/components/product/ProductCarousel";
 import { SectionHeading } from "./SectionHeading";
 import { Leaf } from "lucide-react";
 
 export async function FeaturedProducts() {
-  const { products } = await fetchStorefrontProducts({
-    limit: 8,
-    sort: "newest",
-  });
-
-  const items = prioritizeFeaturedProducts(products, 8);
+  const items = await fetchFeaturedStorefrontProducts(8);
 
   if (items.length === 0) {
     return (
@@ -34,8 +26,7 @@ export async function FeaturedProducts() {
                 Fresh harvest arriving soon
               </p>
               <p className="mt-2 text-sm text-[#767676]">
-                Active products published from the admin catalogue will appear
-                here automatically.
+                Please check back soon.
               </p>
             </div>
           </div>

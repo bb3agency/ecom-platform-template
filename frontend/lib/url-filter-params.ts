@@ -30,3 +30,13 @@ export function writeFilterParam(href: string, key: string, value: string, defau
   }
   return `${url.pathname}${url.search}${url.hash}`;
 }
+
+/**
+ * Show `href` in the address bar without a new history entry. The state is `null` on purpose:
+ * Next then hands the change to useSearchParams(). It ignores a write that repeats its own
+ * state, and a later link to the same list would then look like no change.
+ */
+export function replaceAddress(href: string): void {
+  const { pathname, search, hash } = window.location;
+  if (href !== `${pathname}${search}${hash}`) window.history.replaceState(null, "", href);
+}

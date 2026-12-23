@@ -27,7 +27,7 @@ export function buildUserFromAccessToken(accessToken: string): User | null {
     lastName: null,
     isVerified: true,
     role: claims.role ?? undefined,
-    permissions: claims.permissions ?? [],
+    permissions: claims.permissions,
   };
 }
 

@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import type { FastifyInstance } from 'fastify';
 import { isAuthDevBypassEnabled } from '@common/auth/auth-dev-bypass';
 import { AuthService } from './auth.service';
+import { fakeCounterMulti } from '@common/redis/window-counter.fake';
 
 function createHarness() {
   const notificationsAdd = vi.fn(async () => undefined);
@@ -23,6 +24,9 @@ function createHarness() {
       get: vi.fn(async () => null),
       set: vi.fn(async () => 'OK'),
       del: vi.fn(async () => 1),
+      multi() {
+        return fakeCounterMulti(this);
+      },
       incr: vi.fn(async () => 1),
       expire: vi.fn(async () => 1),
       ttl: vi.fn(async () => -1)

@@ -1,23 +1,22 @@
 "use client";
 
-import { useState } from "react";
 import Link from "next/link";
 import { KanbanSquare } from "lucide-react";
 
 import { AdminOrdersList } from "@/components/admin/AdminOrdersList";
 import { AdminPageHeader } from "@/components/admin/AdminPageHeader";
-import { allTimeRange, defaultDateRange, type DateRange } from "@/components/admin/AdminDateRangePicker";
+import { allTimeRange, defaultDateRange } from "@/components/admin/AdminDateRangePicker";
 import { buttonVariants } from "@/components/ui/button";
 import { ConsolePage } from "@/components/ui/console";
+import { useAdminAuth } from "@/contexts/admin-auth-context";
+import { useAdminDateRange } from "@/hooks/use-admin-date-range";
+import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 
 export default function AdminOrdersPage() {
+  const { adminUser } = useAdminAuth();
   // `?range=all` (from dashboard "needs attention" links) opens the full history so
   // the list matches the all-time count that was clicked.
-  const [range, setRange] = useState<DateRange>(() =>
-    typeof window !== "undefined" && new URLSearchParams(window.location.search).get("range") === "all"
-      ? allTimeRange()
-      : defaultDateRange(),
-  );
+  const [range, setRange] = useAdminDateRange(defaultDateRange);
 
   return (
     <ConsolePage>
@@ -25,6 +24,7 @@ export default function AdminOrdersPage() {
         title="Orders"
         range={range}
         onRangeChange={setRange}
+        canExport={hasAdminPermission(adminUser, ADMIN_PERMISSIONS.ordersExport)}
         actions={
           <Link href="/admin/orders/board" className={buttonVariants({ variant: "outline", size: "lg" })}>
             <KanbanSquare aria-hidden />
@@ -32,7 +32,7 @@ export default function AdminOrdersPage() {
           </Link>
         }
       />
-      <AdminOrdersList from={range.from} to={range.to} />
+      <AdminOrdersList from={range.from} to={range.to} onShowAllTime={() => setRange(allTimeRange())} />
     </ConsolePage>
   );
 }

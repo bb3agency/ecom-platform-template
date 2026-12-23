@@ -24,8 +24,10 @@ export function ForgotPasswordForm() {
     ready: turnstileReady,
     misconfigured: turnstileMisconfigured,
     siteKey: turnstileSiteKey,
+    widgetKey,
     turnstileField,
     onTurnstileTokenChange,
+    bumpTurnstileWidget,
     turnstileLoadError,
     setTurnstileLoadError,
   } = useAuthTurnstile();
@@ -50,11 +52,13 @@ export function ForgotPasswordForm() {
     } catch (err) {
       setSuccessMessage(null);
       setError(getApiErrorMessage(err));
+    } finally {
+      bumpTurnstileWidget(); // the token was used up by this request
     }
   });
 
   return (
-    <form onSubmit={submit} className="grid gap-4">
+    <form method="post" onSubmit={submit} className="grid gap-4">
       <div className="grid gap-1">
         <label htmlFor="email" className="text-sm font-medium">
           Account email
@@ -64,15 +68,18 @@ export function ForgotPasswordForm() {
           type="email"
           autoComplete="email"
           className="h-11 rounded-md border border-border bg-background px-3 text-sm"
+          aria-invalid={form.formState.errors.email ? true : undefined}
+          aria-describedby={form.formState.errors.email ? "email-error" : undefined}
           {...form.register("email")}
         />
-        <p className="text-xs text-destructive">
+        <p id="email-error" className="text-xs text-destructive">
           {form.formState.errors.email?.message}
         </p>
       </div>
 
       <TurnstileChallenge
         siteKey={turnstileSiteKey}
+        key={widgetKey}
         onTokenChange={onTurnstileTokenChange}
         onLoadError={setTurnstileLoadError}
       />
@@ -90,7 +97,10 @@ export function ForgotPasswordForm() {
       <AuthErrorBanner message={error} />
 
       {successMessage ? (
-        <p className="rounded-md border border-success/30 bg-success/10 px-3 py-2 text-sm text-success ">
+        <p
+          className="rounded-md border border-success/30 bg-success/10 px-3 py-2 text-sm text-success"
+          role="status"
+        >
           {successMessage}
         </p>
       ) : null}

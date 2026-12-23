@@ -366,8 +366,8 @@ The worker cluster runs these recurring jobs automatically via BullMQ job schedu
 | `purge-expired-refresh-tokens` | `cart-cleanup` | Daily 3 AM | Delete expired JWT refresh token rows |
 | `verify-audit-chains` | `cart-cleanup` | Daily 3:30 AM | Walk the admin and analytics-replay audit chains in Postgres; alert if one is broken |
 | `purge-old-notification-acceptances` | `cart-cleanup` | Daily 3:45 AM | Delete provider-acceptance records older than 30 days |
-| `purge-published-outbox-messages` | `cart-cleanup` | Weekly Sunday 4 AM | Delete outbox messages published >7 days ago |
-| `publish-pending` | `outbox-dispatch` | Every 10 seconds | Relay pending outbox messages to BullMQ |
+| `purge-published-outbox-messages` | `cart-cleanup` | Weekly Sunday 4 AM | Delete outbox messages published >7 days ago ("shipped" messages: >60 days) |
+| `publish-pending` | `outbox-dispatch` | Every 2 seconds | Relay pending outbox messages to BullMQ |
 | `run-order-lifecycle-check` | `reconciliation` | Every 1 hour | Detect stuck orders and reconciliation anomalies |
 
 ### After Prisma Schema Changes
@@ -412,7 +412,7 @@ On every push to `main` that passes the Reliability CI workflow, `.github/workfl
 | Job | What it does |
 |-----|-------------|
 | `deploy-backend` | Runs `vps-deploy.sh` — Docker Compose rebuild, Prisma migrations, container swap, nginx config re-render + reload, BuildKit cache trim, health check |
-| `deploy-frontend` | Runs `vps-frontend-deploy.sh` — `git pull`, change detection, `npm ci`, `npm run build`, `pm2 reload` (zero-downtime) |
+| `deploy-frontend` | Runs `vps-frontend-deploy.sh` — `git pull`, `npm ci` and `npm run build` in a separate folder, swap, `pm2 reload` (a few seconds away); puts the previous build back if the new one does not answer |
 
 **Required GitHub repo configuration per client:**
 
@@ -575,7 +575,7 @@ Categories (see `.env.example` for full details):
 | **Shipping** | `DELHIVERY_API_KEY`, `DELHIVERY_WEBHOOK_TOKEN`, `SHIPROCKET_EMAIL`, `SHIPROCKET_PASSWORD`, `SHIPROCKET_WEBHOOK_TOKEN` — provider detection is credential-based; both can be active simultaneously (cheapest rate wins at checkout). `SHIPPING_PROVIDER` is ignored. |
 | **Notifications** | `RESEND_API_KEY`, active SMS provider key (`MSG91_AUTH_KEY` when `SMS_PROVIDER=msg91` or `FAST2SMS_API_KEY` when `SMS_PROVIDER=fast2sms`), channel toggles (`NOTIFY_*`). Provider keys are fail-fast at startup when respective channel is enabled; MSG91 input phones are normalized to `91XXXXXXXXXX`. Merchant SMS templates can be stored in `StoreSettings.smsTemplates` (DB-backed) and override defaults at runtime. |
 | **Invoice Storage** | `INVOICE_STORAGE_ROOT` |
-| **Feature Flags** | `FEATURE_COUPONS_ENABLED`, `FEATURE_REVIEWS_ENABLED`, `FEATURE_RESPONSE_ENVELOPE_ENABLED`, etc. |
+| **Feature Flags** | `FEATURE_WISHLIST_ENABLED`, `FEATURE_GST_INVOICING_ENABLED`, `FEATURE_RESPONSE_ENVELOPE_ENABLED` |
 | **Flash-Sale** | `HOT_SKU_VARIANT_IDS`, `HOT_SKU_SHARD_COUNT`, `HOT_SKU_ADMISSION_BUDGET_PER_MINUTE` |
 | **Security** | webhook allowlists, rate limits |
 | **Observability** | `OTEL_TRACING_ENABLED`, `OTEL_EXPORTER_OTLP_HEADERS`, `OPS_METRICS_TOKEN` |

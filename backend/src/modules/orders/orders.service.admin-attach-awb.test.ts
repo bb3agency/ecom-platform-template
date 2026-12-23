@@ -19,15 +19,19 @@ vi.mock('@modules/shipping/shipping-provider', async (importOriginal) => {
  * order here would otherwise stay "not booked" with the customer never getting tracking.
  */
 describe('OrdersService adminAttachAwb', () => {
-  /** `lockedShipment`: the shipment as it is once the order's row lock is held. */
-  function buildHarness(order: Record<string, unknown> | null, lockedShipment: unknown = order?.shipment ?? null) {
+  /** `lockedShipment`, `lockedStatus`: the order as it is once its row lock is held. */
+  function buildHarness(order: Record<string, unknown> | null, lockedShipment: unknown = order?.shipment ?? null, lockedStatus = order?.status) {
     const tx = {
       $queryRaw: vi.fn().mockResolvedValue([]),
+      $executeRaw: vi.fn().mockResolvedValue(1),
       shipment: {
-        findUnique: vi.fn().mockResolvedValue(lockedShipment),
+        findMany: vi.fn().mockResolvedValue([]),
         upsert: vi.fn().mockResolvedValue(undefined)
       },
-      order: { update: vi.fn().mockResolvedValue(undefined) },
+      order: {
+        findUniqueOrThrow: vi.fn().mockResolvedValue({ status: lockedStatus, payment: null, shipment: lockedShipment }),
+        update: vi.fn().mockResolvedValue(undefined)
+      },
       orderStatusHistory: { create: vi.fn().mockResolvedValue(undefined) }
     };
     const fastify = {
@@ -186,6 +190,22 @@ describe('OrdersService adminAttachAwb', () => {
     );
   });
 
+  it.each([
+    ['the courier of the parcel before it', 'SHIPROCKET', 'DELHIVERY', 'DELHIVERY'],
+    ['the courier chosen at checkout when there was no parcel', 'DELHIVERY', null, 'DELHIVERY'],
+    ['Shiprocket when neither is known', null, null, 'SHIPROCKET']
+  ])('without a named courier takes %s (S7-5)', async (_name, selectedShippingProvider, before, expected) => {
+    const { tx, service } = buildHarness({
+      ...baseOrder,
+      selectedShippingProvider,
+      shipment: before && { awbNumber: 'AWB-DEAD', status: 'CANCELLED', provider: before }
+    });
+    await service.adminAttachAwb('order_1', { awbNumber: 'AWB-NEW' });
+    expect(tx.shipment.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({ update: expect.objectContaining({ provider: expected }) })
+    );
+  });
+
   describe('while a courier booking may be running', () => {
     const intent = (ageMinutes: number) => ({
       status: 'PENDING',
@@ -214,6 +234,27 @@ describe('OrdersService adminAttachAwb', () => {
       expect(tx.shipment.upsert).not.toHaveBeenCalled();
     });
 
+    it('works at once after the courier refused the booking', async () => {
+      const refused = {
+        ...intent(1),
+        webhookPayload: {
+          bookingIntent: {
+            clientReference: 'ORD-2026-00001',
+            startedAt: new Date().toISOString(),
+            sweepRequeues: 0,
+            refusedAt: new Date().toISOString()
+          }
+        }
+      };
+      const { tx, result } = await attach(refused, refused);
+      await expect(result).resolves.toMatchObject({ attached: true });
+      expect(tx.order.findUniqueOrThrow).toHaveBeenCalledWith(
+        expect.objectContaining({
+          select: expect.objectContaining({ shipment: { select: expect.objectContaining({ webhookPayload: true }) } })
+        })
+      );
+    });
+
     it('works again once no job can be behind the booking any more', async () => {
       const { result } = await attach(intent(16), intent(16));
       await expect(result).resolves.toMatchObject({ attached: true });
@@ -221,15 +262,10 @@ describe('OrdersService adminAttachAwb', () => {
   });
 
   it('does not ship an order that was cancelled at the same moment', async () => {
-    const { tx, service } = buildHarness({ ...baseOrder, status: OrderStatus.CONFIRMED });
-    const current = 'CANCELLED';
-    Object.assign(tx.order, {
-      update: async () => undefined,
-      updateMany: async ({ where }: { where: { status: string } }) => ({ count: where.status === current ? 1 : 0 })
-    });
+    const { tx, service } = buildHarness({ ...baseOrder, status: OrderStatus.CONFIRMED }, null, OrderStatus.CANCELLED);
 
     await expect(service.adminAttachAwb('order_1', { awbNumber: 'AWB-NEW' })).rejects.toMatchObject({
-      code: ERROR_CODES.CONFLICT
+      code: ERROR_CODES.INVALID_STATUS_TRANSITION
     });
     expect(tx.orderStatusHistory.create).not.toHaveBeenCalled();
   });
@@ -237,23 +273,21 @@ describe('OrdersService adminAttachAwb', () => {
 
 describe('OrdersService courier cancellation job', () => {
   function enqueueFor(shipment: { awbNumber: string | null; status: string }) {
-    const add = vi.fn().mockResolvedValue(undefined);
-    const service = new OrdersService({
-      log: { error: vi.fn() },
-      prisma: {},
-      queues: { shipping: { add } }
-    } as unknown as FastifyInstance);
-    const enqueue = (
+    const create = vi.fn().mockResolvedValue(undefined);
+    const service = new OrdersService({ log: { error: vi.fn() }, prisma: {} } as unknown as FastifyInstance);
+    const queue = (
       service as unknown as {
-        enqueueShipmentCancellation: (orderId: string, shipment: unknown) => Promise<void>;
+        queueShipmentCancellation: (tx: unknown, orderId: string, shipment: unknown) => Promise<void>;
       }
-    ).enqueueShipmentCancellation('order_1', shipment);
-    return enqueue.then(() => add);
+    ).queueShipmentCancellation({ outboxMessage: { create } }, 'order_1', shipment);
+    return queue.then(() => create);
   }
 
   it('carries no fixed job id, so an earlier job with the same id cannot swallow it', async () => {
-    const add = await enqueueFor({ awbNumber: 'AWB-1', status: 'BOOKED' });
-    expect(add).toHaveBeenCalledExactlyOnceWith('cancel-shipment', { orderId: 'order_1', awbNumber: 'AWB-1' }, undefined);
+    const create = await enqueueFor({ awbNumber: 'AWB-1', status: 'BOOKED' });
+    expect(create).toHaveBeenCalledExactlyOnceWith({
+      data: { queueName: 'shipping', jobName: 'cancel-shipment', payload: { orderId: 'order_1', awbNumber: 'AWB-1' } }
+    });
   });
 
   it.each(['CANCELLED', 'DELIVERED', 'RTO_INITIATED', 'RTO_DELIVERED'])(

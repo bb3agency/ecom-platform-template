@@ -1,5 +1,6 @@
 import { getBrowserApiBaseUrl } from "@/lib/api-base";
 import { STORAGE_PREFIX } from "@/lib/constants";
+import { useAuthStore } from "@/stores/auth";
 
 const SESSION_KEY = `${STORAGE_PREFIX}_analytics_sid`;
 
@@ -43,10 +44,11 @@ type AnalyticsEventType =
   | "PURCHASE"
   | "SEARCH";
 
+/** The third argument is only there for the trackers in store themes that still pass the user id. */
 export function trackEvent(
   eventType: AnalyticsEventType,
   payload?: Record<string, unknown>,
-  userId?: string,
+  _userId?: string,
 ): void {
   if (typeof window === "undefined") return;
   let base: string;
@@ -59,13 +61,14 @@ export function trackEvent(
   const body: Record<string, unknown> = {
     eventType,
     sessionId: getSessionId(),
-    ...(userId ? { userId } : {}),
     ...(payload ? { payload } : {}),
   };
 
+  const { accessToken } = useAuthStore.getState();
   void fetch(`${base}/analytics/event`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    // The server takes the shopper from the access token; without one the event is anonymous.
+    headers: { "Content-Type": "application/json", ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}) },
     body: JSON.stringify(body),
     keepalive: true,
   }).catch(() => {

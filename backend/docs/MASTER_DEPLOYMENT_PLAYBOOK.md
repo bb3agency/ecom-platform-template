@@ -170,7 +170,6 @@ STOREFRONT_URL=http://localhost:3000
 ADMIN_URL=http://localhost:3000
 JWT_SECRET=<64-char-hex>
 JWT_REFRESH_SECRET=<different-64-char-hex>
-REDIS_KEY_PEPPER=<32-char-hex>
 OPS_DB_ENCRYPTION_KEY=<32-char-hex>
 OPS_COOKIE_SECRET=<32-char-hex>
 ADMIN_ALERT_EMAIL=ops@yourclientdomain.com
@@ -182,8 +181,6 @@ RESEND_API_KEY=<your Resend API key>
 RESEND_FROM=My Store <noreply@yourdomain.com>
 
 # Feature flags — match what client needs
-FEATURE_COUPONS_ENABLED=true
-FEATURE_REVIEWS_ENABLED=true
 FEATURE_WISHLIST_ENABLED=true
 FEATURE_GST_INVOICING_ENABLED=true
 FEATURE_RESPONSE_ENVELOPE_ENABLED=false
@@ -228,7 +225,7 @@ environment:
 # In .env (this is what you edit — bootstrap keys only in production)
 JWT_SECRET=a0b1c2d3e4f5...
 DATABASE_URL=postgresql://postgres:secret@localhost:5432/mydb
-FEATURE_COUPONS_ENABLED=true
+FEATURE_WISHLIST_ENABLED=true
 ```
 
 When Docker starts the container, it sees these values inside the container environment — no `${...}` interpolation needed for application vars.
@@ -554,8 +551,8 @@ Response includes `meta: { page, limit, total, totalPages }`.
 ### 3.7 Feature flags
 
 Mirror backend toggles in frontend — hide UI when feature is off:
-- `FEATURE_COUPONS_ENABLED` → hide coupon input in cart
-- `FEATURE_REVIEWS_ENABLED` → hide review section on product page and homepage testimonials (`TestimonialsSection` renders nothing when API returns empty)
+- `couponsEnabled` (merchant toggle, Admin → Coupons) → hide coupon input in cart
+- `reviewsEnabled` (merchant toggle, Admin → Settings) → hide review section on product page and homepage testimonials (`TestimonialsSection` renders nothing when API returns empty)
 - `FEATURE_WISHLIST_ENABLED` → hide wishlist icon/page
 - `FEATURE_GST_INVOICING_ENABLED` → hide/show invoice download
 - `FEATURE_RESPONSE_ENVELOPE_ENABLED` → when `true`, frontend receives `{ success, data, meta? }` wrapper on all 2xx JSON
@@ -879,7 +876,7 @@ sudo ./scripts/install-vps-cleanup.sh "<client-id>" "/var/www/<client-id>" "<cli
 
 # 7. Build and start frontend (FIRST-TIME BOOTSTRAP ONLY)
 # After completing §22 (runner setup), all subsequent frontend deploys are automated:
-# git push → CI → runner → vps-frontend-deploy.sh → npm run build → pm2 reload (zero downtime)
+# git push → CI → runner → vps-frontend-deploy.sh → npm run build → pm2 reload (a few seconds away)
 cd /var/www/foodstore/frontend
 npm ci
 # Set production env vars in .env.local (CLIENT_ID, STOREFRONT_PORT, NEXT_PUBLIC_* keys)
@@ -925,7 +922,7 @@ Perform these steps on staging before switching traffic:
 
 - Read current notification settings:
   - `GET /api/v1/admin/settings/notifications`
-  - Confirm `primaryChannels` is present and lists every supported template with default `["EMAIL"]` (values are ARRAYS — multi-channel since backend-core 0.1.30).
+  - Confirm `primaryChannels` is present and lists every supported template. The default is `["EMAIL"]`; the two sign-in code templates (`OtpVerification`, `CustomerOtpVerification`) show the channel codes really use until one is chosen (values are ARRAYS — multi-channel since backend-core 0.1.30).
 - Pick a non-critical template and set a temporary channel selection:
   - `PATCH /api/v1/admin/settings/notifications` with `{ "primaryChannels": { "LowStockAlert": ["SMS"] } }` (example; single strings are also accepted and normalized)
   - Verify response reflects the change; re-read with `GET` and confirm.
@@ -956,11 +953,10 @@ Perform these steps on staging before switching traffic:
 | `STOREFRONT_URL` / `ADMIN_URL` | `https://clientdomain.com` | CORS + cookie domain — must be HTTPS in production |
 | `JWT_SECRET` / `JWT_REFRESH_SECRET` | Unique per client, 64+ chars | Generate fresh: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` |
 | `OPS_DB_ENCRYPTION_KEY` | Unique per client, 32-char hex | Required to decrypt `OpsConfigSecret`; bootstrap-only — never in DB |
-| `ADMIN_ALERT_EMAIL` | Valid ops email | Fallback alert delivery if DB overlay unavailable |
+| `ADMIN_ALERT_EMAIL` | Valid ops email | Gets the system alerts when no staff member can be reached |
 | `TURNSTILE_SECRET_KEY` | From Cloudflare | Bot protection on auth endpoints |
 | `AUDIT_ANCHOR_SECRET` | 32-char hex | Tamper-evident audit chain |
 | `IDEMPOTENCY_SCOPE_SECRET` | 32-char hex | Scopes idempotency keys per client |
-| `REDIS_KEY_PEPPER` | 32-char hex | Token storage hardening |
 | Feature flags | `true`/`false` | Modules enabled per client contract |
 
 **DB-overlay keys — set via Ops UI after Phase 5.6, NOT in `.env`:**
@@ -1207,7 +1203,7 @@ Repeat Phases 2–6 with a new project folder, new database, new ports, new doma
 #### `POST /api/v1/auth/logout`
 
 ```jsonc
-// No body — requires Bearer token
+// No body — uses the Bearer token, or the refresh_token cookie once that has expired
 // Response 200 → data
 { "message": "Logged out successfully" }
 // Side effect: clears refresh_token cookie
@@ -1285,15 +1281,12 @@ Admin login uses a mandatory 2-step email OTP flow. There is no single-step logi
 #### `GET /api/v1/products/:slug`
 
 ```jsonc
-// Response 200 → data (same as list item + reviews array)
+// Response 200 → data (same as list item; each variant also has inStock, lowStock, availableQuantity)
 {
   /* ...all product fields... */
-  "reviews": [
-    {
-      "id": "uuid", "rating": 5, "body": "Great product!", "images": ["https://..."],
-      "createdAt": "2026-01-15T10:30:00Z", "author": { "firstName": "Jane", "lastName": "D" }
-    }
-  ]
+  "rating": 4.3,
+  "reviewCount": 4,
+  "reviews": []  // always empty: read them from GET /reviews/product/:slug
 }
 ```
 
@@ -1468,7 +1461,7 @@ Public runtime storefront config (no auth). Used by Next.js ISR and admin GST pa
 
 ```jsonc
 // Request body (all optional)
-{ "reason": "Changed my mind", "refundAmountPaise": 903900 }
+{ "reason": "Changed my mind" }
 // Response 200 → data: updated customer order detail
 ```
 
@@ -1552,7 +1545,7 @@ Public runtime storefront config (no auth). Used by Next.js ISR and admin GST pa
 // DELETE /api/v1/wishlist/items/:productId → 200 OK
 ```
 
-### A.10 Reviews (if `FEATURE_REVIEWS_ENABLED`)
+### A.10 Reviews (if switched on in Admin → Settings)
 
 ```jsonc
 // GET /api/v1/reviews/recent?limit=3 → latest approved reviews with body (homepage testimonials)
@@ -1959,14 +1952,14 @@ Events: All shipment status updates
 Token: <SHIPROCKET_WEBHOOK_TOKEN>
 ```
 
-**Production safety:** `SHIPPING_WEBHOOK_ALLOWLIST_CIDR` (or fallback `DELHIVERY_WEBHOOK_ALLOWLIST_CIDR`) is mandatory.
+**Production safety:** `SHIPPING_WEBHOOK_ALLOWLIST_CIDR` is mandatory.
 
 ### E.3 BullMQ queue registry
 
 | Queue name | Purpose | Retry | DLQ |
 |------------|---------|-------|-----|
-| `order-processing` | Payment/webhook lifecycle side effects (confirm, invoice, inventory, follow-up jobs) | 3 retries, exponential backoff | Yes |
-| `notifications` | Transactional email/SMS/WhatsApp dispatch jobs | 3 retries, exponential backoff | Yes |
+| `order-processing` | Payment/webhook lifecycle side effects (confirm, invoice, inventory, follow-up jobs) | 8 attempts over about 4 minutes, exponential backoff | Yes |
+| `notifications` | Transactional email/SMS/WhatsApp dispatch jobs | 8 attempts over about 10 minutes, exponential backoff. Up to 5 messages at the same time and 5 a second. Expired codes and links are not sent, nor an order message that the order's status has overtaken ("confirmed" after a cancellation, "shipped" after delivery); SMS/WhatsApp stop after 3 sends without a clear answer | Yes |
 | `shipping` | Shipment booking and shipment status update jobs | 3 retries, exponential backoff | Yes |
 | `inventory-alerts` | Low-stock scan + alert jobs | 3 retries, exponential backoff | Yes |
 | `refunds` | Razorpay refund initiation and reconciliation jobs | 3 retries, exponential backoff | Yes |
@@ -2008,7 +2001,6 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | `DATABASE_URL` | Yes | `postgresql://user:pass@host.docker.internal:5432/client_db` | Full Prisma connection string. Use `host.docker.internal` when PostgreSQL runs on the host. |
 | `REDIS_URL` | Yes | `redis://:password@redis:6379` | Full Redis connection URL. Use `redis` (service name) inside Docker, `localhost` outside. |
 | `REDIS_PASSWORD` | **Recommended** | `strong-random-password` | Must match the password segment of `REDIS_URL`. Used by Redis container `--requirepass`. Technically optional (blank disables auth), but blank causes `ECONNRESET` loops due to Redis `protected-mode` — see Appendix H.3. **Always set in all environments.** |
-| `REDIS_KEY_PEPPER` | No | `hex-string` | Optional HMAC pepper for Redis key derivation (e.g. guest coupon keys). Defaults to `JWT_SECRET`. |
 | `STOREFRONT_URL` | Yes | `https://foodstore.com` | Used for CORS, email links, cookie domain. **Boot fails in production-like profiles if missing** (prevents password-reset emails linking to localhost). |
 | `ADMIN_URL` | Yes | `https://foodstore.com` | Used for CORS. Often same as `STOREFRONT_URL` for same-origin deployments. |
 | `POSTGRES_USER` | No | `postgres` | PostgreSQL user for Docker Compose service. Default: `postgres`. |
@@ -2029,7 +2021,7 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 
 | Variable | Required | Example | Notes |
 |----------|----------|---------|-------|
-| `PAYMENT_PROVIDER` | No | `razorpay` | Default: `razorpay`. Supported: `razorpay`, `cod`, `noop` (dev only). Unrecognised values are rejected at startup. Use `cod` only for COD-only stores; normally leave as `razorpay` and enable COD via admin settings (`isCodEnabled`). |
+| `PAYMENT_PROVIDER` | No | `razorpay` | Default: `razorpay`. Supported: `razorpay`, `cod`, `noop` (dev only). Unrecognised values are rejected at startup. Leave as `razorpay` and enable COD via admin settings (`isCodEnabled`): `cod` does not hide online payment and blocks refunds of orders already paid online (`ENV_VS_DB_CONFIG_REFERENCE.md`). |
 | `PAYMENT_CB_FAILURE_THRESHOLD` | No | `5` | Circuit breaker: failures before opening. Default: `5`. |
 | `PAYMENT_CB_COOLDOWN_MS` | No | `30000` | Circuit breaker: cooldown before retry. Default: `30000`. |
 | `RAZORPAY_KEY_ID` | When `PAYMENT_PROVIDER=razorpay` | `rzp_live_XXXXX` | **Use `rzp_test_*` for dev, `rzp_live_*` for production.** Not required when `PAYMENT_PROVIDER=cod`. |
@@ -2037,7 +2029,7 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | `RAZORPAY_WEBHOOK_SECRET` | When `PAYMENT_PROVIDER=razorpay` | `webhook-secret` | From Razorpay dashboard → Webhooks. Used for HMAC verification. |
 | `RAZORPAY_WEBHOOK_SECRET_OLD` | No | `old-webhook-secret` | Overlap key during secret rotation. System tries both. Remove after rotation. |
 | `RAZORPAY_WEBHOOK_ALLOWLIST_CIDR` | **Prod** | `52.66.0.0/16` | Comma-separated CIDRs. **Mandatory in production-like profiles — startup hard-fails if empty.** |
-| `RAZORPAY_WEBHOOK_MAX_SKEW_SECONDS` | No | `300` | Reject webhooks with timestamp older than this. Default: `300`. |
+| `RAZORPAY_WEBHOOK_MAX_SKEW_SECONDS` | No | `300` | Reject webhooks dated further in the future than this. Late deliveries are accepted. Default: `300`. |
 | `RAZORPAY_RECONCILE_ENABLED` | No | `true` | Scheduled capture reconciliation every 30 min (heals missed `payment.captured` webhooks, refunds orphan captures). Only active when `PAYMENT_PROVIDER=razorpay`. See `REFUND_LIFECYCLE.md` §9. |
 
 ### F.5 Shipping provider
@@ -2046,23 +2038,19 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 
 | Variable | Required | Example | Notes |
 |----------|----------|---------|-------|
-| `SHIPPING_PROVIDER_FAILOVER_ENABLED` | No | `false` | Enable per-provider failover. Default: `false`. |
 | `SHIPPING_CB_FAILURE_THRESHOLD` | No | `5` | Circuit breaker threshold (per provider). Default: `5`. |
 | `SHIPPING_CB_COOLDOWN_MS` | No | `30000` | Circuit breaker cooldown (per provider). Default: `30000`. |
 | `DELHIVERY_API_KEY` | To activate Delhivery | `api-token` | Presence activates Delhivery. From Delhivery developer portal. |
 | `DELHIVERY_BASE_URL` | No | `https://track.delhivery.com` | API base URL. Has sensible default. |
 | `DELHIVERY_PICKUP_PINCODE` | No | `522006` | Bootstrap default for shipping rate calc. Admin can override via settings API. |
 | `DELHIVERY_WEBHOOK_TOKEN` | **Prod** (when Delhivery active) | `webhook-token` | Token for webhook verification. |
-| `DELHIVERY_WEBHOOK_ALLOWLIST_CIDR` | No | `13.234.0.0/16` | Comma-separated CIDRs. |
 | `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS` | No | `300` | Reject events dated further in the future than this. Old events are accepted (couriers push late); duplicates are dropped by the webhook inbox. Default: `300`. |
 | `SHIPROCKET_EMAIL` | To activate Shiprocket | `api-user@domain.com` | Presence (with PASSWORD) activates Shiprocket. Dedicated API user email. |
 | `SHIPROCKET_PASSWORD` | To activate Shiprocket | `password` | Shiprocket API user password. |
 | `SHIPROCKET_BASE_URL` | No | `https://apiv2.shiprocket.in/v1/external` | API base URL. Has sensible default. |
 | `SHIPROCKET_PICKUP_PINCODE` | No | `522006` | Bootstrap default for shipping rate calc. Admin can override via settings API. |
 | `SHIPROCKET_WEBHOOK_TOKEN` | **Prod** (when Shiprocket active) | `webhook-token` | Token for webhook verification. |
-| `SHIPROCKET_WEBHOOK_ALLOWLIST_CIDR` | No | `—` | Comma-separated CIDRs. |
-| `SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS` | No | `300` | Not applied: Shiprocket events are only deduplicated by the webhook inbox. |
-| `SHIPPING_WEBHOOK_ALLOWLIST_CIDR` | No | `—` | Provider-agnostic alias for shipping webhook allowlist. Falls back to `DELHIVERY_WEBHOOK_ALLOWLIST_CIDR` for backward compatibility. |
+| `SHIPPING_WEBHOOK_ALLOWLIST_CIDR` | No | `—` | Comma-separated CIDRs that may call the shipping webhook. One list for all couriers. |
 | `TRUSTED_PROXY_ALLOWLIST_CIDR` | No | `10.0.0.0/8` | CIDRs trusted as reverse proxies (for `X-Forwarded-For`). |
 
 ### F.6 Notifications
@@ -2070,7 +2058,6 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | Variable | Required | Example | Notes |
 |----------|----------|---------|-------|
 | `NOTIFY_EMAIL_ENABLED` | No | `true` | Enable email notifications. Default: `true`. |
-| `EMAIL_PROVIDER` | No | `resend` | Email provider adapter. Default: `resend`. |
 | `RESEND_API_KEY` | **Yes** | `re_XXXXX` | Required at runtime because notification providers are initialized with fail-fast validation. |
 | `RESEND_FROM` | Conditional | `Store <noreply@foodstore.com>` | Required when `NOTIFY_EMAIL_ENABLED=true`. RFC 5322 format. |
 | `NOTIFY_SMS_ENABLED` | No | `false` | Enable SMS notifications. Default: `false` (opt-in). Set to `true` only after configuring provider credentials via Ops UI. |
@@ -2080,7 +2067,7 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | `MSG91_ROUTE` | Conditional | `4` | MSG91 route type. Default: `4` (transactional). Required when `SMS_PROVIDER=msg91`. |
 | `FAST2SMS_API_KEY` | Conditional | `api-key` | Required when `SMS_PROVIDER=fast2sms`. Fast2SMS Quick SMS and OTP routes are used automatically based on template. |
 | `NOTIFY_WHATSAPP_ENABLED` | No | `false` | Enable WhatsApp notifications. Default: `false`. |
-| `ADMIN_ALERT_EMAIL` | No | `admin@foodstore.com` | Email for admin-facing alerts (low stock, failed jobs). |
+| `ADMIN_ALERT_EMAIL` | No | `admin@foodstore.com` | Gets the system alerts (low stock, failed jobs) when no active ops user or admin has an email address or they cannot be read. |
 
 ### F.7 Invoice Storage
 
@@ -2121,8 +2108,6 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `FEATURE_COUPONS_ENABLED` | `false` | Enable coupon/discount code system |
-| `FEATURE_REVIEWS_ENABLED` | `false` | Enable product review module |
 | `FEATURE_WISHLIST_ENABLED` | `false` | Enable customer wishlist |
 | `FEATURE_GST_INVOICING_ENABLED` | `true` | Enable GST invoice PDF generation. Requires F.8 seller vars. |
 | `FEATURE_RESPONSE_ENVELOPE_ENABLED` | `false` | Wraps all 2xx JSON responses in `{ success, data, meta? }`. Enable when frontend expects envelope format. |
@@ -2153,7 +2138,7 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 
 | Variable | Required | Example | Notes |
 |----------|----------|---------|-------|
-| `HEALTH_QUEUE_STALE_WAITING_SECONDS` | No | `300` | Flag queues as unhealthy if oldest waiting job exceeds this. Default: `300`. |
+| `HEALTH_QUEUE_STALE_WAITING_SECONDS` | No | `300` | Flag queues as unhealthy if the oldest waiting job or outbox row exceeds this. Default: `300`. |
 | `OTEL_TRACING_ENABLED` | No | `false` | Enable OpenTelemetry distributed tracing. Default: `false`. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Conditional | `http://localhost:4318/v1/traces` | Required when `OTEL_TRACING_ENABLED=true`. |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | No | | Optional override for traces-only endpoint. Takes precedence over base endpoint. |

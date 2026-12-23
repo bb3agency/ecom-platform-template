@@ -83,6 +83,61 @@ describe('CouponsService', () => {
     });
   });
 
+  describe('Coupons that have not started yet (MTH2-8)', () => {
+    it('reports them as scheduled', async () => {
+      const now = Date.now();
+      const coupon = {
+        id: 'coupon-1',
+        code: 'SOON10',
+        type: CouponType.PERCENTAGE_OFF,
+        value: 10,
+        minOrderPaise: 0,
+        maxUsesTotal: null,
+        maxUsesPerUser: null,
+        usesCount: 0,
+        isActive: true,
+        validFrom: new Date(now + 7 * 24 * 3_600_000),
+        validUntil: null,
+        applicableTo: Prisma.JsonNull,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        deletedAt: null,
+        deletedBy: null,
+        createdBy: 'admin-1',
+        updatedBy: null
+      };
+      const service = CouponsService.getInstance(
+        createMockFastify({
+          couponFindMany: [
+            coupon,
+            { ...coupon, id: 'coupon-2', validFrom: new Date(now - 1000) },
+            { ...coupon, id: 'coupon-3', isActive: false }
+          ],
+          couponCount: 3
+        })
+      );
+
+      const { items } = await service.adminListCoupons({});
+      expect(items.map((item) => item.status)).toEqual(['scheduled', 'active', 'paused']);
+    });
+
+    it('lists them under scheduled and not under active', async () => {
+      const fastify = createMockFastify();
+      const service = CouponsService.getInstance(fastify);
+
+      await service.adminListCoupons({ status: 'active' });
+      expect(fastify.prisma.coupon.findMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({ where: expect.objectContaining({ isActive: true, validFrom: { lte: expect.any(Date) } }) })
+      );
+      await service.adminListCoupons({ status: 'scheduled' });
+      expect(fastify.prisma.coupon.findMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ isActive: true, deletedAt: null, validFrom: { gt: expect.any(Date) } })
+        })
+      );
+    });
+  });
+
   describe('Soft Delete Functionality', () => {
     it('soft deletes coupon instead of hard delete', async () => {
       const mockCoupon = {
@@ -744,6 +799,77 @@ describe('CouponsService', () => {
       ).rejects.toMatchObject({
         statusCode: 409,
         message: expect.stringContaining('already exists')
+      });
+    });
+  });
+
+  describe('Clearing limits and codes held by deleted coupons', () => {
+    const stored = {
+      id: 'coupon-1',
+      code: 'SAVE10',
+      type: CouponType.PERCENTAGE_OFF,
+      value: 10,
+      minOrderPaise: 0,
+      maxUsesTotal: 100,
+      maxUsesPerUser: null,
+      usesCount: 100,
+      isActive: true,
+      validFrom: new Date('2026-01-01T00:00:00.000Z'),
+      validUntil: new Date('2026-06-01T00:00:00.000Z'),
+      applicableTo: Prisma.JsonNull,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      deletedAt: null,
+      deletedBy: null,
+      createdBy: 'admin-1',
+      updatedBy: null
+    };
+
+    it('clears the end date and the total limit when null is sent', async () => {
+      const fastify = createMockFastify({
+        couponFindUnique: stored,
+        couponUpdate: { ...stored, maxUsesTotal: null, validUntil: null }
+      });
+      const service = CouponsService.getInstance(fastify);
+      // The start date moves past the old end date, which is being removed in the same request.
+      await service.adminUpdateCoupon(
+        'coupon-1',
+        { validFrom: '2026-07-01T00:00:00.000Z', validUntil: null, maxUsesTotal: null },
+        'admin-1'
+      );
+      expect(fastify.prisma.coupon.updateManyAndReturn).toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ validUntil: null, maxUsesTotal: null }) })
+      );
+    });
+
+    it('leaves the end date and the total limit alone when they are not sent', async () => {
+      const fastify = createMockFastify({ couponFindUnique: stored, couponUpdate: stored });
+      await CouponsService.getInstance(fastify).adminUpdateCoupon('coupon-1', { value: 15 }, 'admin-1');
+      const call = vi.mocked(fastify.prisma.coupon.updateManyAndReturn).mock.calls[0]?.[0];
+      expect(call?.data).not.toHaveProperty('validUntil');
+      expect(call?.data).not.toHaveProperty('maxUsesTotal');
+    });
+
+    it.each(['create', 'update', 'clone'])('says on %s that a deleted coupon holds the code', async (action) => {
+      const fastify = createMockFastify({ couponFindUnique: stored });
+      vi.mocked(fastify.prisma.coupon.findFirst).mockImplementation((async ({ where }: { where: object }) =>
+        'deletedAt' in where ? null : { id: 'coupon-9', code: 'OLD10', deletedAt: new Date() }) as never);
+      const uniqueViolation = Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
+      vi.mocked(fastify.prisma.coupon.create).mockRejectedValue(uniqueViolation);
+      vi.mocked(fastify.prisma.coupon.updateManyAndReturn).mockRejectedValue(uniqueViolation);
+      const service = CouponsService.getInstance(fastify);
+      const run = {
+        create: () =>
+          service.adminCreateCoupon(
+            { code: 'OLD10', type: CouponType.PERCENTAGE_OFF, value: 10, validFrom: new Date().toISOString() },
+            'admin-1'
+          ),
+        update: () => service.adminUpdateCoupon('coupon-1', { code: 'OLD10' }, 'admin-1'),
+        clone: () => service.adminCloneCoupon('coupon-1', 'OLD10', 'admin-1')
+      }[action as 'create' | 'update' | 'clone'];
+      await expect(run()).rejects.toMatchObject({
+        statusCode: 409,
+        message: expect.stringMatching(/OLD10.*deleted coupon.*restore/i)
       });
     });
   });

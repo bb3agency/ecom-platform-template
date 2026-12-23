@@ -16,11 +16,16 @@ async function fetchAllActiveProductSlugs(): Promise<string[]> {
   const limit = 100;
 
   while (page <= totalPages) {
-    const { products, meta } = await fetchStorefrontProducts({
+    const { products, meta, failure } = await fetchStorefrontProducts({
       page,
       limit,
       sort: "newest",
     });
+    // Failing keeps the last good sitemap; an incomplete one would replace it for an hour.
+    // A build has no last good one to keep, and must not depend on the API being up.
+    if (failure && process.env.NEXT_PHASE !== "phase-production-build") {
+      throw new Error("Products are unavailable, keeping the previous sitemap");
+    }
 
     for (const product of products) {
       if (product.isActive && product.slug) {

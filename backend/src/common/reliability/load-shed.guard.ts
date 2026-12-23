@@ -1,5 +1,5 @@
 import { FastifyReply, FastifyRequest } from 'fastify';
-import { AppError } from '@common/errors/app-error';
+import { TrafficPausedError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import {
   isMaintenanceActive,
@@ -34,7 +34,8 @@ const REDUCED_MODE_MUTATION_PREFIXES = [
  * surfaces that must keep responding when `mode === 'maintenance'` with
  * `phase === 'active'` — ops control plane, health probes, and provider
  * webhooks (so payment/shipping callbacks can still settle during the
- * maintenance window). The maintenance status route is also listed here so
+ * maintenance window) and prepaid confirmation: the customer has already paid
+ * by then, so the order is still recorded. No new checkout can start. The maintenance status route is also listed here so
  * frontend banners and Nginx `auth_request` can poll the gate while the
  * platform is degraded.
  */
@@ -43,6 +44,7 @@ const ALWAYS_ALLOWED_PREFIXES = [
   '/api/v1/auth',
   '/api/v1/media',
   '/api/v1/payments/webhook',
+  '/api/v1/payments/confirm-prepaid',
   '/api/v1/shipping/webhook',
   '/api/v1/notifications/webhook',
   '/api/v1/ops',
@@ -137,7 +139,7 @@ function enforceMaintenance(state: MaintenanceStateRecord, route: string, method
     // Only the ALWAYS_ALLOWED_PREFIXES pass here — everything else is
     // turned away with a 503 that Nginx maps to the static maintenance
     // page (`error_page 502 503 /maintenance.html`).
-    throw new AppError(
+    throw new TrafficPausedError(
       ERROR_CODES.INTERNAL_ERROR,
       'Maintenance mode active. Most routes are temporarily unavailable while we finish a planned update.',
       503,
@@ -161,7 +163,7 @@ function enforceMaintenance(state: MaintenanceStateRecord, route: string, method
     const isPaymentDrain = isPaymentDrainAllowed(route);
 
     if ((isCheckoutMutation && !isPaymentDrain) || isNonCriticalAdmin) {
-      throw new AppError(
+      throw new TrafficPausedError(
         ERROR_CODES.INTERNAL_ERROR,
         'Maintenance starts shortly. New checkout and non-critical writes are paused while we drain in-flight work.',
         503,
@@ -205,14 +207,14 @@ export async function loadShedGuard(request: FastifyRequest, _reply: FastifyRepl
     && ['POST', 'PATCH', 'PUT', 'DELETE'].includes(request.method);
 
   if (mode === 'emergency' && (isNonCriticalAdmin || isCheckoutMutation)) {
-    throw new AppError(
+    throw new TrafficPausedError(
       ERROR_CODES.INTERNAL_ERROR,
       'Emergency degraded mode enabled. Non-critical and mutation traffic is temporarily shed.',
       503
     );
   }
   if (mode === 'reduced' && isNonCriticalAdmin) {
-    throw new AppError(
+    throw new TrafficPausedError(
       ERROR_CODES.INTERNAL_ERROR,
       'Temporarily degraded mode for non-critical admin reports. Please retry shortly.',
       503

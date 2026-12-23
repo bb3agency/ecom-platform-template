@@ -56,6 +56,7 @@ describe('CartService removeCoupon', () => {
           findUniqueOrThrow: vi
             .fn()
             .mockResolvedValueOnce(cartRecord)
+            .mockResolvedValueOnce(cartRecord)
             .mockResolvedValueOnce({ ...cartRecord, coupon: null })
         }
       }

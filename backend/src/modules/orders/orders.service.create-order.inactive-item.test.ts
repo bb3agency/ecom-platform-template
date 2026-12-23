@@ -66,6 +66,7 @@ describe('OrdersService createOrder inactive-item guard', () => {
 
     const fastify = {
       prisma: {
+        cart: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ minOrderValuePaise: 0 }) },
         address: { findFirst: vi.fn().mockResolvedValue({ id: 'address_1', pincode: '500001' }) },
         $transaction: vi.fn().mockImplementation(async (fn: (value: typeof tx) => Promise<unknown>) => fn(tx))

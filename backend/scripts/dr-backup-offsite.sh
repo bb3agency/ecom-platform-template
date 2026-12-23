@@ -45,7 +45,10 @@ PG_FILE="${CLIENT_ID}-pg-${TIMESTAMP}.sql.gz"
 PG_PATH="${WORK_DIR}/${PG_FILE}"
 
 echo "[1/4] Dumping PostgreSQL..."
-pg_dump "${DATABASE_URL}" --no-owner --no-privileges --clean --if-exists | gzip > "${PG_PATH}"
+# The address is written for the app: pg_dump refuses Prisma's parameters (connection_limit, schema),
+# and host.docker.internal only exists inside the containers.
+PG_URL="$(printf '%s' "${DATABASE_URL}" | sed -e 's/?.*$//' -e 's/host\.docker\.internal/127.0.0.1/')"
+pg_dump "${PG_URL}" --no-owner --no-privileges --clean --if-exists | gzip > "${PG_PATH}"
 
 PG_SIZE=$(stat -c%s "${PG_PATH}" 2>/dev/null || stat -f%z "${PG_PATH}" 2>/dev/null || echo 0)
 if [ "${PG_SIZE}" -lt 100 ]; then
@@ -60,6 +63,7 @@ REDIS_FILE="${CLIENT_ID}-redis-${TIMESTAMP}.rdb.gz"
 REDIS_PATH="${WORK_DIR}/${REDIS_FILE}"
 REDIS_SHA256="n/a"
 REDIS_SIZE=0
+REDIS_STATUS="skipped"
 
 echo "[2/4] Triggering Redis BGSAVE..."
 if command -v "${REDIS_CLI_CMD}" &>/dev/null; then
@@ -74,6 +78,7 @@ if command -v "${REDIS_CLI_CMD}" &>/dev/null; then
     gzip -c "${REDIS_DIR}/${REDIS_DBFILE}" > "${REDIS_PATH}"
     REDIS_SIZE=$(stat -c%s "${REDIS_PATH}" 2>/dev/null || stat -f%z "${REDIS_PATH}" 2>/dev/null || echo 0)
     REDIS_SHA256=$(sha256sum "${REDIS_PATH}" | cut -d' ' -f1)
+    REDIS_STATUS="saved"
     echo "  ✅ Redis backup: ${REDIS_FILE} (${REDIS_SIZE} bytes, sha256:${REDIS_SHA256:0:16}...)"
   else
     echo "  ⚠️  Redis RDB not found at ${REDIS_DIR}/${REDIS_DBFILE} — skipping Redis backup"
@@ -114,6 +119,7 @@ cat > "${EVIDENCE_FILE}" <<EOF
     "sha256": "${PG_SHA256}"
   },
   "redis": {
+    "status": "${REDIS_STATUS}",
     "file": "${REDIS_FILE}",
     "sizeBytes": ${REDIS_SIZE},
     "sha256": "${REDIS_SHA256}"

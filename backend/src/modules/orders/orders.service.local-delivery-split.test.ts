@@ -91,7 +91,8 @@ function buildTx(items: ReturnType<typeof cartItem>[]) {
     orderItem: { create: vi.fn().mockResolvedValue(undefined) },
     outboxMessage: { create: vi.fn().mockResolvedValue(undefined) },
     orderStatusHistory: { create: vi.fn().mockResolvedValue(undefined) },
-    cartItem: { deleteMany: vi.fn().mockResolvedValue(undefined) },
+    cartItem: { deleteMany: vi.fn().mockResolvedValue({ count: items.length }) },
+    inventory: { findMany: vi.fn().mockResolvedValue(items.map(({ variantId }) => ({ variantId, quantity: 10 }))) },
     payment: { create: vi.fn().mockResolvedValue({ id: 'pay_1' }) }
   };
 }

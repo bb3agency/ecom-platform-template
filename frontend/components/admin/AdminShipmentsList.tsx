@@ -7,6 +7,7 @@ import { AdminPagination } from "@/components/admin/AdminPagination";
 import { AdminTableScroll } from "@/components/admin/AdminTableScroll";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { AdminLoadError } from "@/components/admin/ui/admin-ui";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -19,6 +20,7 @@ import {
   readPaginatedItems,
   type PaginatedResponse,
 } from "@/lib/admin-api";
+import { pageToReturnTo } from "@/lib/admin-list";
 import { prevRange, rangeToISO, trendPeriodLabel } from "@/components/admin/AdminDateRangePicker";
 import { formatAdminDate } from "@/lib/admin-format";
 import { getApiErrorMessage } from "@/lib/error-messages";
@@ -111,7 +113,10 @@ export function AdminShipmentsList({
         })}`,
       );
       if (!listRequests.isLatest(ticket)) return;
-      setData(coercePaginatedResponse(response));
+      const answer = coercePaginatedResponse<AdminShipmentListItem>(response);
+      const back = pageToReturnTo(page, answer);
+      if (back === null) setData(answer);
+      else setPage(back);
     } catch (err) {
       if (!listRequests.isLatest(ticket)) return;
       setError(getApiErrorMessage(err));
@@ -152,7 +157,9 @@ export function AdminShipmentsList({
   const [shipmentKpis, setShipmentKpis] = useState<ShipmentKpis | null>(null);
   const [kpisLoading, setKpisLoading] = useState(true);
 
+  const kpiRequests = useRequestSequence();
   const loadKpis = useCallback(async () => {
+    const ticket = kpiRequests.begin();
     setKpisLoading(true);
     try {
       const { fromISO, toISO } = rangeToISO(from, to);
@@ -229,6 +236,7 @@ export function AdminShipmentsList({
       ]);
       const g = (r: PaginatedResponse<AdminShipmentListItem>) =>
         coercePaginatedResponse(r).meta.total;
+      if (!kpiRequests.isLatest(ticket)) return;
       setShipmentKpis({
         total: g(totalRes),
         delivered: g(deliveredRes),
@@ -246,11 +254,12 @@ export function AdminShipmentsList({
         rtoDeliveredPrev: g(rtoPrevRes),
       });
     } catch {
-      // keep null
+      // Cards show "—", not the numbers of the range chosen before.
+      if (kpiRequests.isLatest(ticket)) setShipmentKpis(null);
     } finally {
-      setKpisLoading(false);
+      if (kpiRequests.isLatest(ticket)) setKpisLoading(false);
     }
-  }, [api, from, to]);
+  }, [api, from, to, kpiRequests]);
 
   useEffect(() => {
     void loadKpis();
@@ -319,7 +328,7 @@ export function AdminShipmentsList({
                 <Truck className="h-5 w-5 text-success" />
               </div>
               <div className="flex flex-col gap-0.5 sm:gap-1 min-w-0">
-                <p className="text-xs sm:text-xs font-medium text-muted-foreground truncate">
+                <p className="text-xs sm:text-xs font-medium text-muted-foreground break-words">
                   Total Deliveries
                 </p>
                 <p className="font-heading text-lg sm:text-2xl font-bold tracking-tight text-foreground truncate">
@@ -339,9 +348,7 @@ export function AdminShipmentsList({
                   {kTotalTrend.up ? "↑" : "↓"} {kTotalTrend.value}{" "}
                   <span className="text-muted-foreground">{trendLabel}</span>
                 </span>
-              ) : (
-                <span className="text-muted-foreground">{trendLabel}</span>
-              )}
+              ) : null}
             </div>
           </div>
 
@@ -351,7 +358,7 @@ export function AdminShipmentsList({
                 <CheckCircle2 className="h-5 w-5 text-success" />
               </div>
               <div className="flex flex-col gap-0.5 sm:gap-1 min-w-0">
-                <p className="text-xs sm:text-xs font-medium text-muted-foreground truncate">
+                <p className="text-xs sm:text-xs font-medium text-muted-foreground break-words">
                   Delivered
                 </p>
                 <p className="font-heading text-lg sm:text-2xl font-bold tracking-tight text-foreground truncate">
@@ -371,9 +378,7 @@ export function AdminShipmentsList({
                   {kDeliveredTrend.up ? "↑" : "↓"} {kDeliveredTrend.value}{" "}
                   <span className="text-muted-foreground">{trendLabel}</span>
                 </span>
-              ) : (
-                <span className="text-muted-foreground">{trendLabel}</span>
-              )}
+              ) : null}
             </div>
           </div>
 
@@ -383,7 +388,7 @@ export function AdminShipmentsList({
                 <Clock className="h-5 w-5 text-warning" />
               </div>
               <div className="flex flex-col gap-0.5 sm:gap-1 min-w-0">
-                <p className="text-xs sm:text-xs font-medium text-muted-foreground truncate">
+                <p className="text-xs sm:text-xs font-medium text-muted-foreground break-words">
                   In Transit
                 </p>
                 <p className="font-heading text-lg sm:text-2xl font-bold tracking-tight text-foreground truncate">
@@ -403,9 +408,7 @@ export function AdminShipmentsList({
                   {kInTransitTrend.up ? "↑" : "↓"} {kInTransitTrend.value}{" "}
                   <span className="text-muted-foreground">{trendLabel}</span>
                 </span>
-              ) : (
-                <span className="text-muted-foreground">{trendLabel}</span>
-              )}
+              ) : null}
             </div>
           </div>
 
@@ -415,7 +418,7 @@ export function AdminShipmentsList({
                 <MapPin className="h-5 w-5 text-info" />
               </div>
               <div className="flex flex-col gap-0.5 sm:gap-1 min-w-0">
-                <p className="text-xs sm:text-xs font-medium text-muted-foreground truncate">
+                <p className="text-xs sm:text-xs font-medium text-muted-foreground break-words">
                   Out for Delivery
                 </p>
                 <p className="font-heading text-lg sm:text-2xl font-bold tracking-tight text-foreground truncate">
@@ -437,9 +440,7 @@ export function AdminShipmentsList({
                   {kOutTrend.up ? "↑" : "↓"} {kOutTrend.value}{" "}
                   <span className="text-muted-foreground">{trendLabel}</span>
                 </span>
-              ) : (
-                <span className="text-muted-foreground">{trendLabel}</span>
-              )}
+              ) : null}
             </div>
           </div>
 
@@ -449,7 +450,7 @@ export function AdminShipmentsList({
                 <XCircle className="h-5 w-5 text-destructive" />
               </div>
               <div className="flex flex-col gap-0.5 sm:gap-1 min-w-0">
-                <p className="text-xs sm:text-xs font-medium text-muted-foreground truncate">
+                <p className="text-xs sm:text-xs font-medium text-muted-foreground break-words">
                   Failed Deliveries
                 </p>
                 <p className="font-heading text-lg sm:text-2xl font-bold tracking-tight text-foreground truncate">
@@ -469,9 +470,7 @@ export function AdminShipmentsList({
                   {kFailedTrend.up ? "↑" : "↓"} {kFailedTrend.value}{" "}
                   <span className="text-muted-foreground">{trendLabel}</span>
                 </span>
-              ) : (
-                <span className="text-muted-foreground">{trendLabel}</span>
-              )}
+              ) : null}
             </div>
           </div>
         </div>
@@ -528,9 +527,7 @@ export function AdminShipmentsList({
                 ))}
               </div>
             ) : error ? (
-              <div className="flex h-[400px] items-center justify-center p-4 text-sm text-destructive">
-                {error}
-              </div>
+              <AdminLoadError message={error} onRetry={() => void load()} className="m-4" />
             ) : items.length === 0 ? (
               <div className="p-4">
                 <EmptyState

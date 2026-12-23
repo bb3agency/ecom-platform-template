@@ -127,10 +127,12 @@ export const adminBulkUpdateInventorySchema = {
         items: {
           type: 'object',
           additionalProperties: false,
-          required: ['variantId'],
+          // The variant is named by its ID or by its SKU: exactly one of the two.
+          oneOf: [{ required: ['variantId'] }, { required: ['sku'] }],
           minProperties: 2,
           properties: {
             variantId: { type: 'string', maxLength: 64 },
+            sku: { type: 'string', minLength: 1, maxLength: 100 },
             quantity: { type: 'integer', minimum: 0, maximum: 1000000000 },
             lowStockThreshold: { type: 'integer', minimum: 0, maximum: 1000000 }
           }
@@ -146,7 +148,8 @@ export const adminBulkUpdateInventorySchema = {
       required: ['updated', 'failed', 'batchId'],
       properties: {
         updated: { type: 'integer', minimum: 0 },
-        failed: { type: 'array', items: { type: 'string', maxLength: 64 } },
+        // The unknown variants, each by the ID or SKU that was sent.
+        failed: { type: 'array', items: { type: 'string', maxLength: 100 } },
         // Groups every movement of this run; find the batch via variant history.
         batchId: { type: 'string', maxLength: 64 }
       }
@@ -171,6 +174,8 @@ export const updateInventorySchema = {
     minProperties: 1,
     properties: {
       quantity: { type: 'integer', minimum: 0, maximum: 1000000000 },
+      // Optional: the quantity the operator was looking at. Answered with 409 when it changed.
+      expectedQuantity: { type: 'integer', minimum: 0, maximum: 1000000000 },
       lowStockThreshold: { type: 'integer', minimum: 0, maximum: 1000000 },
       // Optional operator note recorded on the movement ledger row.
       reason: { type: 'string', maxLength: 500 }
@@ -197,7 +202,7 @@ export const adminInventoryHistorySchema = {
     type: 'object',
     additionalProperties: false,
     properties: {
-      page: { type: 'integer', minimum: 1, default: 1 },
+      page: { type: 'integer', minimum: 1, maximum: 100000, default: 1 },
       limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 }
     }
   },

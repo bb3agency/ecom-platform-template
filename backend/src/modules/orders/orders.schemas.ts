@@ -1,4 +1,4 @@
-import { OrderStatus } from '@prisma/client';
+import { OrderStatus, PaymentStatus, ShipmentStatus } from '@prisma/client';
 import {
   standardAdminErrorResponses,
   standardErrorResponses
@@ -82,7 +82,8 @@ export const retryPaymentSchema = {
         provider: { type: 'string' },
         providerOrderId: { type: 'string' },
         amount: { type: 'integer' },
-        currency: { type: 'string' }
+        currency: { type: 'string' },
+        razorpayKeyId: { type: 'string' }
       }
     },
     ...standardErrorResponses
@@ -98,7 +99,7 @@ export const adminListReturnRequestsSchema = {
     properties: {
       status: { type: 'string', enum: returnRequestStatusEnum, maxLength: 30 },
       orderId: { type: 'string', maxLength: 36 },
-      page: { type: 'integer', minimum: 1, default: 1 },
+      page: { type: 'integer', minimum: 1, maximum: 100000, default: 1 },
       limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 }
     }
   },
@@ -206,6 +207,7 @@ export const adminUpdateReturnRequestSchema = {
     required: ['status'],
     properties: {
       status: { type: 'string', enum: returnRequestStatusEnum, maxLength: 30 },
+      expectedStatus: { type: 'string', enum: returnRequestStatusEnum, maxLength: 30 },
       adminNote: { type: 'string', maxLength: 1000 }
     }
   },
@@ -446,8 +448,17 @@ const orderItemSchema = {
     // product page. Absent on admin paths that load bare order items.
     productSlug: { type: 'string', maxLength: 220 },
     imageUrl: { anyOf: [{ type: 'string', maxLength: 1000 }, { type: 'null' }] },
-    isPurchasable: { type: 'boolean' }
+    isPurchasable: { type: 'boolean' },
+    // Customer order detail only: units that did not come back in a completed return yet.
+    returnableQuantity: { type: 'integer', minimum: 0, maximum: 1000000 }
   }
+} as const;
+
+/** A phone the courier can call: at least 10 digits, however it is written ("+91 98765 43210"). */
+const newDeliveryPhoneSchema = {
+  type: 'string',
+  maxLength: 20,
+  pattern: '^(?:[^0-9]*[0-9]){10}'
 } as const;
 
 const shippingAddressSnapshotSchema = {
@@ -913,7 +924,7 @@ export const createOrderSchema = {
         required: ['fullName', 'phone', 'line1', 'city', 'state', 'pincode'],
         properties: {
           fullName: { type: 'string', maxLength: 100 },
-          phone: { type: 'string', maxLength: 20 },
+          phone: newDeliveryPhoneSchema,
           line1: { type: 'string', maxLength: 200 },
           line2: { type: 'string', maxLength: 200 },
           city: { type: 'string', maxLength: 100 },
@@ -1008,9 +1019,8 @@ export const cancelMyOrderSchema = {
   // fully cancelled the order — status CANCELLED, inventory restored, coupon released,
   // shipment cancellation queued — while refunding one paisa and leaving the rest as an
   // "owed" refund for someone to chase by hand. Deciding a PARTIAL refund amount is an
-  // admin decision and lives only on `adminCancelOrderSchema` /
-  // `adminUpdateOrderStatusSchema`. A customer cancel always refunds the full refundable
-  // balance. With `additionalProperties: false`, sending the field is now a 400.
+  // admin decision and lives only on `adminUpdateOrderStatusSchema`, for REFUNDED. A cancel, by the customer or an
+  // admin, always refunds the full refundable balance. With `additionalProperties: false` the field is dropped silently.
   body: {
     type: 'object',
     additionalProperties: false,
@@ -1045,7 +1055,9 @@ export const initiatePaymentSchema = {
         provider: { type: 'string', maxLength: 30 },
         providerOrderId: { type: 'string', maxLength: 100 },
         amount: { type: 'integer', minimum: 0, maximum: 1000000000 },
-        currency: { type: 'string', maxLength: 10 }
+        currency: { type: 'string', maxLength: 10 },
+        // The public key id this server uses, so the payment window opens with the same account.
+        razorpayKeyId: { type: 'string', maxLength: 100 }
       }
     },
     ...standardErrorResponses
@@ -1092,7 +1104,7 @@ export const prepareCheckoutSchema = {
         required: ['fullName', 'phone', 'line1', 'city', 'state', 'pincode'],
         properties: {
           fullName: { type: 'string', maxLength: 100 },
-          phone: { type: 'string', maxLength: 20 },
+          phone: newDeliveryPhoneSchema,
           line1: { type: 'string', maxLength: 200 },
           line2: { type: 'string', maxLength: 200 },
           city: { type: 'string', maxLength: 100 },
@@ -1118,7 +1130,9 @@ export const prepareCheckoutSchema = {
         checkoutSessionId: { type: 'string', maxLength: 120 },
         razorpayOrderId: { type: 'string', maxLength: 100 },
         amount: { type: 'integer', minimum: 0, maximum: 1000000000 },
-        currency: { type: 'string', maxLength: 10 }
+        currency: { type: 'string', maxLength: 10 },
+        // The public key id this server uses, so the payment window opens with the same account.
+        razorpayKeyId: { type: 'string', maxLength: 100 }
       }
     },
     ...standardErrorResponses
@@ -1133,7 +1147,8 @@ export const confirmPrepaidSchema = {
     additionalProperties: false,
     required: ['checkoutSessionId', 'razorpayOrderId', 'razorpayPaymentId', 'razorpaySignature'],
     properties: {
-      checkoutSessionId: { type: 'string', maxLength: 120 },
+      // Exactly what prepare-checkout returns.
+      checkoutSessionId: { type: 'string', pattern: '^checkout:session:[0-9a-f-]{36}$' },
       razorpayOrderId: { type: 'string', maxLength: 100 },
       razorpayPaymentId: { type: 'string', maxLength: 100 },
       razorpaySignature: { type: 'string', maxLength: 256 }
@@ -1278,8 +1293,8 @@ export const adminCancelOrderSchema = {
     type: 'object',
     additionalProperties: false,
     properties: {
-      reason: { type: 'string', maxLength: 500 },
-      refundAmountPaise: { type: 'integer', minimum: 1, maximum: 1000000000 }
+      // A cancelled order owes everything that is left, so there is no amount to choose here.
+      reason: { type: 'string', maxLength: 500 }
     }
   },
   response: {
@@ -1353,6 +1368,8 @@ export const adminAttachAwbSchema = {
     required: ['awbNumber'],
     properties: {
       awbNumber: { type: 'string', minLength: 3, maxLength: 64 },
+      /** The courier that carries this parcel. Default: that of the parcel before it, else the order's. */
+      provider: { type: 'string', enum: ['DELHIVERY', 'SHIPROCKET'] },
       trackingUrl: { type: 'string', maxLength: 500 },
       /**
        * Shiprocket's own Shipment ID, from its dashboard. Optional: it is resolved from
@@ -1360,7 +1377,9 @@ export const adminAttachAwbSchema = {
        * Shiprocket does not recognise the AWB through either lookup, because label
        * generation and pickup scheduling are keyed by this id rather than the AWB.
        */
-      shiprocketShipmentId: { type: 'string', maxLength: 64 }
+      shiprocketShipmentId: { type: 'string', maxLength: 64 },
+      /** Both orders are in one parcel: attach although another order already has this AWB. */
+      confirmDuplicateAwb: { type: 'boolean' }
     }
   },
   response: {
@@ -1375,7 +1394,8 @@ export const adminAttachAwbSchema = {
         trackingUrl: { anyOf: [{ type: 'string', maxLength: 500 }, { type: 'null' }] },
         customerNotified: { type: 'boolean' }
       }
-    }
+    },
+    ...standardAdminErrorResponses
   }
 } as const;
 
@@ -1500,6 +1520,19 @@ export const adminOrderBoardSchema = {
             DELIVERED: { type: 'array', items: boardOrderItemSchema },
             CANCELLED: { type: 'array', items: boardOrderItemSchema }
           }
+        },
+        // Orders per status; a column carries at most 100 of them.
+        totals: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            CONFIRMED: { type: 'integer', minimum: 0 },
+            PROCESSING: { type: 'integer', minimum: 0 },
+            SHIPPED: { type: 'integer', minimum: 0 },
+            OUT_FOR_DELIVERY: { type: 'integer', minimum: 0 },
+            DELIVERED: { type: 'integer', minimum: 0 },
+            CANCELLED: { type: 'integer', minimum: 0 }
+          }
         }
       }
     },
@@ -1525,14 +1558,14 @@ export const adminListShipmentsSchema = {
     type: 'object',
     additionalProperties: false,
     properties: {
-      page: { type: 'integer', minimum: 1, default: 1 },
+      page: { type: 'integer', minimum: 1, maximum: 100000, default: 1 },
       limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
-      status: { type: 'string', maxLength: 40 },
+      status: { type: 'string', enum: Object.values(ShipmentStatus), maxLength: 40 },
       awbNumber: { type: 'string', maxLength: 100 },
       orderId: { type: 'string', maxLength: 64 },
       search: { type: 'string', maxLength: 100 },
-      from: { type: 'string', maxLength: 64 },
-      to: { type: 'string', maxLength: 64 }
+      from: { type: 'string', format: 'date-time', maxLength: 64 },
+      to: { type: 'string', format: 'date-time', maxLength: 64 }
     }
   },
   response: {
@@ -1588,14 +1621,14 @@ export const adminListPaymentsSchema = {
     type: 'object',
     additionalProperties: false,
     properties: {
-      page: { type: 'integer', minimum: 1, default: 1 },
+      page: { type: 'integer', minimum: 1, maximum: 100000, default: 1 },
       limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
-      status: { type: 'string', maxLength: 40 },
+      status: { type: 'string', enum: Object.values(PaymentStatus), maxLength: 40 },
       method: { type: 'string', maxLength: 40 },
       orderId: { type: 'string', maxLength: 64 },
       search: { type: 'string', maxLength: 100 },
-      from: { type: 'string', maxLength: 64 },
-      to: { type: 'string', maxLength: 64 }
+      from: { type: 'string', format: 'date-time', maxLength: 64 },
+      to: { type: 'string', format: 'date-time', maxLength: 64 }
     }
   },
   response: {

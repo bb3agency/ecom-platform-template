@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   Mail,
   MessageSquare,
@@ -10,10 +10,12 @@ import {
   Loader2,
   ShieldAlert,
 } from "lucide-react";
+import { SettingsLoadError } from "@/components/admin/SettingsLoadError";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { createIdempotencyKey } from "@/lib/idempotency";
+import { changedFields } from "@/lib/admin-changed-fields";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { toast } from "@/lib/toast";
 import type {
@@ -24,6 +26,7 @@ import { cn } from "@/lib/utils";
 
 // ---------------------------------------------------------------------------
 // Customer-facing templates where per-template routing makes sense.
+// The password reset link always goes by EMAIL, so it is not listed.
 // Internal/ops templates (LowStockAlert, AdminInvite, OpsActionOtp, etc.)
 // are intentionally excluded — they always use EMAIL and are ops-controlled.
 // ---------------------------------------------------------------------------
@@ -49,6 +52,11 @@ const CUSTOMER_TEMPLATES: Array<{ id: string; label: string; hint: string }> = [
     hint: "Sent when the shipment reaches out-for-delivery status",
   },
   {
+    id: "FailedDelivery",
+    label: "Delivery attempt failed",
+    hint: "Sent when the courier could not deliver the parcel",
+  },
+  {
     id: "OrderDelivered",
     label: "Order delivered",
     hint: "Sent when delivery is confirmed",
@@ -72,11 +80,6 @@ const CUSTOMER_TEMPLATES: Array<{ id: string; label: string; hint: string }> = [
     id: "CustomerOtpVerification",
     label: "Customer OTP",
     hint: "Customer-specific OTP messages",
-  },
-  {
-    id: "PasswordReset",
-    label: "Password reset",
-    hint: "Sent when a customer requests a password reset link",
   },
 ];
 
@@ -231,6 +234,20 @@ function ChannelCard({
 // ---------------------------------------------------------------------------
 // Main panel
 // ---------------------------------------------------------------------------
+const CHANNEL_ORDER: Channel[] = ["EMAIL", "SMS", "WHATSAPP"];
+
+/** The channels of every listed notification, in one fixed order. Email when none is stored. */
+function savedChannels(settings: AdminNotificationSettings): Record<string, Channel[]> {
+  const channels: Record<string, Channel[]> = {};
+  for (const { id } of CUSTOMER_TEMPLATES) {
+    // Older rows hold one channel as plain text.
+    const stored = settings.primaryChannels[id] as Channel[] | Channel | undefined;
+    const list = CHANNEL_ORDER.filter((ch) => (Array.isArray(stored) ? stored.includes(ch) : stored === ch));
+    channels[id] = list.length > 0 ? list : ["EMAIL"];
+  }
+  return channels;
+}
+
 export function NotificationsChannelPanel() {
   const api = useAuthenticatedApi();
   const { adminUser } = useAdminAuth();
@@ -241,6 +258,12 @@ export function NotificationsChannelPanel() {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+
+  function retryLoad() {
+    setError(null);
+    setLoadAttempt((attempt) => attempt + 1);
+  }
 
   // Surface transient error/success as global toast popups instead of large in-panel banners.
   useEffect(() => {
@@ -256,24 +279,21 @@ export function NotificationsChannelPanel() {
   const [whatsappEnabled, setWhatsappEnabled] = useState(false);
   const [channelSelections, setChannelSelections] = useState<Record<string, Channel[]>>({});
 
+  const showSaved = useCallback((result: AdminNotificationSettings) => {
+    setSettings(result);
+    setEmailEnabled(result.emailEnabled);
+    setSmsEnabled(result.smsEnabled);
+    setWhatsappEnabled(result.whatsappEnabled);
+    setChannelSelections(savedChannels(result));
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     void api<AdminNotificationSettings>("/admin/settings/notifications")
       .then((result) => {
         if (cancelled) return;
-        setSettings(result);
-        setEmailEnabled(result.emailEnabled);
-        setSmsEnabled(result.smsEnabled);
-        setWhatsappEnabled(result.whatsappEnabled);
-        // Seed per-template multi-channel selection (accept legacy single-string values too).
-        const seeded: Record<string, Channel[]> = {};
-        for (const tmpl of CUSTOMER_TEMPLATES) {
-          const raw = result.primaryChannels[tmpl.id];
-          const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
-          seeded[tmpl.id] = list.length > 0 ? (list as Channel[]) : ["EMAIL"];
-        }
-        setChannelSelections(seeded);
+        showSaved(result);
         setLoading(false);
       })
       .catch((err: unknown) => {
@@ -285,8 +305,7 @@ export function NotificationsChannelPanel() {
     return () => {
       cancelled = true;
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [api, loadAttempt, showSaved]);
 
   const availability: NotificationProviderAvailability = settings?.providerAvailability ?? {
     emailProvisioned: false,
@@ -311,7 +330,7 @@ export function NotificationsChannelPanel() {
     if (!canWrite) return;
     setChannelSelections((prev) => {
       const cur = prev[templateId] ?? ["EMAIL"];
-      const next = cur.includes(ch) ? cur.filter((c) => c !== ch) : [...cur, ch];
+      const next = CHANNEL_ORDER.filter((c) => (c === ch ? !cur.includes(ch) : cur.includes(c)));
       return { ...prev, [templateId]: next };
     });
   }
@@ -322,7 +341,29 @@ export function NotificationsChannelPanel() {
   ).length;
 
   async function handleSave() {
-    if (!canWrite) return;
+    if (!canWrite || !settings) return;
+    // The backend sends by email when no channel is chosen, so "none" cannot be saved.
+    const withoutChannel = CUSTOMER_TEMPLATES.filter((t) => channelSelections[t.id]?.length === 0);
+    if (withoutChannel.length > 0) {
+      toast.error(`Choose at least one channel for: ${withoutChannel.map((t) => t.label).join(", ")}.`);
+      return;
+    }
+    const primaryChannels = changedFields(savedChannels(settings), channelSelections);
+    const changes = {
+      ...changedFields(
+        {
+          emailEnabled: settings.emailEnabled,
+          smsEnabled: settings.smsEnabled,
+          whatsappEnabled: settings.whatsappEnabled,
+        },
+        { emailEnabled, smsEnabled, whatsappEnabled },
+      ),
+      ...(Object.keys(primaryChannels).length > 0 ? { primaryChannels } : {}),
+    };
+    if (Object.keys(changes).length === 0) {
+      toast.info("No changes to save.");
+      return;
+    }
     setIsSubmitting(true);
     setError(null);
     setSuccess(null);
@@ -331,14 +372,9 @@ export function NotificationsChannelPanel() {
       const updated = await api<AdminNotificationSettings>("/admin/settings/notifications", {
         method: "PATCH",
         idempotencyKey: createIdempotencyKey(),
-        body: JSON.stringify({
-          emailEnabled,
-          smsEnabled,
-          whatsappEnabled,
-          primaryChannels: channelSelections,
-        }),
+        body: JSON.stringify(changes),
       });
-      setSettings(updated);
+      showSaved(updated);
       setSuccess("Notification settings saved.");
       setTimeout(() => setSuccess(null), 4000);
     } catch (err) {
@@ -353,6 +389,15 @@ export function NotificationsChannelPanel() {
       <div className="flex items-center justify-center py-12">
         <Loader2 className="size-5 animate-spin text-muted-foreground" />
       </div>
+    );
+  }
+
+  if (!settings) {
+    return (
+      <SettingsLoadError
+        message={error ?? "Check your connection and try again."}
+        onRetry={retryLoad}
+      />
     );
   }
 

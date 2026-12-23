@@ -2,6 +2,7 @@ import { apiClient, ApiError, type ApiClientOptions } from "@/lib/api";
 import { refreshAccessTokenOnce } from "@/lib/restore-auth-session";
 import { shouldAttemptTokenRefresh, shouldForceLogin } from "@/lib/error-messages";
 import { isTransientRequestError } from "@/lib/transient-error";
+import { isTokenOfAccount, parseAccessTokenClaims } from "@/lib/jwt-utils";
 
 export interface AuthenticatedApiDeps {
   getAccessToken: () => string | null;
@@ -20,10 +21,14 @@ const RATE_LIMIT_RETRY_DELAY_MS = 1200;
  * Refresh the session after a 401 and store the new token. Rejects with the error the
  * caller should see: the refresh problem itself when it was transient (the session may be
  * fine, so the user stays signed in), otherwise `originalError` after ending the session.
+ *
+ * `usedToken` is the token of the refused request. When the refresh cookie now belongs to another
+ * account (a sign-in in another tab), the request must not be repeated there: `originalError` too.
  */
 export async function refreshSessionToken(
   deps: AuthenticatedApiDeps,
   originalError: unknown,
+  usedToken: string | null,
 ): Promise<string> {
   let refreshedToken: string;
   try {
@@ -40,6 +45,10 @@ export async function refreshSessionToken(
     throw originalError;
   }
   deps.setAccessToken(refreshedToken);
+  const usedClaims = usedToken ? parseAccessTokenClaims(usedToken) : null;
+  if (usedClaims && !isTokenOfAccount(refreshedToken, { id: usedClaims.sub, role: usedClaims.role })) {
+    throw originalError;
+  }
   return refreshedToken;
 }
 
@@ -68,7 +77,7 @@ export function createAuthenticatedApiClient(deps: AuthenticatedApiDeps): Authen
         shouldAttemptTokenRefresh(error) &&
         !_retryAfterRefresh
       ) {
-        const refreshedToken = await refreshSessionToken(deps, error);
+        const refreshedToken = await refreshSessionToken(deps, error, token);
         // An error from the retried request (409 PRICE_CHANGED, 422, timeout…) belongs
         // to the caller. It is not a refresh failure, so it must neither sign the user
         // out nor be masked by the 401.

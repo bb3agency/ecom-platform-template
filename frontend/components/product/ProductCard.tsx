@@ -93,9 +93,8 @@ export function ProductCard({
   // The card keeps the PRODUCT-level gate for its badge and accent bar — a card cannot know
   // which size the shopper wants. But the chips let them pick one right here, so the Add
   // button additionally respects that chosen variant: offering Add on a sold-out chip just
-  // trades a clear "View" affordance for a server error toast. Note that per-variant stock
-  // ships on the product-DETAIL response, so on list pages `inStock` falls back to true and
-  // this reduces to the previous product-level behaviour.
+  // trades a clear "View" affordance for a server error toast. An older server sends no
+  // per-variant stock on lists; `inStock` then falls back to true.
   const productBuyable = isProductBuyable(product);
   const canAddActiveVariant = productBuyable && isBuyableVariant(activeVariant);
 

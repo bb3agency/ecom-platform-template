@@ -8,11 +8,19 @@ function createAnalyticsServiceHarness() {
   const inventoryFindManyMock = vi.fn();
   const cartReservationGroupByMock = vi.fn().mockResolvedValue([]);
   const notificationGroupByMock = vi.fn();
+  const orderItemGroupByMock = vi.fn();
+  const variantFindManyMock = vi.fn();
 
   const fastify = {
     prisma: {
       order: {
         findMany: orderFindManyMock
+      },
+      orderItem: {
+        groupBy: orderItemGroupByMock
+      },
+      productVariant: {
+        findMany: variantFindManyMock
       },
       // getFunnel uses $queryRaw for COUNT(DISTINCT sessionId)
       $queryRaw: analyticsQueryRawMock,
@@ -34,7 +42,9 @@ function createAnalyticsServiceHarness() {
     analyticsQueryRawMock,
     inventoryFindManyMock,
     cartReservationGroupByMock,
-    notificationGroupByMock
+    notificationGroupByMock,
+    orderItemGroupByMock,
+    variantFindManyMock
   };
 }
 
@@ -60,6 +70,21 @@ describe('AnalyticsService date-window and empty-data behavior', () => {
     const result = await service.getRevenue({ granularity: 'day' });
 
     expect(result.points).toEqual([]);
+  });
+
+  it('lists revenue from the oldest day to the newest', async () => {
+    const { service, orderFindManyMock } = createAnalyticsServiceHarness();
+    const stored = [
+      { createdAt: new Date('2026-12-05T06:00:00.000Z'), total: 2000 },
+      { createdAt: new Date('2026-12-03T06:00:00.000Z'), total: 1000 }
+    ];
+    orderFindManyMock.mockImplementation(async (args: { orderBy?: { createdAt?: string } }) =>
+      args.orderBy?.createdAt === 'asc' ? [...stored].reverse() : stored
+    );
+
+    const result = await service.getRevenue({ granularity: 'day' });
+
+    expect(result.points.map((point) => point.bucket)).toEqual(['2026-12-03', '2026-12-05']);
   });
 
   it('buckets revenue correctly at hour boundaries in store time', async () => {
@@ -212,30 +237,14 @@ describe('AnalyticsService date-window and empty-data behavior', () => {
   });
 
   it('returns category revenue breakdown with share percentages', async () => {
-    const { service, orderFindManyMock } = createAnalyticsServiceHarness();
-    orderFindManyMock.mockResolvedValue([
-      {
-        items: [
-          {
-            totalPrice: 700,
-            variant: {
-              product: {
-                categoryId: 'cat_1',
-                category: { name: 'Snacks' }
-              }
-            }
-          },
-          {
-            totalPrice: 300,
-            variant: {
-              product: {
-                categoryId: 'cat_2',
-                category: { name: 'Beverages' }
-              }
-            }
-          }
-        ]
-      }
+    const { service, orderItemGroupByMock, variantFindManyMock } = createAnalyticsServiceHarness();
+    orderItemGroupByMock.mockResolvedValue([
+      { variantId: 'v1', _sum: { totalPrice: 700 } },
+      { variantId: 'v2', _sum: { totalPrice: 300 } }
+    ]);
+    variantFindManyMock.mockResolvedValue([
+      { id: 'v1', product: { categoryId: 'cat_1', category: { name: 'Snacks' } } },
+      { id: 'v2', product: { categoryId: 'cat_2', category: { name: 'Beverages' } } }
     ]);
 
     const result = await service.getCategoryBreakdown({});

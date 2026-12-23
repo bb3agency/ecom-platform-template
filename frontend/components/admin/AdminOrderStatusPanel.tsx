@@ -42,8 +42,8 @@ const MOVE_VERB: Partial<Record<OrderStatusValue, string>> = {
  *   (backend: processShippingWebhook / adminSyncShipmentStatus); this panel refreshes
  *   whenever the order changes.
  * - Passed stages show when and how they happened and are not clickable.
- * - Only moves the API accepts are offered; each asks for confirmation because the
- *   customer is notified.
+ * - Only moves the API accepts are offered; each asks for confirmation, and says so when
+ *   the customer gets a message.
  */
 export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPanelProps) {
   const api = useAuthenticatedApi();
@@ -63,6 +63,8 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
   const deliveryOff = !isDeliveryOrder(order);
   const isLocal = !deliveryOff && Boolean(order.isLocalDelivery);
   const shipment = order.shipment;
+  // The only manual moves that send one: the backend tells customers of the store's own deliveries.
+  const customerIsTold = isLocal && (pending === "OUT_FOR_DELIVERY" || pending === "DELIVERED");
 
   // Re-read history whenever the order's status changes (manual move, webhook, sync).
   const loadHistory = useCallback(async () => {
@@ -84,7 +86,8 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
     deliveryEnabled: !deliveryOff,
     createdAt: order.createdAt,
     history,
-    canRefund,
+    // Only money that came in can go back.
+    canRefund: canRefund && ["CAPTURED", "PARTIALLY_REFUNDED"].includes(order.payment?.status ?? ""),
   });
   // The server takes one refund at a time; the notice at the top of the page settles this one.
   const canMarkRefunded = journey.canMarkRefunded && !order.refundOwed;
@@ -176,7 +179,7 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
         </Notice>
       ) : null}
 
-      {!isLocal && !deliveryOff && !journey.offTrack ? (
+      {!isLocal && !deliveryOff && !journey.offTrack && order.status !== "DELIVERED" ? (
         <Notice tone={shipment?.awb ? "info" : "warning"} className="mb-4">
           {!shipment?.awb && order.status === "SHIPPED"
             ? "This order was marked shipped by hand, so no courier booking exists — there is no AWB and no label. Book it with “Ship order” in Fulfilment; the status stays Shipped and the customer gets tracking."
@@ -223,7 +226,9 @@ export function AdminOrderStatusPanel({ order, onUpdated }: AdminOrderStatusPane
             <span className="font-medium">{MOVE_VERB[pending] ?? "Update status"}?</span>{" "}
             <span className="text-muted-foreground">
               {pending !== "REFUNDED"
-                ? "The customer will be notified."
+                ? customerIsTold
+                  ? "The customer will be notified."
+                  : "No message is sent to the customer."
                 : order.paymentMode === "COD"
                   ? "You will need to pay the customer yourself."
                   : "The full amount goes back to the customer through Razorpay."}
@@ -322,7 +327,7 @@ function StageRow({
     <li className="flex min-w-0 gap-3">
       {marker}
       {actionable ? (
-        <span className="flex min-w-0 flex-1 items-start justify-between gap-2 pb-4">
+        <span className="flex min-w-0 flex-1 flex-wrap items-start justify-between gap-2 pb-4">
           <span className="block text-sm leading-6 text-foreground">{stage.label}</span>
           <Button
             type="button"

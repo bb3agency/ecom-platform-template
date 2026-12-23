@@ -8,7 +8,7 @@ describe('registerRateLimitPlugin', () => {
   afterEach(() => vi.restoreAllMocks());
 
   it('answers 429 with the wait in seconds, and does not treat it as a server failure', async () => {
-    const alert = vi.spyOn(alerts, 'sendTechnicalFailureAlert').mockResolvedValue(undefined);
+    const alert = vi.spyOn(alerts, 'sendTechnicalFailureAlert').mockResolvedValue('sent');
     const app = Fastify();
     await registerRateLimitPlugin(app);
     await registerGlobalErrorHandler(app);

@@ -12,6 +12,39 @@ Each entry MUST carry the **Propagation** block.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-23
+
+### Fixed - shop
+- A payment whose confirmation failed survives a reload and is confirmed with the same key. Checkout compares the cart with the server before ordering and explains a payment window left open.
+- Checkout asks once to review a changed delivery charge, keeps the chosen address, offers cash on delivery only when the store does, and is easier to use on phones.
+- The cart waits for the sign-in check, says so when it could not be refreshed and offers to try again. A page left open follows a change of account.
+- "Try again" on the error page asks the server again. A failed load is no longer shown as an empty shop or a missing product.
+- Forms sent before the script has loaded keep what was typed; form errors are read out by screen readers.
+- Main address, titles and share picture per page; public product pictures are open to search engines.
+
+### Fixed - admin and ops
+- Editors send only what was changed and never save over data that failed to load. Numbers that cannot be read are errors. A retry after a timeout does not create twice.
+- Navigation and buttons follow the same permissions as the API.
+- Lists keep their filters in the address; an older answer never replaces a newer one; quick date ranges end today.
+- Side panels keep the keyboard inside, close on Escape and submit on Enter. The idle warning is shared between tabs; `components/auth/AdminSessionWarning.tsx` is gone.
+- An AWB can be attached with the courier that carries the parcel. Return notes are kept until they are saved.
+
+### Changed
+- Next.js 16.5.3. `error.tsx` and `next.config.ts` need at least 16.3.
+- With an https `NEXT_PUBLIC_IMAGE_CDN_URL`, `next/image` resizes pictures of that host and of the shop itself only; without it every https host works as before.
+
+**Propagation:**
+- Severity: **HIGH** - Layers: frontend core (checkout, cart, account scope, admin, ops, sign-in, `components/ui`, `next.config.ts`) and theme
+- Migration: NO - Flag: none - Breaking: NO. **Requires backend-core 0.11.0**: merge both in one pull request.
+- Design impact: none in core; no new design token.
+- **By hand in each client:**
+  - `frontend/package.json` + `package-lock.json`: `next` and `eslint-config-next` 16.5.3 (package files are not synced).
+  - `frontend/app/robots.ts` and `frontend/app/sitemap.ts` (outside core). `lib/seo.test.ts` fails until robots.ts allows `/api/v1/media/`.
+  - `frontend/vitest.config.ts`: include `components/storefront/**/*.test.ts`.
+  - Theme: cart page, product, list, category and search pages, order list and order page, settings and addresses, titles, header and mobile menu, gallery, variant buttons, search box and suggestions, account layouts. Copy from the template repo and bring `components/storefront/theme-*.test.ts` and `product-page-reads.test.ts` along; they fail where a page still lacks its edit.
+- **Before deploying:** `NEXT_PUBLIC_IMAGE_CDN_URL` is the host the saved product, category and gallery pictures use. 1.1 GB more disk while a deploy builds; the folder above `frontend/` must be writable for the deploy user.
+- Rollback: revert the commit together with the backend.
+
 ## [0.10.0] - 2026-12-22
 
 ### Added

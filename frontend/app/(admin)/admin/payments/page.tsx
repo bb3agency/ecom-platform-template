@@ -1,8 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { AdminPaymentsList } from "@/components/admin/AdminPaymentsList";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AdminPaymentsList, paymentListQuery, type PaymentListFilters } from "@/components/admin/AdminPaymentsList";
 import { useAdminDataRefreshEffect } from "@/hooks/use-admin-data-refresh-effect";
+import { useAdminDateRange } from "@/hooks/use-admin-date-range";
+import { useRequestSequence } from "@/hooks/use-request-sequence";
 import {
   CreditCard,
   DollarSign,
@@ -14,6 +16,7 @@ import {
   buildAdminQuery,
   coercePaginatedResponse,
   fetchAllPaginatedItems,
+  toIndianDateTime,
   type PaginatedResponse,
   type AdminPaymentListItem,
 } from "@/lib/admin-api";
@@ -22,10 +25,12 @@ import {
   trendPeriodLabel,
   prevRange,
   rangeToISO,
-  type DateRange,
 } from "@/components/admin/AdminDateRangePicker";
 import { AdminPageHeader } from "@/components/admin/AdminPageHeader";
 import { useAdminShell } from "@/contexts/admin-shell-context";
+import { CSV_BYTE_ORDER_MARK, csvCell } from "@/lib/csv";
+import { getApiErrorMessage } from "@/lib/error-messages";
+import { toast } from "@/lib/toast";
 
 // ---------- trend calc ----------
 
@@ -52,6 +57,7 @@ function KpiCard({
   trend,
   trendUp,
   trendLabel,
+  note,
 }: {
   label: string;
   value: string;
@@ -61,21 +67,22 @@ function KpiCard({
   trend?: string;
   trendUp?: boolean;
   trendLabel?: string;
+  note?: string;
 }) {
   return (
     <div className="flex flex-col justify-center rounded-xl border border-border/40 bg-card p-4 sm:p-5 shadow-sm min-w-0">
-      <div className="flex items-center gap-3 sm:gap-4">
+      <div className="flex flex-wrap items-center gap-3 sm:gap-4">
         <div
           className={`flex h-10 w-10 sm:h-12 sm:w-12 shrink-0 items-center justify-center rounded-xl ${iconBg}`}
         >
           {icon}
         </div>
         <div className="flex flex-col gap-0.5 sm:gap-1 min-w-0">
-          <p className="text-xs sm:text-xs font-medium text-muted-foreground truncate">{label}</p>
+          <p className="text-xs sm:text-xs font-medium text-muted-foreground break-words">{label}</p>
           {loading ? (
             <div className="h-6 sm:h-7 w-16 sm:w-24 animate-pulse rounded bg-muted" />
           ) : (
-            <p className="font-heading text-lg sm:text-2xl font-bold tracking-tight text-foreground truncate">
+            <p className="font-heading text-lg sm:text-2xl font-bold tracking-tight text-foreground break-words">
               {value}
             </p>
           )}
@@ -116,6 +123,9 @@ function KpiCard({
           </span>
         </div>
       ) : null}
+      {!loading && note ? (
+        <p className="mt-2 text-xs text-muted-foreground">{note}</p>
+      ) : null}
     </div>
   );
 }
@@ -126,7 +136,10 @@ interface PaymentCounts {
   total: number;
   captured: number;
   failed: number;
+  /** Net of refunds. */
   capturedAmountPaise: number;
+  /** The row limit was reached, so the amount covers only part of the payments. */
+  amountIncomplete: boolean;
 }
 
 interface AdminPaymentsKpisProps {
@@ -141,26 +154,40 @@ function AdminPaymentsKpis({ from, to, trendLabel }: AdminPaymentsKpisProps) {
   const [prevCounts, setPrevCounts] = useState<PaymentCounts | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const sumCapturedAmount = useCallback(
+  /** Payments whose money was received and not fully returned; the amount is net of refunds. */
+  const loadCaptured = useCallback(
     async (fromISO: string, toISO: string) => {
-      const items = await fetchAllPaginatedItems<AdminPaymentListItem>(
-        (page, limit) =>
-          api<PaginatedResponse<AdminPaymentListItem>>(
-            `/admin/payments${buildAdminQuery({
-              page,
-              limit,
-              status: "CAPTURED",
-              from: fromISO,
-              to: toISO,
-            })}`,
-          ),
+      const parts = await Promise.all(
+        ["CAPTURED", "PARTIALLY_REFUNDED"].map(async (status) => {
+          let total = 0;
+          const items = await fetchAllPaginatedItems<AdminPaymentListItem>(
+            async (page, limit) => {
+              const response = await api<PaginatedResponse<AdminPaymentListItem>>(
+                `/admin/payments${buildAdminQuery({ page, limit, status, from: fromISO, to: toISO })}`,
+              );
+              total = coercePaginatedResponse(response).meta.total;
+              return response;
+            },
+          );
+          return {
+            total,
+            added: items.length,
+            paise: items.reduce((sum, item) => sum + item.amount - item.refundedAmountPaise, 0),
+          };
+        }),
       );
-      return items.reduce((sum, item) => sum + item.amount, 0);
+      return {
+        captured: parts.reduce((sum, part) => sum + part.total, 0),
+        capturedAmountPaise: parts.reduce((sum, part) => sum + part.paise, 0),
+        amountIncomplete: parts.some((part) => part.added < part.total),
+      };
     },
     [api],
   );
 
+  const requests = useRequestSequence();
   const load = useCallback(async () => {
+    const ticket = requests.begin();
     setLoading(true);
     try {
       const { fromISO, toISO } = rangeToISO(from, to);
@@ -168,13 +195,11 @@ function AdminPaymentsKpis({ from, to, trendLabel }: AdminPaymentsKpisProps) {
 
       const [
         allRes,
-        capturedRes,
         failedRes,
         prevAllRes,
-        prevCapturedRes,
         prevFailedRes,
-        capturedAmountPaise,
-        prevCapturedAmountPaise,
+        captured,
+        prevCaptured,
       ] = await Promise.all([
         api<PaginatedResponse<AdminPaymentListItem>>(
           `/admin/payments${buildAdminQuery({
@@ -188,15 +213,6 @@ function AdminPaymentsKpis({ from, to, trendLabel }: AdminPaymentsKpisProps) {
           `/admin/payments${buildAdminQuery({
             page: 1,
             limit: 1,
-            status: "CAPTURED",
-            from: fromISO,
-            to: toISO,
-          })}`,
-        ),
-        api<PaginatedResponse<AdminPaymentListItem>>(
-          `/admin/payments${buildAdminQuery({
-            page: 1,
-            limit: 1,
             status: "FAILED",
             from: fromISO,
             to: toISO,
@@ -214,45 +230,39 @@ function AdminPaymentsKpis({ from, to, trendLabel }: AdminPaymentsKpisProps) {
           `/admin/payments${buildAdminQuery({
             page: 1,
             limit: 1,
-            status: "CAPTURED",
-            from: prev.from,
-            to: prev.to,
-          })}`,
-        ),
-        api<PaginatedResponse<AdminPaymentListItem>>(
-          `/admin/payments${buildAdminQuery({
-            page: 1,
-            limit: 1,
             status: "FAILED",
             from: prev.from,
             to: prev.to,
           })}`,
         ),
-        sumCapturedAmount(fromISO, toISO),
-        sumCapturedAmount(prev.from, prev.to),
+        loadCaptured(fromISO, toISO),
+        loadCaptured(prev.from, prev.to),
       ]);
 
       const cur: PaymentCounts = {
         total: coercePaginatedResponse(allRes).meta.total,
-        captured: coercePaginatedResponse(capturedRes).meta.total,
         failed: coercePaginatedResponse(failedRes).meta.total,
-        capturedAmountPaise,
+        ...captured,
       };
       const prv: PaymentCounts = {
         total: coercePaginatedResponse(prevAllRes).meta.total,
-        captured: coercePaginatedResponse(prevCapturedRes).meta.total,
         failed: coercePaginatedResponse(prevFailedRes).meta.total,
-        capturedAmountPaise: prevCapturedAmountPaise,
+        ...prevCaptured,
       };
 
+      if (!requests.isLatest(ticket)) return;
       setCounts(cur);
       setPrevCounts(prv);
     } catch {
-      // Non-fatal — the list below still loads independently
+      // Non-fatal — the list below still loads independently. No numbers rather than
+      // those of the range chosen before.
+      if (!requests.isLatest(ticket)) return;
+      setCounts(null);
+      setPrevCounts(null);
     } finally {
-      setLoading(false);
+      if (requests.isLatest(ticket)) setLoading(false);
     }
-  }, [api, from, to, sumCapturedAmount]);
+  }, [api, from, to, loadCaptured, requests]);
 
   useEffect(() => {
     void load();
@@ -263,15 +273,21 @@ function AdminPaymentsKpis({ from, to, trendLabel }: AdminPaymentsKpisProps) {
   const fmt = (n: number | undefined) =>
     n !== undefined ? n.toLocaleString("en-IN") : "—";
 
-  const trend = (key: keyof PaymentCounts) =>
+  const trend = (key: "total" | "captured" | "failed") =>
     counts && prevCounts
       ? calcTrend(counts[key], prevCounts[key])?.value
       : undefined;
 
-  const trendUp = (key: keyof PaymentCounts) =>
+  const trendUp = (key: "total" | "captured" | "failed") =>
     counts && prevCounts
       ? calcTrend(counts[key], prevCounts[key])?.up
       : undefined;
+
+  // Two partial sums cannot be compared.
+  const amountTrend =
+    counts && prevCounts && !counts.amountIncomplete && !prevCounts.amountIncomplete
+      ? calcTrend(counts.capturedAmountPaise, prevCounts.capturedAmountPaise)
+      : null;
 
   return (
     <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
@@ -295,17 +311,12 @@ function AdminPaymentsKpis({ from, to, trendLabel }: AdminPaymentsKpisProps) {
         icon={<DollarSign className="h-5 w-5 text-info" />}
         iconBg="bg-info-soft"
         loading={loading}
-        trend={
-          counts && prevCounts
-            ? calcTrend(counts.capturedAmountPaise, prevCounts.capturedAmountPaise)
-                ?.value
-            : undefined
-        }
-        trendUp={
-          counts && prevCounts
-            ? calcTrend(counts.capturedAmountPaise, prevCounts.capturedAmountPaise)
-                ?.up
-            : undefined
+        trend={amountTrend?.value}
+        trendUp={amountTrend?.up}
+        note={
+          counts?.amountIncomplete
+            ? "Too many payments to add up all of them. Choose a shorter date range for the full amount."
+            : "After refunds"
         }
         trendLabel={trendLabel}
       />
@@ -336,10 +347,15 @@ function AdminPaymentsKpis({ from, to, trendLabel }: AdminPaymentsKpisProps) {
 // ---------- Page ----------
 
 export default function AdminPaymentsPage() {
-  const [range, setRange] = useState<DateRange>(defaultDateRange);
+  const [range, setRange] = useAdminDateRange(defaultDateRange);
   const trendLabel = trendPeriodLabel(range.from, range.to);
   const { registerExportHandler } = useAdminShell();
   const [exporting, setExporting] = useState(false);
+  /** What the list below is showing. */
+  const listFiltersRef = useRef<PaymentListFilters | null>(null);
+  const onFiltersChange = useCallback((filters: PaymentListFilters) => {
+    listFiltersRef.current = filters;
+  }, []);
 
   const api = useAuthenticatedApi();
 
@@ -347,46 +363,53 @@ export default function AdminPaymentsPage() {
     if (exporting) return;
     setExporting(true);
     try {
-      const { fromISO, toISO } = rangeToISO(range.from, range.to);
+      const filters = listFiltersRef.current;
+      if (!filters) return;
+      let total = 0;
       const items = await fetchAllPaginatedItems<AdminPaymentListItem>(
-        (page, limit) =>
-          api<PaginatedResponse<AdminPaymentListItem>>(
-            `/admin/payments${buildAdminQuery({
-              page,
-              limit,
-              from: fromISO,
-              to: toISO,
-            })}`,
-          ),
+        async (page, limit) => {
+          const response = await api<PaginatedResponse<AdminPaymentListItem>>(
+            `/admin/payments${paymentListQuery(filters, page, limit)}`,
+          );
+          total = coercePaginatedResponse(response).meta.total;
+          return response;
+        },
       );
+      if (items.length < total) {
+        toast.warning(
+          `The file holds only ${items.length.toLocaleString("en-IN")} of ${total.toLocaleString("en-IN")} payments. Choose a shorter date range to get the rest.`,
+        );
+      }
 
       const header =
-        "id,orderNumber,customerName,method,status,amount,createdAt";
+        "id,orderNumber,customerName,method,status,amount,date";
       const rows = items.map((p) =>
         [
           p.id,
           p.orderNumber,
-          `"${p.customerName.replace(/"/g, '""')}"`,
+          p.customerName,
           p.method ?? "",
           p.status,
           (p.amount / 100).toFixed(2),
-          p.createdAt,
-        ].join(","),
+          toIndianDateTime(p.capturedAt ?? p.createdAt),
+        ]
+          .map(csvCell)
+          .join(","),
       );
       const csv = [header, ...rows].join("\n");
-      const blob = new Blob([csv], { type: "text/csv" });
+      const blob = new Blob([CSV_BYTE_ORDER_MARK + csv], { type: "text/csv" });
       const objectUrl = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = objectUrl;
-      anchor.download = `payments-${range.from}-to-${range.to}.csv`;
+      anchor.download = `payments-${filters.from || "start"}-to-${filters.to || "today"}.csv`;
       anchor.click();
       URL.revokeObjectURL(objectUrl);
-    } catch {
-      // silently fail — user can retry
+    } catch (err) {
+      toast.error(getApiErrorMessage(err));
     } finally {
       setExporting(false);
     }
-  }, [exporting, range, api]);
+  }, [exporting, api]);
 
   useEffect(() => {
     return registerExportHandler(() => void handleExport());
@@ -398,6 +421,7 @@ export default function AdminPaymentsPage() {
         title="Payments"
         range={range}
         onRangeChange={setRange}
+        canExport
       />
 
       <AdminPaymentsKpis
@@ -407,8 +431,8 @@ export default function AdminPaymentsPage() {
       />
 
       <div className="flex flex-col gap-6 lg:flex-row">
-        <div className="flex-1">
-          <AdminPaymentsList from={range.from} to={range.to} />
+        <div className="min-w-0 flex-1">
+          <AdminPaymentsList from={range.from} to={range.to} onFiltersChange={onFiltersChange} />
         </div>
       </div>
     </div>

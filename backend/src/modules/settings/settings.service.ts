@@ -1,9 +1,12 @@
+import type { Prisma } from '@prisma/client';
 import { FastifyInstance } from 'fastify';
 import { isStorefrontCouponsEnabled } from '@common/coupons/coupons-feature';
 import { isDeliveryEnabled } from '@common/reliability/delivery-mode';
 import { featureFlags } from '@config/feature-flags';
 import { resolveNotificationRuntimeConfig } from '@common/notifications/notification-runtime-config';
+import { resolveOtpDeliveryChannels, resolveOtpNotifyToggles } from '@common/notifications/otp-deliverability';
 import { resolvePickupPincode } from '@common/shipping/resolve-pickup-pincode';
+import { newStoreSettingsDefaults } from '@common/store/new-store-settings';
 import { resolveDualShippingRuntime } from '@modules/shipping/shipping-provider';
 import { SmsTemplateRegistry } from '@modules/notifications/sms-template-registry';
 import { supportedEmailTemplates } from '@modules/notifications/templates/email-templates';
@@ -37,6 +40,46 @@ import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { STORE_LOGO_MAX_BYTES, sniffLogoImageFormat } from '@modules/invoices/generate-invoice';
 
+const HTTP_LINK = /^https?:\/\/[^\s/]\S*$/i;
+const HTTP_LINK_MESSAGE = 'must be a full link that starts with https:// or http://.';
+
+/** The form a store profile value must have to be saved. */
+const STORE_PROFILE_CHECKS = {
+  gstin: {
+    ok: (value: string) => /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][0-9A-Z]Z[0-9A-Z]$/.test(value),
+    message: 'GSTIN must be 15 characters, for example 36ABCDE1234F1Z5.'
+  },
+  fssaiNumber: {
+    ok: (value: string) => /^[0-9]{14}$/.test(value),
+    message: 'FSSAI number must be 14 digits.'
+  },
+  contactPhone: {
+    ok: (value: string) =>
+      /^[ ()-]*\+?[0-9 ()-]+$/.test(value) && /^[0-9]{7,15}$/.test(value.replace(/[^0-9]/g, '')),
+    message: 'Contact phone must have 7 to 15 digits; only +, spaces, dashes and brackets may be added.'
+  },
+  websiteUrl: { ok: (value: string) => HTTP_LINK.test(value), message: `Website ${HTTP_LINK_MESSAGE}` },
+  logoUrl: {
+    // The invoice also reads a path of the shop's own site, such as /logo.png.
+    ok: (value: string) => HTTP_LINK.test(value) || /^\/(?!\/)\S*$/.test(value),
+    message: `Logo ${HTTP_LINK_MESSAGE}`
+  },
+  facebookUrl: { ok: (value: string) => HTTP_LINK.test(value), message: `Facebook ${HTTP_LINK_MESSAGE}` },
+  instagramUrl: { ok: (value: string) => HTTP_LINK.test(value), message: `Instagram ${HTTP_LINK_MESSAGE}` }
+} as const;
+
+type CheckedStoreProfileField = keyof typeof STORE_PROFILE_CHECKS;
+
+const notificationSettingsSelect = {
+  notifyEmailEnabled: true,
+  notifySmsEnabled: true,
+  notifyWhatsappEnabled: true,
+  primaryNotificationChannels: true,
+  smsTemplates: true
+} as const satisfies Prisma.StoreSettingsSelect;
+
+type NotificationSettingsRow = Prisma.StoreSettingsGetPayload<{ select: typeof notificationSettingsSelect }>;
+
 export class SettingsService {
   private static readonly singletonKey = 'default';
   private static readonly defaultPrimaryChannel: PrimaryNotificationChannel = 'EMAIL';
@@ -45,58 +88,23 @@ export class SettingsService {
 
   constructor(private readonly fastify: FastifyInstance) {}
 
-  private async resolveDefaultPickupPincodeForCreate(): Promise<string> {
-    return (
-      (await resolvePickupPincode(this.fastify.prisma, {
-        noopFallback: SettingsService.defaultPickupPincode
-      })) ?? SettingsService.defaultPickupPincode
-    );
+  /** The notification settings of env and ops, or null when they cannot be read. */
+  private async readNotificationRuntime(): Promise<NodeJS.ProcessEnv | null> {
+    try {
+      return await resolveNotificationRuntimeConfig(this.fastify.prisma);
+    } catch (err) {
+      // Shown as "not set up", which is wrong when the read itself failed, so leave a trace.
+      this.fastify.log.error({ err }, 'Could not read the notification settings; reporting every channel as not set up');
+      return null;
+    }
   }
 
   /**
    * Resolves ops-layer provider availability without exposing any key values.
    * Returns boolean flags only — safe to include in admin API responses.
    */
-  private async resolveProviderAvailability(): Promise<ProviderAvailability> {
-    try {
-      const runtimeConfig = await resolveNotificationRuntimeConfig(this.fastify.prisma);
-      const flagEnabled = (key: string, fallback: boolean): boolean => {
-        const v = (runtimeConfig[key] ?? '').trim().toLowerCase();
-        return v === '' ? fallback : v === 'true';
-      };
-
-      const emailEnabled = flagEnabled('NOTIFY_EMAIL_ENABLED', true);
-      const smsEnabled = flagEnabled('NOTIFY_SMS_ENABLED', false);
-      const whatsappEnabled = flagEnabled('NOTIFY_WHATSAPP_ENABLED', false);
-      const smsProvider = ((runtimeConfig.SMS_PROVIDER ?? 'msg91').trim().toLowerCase()) as 'msg91' | 'fast2sms' | 'noop';
-
-      const emailProvisioned =
-        emailEnabled && !!(runtimeConfig.RESEND_API_KEY ?? '').trim();
-
-      const smsKeyPresent =
-        smsProvider === 'noop' ? true :
-        smsProvider === 'msg91' ? !!(runtimeConfig.MSG91_AUTH_KEY ?? '').trim() :
-        smsProvider === 'fast2sms' ? !!(runtimeConfig.FAST2SMS_API_KEY ?? '').trim() :
-        false;
-      const smsProvisioned = smsEnabled && smsKeyPresent;
-
-      const whatsappProvisioned =
-        whatsappEnabled &&
-        !!(runtimeConfig.META_WHATSAPP_ACCESS_TOKEN ?? '').trim() &&
-        !!(runtimeConfig.META_WHATSAPP_PHONE_NUMBER_ID ?? '').trim();
-
-      const otpWhatsappEnabled = whatsappProvisioned && flagEnabled('OTP_WHATSAPP_ENABLED', false);
-
-      return {
-        emailProvisioned,
-        smsProvisioned,
-        whatsappProvisioned,
-        otpWhatsappEnabled,
-        smsProvider: smsProvisioned ? smsProvider : null
-      };
-    } catch (err) {
-      // Shown as "not set up", which is wrong when the read itself failed, so leave a trace.
-      this.fastify.log.error({ err }, 'Could not read the notification settings; reporting every channel as not set up');
+  private resolveProviderAvailability(runtimeConfig: NodeJS.ProcessEnv | null): ProviderAvailability {
+    if (!runtimeConfig) {
       return {
         emailProvisioned: false,
         smsProvisioned: false,
@@ -105,6 +113,40 @@ export class SettingsService {
         smsProvider: null
       };
     }
+    const flagEnabled = (key: string, fallback: boolean): boolean => {
+      const v = (runtimeConfig[key] ?? '').trim().toLowerCase();
+      return v === '' ? fallback : v === 'true';
+    };
+
+    const emailEnabled = flagEnabled('NOTIFY_EMAIL_ENABLED', true);
+    const smsEnabled = flagEnabled('NOTIFY_SMS_ENABLED', false);
+    const whatsappEnabled = flagEnabled('NOTIFY_WHATSAPP_ENABLED', false);
+    const smsProvider = ((runtimeConfig.SMS_PROVIDER ?? 'msg91').trim().toLowerCase()) as 'msg91' | 'fast2sms' | 'noop';
+
+    const emailProvisioned =
+      emailEnabled && !!(runtimeConfig.RESEND_API_KEY ?? '').trim();
+
+    const smsKeyPresent =
+      smsProvider === 'noop' ? true :
+      smsProvider === 'msg91' ? !!(runtimeConfig.MSG91_AUTH_KEY ?? '').trim() :
+      smsProvider === 'fast2sms' ? !!(runtimeConfig.FAST2SMS_API_KEY ?? '').trim() :
+      false;
+    const smsProvisioned = smsEnabled && smsKeyPresent;
+
+    const whatsappProvisioned =
+      whatsappEnabled &&
+      !!(runtimeConfig.META_WHATSAPP_ACCESS_TOKEN ?? '').trim() &&
+      !!(runtimeConfig.META_WHATSAPP_PHONE_NUMBER_ID ?? '').trim();
+
+    const otpWhatsappEnabled = whatsappProvisioned && flagEnabled('OTP_WHATSAPP_ENABLED', false);
+
+    return {
+      emailProvisioned,
+      smsProvisioned,
+      whatsappProvisioned,
+      otpWhatsappEnabled,
+      smsProvider: smsProvisioned ? smsProvider : null
+    };
   }
 
   /** Coerce a stored/input value (single `'EMAIL'` OR array `['EMAIL','WHATSAPP']`) to a deduped channel array. */
@@ -117,6 +159,56 @@ export class SettingsService {
       }
     }
     return out;
+  }
+
+  /** What a save stores: exactly what was stored before, plus the choices sent now. */
+  private static mergePrimaryChannels(
+    stored: unknown,
+    sent: NonNullable<UpdateNotificationSettingsInput['primaryChannels']>
+  ): Prisma.InputJsonObject {
+    const merged: Record<string, Prisma.InputJsonValue> =
+      stored && typeof stored === 'object' && !Array.isArray(stored)
+        ? { ...(stored as Record<string, Prisma.InputJsonValue>) }
+        : {};
+    for (const [template, channelRaw] of Object.entries(sent)) {
+      if (supportedEmailTemplates.includes(template as (typeof supportedEmailTemplates)[number])) {
+        const list = SettingsService.normalizeChannelArray(channelRaw);
+        merged[template] = list.length > 0 ? list : [SettingsService.defaultPrimaryChannel];
+      }
+    }
+    return merged;
+  }
+
+  /**
+   * The channels of every notification for the settings screen. A sign-in code for which nothing
+   * was chosen goes by the first channel that can carry it, so that channel is shown.
+   */
+  private shownPrimaryChannels(
+    row: NotificationSettingsRow | null,
+    runtime: NodeJS.ProcessEnv | null
+  ): Record<string, PrimaryNotificationChannel[]> {
+    const stored = row?.primaryNotificationChannels;
+    const shown = this.normalizePrimaryChannels(stored);
+    if (!runtime) return shown;
+    for (const templateKey of ['CustomerOtpVerification', 'OtpVerification'] as const) {
+      const chosen = SettingsService.normalizeChannelArray((stored as Record<string, unknown> | null | undefined)?.[templateKey]);
+      if (chosen.length > 0) continue;
+      try {
+        const { channels } = resolveOtpDeliveryChannels({
+          templateKey,
+          storeFlags: row
+            ? { emailEnabled: row.notifyEmailEnabled, smsEnabled: row.notifySmsEnabled, whatsappEnabled: row.notifyWhatsappEnabled }
+            : undefined,
+          primaryChannels: stored,
+          runtime,
+          ...(templateKey === 'OtpVerification' ? { preferEmail: true } : {})
+        });
+        shown[templateKey] = channels.map((channel) => channel.toUpperCase() as PrimaryNotificationChannel);
+      } catch {
+        // No channel is set up yet, so no code can be sent: the default stays shown.
+      }
+    }
+    return shown;
   }
 
   private normalizePrimaryChannels(value: unknown): Record<string, PrimaryNotificationChannel[]> {
@@ -177,18 +269,21 @@ export class SettingsService {
   }
 
   async updateShippingSettings(input: UpdateShippingSettingsInput): Promise<ShippingSettingsResponse> {
-    const pickupPincode = input.pickupPincode.trim();
-    const minOrderValuePaise = Math.floor(input.minOrderValuePaise);
-    const selfDeliveryCharge =
-      input.selfDeliveryChargePaise === undefined ? {} : { selfDeliveryChargePaise: input.selfDeliveryChargePaise };
+    const changes = {
+      ...(input.pickupPincode !== undefined ? { pickupPincode: input.pickupPincode.trim() } : {}),
+      ...(input.minOrderValuePaise !== undefined ? { minOrderValuePaise: Math.floor(input.minOrderValuePaise) } : {}),
+      ...(input.selfDeliveryChargePaise !== undefined
+        ? { selfDeliveryChargePaise: input.selfDeliveryChargePaise }
+        : {})
+    };
+    const newRow = await newStoreSettingsDefaults(this.fastify.prisma);
     const updated = await this.fastify.prisma.storeSettings.upsert({
       where: { singletonKey: SettingsService.singletonKey },
-      update: { pickupPincode, minOrderValuePaise, ...selfDeliveryCharge },
+      update: changes,
       create: {
         singletonKey: SettingsService.singletonKey,
-        pickupPincode,
-        minOrderValuePaise,
-        ...selfDeliveryCharge,
+        ...newRow,
+        ...changes,
         defaultLowStockThreshold: 5
       },
       select: { pickupPincode: true, minOrderValuePaise: true, selfDeliveryChargePaise: true }
@@ -267,7 +362,7 @@ export class SettingsService {
       );
     }
 
-    const defaultPickupPincode = await this.resolveDefaultPickupPincodeForCreate();
+    const newRow = await newStoreSettingsDefaults(this.fastify.prisma);
     // Fresh ArrayBuffer-backed copy — Prisma's Bytes input type rejects Buffer's
     // ArrayBufferLike backing under strict TS.
     const logoData = new Uint8Array(buffer);
@@ -279,7 +374,7 @@ export class SettingsService {
       },
       create: {
         singletonKey: SettingsService.singletonKey,
-        pickupPincode: defaultPickupPincode,
+        ...newRow,
         defaultLowStockThreshold: 5,
         logoData,
         logoMimeType: format === 'png' ? 'image/png' : 'image/jpeg'
@@ -313,8 +408,60 @@ export class SettingsService {
     return { data, mimeType: settings.logoMimeType };
   }
 
-  async updateStoreProfile(input: UpdateStoreProfileInput): Promise<StoreProfileResponse> {
-    const defaultPickupPincode = await this.resolveDefaultPickupPincodeForCreate();
+  /**
+   * Trims the checked store profile values (GSTIN in capitals) and refuses a wrong one with a 400
+   * that names every wrong field. A wrong value equal to the saved one is left out instead: it was
+   * saved before these checks and must not block saving the other fields.
+   */
+  private async checkStoreProfile(fields: UpdateStoreProfileInput): Promise<UpdateStoreProfileInput> {
+    const checked = { ...fields };
+    const wrong: CheckedStoreProfileField[] = [];
+    for (const field of Object.keys(STORE_PROFILE_CHECKS) as CheckedStoreProfileField[]) {
+      const sent = fields[field];
+      if (sent === undefined || sent === null) continue;
+      const value = field === 'gstin' ? sent.trim().toUpperCase() : sent.trim();
+      checked[field] = value;
+      if (value !== '' && !STORE_PROFILE_CHECKS[field].ok(value)) wrong.push(field);
+    }
+    if (wrong.length === 0) return checked;
+
+    const saved = await this.fastify.prisma.storeSettings.findUnique({
+      where: { singletonKey: SettingsService.singletonKey },
+      select: {
+        gstin: true,
+        fssaiNumber: true,
+        contactPhone: true,
+        websiteUrl: true,
+        logoUrl: true,
+        facebookUrl: true,
+        instagramUrl: true
+      }
+    });
+    const refused = wrong.filter((field) => {
+      if (saved?.[field] !== fields[field]) return true;
+      delete checked[field];
+      return false;
+    });
+    if (refused.length > 0) {
+      const problems = refused.map((field) => ({
+        field,
+        rule: 'pattern',
+        message: STORE_PROFILE_CHECKS[field].message
+      }));
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, problems.map((problem) => problem.message).join(' '), 400, {
+        fields: problems
+      });
+    }
+    return checked;
+  }
+
+  async updateStoreProfile(fields: UpdateStoreProfileInput): Promise<StoreProfileResponse> {
+    // A cleared field is stored as null, so readers with a fallback (invoices use the store
+    // name when there is no legal name) see it as not set.
+    const input = Object.fromEntries(
+      Object.entries(await this.checkStoreProfile(fields)).map(([key, value]) => [key, value === '' ? null : value])
+    ) as UpdateStoreProfileInput;
+    const newRow = await newStoreSettingsDefaults(this.fastify.prisma);
     const updated = await this.fastify.prisma.storeSettings.upsert({
       where: { singletonKey: SettingsService.singletonKey },
       update: {
@@ -333,7 +480,7 @@ export class SettingsService {
       },
       create: {
         singletonKey: SettingsService.singletonKey,
-        pickupPincode: defaultPickupPincode,
+        ...newRow,
         defaultLowStockThreshold: 5,
         ...(input.storeName !== undefined ? { storeName: input.storeName } : {}),
         ...(input.websiteUrl !== undefined ? { websiteUrl: input.websiteUrl } : {}),
@@ -383,77 +530,86 @@ export class SettingsService {
   }
 
   async getNotificationSettings(): Promise<NotificationSettingsResponse> {
-    const [settings, providerAvailability] = await Promise.all([
+    const [settings, runtime] = await Promise.all([
       this.fastify.prisma.storeSettings.findUnique({
         where: { singletonKey: SettingsService.singletonKey },
-        select: {
-          notifyEmailEnabled: true,
-          notifySmsEnabled: true,
-          notifyWhatsappEnabled: true,
-          primaryNotificationChannels: true,
-          smsTemplates: true
-        }
+        select: notificationSettingsSelect
       }),
-      this.resolveProviderAvailability()
+      this.readNotificationRuntime()
     ]);
+    return this.toNotificationSettings(settings, runtime);
+  }
 
+  private toNotificationSettings(
+    row: NotificationSettingsRow | null,
+    runtime: NodeJS.ProcessEnv | null
+  ): NotificationSettingsResponse {
+    // Without a saved row, messages follow the server's own switches.
+    const serverSwitches = resolveOtpNotifyToggles(undefined, runtime ?? undefined);
     return {
-      emailEnabled: settings?.notifyEmailEnabled ?? true,
-      smsEnabled: settings?.notifySmsEnabled ?? false,
-      whatsappEnabled: settings?.notifyWhatsappEnabled ?? false,
-      primaryChannels: this.normalizePrimaryChannels(settings?.primaryNotificationChannels),
-      smsTemplates: SmsTemplateRegistry.normalizeTemplateOverrides(settings?.smsTemplates),
-      providerAvailability
+      emailEnabled: row?.notifyEmailEnabled ?? serverSwitches.emailEnabled,
+      smsEnabled: row?.notifySmsEnabled ?? serverSwitches.smsEnabled,
+      whatsappEnabled: row?.notifyWhatsappEnabled ?? serverSwitches.whatsappEnabled,
+      primaryChannels: this.shownPrimaryChannels(row, runtime),
+      smsTemplates: SmsTemplateRegistry.normalizeTemplateOverrides(row?.smsTemplates),
+      providerAvailability: this.resolveProviderAvailability(runtime)
     };
   }
 
   async updateNotificationSettings(input: UpdateNotificationSettingsInput): Promise<NotificationSettingsResponse> {
-    const normalizedSmsTemplates =
-      input.smsTemplates !== undefined ? SmsTemplateRegistry.normalizeTemplateOverrides(input.smsTemplates) : undefined;
-    const defaultPickupPincode = await this.resolveDefaultPickupPincodeForCreate();
+    const { singletonKey } = SettingsService;
+    const newRow = await newStoreSettingsDefaults(this.fastify.prisma);
+    const runtime = await this.readNotificationRuntime();
 
-    const updated = await this.fastify.prisma.storeSettings.upsert({
-      where: { singletonKey: SettingsService.singletonKey },
-      update: {
-        ...(input.emailEnabled !== undefined ? { notifyEmailEnabled: input.emailEnabled } : {}),
-        ...(input.smsEnabled !== undefined ? { notifySmsEnabled: input.smsEnabled } : {}),
-        ...(input.whatsappEnabled !== undefined ? { notifyWhatsappEnabled: input.whatsappEnabled } : {}),
-        ...(input.primaryChannels !== undefined
-          ? { primaryNotificationChannels: this.normalizePrimaryChannels(input.primaryChannels) }
-          : {}),
-        ...(normalizedSmsTemplates !== undefined ? { smsTemplates: normalizedSmsTemplates } : {})
-      },
-      create: {
-        singletonKey: SettingsService.singletonKey,
-        pickupPincode: defaultPickupPincode,
-        defaultLowStockThreshold: 5,
-        ...(input.emailEnabled !== undefined ? { notifyEmailEnabled: input.emailEnabled } : {}),
-        ...(input.smsEnabled !== undefined ? { notifySmsEnabled: input.smsEnabled } : {}),
-        ...(input.whatsappEnabled !== undefined ? { notifyWhatsappEnabled: input.whatsappEnabled } : {}),
-        ...(input.primaryChannels !== undefined
-          ? { primaryNotificationChannels: this.normalizePrimaryChannels(input.primaryChannels) }
-          : { primaryNotificationChannels: this.normalizePrimaryChannels(undefined) }),
-        ...(normalizedSmsTemplates !== undefined ? { smsTemplates: normalizedSmsTemplates } : {})
-      },
-      select: {
-        notifyEmailEnabled: true,
-        notifySmsEnabled: true,
-        notifyWhatsappEnabled: true,
-        primaryNotificationChannels: true,
-        smsTemplates: true
+    // The channels and the SMS texts are each stored as one object, so a save adds to the saved
+    // one. It reads and writes under the row's lock, so a second save at the same moment waits.
+    const updated = await this.fastify.prisma.$transaction(async (tx) => {
+      const lockRow = () =>
+        tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "StoreSettings" WHERE "singletonKey" = ${singletonKey} FOR UPDATE`;
+      if ((await lockRow()).length === 0) {
+        await tx.storeSettings.createMany({
+          data: {
+            singletonKey,
+            ...newRow,
+            defaultLowStockThreshold: 5
+          },
+          skipDuplicates: true
+        });
+        await lockRow();
       }
+      const saved = await tx.storeSettings.findUnique({
+        where: { singletonKey },
+        select: { primaryNotificationChannels: true, smsTemplates: true }
+      });
+      return tx.storeSettings.update({
+        where: { singletonKey },
+        data: {
+          ...(input.emailEnabled !== undefined ? { notifyEmailEnabled: input.emailEnabled } : {}),
+          ...(input.smsEnabled !== undefined ? { notifySmsEnabled: input.smsEnabled } : {}),
+          ...(input.whatsappEnabled !== undefined ? { notifyWhatsappEnabled: input.whatsappEnabled } : {}),
+          ...(input.primaryChannels !== undefined
+            ? {
+                primaryNotificationChannels: SettingsService.mergePrimaryChannels(
+                  saved?.primaryNotificationChannels,
+                  input.primaryChannels
+                )
+              }
+            : {}),
+          // A blank text is dropped by the normalizer: that notification goes back to its standard text.
+          ...(input.smsTemplates !== undefined
+            ? {
+                smsTemplates: SmsTemplateRegistry.normalizeTemplateOverrides({
+                  ...SmsTemplateRegistry.normalizeTemplateOverrides(saved?.smsTemplates),
+                  ...input.smsTemplates
+                })
+              }
+            : {})
+        },
+        select: notificationSettingsSelect
+      });
     });
 
-    const providerAvailability = await this.resolveProviderAvailability();
-
-    return {
-      emailEnabled: updated.notifyEmailEnabled,
-      smsEnabled: updated.notifySmsEnabled,
-      whatsappEnabled: updated.notifyWhatsappEnabled,
-      primaryChannels: this.normalizePrimaryChannels(updated.primaryNotificationChannels),
-      smsTemplates: SmsTemplateRegistry.normalizeTemplateOverrides(updated.smsTemplates),
-      providerAvailability
-    };
+    return this.toNotificationSettings(updated, runtime);
   }
 
   async resolveNotificationFlags(): Promise<NotificationFlags> {
@@ -497,7 +653,7 @@ export class SettingsService {
 
   async updateInventorySettings(input: UpdateInventorySettingsInput): Promise<InventorySettingsResponse> {
     const threshold = Math.floor(input.defaultLowStockThreshold);
-    const defaultPickupPincode = await this.resolveDefaultPickupPincodeForCreate();
+    const newRow = await newStoreSettingsDefaults(this.fastify.prisma);
     const updated = await this.fastify.prisma.storeSettings.upsert({
       where: { singletonKey: SettingsService.singletonKey },
       update: {
@@ -505,7 +661,7 @@ export class SettingsService {
       },
       create: {
         singletonKey: SettingsService.singletonKey,
-        pickupPincode: defaultPickupPincode,
+        ...newRow,
         defaultLowStockThreshold: threshold
       },
       select: {
@@ -549,14 +705,14 @@ export class SettingsService {
     if (input.gstBillingEnabled !== undefined) updateData['gstBillingEnabled'] = input.gstBillingEnabled;
     if (input.cancellationWindowHours !== undefined) updateData['cancellationWindowHours'] = Math.max(1, Math.floor(input.cancellationWindowHours));
     if (input.sellerState !== undefined) updateData['sellerState'] = input.sellerState;
-    const defaultPickupPincode = await this.resolveDefaultPickupPincodeForCreate();
+    const newRow = await newStoreSettingsDefaults(this.fastify.prisma);
 
     const updated = await this.fastify.prisma.storeSettings.upsert({
       where: { singletonKey: SettingsService.singletonKey },
       update: updateData,
       create: {
         singletonKey: SettingsService.singletonKey,
-        pickupPincode: defaultPickupPincode,
+        ...newRow,
         defaultLowStockThreshold: 5,
         ...updateData
       },
@@ -622,13 +778,13 @@ export class SettingsService {
       updateData['localDeliveryEstimatedDays'] = Math.min(7, Math.max(1, Math.floor(input.estimatedDays)));
     }
 
-    const defaultPickupPincode = await this.resolveDefaultPickupPincodeForCreate();
+    const newRow = await newStoreSettingsDefaults(this.fastify.prisma);
     const updated = (await this.fastify.prisma.storeSettings.upsert({
       where: { singletonKey: SettingsService.singletonKey },
       update: updateData,
       create: {
         singletonKey: SettingsService.singletonKey,
-        pickupPincode: defaultPickupPincode,
+        ...newRow,
         defaultLowStockThreshold: 5,
         ...updateData
       },
@@ -673,7 +829,7 @@ export class SettingsService {
     presets: BoxPreset[];
     packagingWeightGrams?: number | null;
   }): Promise<BoxPresetsResponse> {
-    const defaultPickupPincode = await this.resolveDefaultPickupPincodeForCreate();
+    const newRow = await newStoreSettingsDefaults(this.fastify.prisma);
     // Only touch packagingWeightGrams when the client sent the field (undefined = leave as-is;
     // explicit null = clear back to automatic surface-area estimation).
     const packagingUpdate =
@@ -685,7 +841,7 @@ export class SettingsService {
       update: { boxPresets: input.presets, ...packagingUpdate },
       create: {
         singletonKey: SettingsService.singletonKey,
-        pickupPincode: defaultPickupPincode,
+        ...newRow,
         defaultLowStockThreshold: 5,
         boxPresets: input.presets,
         ...packagingUpdate

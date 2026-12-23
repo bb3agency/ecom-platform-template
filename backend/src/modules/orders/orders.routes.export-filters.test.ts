@@ -133,6 +133,12 @@ describe('admin orders: the export holds the orders of the filtered list', () =>
     expect(await exported(filter)).toEqual(expected);
   });
 
+  it('starts with a byte order mark, so Excel reads the names as UTF-8 (N6-2)', async () => {
+    const res = await server.inject({ method: 'GET', url: `/api/v1/admin/orders/export?${range}` });
+    expect([...res.rawPayload.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+    expect(res.rawPayload.subarray(3, 14).toString()).toBe('orderNumber');
+  });
+
   it('refuses a refund filter it does not know instead of exporting everything', async () => {
     const res = await server.inject({ method: 'GET', url: `/api/v1/admin/orders/export?${range}&refund=all` });
     expect(res.statusCode).toBe(400);

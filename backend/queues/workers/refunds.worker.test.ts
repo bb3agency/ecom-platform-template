@@ -27,7 +27,27 @@ describe('refunds worker', () => {
   const fetchOrderNotes = vi.fn();
   const paymentFindFirst = vi.fn();
   const orderFindUnique = vi.fn();
+  type ReservationRecord = { idempotencyKey: string; status: string; updatedAt: Date; responsePayload: unknown };
+  const reservations = new Map<string, ReservationRecord>();
   const tx = {
+    $queryRaw: vi.fn().mockResolvedValue([]),
+    // One record per refund receipt, the way Postgres keeps them (refund-reservation.ts).
+    idempotencyRecord: {
+      findUnique: async ({ where }: { where: { scopeKey_route_method_idempotencyKey: { idempotencyKey: string } } }) =>
+        reservations.get(where.scopeKey_route_method_idempotencyKey.idempotencyKey) ?? null,
+      createMany: async ({ data }: { data: ReservationRecord[] }) => {
+        const [record] = data;
+        if (reservations.has(record!.idempotencyKey)) return { count: 0 };
+        reservations.set(record!.idempotencyKey, { ...record!, updatedAt: new Date() });
+        return { count: 1 };
+      },
+      updateMany: async ({ where, data }: { where: { idempotencyKey: string; status?: string }; data: Partial<ReservationRecord> }) => {
+        const record = reservations.get(where.idempotencyKey);
+        if (!record || (where.status && record.status !== where.status)) return { count: 0 };
+        Object.assign(record, data, { updatedAt: new Date() });
+        return { count: 1 };
+      }
+    },
     order: {
       findUnique: orderFindUnique
     },
@@ -35,8 +55,11 @@ describe('refunds worker', () => {
       updateMany: vi.fn(),
       findFirst: paymentFindFirst
     },
+    // Written when a refund is booked.
+    outboxMessage: { findFirst: async () => null },
     orderStatusHistory: {
-      create: vi.fn()
+      create: vi.fn(),
+      findFirst: vi.fn()
     }
   };
 
@@ -130,8 +153,9 @@ describe('refunds worker', () => {
     paymentFindFirst.mockReset();
     orderFindUnique.mockReset();
     tx.payment.updateMany.mockReset();
-    tx.payment.updateMany.mockReset();
+    reservations.clear();
     tx.orderStatusHistory.create.mockReset();
+    tx.orderStatusHistory.findFirst.mockReset();
   });
 
   describe('recorded debt (return or admin refund on a live order)', () => {
@@ -628,6 +652,73 @@ describe('refunds worker', () => {
     expect(razorpayInitiateRefund).not.toHaveBeenCalled();
   });
 
+  describe('an orphan refund the provider refuses or cannot answer', () => {
+    const orphanJob = (data: Record<string, unknown> = {}, overrides: Partial<TestJob> = {}) =>
+      makeJob(
+        { providerPaymentId: 'pay_o', providerOrderId: 'order_rzp_o', reason: 'orphan', ...data },
+        { name: 'refund-orphan-capture', ...overrides }
+      );
+
+    it('waits for the slow schedule after a low-balance refusal, alerts once and keeps the same receipt', async () => {
+      startWorker();
+      paymentFindFirst.mockResolvedValue(null);
+      razorpayInitiateRefund.mockRejectedValue(lowBalance());
+
+      const first = orphanJob();
+      await expect(processor?.(first, 'tok')).rejects.toBeInstanceOf(DelayedError);
+      expect(first.updateData).toHaveBeenCalledWith(
+        expect.objectContaining({ providerPaymentId: 'pay_o', autoRetryRound: 1 })
+      );
+      expect(first.moveToDelayed).toHaveBeenCalledWith(NOW + REFUND_AUTO_RETRY_DELAYS_MS[0]!, 'tok');
+      expect(sendTechnicalFailureAlert).toHaveBeenCalledOnce();
+      expect(sendTechnicalFailureAlert).toHaveBeenCalledWith(
+        expect.objectContaining({ recipient: 'pay_o', terminalFailure: false })
+      );
+
+      // The next round asks the provider by the same receipt before sending again.
+      const second = orphanJob({ autoRetryRound: 1 });
+      await expect(processor?.(second, 'tok')).rejects.toBeInstanceOf(DelayedError);
+      expect(findRefundByReceipt).toHaveBeenCalledWith({
+        providerPaymentId: 'pay_o',
+        receipt: buildRefundReceipt({ id: 'job_1' }, 'pay_o')
+      });
+      expect(second.moveToDelayed).toHaveBeenCalledWith(NOW + REFUND_AUTO_RETRY_DELAYS_MS[1]!, 'tok');
+      expect(sendTechnicalFailureAlert).toHaveBeenCalledOnce();
+    });
+
+    it('uses the fast attempts first when the provider gives no answer', async () => {
+      startWorker();
+      paymentFindFirst.mockResolvedValue(null);
+      razorpayInitiateRefund.mockRejectedValue(new Error('timeout'));
+
+      const early = orphanJob();
+      await expect(processor?.(early, 'tok')).rejects.toThrow('timeout');
+      expect(early.moveToDelayed).not.toHaveBeenCalled();
+
+      const last = orphanJob({}, { attemptsMade: 2 });
+      await expect(processor?.(last, 'tok')).rejects.toBeInstanceOf(DelayedError);
+      expect(last.moveToDelayed).toHaveBeenCalledOnce();
+    });
+
+    it('stops after the last round and says that the money is still owed', async () => {
+      startWorker();
+      paymentFindFirst.mockResolvedValue(null);
+      razorpayInitiateRefund.mockRejectedValue(lowBalance());
+
+      const job = orphanJob({ autoRetryRound: REFUND_AUTO_RETRY_DELAYS_MS.length });
+      await processor?.(job, 'tok');
+
+      expect(job.moveToDelayed).not.toHaveBeenCalled();
+      expect(sendTechnicalFailureAlert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          recipient: 'pay_o',
+          terminalFailure: true,
+          errorMessage: expect.stringContaining('still owed')
+        })
+      );
+    });
+  });
+
   it('skips the orphan refund when the order was materialised in the meantime', async () => {
     startWorker();
     paymentFindFirst.mockResolvedValue({ id: 'payment_late' });
@@ -737,7 +828,7 @@ describe('refunds worker', () => {
       );
     });
 
-    it('a timeout with no refund at the provider releases the reservation and retries', async () => {
+    it('a timeout with no refund at the provider yet keeps the reservation and retries', async () => {
       startWorkerWithLookup();
       orderFindUnique.mockResolvedValue(capturedOrder());
       razorpayInitiateRefund.mockRejectedValue(timeout());
@@ -746,7 +837,9 @@ describe('refunds worker', () => {
 
       await expect(processor?.(makeJob({ orderId: 'order_1', reason: 'r' }), 'tok')).rejects.toThrow('timeout');
 
-      expect(tx.payment.updateMany).toHaveBeenCalledWith(
+      // "No such refund" right after the call may only mean "not yet".
+      expect(tx.payment.updateMany).toHaveBeenCalledTimes(1);
+      expect(tx.payment.updateMany).not.toHaveBeenCalledWith(
         expect.objectContaining({ data: { refundPendingAmountPaise: { decrement: 10000 } } })
       );
     });

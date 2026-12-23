@@ -8,8 +8,8 @@ const userSchema = {
     id: { type: 'string', maxLength: 64 },
     email: { anyOf: [{ type: 'string', maxLength: 255 }, { type: 'null' }] },
     phone: { type: 'string', maxLength: 20 },
-    firstName: { type: 'string', maxLength: 100 },
-    lastName: { type: 'string', maxLength: 100 },
+    firstName: { anyOf: [{ type: 'string', maxLength: 100 }, { type: 'null' }] },
+    lastName: { anyOf: [{ type: 'string', maxLength: 100 }, { type: 'null' }] },
     role: { type: 'string', maxLength: 20 },
     isVerified: { type: 'boolean' }
   }
@@ -56,6 +56,7 @@ const orderSchema = {
     status: { type: 'string', maxLength: 40 },
     // false = placed while the ops delivery switch was off; hide everything about shipping.
     deliveryEnabled: { type: 'boolean' },
+    paymentMode: { type: 'string', maxLength: 20 },
     subtotal: { type: 'integer', minimum: 0, maximum: 1000000000 },
     shippingCharge: { type: 'integer', minimum: 0, maximum: 1000000000 },
     discountAmount: { type: 'integer', minimum: 0, maximum: 1000000000 },
@@ -445,7 +446,7 @@ export const adminGetCustomerOrdersSchema = {
     type: 'object',
     additionalProperties: false,
     properties: {
-      page: { type: 'integer', minimum: 1, default: 1 },
+      page: { type: 'integer', minimum: 1, maximum: 100000, default: 1 },
       limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 }
     }
   },

@@ -217,7 +217,7 @@ async function main() {
         const ts = r.createdAt.toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'medium' });
         warn(`[${ts}] ${r.jobName} | attempts=${r.attemptCount} | jobId=${r.jobId ?? 'none'}`);
       }
-      info('If workers are running, these should dispatch within 10s');
+      info('If workers are running, these should dispatch within a few seconds');
     }
   } catch (err) {
     warn(`Could not query pending outbox: ${err instanceof Error ? err.message : String(err)}`);

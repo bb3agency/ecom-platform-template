@@ -55,6 +55,7 @@ function createApp() {
       create: vi.fn(async () => ({}))
     },
     inventoryAdjustment: {
+      findUnique: async () => null,
       create: vi.fn(async () => ({})),
       findMany: vi.fn(async () => []),
       count: vi.fn(async () => 0)
@@ -133,6 +134,28 @@ describe('inventory routes', () => {
     const body = JSON.parse(res.body);
     expect(body).toHaveProperty('updated');
     expect(body).toHaveProperty('failed');
+
+    await app.close();
+  });
+
+  it('answers 409 on the stock edit when expectedQuantity no longer matches (ORD-2)', async () => {
+    const app = createApp();
+    const prisma = app.prisma as unknown as { inventory: { findUnique: import('vitest').Mock } };
+    prisma.inventory.findUnique.mockResolvedValue({
+      variantId: 'v1',
+      quantity: 8,
+      lowStockThreshold: 5,
+      updatedAt: new Date('2026-12-01T00:00:00.000Z')
+    });
+    await registerInventoryRoutes(app);
+
+    const res = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/admin/inventory/v1',
+      headers: { authorization: 'Bearer token', 'content-type': 'application/json' },
+      payload: JSON.stringify({ quantity: 15, expectedQuantity: 10 })
+    });
+    expect(res.statusCode).toBe(409);
 
     await app.close();
   });

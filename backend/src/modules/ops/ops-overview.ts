@@ -34,18 +34,28 @@ export interface OpsOverviewQueueSummary {
  * the value was saved (or changed) after this process started. Bootstrap and
  * non-overlay keys are never applied at runtime and are ignored here.
  *
+ * A cleared value has no active row any more. It stays in use until the restart puts the
+ * deployment's own value back, so keys the overlay replaced are compared with that value.
+ *
  * Scope: this reflects the API process answering the request. Workers restart
  * with the API in the supported restart flow, so they are treated the same.
  */
 export function computeRestartPendingKeys(
   stored: ReadonlyArray<{ key: string; plaintextValue: string }>,
-  env: NodeJS.ProcessEnv
+  env: NodeJS.ProcessEnv,
+  replacedEnv: ReadonlyMap<string, string | undefined> = new Map()
 ): string[] {
   const pending = new Set<string>();
   for (const row of stored) {
     if (!isOpsConfigRuntimeOverlayKey(row.key)) continue;
     if ((env[row.key] ?? '') !== row.plaintextValue) {
       pending.add(row.key);
+    }
+  }
+  const savedKeys = new Set(stored.map((row) => row.key));
+  for (const [key, deploymentValue] of replacedEnv) {
+    if (!savedKeys.has(key) && (env[key] ?? '') !== (deploymentValue ?? '')) {
+      pending.add(key);
     }
   }
   return [...pending].sort();

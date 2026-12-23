@@ -6,7 +6,7 @@ function createDashboardServiceHarness() {
   const orderCountMock = vi.fn();
   const orderAggregateMock = vi.fn();
   const orderFindManyMock = vi.fn();
-  const orderItemFindManyMock = vi.fn();
+  const orderItemGroupByMock = vi.fn();
   const userCountMock = vi.fn();
   const transactionMock = vi.fn(async (operations: unknown[]) => Promise.all(operations as Promise<unknown>[]));
 
@@ -22,7 +22,7 @@ function createDashboardServiceHarness() {
         count: userCountMock
       },
       orderItem: {
-        findMany: orderItemFindManyMock
+        groupBy: orderItemGroupByMock
       }
     }
   } as unknown as FastifyInstance;
@@ -32,7 +32,7 @@ function createDashboardServiceHarness() {
     orderCountMock,
     orderAggregateMock,
     orderFindManyMock,
-    orderItemFindManyMock,
+    orderItemGroupByMock,
     userCountMock
   };
 }
@@ -86,8 +86,8 @@ describe('DashboardService date-window and empty-data behavior', () => {
   });
 
   it('returns empty items when top products has no matching order items', async () => {
-    const { service, orderItemFindManyMock } = createDashboardServiceHarness();
-    orderItemFindManyMock.mockResolvedValue([]);
+    const { service, orderItemGroupByMock } = createDashboardServiceHarness();
+    orderItemGroupByMock.mockResolvedValue([]);
 
     const result = await service.getTopProducts({ limit: 10 });
 

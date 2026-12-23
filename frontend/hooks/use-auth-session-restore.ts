@@ -173,7 +173,8 @@ export function useAuthSessionRestore(
     if (sessionValid) {
       runtime.blocked = false;
       setRestorePhase("idle");
-      if (accessToken && (!user || !validateUser(user))) {
+      // Customers get their full profile from useSessionBootstrap instead.
+      if (audience !== "customer" && accessToken && (!user || !validateUser(user))) {
         const fromToken = buildUserFromAccessToken(accessToken);
         if (fromToken && validateUser(fromToken)) {
           setSession(accessToken, fromToken);

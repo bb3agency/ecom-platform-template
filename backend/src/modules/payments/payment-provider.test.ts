@@ -111,6 +111,56 @@ describe('capability flags gate behaviour', () => {
   });
 });
 
+describe('circuit breaker and order creation', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const razorpayAnswering = (status: number, breaker: Record<string, string | undefined> = {}) => {
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ error: { code: 'BAD_REQUEST_ERROR', description: 'refused' } }), { status })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const provider = createPaymentProvider({
+      PAYMENT_PROVIDER: 'razorpay',
+      RAZORPAY_KEY_ID: 'rzp_key',
+      RAZORPAY_KEY_SECRET: 'rzp_secret',
+      RAZORPAY_WEBHOOK_SECRET: 'rzp_webhook',
+      PAYMENT_CB_FAILURE_THRESHOLD: '2',
+      PAYMENT_CB_COOLDOWN_MS: '60000',
+      ...breaker
+    } as NodeJS.ProcessEnv);
+    const tryOrder = () => provider.createOrder({ amount: 50, currency: 'INR', receipt: 'r' }).catch(() => undefined);
+    return { fetchMock, tryOrder };
+  };
+
+  it('a refused order leaves online payment open for other customers', async () => {
+    const { fetchMock, tryOrder } = razorpayAnswering(400);
+    for (let i = 0; i < 4; i += 1) await tryOrder();
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it.each(['', ' ', '3 times', undefined])('with PAYMENT_CB_FAILURE_THRESHOLD=%j one failure does not close online payment', async (threshold) => {
+    const { fetchMock, tryOrder } = razorpayAnswering(500, { PAYMENT_CB_FAILURE_THRESHOLD: threshold, PAYMENT_CB_COOLDOWN_MS: '' });
+    await tryOrder();
+    const callsOfOneTry = fetchMock.mock.calls.length;
+    await tryOrder();
+    expect(fetchMock).toHaveBeenCalledTimes(callsOfOneTry * 2);
+    // The default of 5 failures applies, and the default pause with it.
+    for (let i = 0; i < 5; i += 1) await tryOrder();
+    expect(fetchMock).toHaveBeenCalledTimes(callsOfOneTry * 5);
+  });
+
+  it('a provider outage still opens the breaker', async () => {
+    const { fetchMock, tryOrder } = razorpayAnswering(500);
+    await tryOrder();
+    await tryOrder();
+    const callsBeforeOpen = fetchMock.mock.calls.length;
+    await tryOrder();
+    expect(fetchMock).toHaveBeenCalledTimes(callsBeforeOpen);
+  });
+});
+
 describe('circuit breaker capture listing pass-through', () => {
   afterEach(() => {
     vi.unstubAllEnvs();

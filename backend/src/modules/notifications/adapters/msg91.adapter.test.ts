@@ -80,4 +80,31 @@ describe('Msg91Adapter', () => {
       })
     ).rejects.toMatchObject({ statusCode: 400 });
   });
+
+  it('treats an answer of type error as a failed send, also with HTTP 200 (K6-1)', async () => {
+    const answer = JSON.stringify({ type: 'error', message: 'template id missing' });
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => new Response(answer, { status: 200 })));
+    const adapter = new Msg91Adapter({ authKey: 'msg91_key', senderId: 'ECOMTM', route: '4' });
+
+    await expect(
+      adapter.sendSms({ phone: '9876543210', template: 'OrderConfirmed', data: { orderId: 'order_1' } })
+    ).rejects.toMatchObject({ statusCode: 502, message: 'MSG91 refused the message: template id missing' });
+  });
+
+  it.each([
+    '9876543210',
+    '09876543210',
+    '+91 09876543210',
+    '+91-98765-43210',
+    '0091 98765 43210'
+  ])('sends to one number however it was typed or saved: %s', async (phone) => {
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ request_id: 'msg' })));
+    vi.stubGlobal('fetch', fetchMock);
+    const adapter = new Msg91Adapter({ authKey: 'msg91_key', senderId: 'ECOMTM', route: '4' });
+
+    await adapter.sendSms({ phone, template: 'OrderConfirmed', data: { orderId: 'order_1' } });
+
+    const [, requestInit] = fetchMock.mock.calls[0] as [string, { body: string }];
+    expect(JSON.parse(requestInit.body)).toMatchObject({ mobiles: '919876543210' });
+  });
 });

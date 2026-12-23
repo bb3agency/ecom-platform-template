@@ -44,7 +44,7 @@ Self-hosted runner on client VPS (polling GitHub)
     └─ deploy-frontend
             1. Sync monorepo root via git pull   (no-op if backend ran first)
             2. bash $VPS_CLIENT_PATH/scripts/vps-frontend-deploy.sh $VPS_FRONTEND_PATH
-                 change detect → npm ci → build → pm2 reload (zero downtime)
+                 npm ci → build in a separate folder → swap → pm2 reload (a few seconds away)
 ```
 
 > **Why an explicit root pull step (added May 2026):** Previously the `git pull` lived only inside the deploy scripts and ran *after* preflight checks (`.env` present, `docker-compose.yml` present, etc.). If a preflight failed, the on-disk source tree at `/var/www/<client-id>/` stayed stale and you couldn't tell from the Actions UI. The explicit `Sync monorepo root via git pull` step runs **before** the deploy script, surfaces the resolved git root + expected/actual SHA in the job log, and guarantees the VPS source tree is current even when the rest of the deploy aborts. The deploy script's internal pull stays as defense-in-depth (idempotent — `--ff-only` from a current tree is a no-op).
@@ -235,14 +235,14 @@ git push origin main
 ### `vps-frontend-deploy.sh` (frontend)
 
 1. `git fetch` + `reset --hard origin/main` at monorepo root + SHA verify  
-2. `npm ci` + `npm run build` in `FRONTEND_PATH` (always, unless `SKIP_FRONTEND_BUILD=true`)  
+2. `npm ci` + `npm run build` in `<FRONTEND_PATH>.build`, then swap (always, unless `SKIP_FRONTEND_BUILD=true`)  
 3. `pm2 reload <client-id>-frontend`  
 4. HTTP check on `http://127.0.0.1:<STOREFRONT_PORT>/`  
 5. Records `.last-frontend-build-sha` when a build runs (separate from deploy SHA)
 
 `git pull` alone does not update the live site — browsers use the compiled `.next` bundle.
 
-**Downtime:** zero (graceful PM2 reload).
+**Downtime:** a few seconds while PM2 restarts the shop. A failed build does not touch it.
 
 ---
 

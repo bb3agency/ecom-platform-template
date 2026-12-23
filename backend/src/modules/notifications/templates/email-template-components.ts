@@ -437,6 +437,27 @@ export function OrderDeliveredEmail(orderId: string): ReactElement {
   );
 }
 
+export function FailedDeliveryEmail(orderId: string, awb: string): ReactElement {
+  return Wrapper(
+    StatusBadge('Delivery Attempt Failed', B.warningAmber, B.warningBg),
+    Heading('We could not deliver your order'),
+    Body(`Our delivery partner tried to deliver your order ${orderId} but could not hand it over. They may try again, so please keep your phone reachable.`),
+    InfoBox(
+      el('table', { width: '100%', cellPadding: 0, cellSpacing: 0 },
+        el('tbody', null,
+          InfoRow('Order ID', orderId),
+          InfoRow('Status', 'Delivery attempt failed'),
+          ...(awb ? [InfoRow('AWB / Tracking No.', awb)] : [])
+        )
+      ),
+      B.warningBg, B.warningBorder
+    ),
+    el('p', {
+      style: { fontSize: '13px', color: B.textMuted, margin: '24px 0 0', lineHeight: '1.6' }
+    }, 'To reschedule the delivery or correct your address, please contact our support team.')
+  );
+}
+
 export function OrderCancelledEmail(orderId: string): ReactElement {
   return Wrapper(
     StatusBadge('Order Cancelled', B.textMuted, '#f5f5f5'),
@@ -474,14 +495,21 @@ const RETURN_STATUS_COPY: Record<string, { badge: string; heading: string; body:
     heading: 'Your return items have been picked up',
     body: 'The courier has collected your return items. Once they are received and checked, your refund will be initiated.'
   },
+  // What happened to the money differs per return: the caller's status line says it.
   REFUNDED: {
-    badge: 'Refund Processed',
-    heading: 'Your refund has been processed',
-    body: 'Your refund for the returned items has been processed. Depending on your bank, it may take 5–7 business days to reflect in your account.'
+    badge: 'Return completed',
+    heading: 'Your return is completed',
+    body: 'Your return has been completed. If you have a question about your refund, please contact our support team.'
   }
 };
 
-export function ReturnRequestUpdateEmail(orderId: string, status: string, note?: string): ReactElement {
+/** `statusLine` is the sentence about the refund that the order service wrote for this return. */
+export function ReturnRequestUpdateEmail(
+  orderId: string,
+  status: string,
+  note?: string,
+  statusLine?: string
+): ReactElement {
   const copy = RETURN_STATUS_COPY[status] ?? {
     badge: 'Return Update',
     heading: 'There is an update on your return request',
@@ -490,7 +518,7 @@ export function ReturnRequestUpdateEmail(orderId: string, status: string, note?:
   return Wrapper(
     StatusBadge(copy.badge, status === 'REJECTED' ? B.errorRed : B.successGreen, status === 'REJECTED' ? '#fdecea' : B.successBg),
     Heading(copy.heading),
-    Body(copy.body),
+    Body(status === 'REFUNDED' && statusLine ? `${statusLine.charAt(0).toUpperCase()}${statusLine.slice(1)}.` : copy.body),
     InfoBox(
       el('table', { width: '100%', cellPadding: 0, cellSpacing: 0 },
         el('tbody', null,
@@ -561,13 +589,24 @@ export function OtpVerificationEmail(otp: string): ReactElement {
   return Wrapper(
     StatusBadge('Security Code', B.green, '#e8f0ef'),
     Heading('Your admin login code'),
-    Body('Use the code below to complete your sign-in. This code is valid for 10 minutes and can only be used once.'),
+    Body('Use the code below to complete your sign-in. This code is valid for 5 minutes and can only be used once.'),
     OtpCode(otp),
     SecurityNote('Never share this code with anyone. The Raghava Organics team will never ask you for your login code. If you did not request this, secure your account immediately.'),
     Divider(),
     el('p', { style: { fontSize: '12px', color: B.textMuted, margin: 0, lineHeight: '1.6' } },
       'This is an automated security message. If you did not attempt to log in, please contact the platform operator immediately.'
     )
+  );
+}
+
+/** The code for changing the email address or phone number of an account. Also sent to the old address. */
+export function IdentifierChangeCodeEmail(otp: string, storeName: string, expiresInMinutes: number): ReactElement {
+  return Wrapper(
+    StatusBadge('Account change', B.green, '#e8f0ef'),
+    Heading('Confirm a change to your account'),
+    Body(`Someone asked to change the email address or phone number of a ${storeName} account. Use the code below to confirm this change. The code expires in ${expiresInMinutes} minutes.`),
+    OtpCode(otp),
+    SecurityNote(`If you did not ask for this change, do not share this code with anyone: nothing is changed without it. If you have an account with ${storeName}, please contact our support team, because someone else may be using it.`)
   );
 }
 
@@ -773,7 +812,9 @@ export function NotificationDeliveryFailureEmail(args: {
     el('p', {
       style: { fontSize: '13px', color: B.textMuted, margin: 0, lineHeight: '1.6' }
     }, isTerminal
-      ? 'This is a terminal failure. The job has been moved to the dead-letter queue. Review and replay it in the Ops console, under Queues.'
+      ? args.jobName === 'initiate-razorpay-refund'
+        ? 'This refund is not tried again by itself. Do what the error above says. If it says nothing, open the order and use "Retry refund". If that answers that the refund is already with Razorpay, open the payment in the Razorpay Dashboard and refund the customer there only if no refund is shown.'
+        : 'This is a terminal failure. The job is not tried again by itself. The Ops console, under Queues, lists it and says whether it can be replayed.'
       : 'This failure may self-resolve on retry. If it persists, check the Ops Console for job details and logs.'
     )
   );

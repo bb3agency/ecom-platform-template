@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ResendAdapter } from './resend.adapter';
+import { EmailRejectedError, ResendAdapter } from './resend.adapter';
 
 describe('ResendAdapter', () => {
   afterEach(() => {
@@ -98,6 +98,27 @@ describe('ResendAdapter', () => {
       })
     ).rejects.toThrow(/Resend request failed: 502.*Bad Gateway/);
   });
+
+  it.each([
+    [400, true],
+    [422, true],
+    [401, false],
+    [403, false],
+    [429, false],
+    [500, false]
+  ])('answer %i: refused for good = %s', async (status, refused) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({ ok: false, status, text: async () => JSON.stringify({ message: 'Invalid `to` field' }) })
+    );
+    const adapter = new ResendAdapter({ apiKey: 'resend_key', fromEmail: 'noreply@example.com' });
+    const error: unknown = await adapter
+      .sendEmail({ to: 'x', template: 'OrderConfirmed', data: { orderId: '1' } })
+      .catch((sendError: unknown) => sendError);
+    expect(error).toMatchObject({ message: `Resend request failed: ${status} — Invalid \`to\` field` });
+    expect(error instanceof EmailRejectedError).toBe(refused);
+  });
+
   it('sends the Idempotency-Key header only when a key is supplied (be-rel-09)', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,

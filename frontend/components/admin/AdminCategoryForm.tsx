@@ -17,14 +17,17 @@ import {
   type AdminUpdateCategoryInput,
   type PaginatedResponse,
 } from "@/lib/admin-api";
-import { getApiErrorMessage } from "@/lib/error-messages";
+import { changedFields } from "@/lib/admin-changed-fields";
+import { getApiErrorMessage, getImageUploadErrorMessage } from "@/lib/error-messages";
 import { toast } from "@/lib/toast";
 import { createIdempotencyKey } from "@/lib/idempotency";
+import { createRetryableAction } from "@/lib/retryable-action";
 import { notifyAdminDataChanged } from "@/lib/admin-data-refresh";
 import { uploadAdminCategoryImage } from "@/lib/admin-product-media";
 import { resolveProductImageUrl } from "@/lib/media-url";
 import Image from "next/image";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
+import { useModalFocus } from "@/hooks/use-modal-focus";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 
@@ -36,7 +39,8 @@ function slugify(value: string): string {
     .trim()
     .replace(/[^\w\s-]/g, "")
     .replace(/\s+/g, "-")
-    .replace(/-+/g, "-");
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
 }
 
 // ── Field sub-component ───────────────────────────────────────────────────────
@@ -116,6 +120,8 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
   const [slugTouched, setSlugTouched] = useState(false);
   const [parentId, setParentId] = useState("");
   const [imageUrl, setImageUrl] = useState("");
+  /** The picture the server holds: the one the form opened with, or one uploaded since. */
+  const [savedImageUrl, setSavedImageUrl] = useState("");
   // Direct file upload — mirrors the product image pipeline. Edit mode uploads
   // immediately; create mode holds the file and uploads right after POST.
   const [pendingImageFile, setPendingImageFile] = useState<File | null>(null);
@@ -126,6 +132,8 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
   const [saving, setSaving] = useState(false);
+  // Pressing Save again after a timeout or a server error repeats the same create request.
+  const [createAction] = useState(() => createRetryableAction());
 
   // Surface transient error/success as global toast popups instead of in-modal banners.
   useEffect(() => {
@@ -137,6 +145,9 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
   }, [success]);
 
   const nameRef = useRef<HTMLInputElement>(null);
+  /** Counts openings of the drawer, so a save that ends later acts only on the one it belongs to. */
+  const openings = useRef(0);
+  const { panelRef, trapFocus } = useModalFocus<HTMLDivElement>(open);
 
   // Load all categories for parent selector
   const loadCategories = useCallback(async () => {
@@ -156,10 +167,18 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
   // Reset form when opened or category changes
   useEffect(() => {
     if (!open) return;
+    openings.current += 1;
     setErrors({});
     setSubmitError(null);
     setSuccess(false);
     setSaving(false);
+    // The drawer stays mounted, so a picked image would otherwise go to the next category.
+    setPendingImageFile(null);
+    setPendingPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setSavedImageUrl(category?.imageUrl ?? "");
     void loadCategories();
 
     if (category) {
@@ -211,9 +230,11 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
       try {
         const uploadedUrl = await uploadAdminCategoryImage(api, category.id, file);
         setImageUrl(uploadedUrl);
+        setSavedImageUrl(uploadedUrl);
+        toast.success("Category image uploaded.");
         notifyAdminDataChanged(["categories", "products", "dashboard"]);
       } catch (err) {
-        setSubmitError(getApiErrorMessage(err));
+        setSubmitError(getImageUploadErrorMessage(err));
       } finally {
         setUploadingImage(false);
       }
@@ -228,22 +249,40 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
 
   async function handleSubmit() {
     if (!validate()) return;
+    // Only what was changed here, so a value or picture someone else saved meanwhile stays.
+    const changes: AdminUpdateCategoryInput = category
+      ? changedFields(
+          {
+            name: category.name.trim(),
+            slug: category.slug.trim(),
+            isActive: category.isActive,
+            parentId: category.parentId,
+            imageUrl: savedImageUrl.trim() || null,
+          },
+          {
+            name: name.trim(),
+            slug: slug.trim(),
+            isActive,
+            parentId: parentId.trim() || null,
+            imageUrl: imageUrl.trim() || null,
+          },
+        )
+      : {};
+    if (category && Object.keys(changes).length === 0) {
+      toast.info("No changes to save.");
+      return;
+    }
     setSaving(true);
     setSubmitError(null);
+    const opening = openings.current;
+    const stillOpen = () => openings.current === opening;
 
     try {
-      if (isEdit && category) {
-        const payload: AdminUpdateCategoryInput = {
-          name: name.trim(),
-          slug: slug.trim(),
-          isActive,
-          parentId: parentId.trim() ? parentId.trim() : null,
-          imageUrl: imageUrl.trim() ? imageUrl.trim() : null,
-        };
+      if (category) {
         await api(`/admin/categories/${category.id}`, {
           method: "PATCH",
           idempotencyKey: createIdempotencyKey(),
-          body: JSON.stringify(payload),
+          body: JSON.stringify(changes),
         });
       } else {
         const payload: AdminCreateCategoryInput = {
@@ -253,11 +292,13 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
           ...(parentId.trim() ? { parentId: parentId.trim() } : {}),
           ...(imageUrl.trim() ? { imageUrl: imageUrl.trim() } : {}),
         };
-        const created = await api<AdminCategoryListItem>("/admin/categories", {
-          method: "POST",
-          idempotencyKey: createIdempotencyKey(),
-          body: JSON.stringify(payload),
-        });
+        const created = await createAction.run(payload, (idempotencyKey) =>
+          api<AdminCategoryListItem>("/admin/categories", {
+            method: "POST",
+            idempotencyKey,
+            body: JSON.stringify(payload),
+          }),
+        );
         // Upload the held image now that the category has an id — a failed
         // upload must not roll back the created category.
         if (pendingImageFile && created?.id) {
@@ -265,22 +306,22 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
             await uploadAdminCategoryImage(api, created.id, pendingImageFile);
           } catch (uploadErr) {
             toast.error(
-              `Category created, but the image upload failed: ${getApiErrorMessage(uploadErr)}`,
+              `Category created, but the image upload failed: ${getImageUploadErrorMessage(uploadErr)}`,
             );
           }
         }
       }
 
       notifyAdminDataChanged(["categories", "products", "dashboard"]);
-      setSuccess(true);
+      if (stillOpen()) setSuccess(true);
       setTimeout(() => {
         onSaved();
-        onClose();
+        if (stillOpen()) onClose();
       }, 600);
     } catch (err) {
       setSubmitError(getApiErrorMessage(err));
     } finally {
-      setSaving(false);
+      if (stillOpen()) setSaving(false);
     }
   }
 
@@ -299,6 +340,8 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
 
       {/* Drawer */}
       <div
+        ref={panelRef}
+        onKeyDown={trapFocus}
         role="dialog"
         aria-modal="true"
         aria-label={isEdit ? "Edit Category" : "New Category"}
@@ -329,6 +372,14 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
           </button>
         </div>
 
+        <form
+          noValidate
+          className="flex min-h-0 flex-1 flex-col"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void handleSubmit();
+          }}
+        >
         {/* Scrollable body */}
         <div className="flex-1 overflow-y-auto px-5 py-5">
           <div className="flex flex-col gap-5">
@@ -465,10 +516,10 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
             Cancel
           </Button>
           <Button
+            type="submit"
             size="lg"
             className="min-w-32"
             disabled={saving || success}
-            onClick={() => void handleSubmit()}
           >
             {saving ? (
               <>
@@ -485,6 +536,7 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
             )}
           </Button>
         </div>
+        </form>
       </div>
     </>
   );

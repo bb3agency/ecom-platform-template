@@ -1,6 +1,7 @@
 import { Worker, type ConnectionOptions } from 'bullmq';
 import { PrismaClient as RealPrismaClient } from '@prisma/client';
 import { sendTechnicalFailureAlert } from '../../src/modules/notifications/notification-failure-alert';
+import { MAX_STALLED_COUNT } from '../queue-registry';
 
 type DeadLetterWorkerDeps = {
   PrismaClient?: typeof RealPrismaClient;
@@ -14,7 +15,7 @@ type DeadLetterWorkerDeps = {
  * Dead Letter Queue (DLQ) Worker
  *
  * Holds a record of every job that gave up on its own queue, and alerts ops and admin
- * users when one arrives. It does not run the job: retrying a dead-letter entry in Bull
+ * users when one arrives, except for a run of a schedule. It does not run the job: retrying a dead-letter entry in Bull
  * Board only repeats the alert. To run the original job again use Replay on Ops > Queues
  * (`POST /api/v1/ops/queues/dlq/entries/:id/replay`, DeadLetterReplayService).
  */
@@ -34,7 +35,9 @@ export function createDeadLetterWorker(connection: ConnectionOptions, deps?: Dea
       // DLQ entries are enqueued as 'dead-letter-entry' by worker-logging; the
       // original job/queue names live in the payload. Fall back to job.name for
       // entries added by hand (e.g. Bull Board).
-      const { jobName: originalJobName, sourceQueue } = readDeadLetterPayload(job.data, job.name);
+      const { jobName: originalJobName, sourceQueue, scheduled } = readDeadLetterPayload(job.data, job.name);
+      // The failed run was alerted with its own error, and the next run does the same work.
+      if (scheduled) return;
       const isNotificationDelivery = NOTIFICATION_DELIVERY_JOBS.has(originalJobName);
       void alertFn({
         prisma,
@@ -56,6 +59,7 @@ export function createDeadLetterWorker(connection: ConnectionOptions, deps?: Dea
     {
       connection,
       concurrency: 1,
+      maxStalledCount: MAX_STALLED_COUNT,
       autorun: true
     }
   );
@@ -63,13 +67,18 @@ export function createDeadLetterWorker(connection: ConnectionOptions, deps?: Dea
   return worker;
 }
 
-function readDeadLetterPayload(data: unknown, fallbackJobName: string): { jobName: string; sourceQueue: string | null } {
+function readDeadLetterPayload(
+  data: unknown,
+  fallbackJobName: string
+): { jobName: string; sourceQueue: string | null; scheduled: boolean } {
   if (typeof data !== 'object' || data === null) {
-    return { jobName: fallbackJobName, sourceQueue: null };
+    return { jobName: fallbackJobName, sourceQueue: null, scheduled: false };
   }
-  const { jobName, sourceQueue } = data as { jobName?: unknown; sourceQueue?: unknown };
+  const { jobName, sourceQueue, jobId } = data as { jobName?: unknown; sourceQueue?: unknown; jobId?: unknown };
   return {
     jobName: typeof jobName === 'string' && jobName.length > 0 ? jobName : fallbackJobName,
-    sourceQueue: typeof sourceQueue === 'string' && sourceQueue.length > 0 ? sourceQueue : null
+    sourceQueue: typeof sourceQueue === 'string' && sourceQueue.length > 0 ? sourceQueue : null,
+    // BullMQ names the runs of a schedule `repeat:…`.
+    scheduled: typeof jobId === 'string' && jobId.startsWith('repeat:')
   };
 }

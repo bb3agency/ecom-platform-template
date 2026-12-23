@@ -47,7 +47,7 @@
 - The admin order page shows an **Order progress** tracker built from the timeline (`frontend/lib/order-journey.ts`).
 - Passed stages show when and how they happened (courier update, payment, manual) and are not clickable. Only the moves allowed by the backend state machine are offered.
 - `frontend/lib/order-state-machine.ts` mirrors the backend; a test parses the backend file for parity.
-- Every manual move confirms, because the customer is notified.
+- Every manual move confirms; the customer is notified only when a local order goes out for delivery or is delivered.
 - The page re-reads every 30 s and on focus, so courier webhooks show up live. "Check courier" pulls `POST /admin/shipments/:id/sync`.
 
 **Why manual moves exist at all:** local-delivery orders have no courier webhooks. They could not be advanced at all until the `requireRefundPermission` preHandler hang was fixed (0.3.0).

@@ -5,6 +5,7 @@ import { Role } from '@prisma/client';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthService } from './auth.service';
+import { fakeCounterMulti } from '@common/redis/window-counter.fake';
 
 const PHONE = '9876543210';
 const OTP = '123456';
@@ -29,6 +30,9 @@ function createHarness(options: { userRole?: Role; otpStored?: boolean } = {}) {
       }
       return removed;
     }),
+    multi() {
+      return fakeCounterMulti(this);
+    },
     incr: vi.fn(async (key: string) => {
       const next = Number(store.get(key) ?? '0') + 1;
       store.set(key, String(next));
@@ -59,6 +63,10 @@ function createHarness(options: { userRole?: Role; otpStored?: boolean } = {}) {
     redis,
     queues: { notifications: { add: notificationsAdd } },
     prisma: {
+      $queryRaw: async () => [],
+      async $transaction(run: (tx: unknown) => Promise<unknown>) {
+        return run(this);
+      },
       opsConfigSecret: { findMany: vi.fn(async () => []) },
       user: {
         findFirst: vi.fn(async () => user),
@@ -314,7 +322,7 @@ describe('AuthService.checkIdentifier', () => {
     const h = createLookupHarness();
     await h.miss(60, ip);
 
-    const windows = h.redis.set.mock.calls.map((call) => (call as unknown[])[3]);
+    const windows = h.redis.expire.mock.calls.map((call) => (call as unknown[])[1]);
     expect(new Set(windows)).toEqual(new Set([60]));
     await expect(h.check('customer@example.com', ip)).resolves.toMatchObject({ exists: true });
     // The operator is told once, not once per visitor.

@@ -1,5 +1,6 @@
 import Fastify from 'fastify';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerGlobalErrorHandler } from '@common/errors/error-handler';
 
 vi.mock('@common/guards/jwt-auth.guard', () => ({
   jwtAuthGuard: vi.fn(async () => undefined)
@@ -272,5 +273,54 @@ describe('coupons routes', () => {
     expect((auditLogs?.schema as { response?: Record<number, unknown> }).response?.[200]).toBeDefined();
 
     await app.close();
+  });
+
+  describe('clearing the end date and the total limit', () => {
+    const stored = {
+      id: 'coupon_1',
+      code: 'WELCOME10',
+      type: 'PERCENTAGE_OFF',
+      value: 10,
+      minOrderPaise: 0,
+      maxUsesTotal: null,
+      maxUsesPerUser: null,
+      usesCount: 0,
+      isActive: true,
+      validFrom: new Date().toISOString(),
+      validUntil: null,
+      status: 'active',
+      applicableTo: null,
+      createdBy: null,
+      updatedBy: null,
+      deletedAt: null,
+      deletedBy: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    const patch = async (payload: object) => {
+      const app = Fastify();
+      await registerGlobalErrorHandler(app);
+      app.decorate('prisma', {} as never);
+      app.decorateRequest('user');
+      app.addHook('onRequest', async (request) => {
+        request.user = { sub: 'admin_1', role: 'ADMIN' } as never;
+      });
+      await registerCouponsRoutes(app);
+      const response = await app.inject({ method: 'PATCH', url: '/api/v1/admin/coupons/coupon_1', payload });
+      await app.close();
+      return response;
+    };
+
+    it.each([{ validUntil: null }, { maxUsesTotal: null }])('accepts %o on update', async (payload) => {
+      couponsServiceState.adminUpdateCoupon.mockResolvedValue(stored);
+      const response = await patch(payload);
+      expect(response.statusCode, response.body).toBe(200);
+      expect(couponsServiceState.adminUpdateCoupon).toHaveBeenCalledWith('coupon_1', payload, 'admin_1', expect.anything());
+    });
+
+    it.each([{ validUntil: '' }, { validUntil: 'soon' }, { maxUsesTotal: 0 }])('still refuses %o', async (payload) => {
+      expect((await patch(payload)).statusCode).toBe(400);
+      expect(couponsServiceState.adminUpdateCoupon).not.toHaveBeenCalled();
+    });
   });
 });

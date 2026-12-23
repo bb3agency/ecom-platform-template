@@ -40,7 +40,8 @@ export async function getCurrentUser(accessToken: string): Promise<User> {
 }
 
 export async function getMyAddresses(accessToken: string): Promise<UserAddress[]> {
-  const response = await storefrontApiClient<unknown>("/users/me/addresses", {
+  // 100 is the most the server gives at once; without a limit it gives 20.
+  const response = await storefrontApiClient<unknown>("/users/me/addresses?limit=100", {
     method: "GET",
     accessToken,
   });
@@ -51,20 +52,43 @@ export interface UserOrder {
   id: string;
   orderNumber: string;
   status: string;
-  paymentMode: "PREPAID" | "COD";
+  /** Missing from an older server's list answer. */
+  paymentMode?: "PREPAID" | "COD";
   total: number;
   createdAt: string;
+  /** Never in the list answer (only `getMyOrder` has it); kept so existing order pages compile. */
   invoice?: { hasPdf?: boolean } | null;
   /** Recorded when the order was placed. False: delivery happens outside this store. Missing = true. */
   deliveryEnabled?: boolean;
 }
 
+export interface UserOrdersPage {
+  orders: UserOrder[];
+  /** All orders of this customer, not only the ones on this page. */
+  total: number;
+  totalPages: number;
+}
+
+const ORDERS_PER_PAGE = 20;
+
+/** One page of the customer's orders, newest first. */
+export async function getMyOrdersPage(accessToken: string, page: number): Promise<UserOrdersPage> {
+  const response = await storefrontApiClient<unknown>(
+    `/users/me/orders?page=${page}&limit=${ORDERS_PER_PAGE}`,
+    { method: "GET", accessToken },
+  );
+  const orders = unwrapItems<UserOrder>(response);
+  const meta = (response as { meta?: { total?: unknown; totalPages?: unknown } } | null)?.meta;
+  return {
+    orders,
+    total: typeof meta?.total === "number" ? meta.total : orders.length,
+    totalPages: typeof meta?.totalPages === "number" ? meta.totalPages : 1,
+  };
+}
+
+/** The newest orders only. An order history page needs `getMyOrdersPage`. */
 export async function getMyOrders(accessToken: string): Promise<UserOrder[]> {
-  const response = await storefrontApiClient<unknown>("/users/me/orders", {
-    method: "GET",
-    accessToken,
-  });
-  return unwrapItems<UserOrder>(response);
+  return (await getMyOrdersPage(accessToken, 1)).orders;
 }
 
 export type CreateUserAddressInput = {

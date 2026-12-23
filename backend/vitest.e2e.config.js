@@ -12,7 +12,7 @@ exports.default = (0, config_1.defineConfig)({
     },
     test: {
         environment: 'node',
-        pool: 'vmForks',
+        pool: 'forks',
         include: ['src/**/*.integration.test.ts', 'src/**/*.e2e.test.ts']
     }
 });

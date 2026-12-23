@@ -87,6 +87,29 @@ const allowedDevOrigins = getAllowedDevOrigins();
 
 const isProd = process.env.NODE_ENV === "production";
 
+function httpsHostOf(address: string | undefined): string | null {
+  try {
+    const { protocol, hostname } = new URL(address?.trim() ?? "");
+    return protocol === "https:" ? hostname : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The https hosts `next/image` resizes pictures from: the picture CDN and the shop itself.
+ * A picture from any other host needs `unoptimized`. Without an https
+ * NEXT_PUBLIC_IMAGE_CDN_URL every https host is accepted. Read when the shop starts.
+ */
+function getPictureHosts(): string[] {
+  const cdnHost = httpsHostOf(process.env.NEXT_PUBLIC_IMAGE_CDN_URL);
+  if (!cdnHost) {
+    return ["**"];
+  }
+  const shopHost = httpsHostOf(process.env.NEXT_PUBLIC_STOREFRONT_URL);
+  return shopHost ? [...new Set([cdnHost, shopHost])] : [cdnHost];
+}
+
 /**
  * Non-CSP security headers, applied to every route.
  *
@@ -132,10 +155,17 @@ function buildSecurityHeaders(): Array<{ key: string; value: string }> {
 
 const nextConfig: NextConfig = {
   allowedDevOrigins,
+  // This and `agentUpgrade`: no AGENTS.md from `next dev`, the rules for agents are in CLAUDE.md only.
+  agentRules: false,
   turbopack: {
     root: frontendRoot,
   },
   experimental: {
+    agentUpgrade: false,
+    // Routes match as in nginx.
+    caseSensitiveRoutes: true,
+    // A picture with more pixels than this is sent as it is instead of being resized.
+    imgOptMaxInputPixels: 64_000_000,
     // Client-side Router Cache TTLs. Default kept deactivated products (and any
     // other admin change) visible on the storefront during client navigation —
     // visited/prefetched pages replayed stale RSC payloads until a hard refresh.
@@ -151,6 +181,8 @@ const nextConfig: NextConfig = {
     return [
       {
         source: "/api/v1/:path*",
+        // Next.js sets this header on `/_next/data/` addresses, which belong to the older pages router.
+        missing: [{ type: "header", key: "x-nextjs-data" }],
         destination: `${backendProxyOrigin}/api/v1/:path*`,
       },
     ];
@@ -179,24 +211,9 @@ const nextConfig: NextConfig = {
   },
   images: {
     remotePatterns: [
-      {
-        protocol: "https",
-        hostname: "**",
-      },
-      {
-        protocol: "http",
-        hostname: "localhost",
-      },
-      {
-        protocol: "http",
-        hostname: "127.0.0.1",
-      },
-      ...allowedDevOrigins
-        .filter((host) => host !== "localhost" && host !== "127.0.0.1")
-        .map((hostname) => ({
-          protocol: "http" as const,
-          hostname,
-        })),
+      ...getPictureHosts().map((hostname) => ({ protocol: "https" as const, hostname })),
+      // Under development pictures also come from this machine.
+      ...(isProd ? [] : allowedDevOrigins).map((hostname) => ({ protocol: "http" as const, hostname })),
     ],
   },
 };

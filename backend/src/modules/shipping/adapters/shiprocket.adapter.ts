@@ -18,7 +18,10 @@ import {
   resolveDefaultShippingHsn,
   resolveShippingHsnCode
 } from '@common/shipping/resolve-shipping-hsn';
+import { mapShipmentWebhookStatus } from '@common/orders/webhook-status-mappers';
+import { bookingError, isRefusedHttpStatus } from '@common/shipping/courier-refusal';
 import { parseCourierTime } from '@common/shipping/courier-time';
+import { bucketKey } from '@common/time/business-day';
 import {
   normalizeIndianShippingPhone,
   resolveShiprocketCustomerEmail
@@ -85,7 +88,10 @@ type ShiprocketAssignAwbResponse = {
 
 type ShiprocketTrackActivity = {
   date?: string;
+  /** The courier's own code, e.g. "X-DDD3FD". */
   status?: string;
+  /** Shiprocket's words for it, e.g. "IN TRANSIT". Not sent for every courier. */
+  'sr-status-label'?: string;
   activity?: string;
   location?: string;
 };
@@ -241,7 +247,7 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
     clearTimeout(timer);
 
     if (!res.ok) {
-      throw new AppError(ERROR_CODES.INTERNAL_ERROR, `Shiprocket auth HTTP ${res.status}`, 422);
+      throw bookingError(`Shiprocket auth HTTP ${res.status}`, isRefusedHttpStatus(res.status));
     }
 
     const data = await this.parseJson(res);
@@ -305,12 +311,11 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
       } catch {
         // Non-JSON body — omit it from the client-facing message entirely.
       }
-      throw new AppError(
-        ERROR_CODES.INTERNAL_ERROR,
+      throw bookingError(
         providerMessage
           ? `Shiprocket rejected the request (HTTP ${res.status}): ${providerMessage}`
           : `Shiprocket request failed (HTTP ${res.status})`,
-        422
+        isRefusedHttpStatus(res.status)
       );
     }
 
@@ -428,7 +433,7 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
       );
     }
 
-    const orderDate = new Date().toISOString().split('T')[0] ?? new Date().toISOString().substring(0, 10);
+    const orderDate = bucketKey(new Date(), 'day');
     const defaultHsn = resolveDefaultShippingHsn();
     const resolvePayloadHsn = (raw?: string) => {
       const normalized = normalizeShippingHsn(raw ?? '');
@@ -569,10 +574,9 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
         awbNumber = extractedAwb;
       } else {
         const reason = assignError || awbData.message || JSON.stringify(awbData);
-        throw new AppError(
-          ERROR_CODES.INTERNAL_ERROR,
+        throw bookingError(
           `Shiprocket AWB assignment failed: ${reason}`,
-          422
+          awbData.awb_assign_status === 0 || Boolean(assignError || awbData.message)
         );
       }
     }
@@ -829,8 +833,16 @@ export default class ShiprocketAdapter implements ShippingProviderAdapter {
 
     const events = activities.map((a) => {
       const occurredAt = a.date ? (parseCourierTime(a.date) ?? a.date) : undefined;
+      // Readable title first; the courier's code only when it sent no words at all.
+      const label = a['sr-status-label']?.trim();
+      const title =
+        label && label.toUpperCase() !== 'NA'
+          ? label
+          : a.status && mapShipmentWebhookStatus(a.status)
+            ? a.status
+            : a.activity || a.status;
       return {
-        status: a.status ?? 'UNKNOWN',
+        status: title || 'UNKNOWN',
         ...(a.location != null ? { location: a.location } : {}),
         description: a.activity ?? a.status ?? '',
         ...(occurredAt != null ? { occurredAt } : {})

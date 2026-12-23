@@ -3,6 +3,7 @@ import { Role } from '@prisma/client';
 import type { FastifyInstance } from 'fastify';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthService } from './auth.service';
+import { fakeCounterMulti } from '@common/redis/window-counter.fake';
 
 describe('AuthService verifyOtpAndSignup', () => {
   const redisGet = vi.fn();
@@ -23,6 +24,9 @@ describe('AuthService verifyOtpAndSignup', () => {
     const fastify = {
       redis: {
         get: redisGet,
+        multi() {
+          return fakeCounterMulti(this);
+        },
         incr: redisIncr,
         expire: redisExpire,
         del: redisDel

@@ -158,14 +158,24 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Lint
+        run: npm run lint
+
       - name: Unit tests with coverage thresholds
         run: npm run test:unit:coverage
 
       - name: Coverage ratchet (orders/auth/webhooks)
         run: npm run coverage:ratchet
 
+      # Some integration tests talk to Postgres itself and need the real tables.
+      - name: Apply migrations
+        run: npx prisma migrate deploy
+
       - name: Integration tests
         run: npm run test:e2e
+        env:
+          # Without it the ops tests are skipped. The database of this job is empty and thrown away.
+          OPS_INTEGRATION_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ecom_test?schema=public
 
       - name: Security regression tests
         run: npm run test:security

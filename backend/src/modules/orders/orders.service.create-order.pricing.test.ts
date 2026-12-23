@@ -132,8 +132,9 @@ function buildFastifyForCreateOrder(couponType: 'PERCENTAGE_OFF' | 'FREE_SHIPPIN
     orderStatusHistory: {
       create: vi.fn().mockResolvedValue(undefined)
     },
+    inventory: { findMany: vi.fn().mockResolvedValue([{ variantId: 'variant_1', quantity: 10 }]) },
     cartItem: {
-      deleteMany: vi.fn().mockResolvedValue(undefined)
+      deleteMany: vi.fn().mockResolvedValue({ count: 1 })
     },
     coupon: {
       update: vi.fn().mockResolvedValue(undefined)
@@ -187,7 +188,7 @@ function buildFastifyForCreateOrder(couponType: 'PERCENTAGE_OFF' | 'FREE_SHIPPIN
     }
   } as unknown as FastifyInstance;
 
-  return { fastify, createdOrders };
+  return { fastify, createdOrders, tx };
 }
 
 describe('OrdersService createOrder pricing composition', () => {
@@ -229,5 +230,81 @@ describe('OrdersService createOrder pricing composition', () => {
     const result = await service.createOrder('user_1', { addressId: 'address_1' });
     expect(result.shippingCharge).toBe(0);
     expect(result.total).toBe(10000);
+  });
+
+  describe('a COD total that changed after the customer saw it', () => {
+    /** A COD order that goes through unless the price or the coupon stands in the way. */
+    const build = () => {
+      vi.spyOn(CartService.prototype, 'computeShippingChargeForCart').mockResolvedValue({
+        shippingChargePaise: 4500,
+        estimatedDays: 3
+      });
+      const { fastify, createdOrders, tx } = buildFastifyForCreateOrder('PERCENTAGE_OFF');
+      const cart = tx.cart.findFirst as unknown as () => Promise<{
+        coupon: { usesCount: number; maxUsesTotal: number | null };
+        items: Array<{ id?: string; variant: { price?: number } }>;
+      }>;
+      const cartUpdate = vi.fn().mockResolvedValue({ count: 1 });
+      const lineUpdate = vi.fn().mockResolvedValue({ count: 1 });
+      const claimCoupon = vi.fn().mockResolvedValue({ count: 1 });
+      const couponNow = vi.fn().mockResolvedValue({ usesCount: 0, maxUsesTotal: null, maxUsesPerUser: null });
+      const outboxCreate = vi.fn().mockResolvedValue(undefined);
+      Object.assign(tx, {
+        payment: { create: vi.fn().mockResolvedValue(undefined) },
+        outboxMessage: { create: outboxCreate },
+        storeSettings: {
+          findUnique: vi.fn().mockResolvedValue({ couponsEnabled: true, minOrderValuePaise: 0, isCodEnabled: true })
+        }
+      });
+      Object.assign(tx.coupon, { findUnique: couponNow, updateMany: claimCoupon });
+      Object.assign(tx.couponUsage, { findUnique: vi.fn().mockResolvedValue(null), create: vi.fn() });
+      Object.assign(fastify.prisma, { cart: { updateMany: cartUpdate }, cartItem: { updateMany: lineUpdate } });
+      const placeOrder = () =>
+        new OrdersService(fastify).createOrder('user_1', { addressId: 'address_1', paymentMode: 'COD' });
+      return { tx, cart, cartUpdate, lineUpdate, claimCoupon, couponNow, outboxCreate, createdOrders, placeOrder };
+    };
+
+    it('a price edited meanwhile: stores no order and puts the new price in the cart', async () => {
+      const h = build();
+      const [line] = (await h.cart()).items;
+      Object.assign(line!, { id: 'ci_1' });
+      line!.variant.price = 6000;
+
+      await expect(h.placeOrder()).rejects.toMatchObject({
+        code: 'PRICE_CHANGED',
+        statusCode: 409,
+        details: { items: [{ variantId: 'variant_1', previousPricePaise: 5000, currentPricePaise: 6000 }] }
+      });
+      expect(h.tx.order.create).not.toHaveBeenCalled();
+      expect(h.lineUpdate).toHaveBeenCalledExactlyOnceWith({ where: { id: 'ci_1' }, data: { priceSnapshot: 6000 } });
+    });
+
+    it('the last use of the coupon went to another order meanwhile: takes the coupon off the cart', async () => {
+      const h = build();
+      (await h.cart()).coupon.maxUsesTotal = 1;
+      // Free when the total was calculated, used by the time this order claims it.
+      h.couponNow.mockResolvedValue({ usesCount: 1, maxUsesTotal: 1, maxUsesPerUser: null });
+
+      await expect(h.placeOrder()).rejects.toMatchObject({
+        code: 'PRICE_CHANGED',
+        statusCode: 409,
+        details: { items: [] }
+      });
+      expect(h.claimCoupon).not.toHaveBeenCalled();
+      expect(h.outboxCreate).not.toHaveBeenCalled();
+      expect(h.cartUpdate).toHaveBeenCalledExactlyOnceWith({
+        where: { userId: 'user_1', couponId: 'coupon_1' },
+        data: { couponId: null }
+      });
+    });
+
+    it('is stored when price and coupon are as shown', async () => {
+      const h = build();
+      (await h.cart()).items[0]!.variant.price = 5000;
+      await expect(h.placeOrder()).resolves.toMatchObject({ total: 13500 });
+      expect(h.claimCoupon).toHaveBeenCalledTimes(1);
+      expect(h.outboxCreate).toHaveBeenCalledTimes(1);
+      expect(h.cartUpdate).not.toHaveBeenCalled();
+    });
   });
 });

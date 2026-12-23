@@ -36,7 +36,7 @@ Edit `.env` and set **all Phase 1 keys**:
 | `CLIENT_ID` | Short identifier for this client, e.g. `myclient` |
 | `STOREFRONT_URL` | e.g. `https://shop.myclient.com` — **required**; API refuses to start in production-like profiles if missing (password-reset email safety) |
 | `ADMIN_URL` | e.g. `https://admin.myclient.com` |
-| `ADMIN_ALERT_EMAIL` | Where system alerts go |
+| `ADMIN_ALERT_EMAIL` | Gets the system alerts when no staff member can be reached |
 | `AUDIT_ANCHOR_SECRET` | Generate same as JWT_SECRET |
 | `RESEND_API_KEY` | **Required for Step 4** — your Resend API key |
 | `RESEND_FROM` | e.g. `My Store <noreply@myclient.com>` (must be a verified Resend domain) |
@@ -290,7 +290,7 @@ All provider credentials and runtime config are set via **Ops UI → Config**. N
 - Webhook IP allowlists (`RAZORPAY_WEBHOOK_ALLOWLIST_CIDR`, etc.)
 
 ### Feature flags
-- `FEATURE_COUPONS_ENABLED`, `FEATURE_REVIEWS_ENABLED`, `FEATURE_WISHLIST_ENABLED`
+- `FEATURE_WISHLIST_ENABLED` (coupons and reviews are switched in the admin panel)
 - `FEATURE_GST_INVOICING_ENABLED`
 - `FEATURE_RESPONSE_ENVELOPE_ENABLED` — set to `true` if frontend expects `{ success, data }` wrapper
 

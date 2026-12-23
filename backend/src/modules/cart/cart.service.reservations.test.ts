@@ -29,7 +29,7 @@ function createStore(seed: {
   items: ItemRow[];
   reservations: ReservationRow[];
   stock: Record<string, number>;
-}) {
+}, Service = CartService) {
   const { carts, items, reservations, stock } = seed;
   const variant = (id: string) => ({
     id,
@@ -58,6 +58,7 @@ function createStore(seed: {
 
   const prisma = {
     storeSettings: { findUnique: async () => ({ minOrderValuePaise: 0, couponsEnabled: false }) },
+    $queryRaw: async () => [],
     cart: {
       upsert: async ({ where, create }: { where: { userId?: string }; create: Partial<CartRow> }) => {
         let cart = findCart(where);
@@ -72,6 +73,7 @@ function createStore(seed: {
         return cart ? withItems(cart) : null;
       },
       findUniqueOrThrow: async ({ where }: { where: { id: string } }) => withItems(findCart(where)!),
+      count: async ({ where }: { where: { id: string } }) => (findCart(where) ? 1 : 0),
       delete: async ({ where }: { where: { id: string } }) => {
         carts.splice(carts.findIndex((cart) => cart.id === where.id), 1);
         for (const table of [items, reservations] as Array<Array<{ cartId: string }>>) {
@@ -88,8 +90,10 @@ function createStore(seed: {
         );
         return row ? { ...row, variant: variant(row.variantId) } : null;
       },
-      findMany: async ({ where }: { where: { cartId: string } }) =>
-        items.filter((row) => row.cartId === where.cartId),
+      findMany: async ({ where }: { where: { cartId: string | { in: string[] } } }) =>
+        items.filter((row) =>
+          typeof where.cartId === 'string' ? row.cartId === where.cartId : where.cartId.in.includes(row.cartId)
+        ),
       create: async ({ data }: { data: Omit<ItemRow, 'id'> }) => {
         items.push({ id: `item_${items.length + 1}`, ...data });
       },
@@ -156,7 +160,7 @@ function createStore(seed: {
     queues: { analytics: { add: vi.fn() } },
     log: { error: vi.fn(), warn: vi.fn(), info: vi.fn() }
   } as unknown as FastifyInstance;
-  return { service: new CartService(fastify), items, reservations };
+  return { service: new Service(fastify), items, reservations };
 }
 
 const userCart: CartRow = { id: 'user_cart', userId: 'user_1', sessionToken: null, couponId: null };
@@ -250,6 +254,23 @@ describe('CartService stock holds', () => {
 
     expect(lastExpiry).toBeGreaterThan(minutesFromNow(60).getTime());
     expect(lastExpiry).toBeLessThanOrEqual(minutesFromNow(120).getTime());
+  });
+
+  it.each(['', '20m', '0'])('CART_RESERVATION_TTL_MINUTES=%j holds the stock for the default 20 minutes', async (ttl) => {
+    vi.stubEnv('CART_RESERVATION_TTL_MINUTES', ttl);
+    vi.resetModules();
+    const { CartService: FreshCartService } = await import('./cart.service');
+    vi.unstubAllEnvs();
+    const { service, reservations } = createStore({
+      carts: [{ ...userCart }],
+      items: [line('user_cart', 'jar', 1)],
+      reservations: [],
+      stock: { jar: 1 }
+    }, FreshCartService);
+
+    await service.updateItem('user_1', undefined, 'user_cart_jar', { quantity: 1 });
+
+    expect(reservations).toEqual([expect.objectContaining({ expiresAt: minutesFromNow(20) })]);
   });
 
   it('never shortens the longer window that checkout granted', async () => {

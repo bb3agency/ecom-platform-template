@@ -49,8 +49,10 @@ function OpsConfigFieldRowImpl({ field, entry, canWrite, error, onChange, onClea
   const state = configFieldState(field);
   const copy = STATE_COPY[state];
   const editable = canWrite && !field.envLocked;
-  const dirty = entry.touched || entry.cleared;
   const hasSaved = Boolean(field.storedMasked);
+  // An emptied field is not saved: a saved value is only removed with the bin icon.
+  const emptied = entry.touched && !entry.cleared && !entry.value.trim();
+  const dirty = entry.cleared || (entry.touched && (!emptied || hasSaved));
   const inputId = `config-${field.key}`;
   const describedBy = [error ? `${inputId}-error` : null, field.hint ? `${inputId}-hint` : null].filter(Boolean).join(" ") || undefined;
 
@@ -72,7 +74,13 @@ function OpsConfigFieldRowImpl({ field, entry, canWrite, error, onChange, onClea
         <code className="break-all font-mono text-xs text-muted-foreground">{field.key}</code>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
           <StatusDot tone={dirty ? "brand" : copy.tone} className="text-xs text-muted-foreground">
-            {entry.cleared ? "Will be removed" : dirty ? "Edited — not saved" : copy.label}
+            {entry.cleared
+              ? "Will be removed"
+              : !dirty
+                ? copy.label
+                : emptied
+                  ? "Use the bin icon to remove this value"
+                  : "Edited — not saved"}
           </StatusDot>
         </div>
       </div>
@@ -151,7 +159,8 @@ function OpsConfigFieldRowImpl({ field, entry, canWrite, error, onChange, onClea
               >
                 <RotateCcw aria-hidden />
               </Button>
-            ) : editable && hasSaved ? (
+            ) : null}
+            {editable && hasSaved && (!dirty || emptied) ? (
               <Button
                 type="button"
                 variant="ghost"

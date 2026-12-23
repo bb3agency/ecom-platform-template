@@ -149,9 +149,10 @@ export function HeroSection({ deliveryEnabled = true }: HeroSectionProps) {
           <div className="relative lg:col-span-5">
             <div className="relative mx-auto aspect-[4/5] w-full max-w-md overflow-hidden rounded-[32px] bg-[#dbe8d8] shadow-[0_30px_80px_-30px_rgba(35,64,61,0.4)]">
               <Image
-                src="https://images.unsplash.com/photo-1610348725531-843dff563e2c?w=900&h=1125&fit=crop&q=80"
+                src="https://images.unsplash.com/photo-1610348725531-843dff563e2c?w=900&h=1125&fit=crop&q=80&auto=format"
                 alt="Fresh organic produce basket on a wooden farm table"
                 fill
+                unoptimized
                 priority
                 sizes="(max-width: 1024px) 100vw, 450px"
                 className="object-cover"

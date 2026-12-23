@@ -6,6 +6,7 @@ import { rolesGuard } from '@common/guards/roles.guard';
 import { idempotencyOnSend, idempotencyPreHandler } from '@common/idempotency/idempotency';
 import { routeRateLimitProfiles } from '@common/rate-limit/rate-limit-policies';
 import { loadShedGuard } from '@common/reliability/load-shed.guard';
+import { CSV_BYTE_ORDER_MARK } from '@common/security/csv-cell';
 import {
   analyticsCategoryBreakdownSchema,
   analyticsShippingProviderStatsSchema,
@@ -25,6 +26,9 @@ import {
 } from './analytics.schemas';
 import { AnalyticsService } from './analytics.service';
 
+/** The largest event the storefront sends (a product view with a long name) is about 1 KB. */
+const MAX_EVENT_BYTES = 8 * 1024;
+
 export async function registerAnalyticsRoutes(fastify: FastifyInstance): Promise<void> {
   const service = new AnalyticsService(fastify);
   const adminGuard = [jwtAuthGuard, rolesGuard(Role.ADMIN), loadShedGuard];
@@ -37,8 +41,10 @@ export async function registerAnalyticsRoutes(fastify: FastifyInstance): Promise
   fastify.post(
     '/api/v1/analytics/event',
     {
+      bodyLimit: MAX_EVENT_BYTES,
       schema: analyticsEventRecordSchema,
-      preHandler: [
+      // Before the limit, which counts by the customer.
+      preValidation: [
         // Optionally extract JWT if present — public route so never throw on missing token
         async (request: FastifyRequest) => {
           try {
@@ -49,23 +55,21 @@ export async function registerAnalyticsRoutes(fastify: FastifyInstance): Promise
         }
       ],
       config: {
-        rateLimit: routeRateLimitProfiles.cartOps
+        rateLimit: routeRateLimitProfiles.visitorEvent
       }
     },
     async (request, reply) => {
       const body = request.body as {
         eventType: string;
         sessionId: string;
-        userId?: string;
         payload?: Record<string, unknown>;
       };
-      // If authenticated, use the verified token subject — never trust body userId
-      const authenticatedUserId = (request as { user?: { sub?: string } }).user?.sub;
-      const resolvedUserId = authenticatedUserId ?? (body.userId ?? undefined);
+      // The user is the one the access token was verified for; the body does not name one.
+      const userId = (request as { user?: { sub?: string } }).user?.sub;
       const result = await service.recordEvent({
         eventType: body.eventType as AnalyticsEventType,
         sessionId: body.sessionId,
-        ...(resolvedUserId ? { userId: resolvedUserId } : {}),
+        ...(userId ? { userId } : {}),
         ...(body.payload ? { payload: body.payload } : {})
       });
       reply.status(201);
@@ -216,7 +220,7 @@ export async function registerAnalyticsRoutes(fastify: FastifyInstance): Promise
       const csv = await service.exportRevenueCsv(request.query as never);
       reply.header('content-type', 'text/csv; charset=utf-8');
       reply.header('content-disposition', 'attachment; filename="analytics-revenue.csv"');
-      return reply.send(csv);
+      return reply.send(CSV_BYTE_ORDER_MARK + csv);
     }
   );
 

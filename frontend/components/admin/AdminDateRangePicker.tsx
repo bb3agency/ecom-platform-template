@@ -12,6 +12,8 @@ import { cn } from "@/lib/utils";
 export interface DateRange {
   from: string; // YYYY-MM-DD
   to: string;   // YYYY-MM-DD
+  /** Name of the quick range these dates are for today. Absent when the dates themselves were picked. */
+  quick?: string;
 }
 
 interface AdminDateRangePickerProps {
@@ -31,16 +33,17 @@ interface AdminDateRangePickerProps {
 export const ALL_TIME_FROM = "2020-01-01";
 
 const QUICK = [
-  { label: "Today",       days: 0  },
-  { label: "Last 7 days", days: 6  },
-  { label: "Last 30 days",days: 29 },
-  { label: "Last 90 days",days: 89 },
-  { label: "All time",    days: -1 },
-] as const;
+  { name: "last-1",  label: "Today",        build: () => localDaysBack(0) },
+  { name: "last-7",  label: "Last 7 days",  build: () => localDaysBack(6) },
+  { name: "last-30", label: "Last 30 days", build: () => localDaysBack(29) },
+  { name: "last-90", label: "Last 90 days", build: () => localDaysBack(89) },
+  { name: "all",     label: "All time",     build: () => allTimeRange() },
+];
 
-function buildRange(days: number): DateRange {
-  if (days < 0) return allTimeRange();
-  return localDaysBack(days);
+/** The quick range called `name`, with its dates as of today; null for any other name. */
+export function quickRange(name: string | null): DateRange | null {
+  const quick = QUICK.find((q) => q.name === name);
+  return quick ? { ...quick.build(), quick: quick.name } : null;
 }
 
 function fmtDate(iso: string) {
@@ -50,7 +53,7 @@ function fmtDate(iso: string) {
 
 /** Everything up to today — used by "needs attention" links so counts match the list. */
 export function allTimeRange(): DateRange {
-  return { from: ALL_TIME_FROM, to: localDay() };
+  return { from: ALL_TIME_FROM, to: localDay(), quick: "all" };
 }
 
 export function isAllTimeRange(from: string): boolean {
@@ -107,7 +110,7 @@ export function rangeToISO(from: string, to: string) {
 
 /** Default — last 7 days */
 export function defaultDateRange(): DateRange {
-  return buildRange(6);
+  return localDaysBack(6);
 }
 
 // ─── Component ────────────────────────────────────────────────────────────────
@@ -124,9 +127,9 @@ export function AdminDateRangePicker({
   const [draftFrom, setDraftFrom] = useState(from);
   const [draftTo,   setDraftTo]   = useState(to);
 
-  function applyQuick(days: number) {
-    const r = buildRange(days);
-    onChange(r);
+  function applyQuick(name: string) {
+    const r = quickRange(name);
+    if (r) onChange(r);
     setOpen(false);
   }
 
@@ -201,13 +204,13 @@ export function AdminDateRangePicker({
               </p>
               <div className="grid grid-cols-2 gap-1.5">
                 {QUICK.map((q) => {
-                  const r       = buildRange(q.days);
+                  const r       = q.build();
                   const isActive = r.from === from && r.to === to;
                   return (
                     <button
                       key={q.label}
                       type="button"
-                      onClick={() => applyQuick(q.days)}
+                      onClick={() => applyQuick(q.name)}
                       className={cn(
                         "min-h-9 rounded-md px-2.5 py-1.5 text-sm font-medium transition-colors",
                         isActive

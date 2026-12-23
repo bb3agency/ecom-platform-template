@@ -24,3 +24,19 @@ export function parseOtpCodeInput(raw: string, fieldLabel = 'OTP'): string {
   }
   return normalized;
 }
+
+/**
+ * Call straight after a code matched. True while none of the counters has reached its limit and the
+ * stored value is still the one that was compared.
+ */
+export async function isMatchedOtpUsable(
+  redis: { get(key: string): Promise<string | null> },
+  otpKey: string,
+  compared: string,
+  limits: ReadonlyArray<{ key: string; max: number }>
+): Promise<boolean> {
+  for (const { key, max } of limits) {
+    if (Number((await redis.get(key)) ?? '0') >= max) return false;
+  }
+  return (await redis.get(otpKey)) === compared;
+}

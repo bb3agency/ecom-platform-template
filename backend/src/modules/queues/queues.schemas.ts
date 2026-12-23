@@ -60,7 +60,7 @@ export const opsQueuesDlqEntriesSchema = {
           items: {
             type: 'object',
             additionalProperties: false,
-            required: ['id', 'sourceQueue', 'jobName', 'jobId', 'errorMessage', 'failedAt', 'status', 'note'],
+            required: ['id', 'sourceQueue', 'jobName', 'jobId', 'errorMessage', 'failedAt', 'status', 'note', 'orderNumber'],
             properties: {
               id: jobText(200),
               sourceQueue: jobText(120),
@@ -69,7 +69,8 @@ export const opsQueuesDlqEntriesSchema = {
               errorMessage: jobText(500),
               failedAt: jobText(40),
               status: { type: 'string', enum: ['REPLAYABLE', 'IN_PROGRESS', 'DONE', 'GONE', 'NOT_ALLOWED'] },
-              note: { type: ['string', 'null'], maxLength: 300 }
+              note: { type: ['string', 'null'], maxLength: 300 },
+              orderNumber: { type: ['string', 'null'], maxLength: 100 }
             }
           }
         },

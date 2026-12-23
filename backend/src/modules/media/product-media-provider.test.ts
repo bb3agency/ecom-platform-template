@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   deleteHostedProductImage,
@@ -91,6 +94,61 @@ describe('product-media-provider', () => {
   it('throws when R2 is selected but config is missing', () => {
     setEnv({ MEDIA_STORAGE_PROVIDER: 'r2' });
     expect(() => getProductMediaStorage()).toThrow();
+  });
+
+  // ── Public base address that is not https:// (B5-1) ──────────────────────
+
+  it.each(['http://localhost:4101', 'cdn.example.com', 'https://'])(
+    'local storage stores the relative media path when the base address is %s',
+    async (base) => {
+      const root = mkdtempSync(path.join(tmpdir(), 'media-base-'));
+      try {
+        setEnv({ MEDIA_STORAGE_PROVIDER: 'local', MEDIA_STORAGE_ROOT: root, PUBLIC_STORE_URL: base });
+        const storage = getProductMediaStorage();
+        const image = { imageId: 'i', mime: 'image/png', content: Buffer.from('png') } as const;
+        const saved = [
+          await storage.saveProductImage({ productId: 'p', ...image }),
+          await storage.saveCategoryImage({ categoryId: 'c', ...image }),
+          await storage.saveGalleryImage(image)
+        ];
+        expect(saved.map((file) => file.publicUrl)).toEqual([
+          '/api/v1/media/products/p/i.png',
+          '/api/v1/media/categories/c/i.png',
+          '/api/v1/media/gallery/i/i.png'
+        ]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it('local storage uses an https:// base address', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'media-base-'));
+    try {
+      setEnv({ MEDIA_STORAGE_PROVIDER: 'local', MEDIA_STORAGE_ROOT: root, PUBLIC_STORE_URL: 'https://shop.example.com/' });
+      const saved = await getProductMediaStorage().saveGalleryImage({ imageId: 'i', mime: 'image/png', content: Buffer.from('png') });
+      expect(saved.publicUrl).toBe('https://shop.example.com/api/v1/media/gallery/i/i.png');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['R2_PUBLIC_BASE_URL', 'cdn.example.com'],
+    ['R2_PUBLIC_BASE_URL', 'http://cdn.example.com'],
+    ['MEDIA_CDN_BASE_URL', 'cdn.example.com']
+  ])('R2 storage is refused with a 422 that names %s when it is %s', (key, base) => {
+    setEnv({
+      MEDIA_STORAGE_PROVIDER: 'r2',
+      R2_ACCOUNT_ID: 'acct',
+      R2_ACCESS_KEY_ID: 'kid',
+      R2_SECRET_ACCESS_KEY: 'secret',
+      R2_BUCKET_NAME: 'bucket',
+      [key]: base
+    });
+    expect(() => getProductMediaStorage()).toThrow(
+      expect.objectContaining({ statusCode: 422, message: expect.stringContaining(`${key} must start with https://`) })
+    );
   });
 
   it('returns cached instance on repeated calls', () => {

@@ -18,6 +18,7 @@ import {
   getOtpChannelConfig,
   type OtpChannelConfigResponse,
 } from "@/lib/auth-api";
+import { customerCodeChannel } from "@/lib/customer-code-channel";
 import {
   getApiErrorMessage,
   getCustomerOtpErrorMessage,
@@ -63,6 +64,7 @@ function LoginPageContent() {
   const searchParams = useSearchParams();
   const setSession = useAuthStore((s) => s.setSession);
   const justReset = searchParams.get("reset") === "success";
+  const justChanged = searchParams.get("changed") === "success";
   const rawRedirect = searchParams.get("redirect") ?? "";
   // Same-origin paths only — rejects `/\evil.com`, `/<tab>/evil.com` (open redirect).
   const redirectTo = safeStorefrontRedirect(rawRedirect);
@@ -128,7 +130,7 @@ function LoginPageContent() {
     [redirectTo, router, setSession],
   );
 
-  const effectiveChannel = otpConfig?.channel ?? "sms";
+  const effectiveChannel = otpConfig ? customerCodeChannel(otpConfig) : "sms";
 
   const doSendOtp = useCallback(
     async (phone: string) => {
@@ -176,6 +178,7 @@ function LoginPageContent() {
       }
     } catch (err) {
       setError(getApiErrorMessage(err));
+      bumpTurnstileWidget(); // the token may have been used up by this request
     } finally {
       setChecking(false);
     }
@@ -236,6 +239,7 @@ function LoginPageContent() {
       await handleSuccess(session);
     } catch (err) {
       setError(getApiErrorMessage(err));
+      bumpTurnstileWidget(); // the token was used up by this request
     }
   });
 
@@ -258,8 +262,14 @@ function LoginPageContent() {
   return (
     <div className="flex flex-col gap-6 p-5 sm:gap-8 sm:p-8 lg:p-12">
       {justReset && (
-        <p className="rounded-2xl border border-border bg-secondary px-4 py-3 text-sm font-medium text-primary">
+        <p role="status" className="rounded-2xl border border-border bg-secondary px-4 py-3 text-sm font-medium text-primary">
           Password reset successful. Please sign in with your new password.
+        </p>
+      )}
+
+      {justChanged && (
+        <p role="status" className="rounded-2xl border border-border bg-secondary px-4 py-3 text-sm font-medium text-primary">
+          Your sign-in details have been updated. Please sign in again.
         </p>
       )}
 
@@ -274,7 +284,7 @@ function LoginPageContent() {
 
       {/* ── Step 1: identifier ─────────────────────────────────────────────── */}
       {step.kind === "identifier" && (
-        <form onSubmit={handleContinue} className="grid gap-5">
+        <form method="post" onSubmit={handleContinue} className="grid gap-5">
           <div className="grid gap-1.5">
             <label htmlFor="identifier" className="text-sm font-bold text-primary">
               Mobile or Email
@@ -286,10 +296,12 @@ function LoginPageContent() {
               autoFocus
               placeholder="9876543210 or name@email.com"
               className={inputCls}
+              aria-invalid={identifierForm.formState.errors.identifier ? true : undefined}
+              aria-describedby={identifierForm.formState.errors.identifier ? "identifier-error" : undefined}
               {...identifierForm.register("identifier")}
             />
             {identifierForm.formState.errors.identifier && (
-              <p className="text-xs font-bold text-red-500">
+              <p id="identifier-error" className="text-xs font-bold text-red-500">
                 {identifierForm.formState.errors.identifier.message}
               </p>
             )}
@@ -324,11 +336,13 @@ function LoginPageContent() {
 
       {/* ── Step 2a: OTP ───────────────────────────────────────────────────── */}
       {step.kind === "otp" && (
-        <form onSubmit={handleVerifyOtp} className="grid gap-5">
+        <form method="post" onSubmit={handleVerifyOtp} className="grid gap-5">
           {/* Summary row */}
           <div className="flex items-center justify-between rounded-2xl border border-border bg-secondary px-4 py-3">
             <div>
-              <p className="text-xs font-medium text-muted-foreground">OTP sent to</p>
+              <p className="text-xs font-medium text-muted-foreground">
+                {effectiveChannel === "email" ? "Signing in as" : "OTP sent to"}
+              </p>
               <p className="text-sm font-bold text-primary">{step.phone}</p>
             </div>
             <button type="button" onClick={goBack} className="ml-3 shrink-0 text-xs font-bold text-accent hover:text-primary">
@@ -336,8 +350,14 @@ function LoginPageContent() {
             </button>
           </div>
 
+          {effectiveChannel === "email" && (
+            <p className="text-sm font-medium text-primary">
+              We sent the code to the email address on your account.
+            </p>
+          )}
+
           {info && (
-            <p className="text-xs font-bold text-success">{info}</p>
+            <p className="text-xs font-bold text-success" role="status">{info}</p>
           )}
 
           <div className="grid gap-1.5">
@@ -352,10 +372,12 @@ function LoginPageContent() {
               maxLength={6}
               autoFocus
               className="h-12 w-full rounded-full border border-border bg-muted px-4 text-center text-lg font-bold tracking-[0.5em] text-primary focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+              aria-invalid={otpForm.formState.errors.otp ? true : undefined}
+              aria-describedby={otpForm.formState.errors.otp ? "otp-error" : undefined}
               {...otpForm.register("otp")}
             />
             {otpForm.formState.errors.otp && (
-              <p className="text-xs font-bold text-red-500">{otpForm.formState.errors.otp.message}</p>
+              <p id="otp-error" className="text-xs font-bold text-red-500">{otpForm.formState.errors.otp.message}</p>
             )}
           </div>
 
@@ -394,7 +416,7 @@ function LoginPageContent() {
 
       {/* ── Step 2b: password ──────────────────────────────────────────────── */}
       {step.kind === "password" && (
-        <form onSubmit={handlePasswordLogin} className="grid gap-5">
+        <form method="post" onSubmit={handlePasswordLogin} className="grid gap-5">
           {/* Summary row */}
           <div className="flex items-center justify-between rounded-2xl border border-border bg-secondary px-4 py-3">
             <div>
@@ -416,15 +438,18 @@ function LoginPageContent() {
               autoComplete="current-password"
               autoFocus
               className={inputCls}
+              aria-invalid={passwordForm.formState.errors.password ? true : undefined}
+              aria-describedby={passwordForm.formState.errors.password ? "password-error" : undefined}
               {...passwordForm.register("password")}
             />
             {passwordForm.formState.errors.password && (
-              <p className="text-xs font-bold text-red-500">{passwordForm.formState.errors.password.message}</p>
+              <p id="password-error" className="text-xs font-bold text-red-500">{passwordForm.formState.errors.password.message}</p>
             )}
           </div>
 
           <TurnstileChallenge
             siteKey={turnstileSiteKey}
+            key={widgetKey}
             onTokenChange={onTurnstileTokenChange}
             onLoadError={setTurnstileLoadError}
           />

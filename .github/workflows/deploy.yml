@@ -17,12 +17,8 @@ on:
     branches:
       - main
       - master
-  workflow_dispatch:
-    inputs:
-      commit_sha:
-        description: "Git SHA to deploy (default: HEAD of main on VPS after pull)"
-        required: false
-        type: string
+  # Deploys the newest commit on main. To roll back, revert the commit on main.
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -59,7 +55,7 @@ jobs:
       - name: Sync monorepo root via git pull
         env:
           VPS_CLIENT_PATH: ${{ secrets.VPS_CLIENT_PATH }}
-          COMMIT_SHA: ${{ github.event.workflow_run.head_sha || inputs.commit_sha || github.sha }}
+          COMMIT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           set -euo pipefail
           # Resolve the monorepo root from VPS_CLIENT_PATH. For a layout like
@@ -94,7 +90,7 @@ jobs:
       - name: Deploy backend locally via vps-deploy.sh
         env:
           VPS_CLIENT_PATH: ${{ secrets.VPS_CLIENT_PATH }}
-          COMMIT_SHA: ${{ github.event.workflow_run.head_sha || inputs.commit_sha || github.sha }}
+          COMMIT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
           # Keep the live nginx vhost in step with nginx/client.conf.template on every
           # deploy. Without this the deploy only LOGS drift, so an edge-config fix can
           # merge, deploy green, and still not be live — exactly how the admin upload
@@ -111,6 +107,8 @@ jobs:
 
   deploy-frontend:
     name: Deploy Frontend to Hetzner VPS
+    # A new storefront must not go live against a backend whose deploy failed.
+    needs: deploy-backend
     runs-on: ${{ vars.VPS_RUNNER_LABEL || 'self-hosted' }}
     if: |
       vars.VPS_DEPLOY_ENABLED == 'true' &&
@@ -134,7 +132,7 @@ jobs:
       - name: Sync monorepo root via git pull
         env:
           VPS_FRONTEND_PATH: ${{ secrets.VPS_FRONTEND_PATH }}
-          COMMIT_SHA: ${{ github.event.workflow_run.head_sha || inputs.commit_sha || github.sha }}
+          COMMIT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           set -euo pipefail
           # Resolves the monorepo root from VPS_FRONTEND_PATH. For a layout like
@@ -167,7 +165,7 @@ jobs:
         env:
           VPS_CLIENT_PATH: ${{ secrets.VPS_CLIENT_PATH }}
           VPS_FRONTEND_PATH: ${{ secrets.VPS_FRONTEND_PATH }}
-          COMMIT_SHA: ${{ github.event.workflow_run.head_sha || inputs.commit_sha || github.sha }}
+          COMMIT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           set -euo pipefail
           echo "=== Pre-deploy checks ==="
@@ -212,7 +210,7 @@ jobs:
             echo ""
             echo "=== Deployment Info ==="
             echo "PM2 Process: $PM2_NAME"
-            echo "Commit SHA:  ${{ github.event.workflow_run.head_sha || inputs.commit_sha || github.sha }}"
+            echo "Commit SHA:  ${{ github.event.workflow_run.head_sha || github.sha }}"
             echo "Timestamp:   $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
             pm2 describe "$PM2_NAME" 2>/dev/null || echo "PM2 process details unavailable"
           else

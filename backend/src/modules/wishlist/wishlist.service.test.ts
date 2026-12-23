@@ -96,6 +96,18 @@ describe('WishlistService', () => {
                 gstRatePercent: 5,
                 isActive: true,
                 inventory: { quantity: 12 }
+              },
+              {
+                id: 'var_2',
+                name: '1kg',
+                sku: 'LAD-1000',
+                price: 57900,
+                compareAtPrice: null,
+                weight: 1000,
+                hsnCode: null,
+                gstRatePercent: 5,
+                isActive: true,
+                inventory: { quantity: 3 }
               }
             ]
           }
@@ -113,6 +125,9 @@ describe('WishlistService', () => {
         $transaction: vi.fn().mockResolvedValue(tx),
         storeSettings: {
           findUnique: vi.fn().mockResolvedValue({ reviewsEnabled: true })
+        },
+        cartReservation: {
+          groupBy: vi.fn().mockResolvedValue([{ variantId: 'var_2', _sum: { quantity: 3 } }])
         },
         review: {
           groupBy: vi.fn().mockResolvedValue([
@@ -138,6 +153,8 @@ describe('WishlistService', () => {
     expect(item.product.reviewCount).toBe(8);
     // Inventory must never leak through the serializer.
     expect(item.product.variants[0]).not.toHaveProperty('inventory');
+    // Each size says whether it can be bought; the 3 units of the second one are in other carts.
+    expect(item.product.variants.map((variant) => variant.inStock)).toEqual([true, false]);
   });
 
   it('returns zero review aggregates when reviews are disabled', async () => {
@@ -183,6 +200,7 @@ describe('WishlistService', () => {
         wishlistItem: { findMany: vi.fn(), count: vi.fn() },
         $transaction: vi.fn().mockResolvedValue(tx),
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ reviewsEnabled: false }) },
+        cartReservation: { groupBy: vi.fn().mockResolvedValue([]) },
         review: { groupBy }
       }
     } as unknown as FastifyInstance);

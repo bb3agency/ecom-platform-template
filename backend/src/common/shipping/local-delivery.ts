@@ -9,11 +9,9 @@ import type { PrismaClient } from '@prisma/client';
  * serviceability calls, no rate quotes, no shipment booking, no webhooks. The merchant
  * advances the status manually from the admin panel.
  *
- * This module answers only "is this pincode locally deliverable, and at what fee". WHICH
- * items go local is decided by ./local-delivery-split.ts, because a product can be flagged
- * `isLocalDeliveryOnly`. The one case where a whitelisted pincode still touches a courier is
- * a SPLIT cart: flagged items become a LOCAL order and the remaining items become a separate
- * courier order, rated on those items alone.
+ * This module answers only "is this pincode locally deliverable, and at what fee". What that
+ * means for the cart is decided by ./local-delivery-split.ts, because a product can be flagged
+ * `isLocalDeliveryOnly`. A cart is never split: a whitelisted pincode makes the whole order LOCAL.
  *
  * Fee model: each whitelisted pincode may carry its own fee; a pincode without an
  * explicit fee falls back to the store-wide default (₹20). One optional
@@ -69,8 +67,8 @@ export function parseLocalDeliveryPincodes(raw: unknown): LocalDeliveryPincode[]
 }
 
 /**
- * Loads the merchant's local delivery configuration. Fail-safe: any read error
- * returns a disabled config so the courier path proceeds exactly as before.
+ * Loads the merchant's local delivery configuration: off when there is no settings row yet. A
+ * failed read throws, because "off, no pincodes" would tell shoppers and the settings page a wrong thing.
  */
 export async function resolveLocalDeliverySettings(
   prisma: Pick<PrismaClient, 'storeSettings'>
@@ -82,43 +80,39 @@ export async function resolveLocalDeliverySettings(
     freeAbovePaise: null,
     estimatedDays: LOCAL_DELIVERY_DEFAULT_ESTIMATED_DAYS
   };
-  try {
-    const settings = (await prisma.storeSettings.findUnique({
-      where: { singletonKey: 'default' },
-      select: {
-        localDeliveryEnabled: true,
-        localDeliveryPincodes: true,
-        localDeliveryDefaultFeePaise: true,
-        localDeliveryFreeAbovePaise: true,
-        localDeliveryEstimatedDays: true
-      }
-    })) as {
-      localDeliveryEnabled?: boolean;
-      localDeliveryPincodes?: unknown;
-      localDeliveryDefaultFeePaise?: number;
-      localDeliveryFreeAbovePaise?: number | null;
-      localDeliveryEstimatedDays?: number;
-    } | null;
-    if (!settings) return disabled;
-    return {
-      enabled: settings.localDeliveryEnabled ?? false,
-      pincodes: parseLocalDeliveryPincodes(settings.localDeliveryPincodes),
-      defaultFeePaise:
-        typeof settings.localDeliveryDefaultFeePaise === 'number' && settings.localDeliveryDefaultFeePaise >= 0
-          ? settings.localDeliveryDefaultFeePaise
-          : LOCAL_DELIVERY_DEFAULT_FEE_PAISE,
-      freeAbovePaise:
-        typeof settings.localDeliveryFreeAbovePaise === 'number' && settings.localDeliveryFreeAbovePaise > 0
-          ? settings.localDeliveryFreeAbovePaise
-          : null,
-      estimatedDays:
-        typeof settings.localDeliveryEstimatedDays === 'number' && settings.localDeliveryEstimatedDays >= 1
-          ? settings.localDeliveryEstimatedDays
-          : LOCAL_DELIVERY_DEFAULT_ESTIMATED_DAYS
-    };
-  } catch {
-    return disabled;
-  }
+  const settings = (await prisma.storeSettings.findUnique({
+    where: { singletonKey: 'default' },
+    select: {
+      localDeliveryEnabled: true,
+      localDeliveryPincodes: true,
+      localDeliveryDefaultFeePaise: true,
+      localDeliveryFreeAbovePaise: true,
+      localDeliveryEstimatedDays: true
+    }
+  })) as {
+    localDeliveryEnabled?: boolean;
+    localDeliveryPincodes?: unknown;
+    localDeliveryDefaultFeePaise?: number;
+    localDeliveryFreeAbovePaise?: number | null;
+    localDeliveryEstimatedDays?: number;
+  } | null;
+  if (!settings) return disabled;
+  return {
+    enabled: settings.localDeliveryEnabled ?? false,
+    pincodes: parseLocalDeliveryPincodes(settings.localDeliveryPincodes),
+    defaultFeePaise:
+      typeof settings.localDeliveryDefaultFeePaise === 'number' && settings.localDeliveryDefaultFeePaise >= 0
+        ? settings.localDeliveryDefaultFeePaise
+        : LOCAL_DELIVERY_DEFAULT_FEE_PAISE,
+    freeAbovePaise:
+      typeof settings.localDeliveryFreeAbovePaise === 'number' && settings.localDeliveryFreeAbovePaise > 0
+        ? settings.localDeliveryFreeAbovePaise
+        : null,
+    estimatedDays:
+      typeof settings.localDeliveryEstimatedDays === 'number' && settings.localDeliveryEstimatedDays >= 1
+        ? settings.localDeliveryEstimatedDays
+        : LOCAL_DELIVERY_DEFAULT_ESTIMATED_DAYS
+  };
 }
 
 export type LocalDeliveryQuote = {

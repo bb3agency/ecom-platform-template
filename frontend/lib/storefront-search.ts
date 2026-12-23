@@ -11,6 +11,8 @@ export interface StorefrontSearchResults {
   products: Product[];
   categories: ProductCategory[];
   productTotal: number;
+  /** The product search itself failed, so an empty list does not mean that nothing matches. */
+  failed?: boolean;
 }
 
 export function emptyStorefrontSearchResults(): StorefrontSearchResults {
@@ -76,6 +78,7 @@ export async function searchStorefrontCatalog(
       productTotal: productsPayload
         ? extractProductTotal(productsPayload, products.length)
         : 0,
+      failed: productsResult.status === "rejected",
     };
   } catch (error) {
     if (options.signal?.aborted) {

@@ -188,9 +188,7 @@ async function main() {
     ...(candidateOrderId ? [`/api/v1/admin/orders/${candidateOrderId}`] : []),
     '/api/v1/admin/coupons?page=1&limit=20',
     '/api/v1/admin/coupons/analytics?page=1&limit=20',
-    ...((process.env.FEATURE_REVIEWS_ENABLED ?? 'false').toLowerCase() === 'true'
-      ? ['/api/v1/admin/reviews?page=1&limit=20']
-      : []),
+    '/api/v1/admin/reviews?page=1&limit=20',
     '/api/v1/admin/settings/store',
     '/api/v1/admin/settings/notifications',
     '/api/v1/admin/settings/inventory',

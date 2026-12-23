@@ -105,9 +105,11 @@ allow 2c0f:f248::/32;
 deny all;
 EOF
 ```
-Include it inside the proxied site's `443` server block, e.g. after the `listen [::]:443 ssl;` line. Result: Cloudflare IPs → 200, raw-IP browsers → 403.
+Turn it on for one site with `sudo ln -s /etc/nginx/snippets/cloudflare-only.conf /etc/nginx/snippets/<domain>-cloudflare-only.conf`: the site's `443` server block includes every `/etc/nginx/snippets/<domain>-*.conf`. Result: Cloudflare IPs → 200, raw-IP browsers → 403.
 
-> ⚠️ This edit lives in the **rendered** Nginx config. A redeploy that re-renders from `client.conf.template` drops it. Either re-apply, or bake the `include` into the template (recommended — see §6).
+> ⚠️ This version of the file only fits while Nginx does not restore the visitor's address. Once `CLIENT_VPS_SETUP_GUIDE.md` §11.2 is in place (it makes the rate limits count visitors instead of Cloudflare), use the one-line version of the lock from its step 3: this one would refuse every visitor.
+
+> ⚠️ Do not edit the site's Nginx file itself: every deploy replaces it with the rendered `client.conf.template`. Files in `/etc/nginx/snippets/` are kept.
 
 ---
 
@@ -209,7 +211,7 @@ Push-to-deploy uses a **self-hosted runner per client repo**, each in its own di
 ## 8. Maintenance
 
 - **Cert renewal:** `certbot.timer` auto-renews. Because we use `certonly` (not `--nginx`), ensure a deploy hook reloads Nginx: `--deploy-hook "systemctl reload nginx"` (or a script in `/etc/letsencrypt/renewal-hooks/deploy/`).
-- **Cloudflare IP ranges:** rarely change; refresh `/etc/nginx/snippets/cloudflare-only.conf` from <https://www.cloudflare.com/ips/> if origin-locked sites start 403'ing legitimate CF traffic.
+- **Cloudflare IP ranges:** rarely change; refresh `/etc/nginx/snippets/cloudflare-only.conf` (or, with `CLIENT_VPS_SETUP_GUIDE.md` §11.2 in place, `/etc/nginx/conf.d/cloudflare-real-ip.conf`) from <https://www.cloudflare.com/ips/> if origin-locked sites start 403'ing legitimate CF traffic.
 - **Capacity:** watch `free -h` and `df -h`; the canonical thresholds are in `docs/CLIENT_VPS_SETUP_GUIDE.md` §2.
 
 ---

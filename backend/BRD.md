@@ -599,7 +599,7 @@ Invoice PDF generation is executed asynchronously in backend workers using a tem
 Notifications are never sent synchronously within an HTTP request. All notifications are dispatched via BullMQ background queues after the triggering action completes.
 
 **BR-NOTIF-02 — Retry on failure**
-A failed notification attempt is retried up to 3 times with exponential backoff (2s, 4s, 8s). After 3 failures, the job moves to the dead-letter queue and a `NotificationLog` record is created with the error message.
+A failed notification is tried up to 8 times with exponential backoff (5 s to about 5 min, about 10 minutes in all). After the last failure, the job moves to the dead-letter queue and a `NotificationLog` record is created with the error message.
 
 **BR-NOTIF-03 — Every attempt is logged**
 Every notification attempt — success or failure — creates a `NotificationLog` record containing the channel, recipient, template name, status, provider, and provider response.
@@ -621,8 +621,8 @@ These features are built into the template but can be switched on or off per cli
 
 | Feature | Default | Toggle Variable | When to Enable |
 |---|---|---|---|
-| Promo / Coupon Codes | OFF | `FEATURE_COUPONS_ENABLED` | Enable when client wants to run promotional campaigns |
-| Product Reviews & Ratings | OFF | `FEATURE_REVIEWS_ENABLED` | Enable when storefront reviews module is activated |
+| Promo / Coupon Codes | OFF | Admin → Coupons (merchant toggle) | Enable when client wants to run promotional campaigns |
+| Product Reviews & Ratings | OFF | Admin → Settings (merchant toggle) | Enable when the client wants product reviews |
 | Wishlist | OFF | `FEATURE_WISHLIST_ENABLED` | Enable for higher-intent categories and repeat browsing |
 | Email Notifications | **ON** | `NOTIFY_EMAIL_ENABLED` | Always on — disable only without a valid domain email |
 | SMS Notifications | OFF | `NOTIFY_SMS_ENABLED` | Enable after configuring MSG91 or Fast2SMS credentials in Ops UI; single primary channel enforced in admin notification settings |

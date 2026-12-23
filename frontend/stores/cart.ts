@@ -1,9 +1,10 @@
 "use client";
 
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
 import type { Cart, CartLineItem } from "@/types/cart";
 import { STORAGE_PREFIX } from "@/lib/constants";
+import { safeStorage } from "@/lib/safe-storage";
 
 interface CartState {
   cart: Cart | null;
@@ -19,6 +20,9 @@ interface CartState {
    * Never persisted (see `partialize`), so it always starts false after a reload.
    */
   isServerSynced: boolean;
+  /** The last background `GET /cart` failed; with `isServerSynced` false, offer to try again. */
+  syncFailed: boolean;
+  setSyncFailed: (syncFailed: boolean) => void;
   /**
    * Counts cart writes (`setCart`, `clearCart`). A background read notes it before it
    * starts and passes it to `applySyncedCart`, so its older snapshot is dropped when a
@@ -43,6 +47,8 @@ export const useCartStore = create<CartState>()(
       items: [],
       pendingMerge: false,
       isServerSynced: false,
+      syncFailed: false,
+      setSyncFailed: (syncFailed) => set({ syncFailed }),
       cartRevision: 0,
       // Every caller of setCart is handling a real server cart response, so this is the
       // one place that marks the rehydrated snapshot as superseded.
@@ -74,6 +80,7 @@ export const useCartStore = create<CartState>()(
     {
       name: `${STORAGE_PREFIX}-cart`,
       version: 2,
+      storage: createJSONStorage(() => safeStorage),
       // `isServerSynced` (and `cartRevision`) is session state, not cart data — persisting it would defeat
       // the whole point of the stale-snapshot guard.
       partialize: (state) => ({

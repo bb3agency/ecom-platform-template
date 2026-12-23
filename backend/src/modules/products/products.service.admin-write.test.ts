@@ -1,5 +1,9 @@
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
+import { resetProductMediaStorageCache } from '@modules/media/product-media-provider';
 import { ProductsService } from './products.service';
 
 function makeBaseFastify(overrides: Record<string, unknown> = {}): FastifyInstance {
@@ -18,10 +22,16 @@ function makeBaseFastify(overrides: Record<string, unknown> = {}): FastifyInstan
         deleteMany: vi.fn().mockResolvedValue({ count: 0 })
       },
       cartReservation: {
-        deleteMany: vi.fn().mockResolvedValue({ count: 0 })
+        deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+        count: vi.fn().mockResolvedValue(0)
       },
+      $queryRaw: vi.fn().mockResolvedValue([]),
       category: {
-        findUnique: vi.fn().mockResolvedValue({ id: 'cat_1' })
+        findUnique: vi.fn().mockResolvedValue({ id: 'cat_1' }),
+        count: vi.fn().mockResolvedValue(0)
+      },
+      productImage: {
+        count: vi.fn().mockResolvedValue(0)
       },
       storeSettings: {
         findUnique: vi.fn().mockResolvedValue({ defaultLowStockThreshold: 5 })
@@ -32,7 +42,7 @@ function makeBaseFastify(overrides: Record<string, unknown> = {}): FastifyInstan
         findUnique: vi.fn().mockResolvedValue(null),
         updateMany: vi.fn().mockResolvedValue({ count: 1 })
       },
-      inventoryAdjustment: { create: vi.fn() },
+      inventoryAdjustment: { findUnique: async () => null, create: vi.fn() },
       user: { findUnique: vi.fn().mockResolvedValue(null) },
       // Callback form (stock writes run inside a transaction) and array form.
       $transaction: vi.fn(async (arg: unknown) =>
@@ -90,7 +100,7 @@ describe('ProductsService adminCreateProduct', () => {
     ).rejects.toMatchObject({ statusCode: 404 });
   });
 
-  it('returns existing product when slug already exists (idempotent)', async () => {
+  it('answers 409 and changes nothing when an active product has the slug (ORD-3)', async () => {
     const existingProduct = {
       id: 'prod_1',
       slug: 'tshirt',
@@ -116,15 +126,18 @@ describe('ProductsService adminCreateProduct', () => {
     (fastify.prisma.category as unknown as { findUnique: ReturnType<typeof vi.fn> }).findUnique = vi.fn().mockResolvedValue({ id: 'cat_1' });
 
     const service = new ProductsService(fastify);
-    const result = await service.adminCreateProduct({
-      name: 'T-Shirt',
-      slug: 'tshirt',
-      description: 'desc',
-      categoryId: 'cat_1'
-    });
+    await expect(
+      service.adminCreateProduct({
+        name: 'Another shirt',
+        slug: 'tshirt',
+        description: 'other',
+        categoryId: 'cat_1',
+        variants: [{ sku: 'NEW', name: 'Default', price: 100 }]
+      })
+    ).rejects.toMatchObject({ statusCode: 409, message: 'A product with this slug already exists' });
 
-    expect(result).toMatchObject({ id: 'prod_1', slug: 'tshirt' });
     expect((fastify.prisma.product as unknown as { create: ReturnType<typeof vi.fn> }).create).not.toHaveBeenCalled();
+    expect((fastify.prisma.product as unknown as { update: ReturnType<typeof vi.fn> }).update).not.toHaveBeenCalled();
   });
 
   it('reactivates an existing inactive product when slug matches instead of creating duplicate', async () => {
@@ -183,7 +196,43 @@ describe('ProductsService adminCreateProduct', () => {
     expect((fastify.prisma.product as unknown as { create: ReturnType<typeof vi.fn> }).create).not.toHaveBeenCalled();
   });
 
-  it('updates existing product attributes on idempotent create when slug matches', async () => {
+  it.each([
+    ['a size', { variants: [{ sku: 'TSHIRT-NEW', name: '1kg', price: 55000, quantity: 20 }] }],
+    ['a photo', { images: [{ url: 'https://img.test/1.jpg', altText: 'alt', sortOrder: 0 }] }]
+  ])('refuses to restore an inactive product when %s is sent with it, and changes nothing (PX-1)', async (_what, extra) => {
+    const fastify = makeBaseFastify();
+    const product = fastify.prisma.product as unknown as Record<string, ReturnType<typeof vi.fn>>;
+    product.findUnique = vi.fn().mockResolvedValue({
+      id: 'prod_1',
+      slug: 'tshirt',
+      name: 'T-Shirt',
+      description: 'desc',
+      categoryId: 'cat_1',
+      tags: [],
+      isActive: false,
+      images: [],
+      variants: []
+    });
+
+    await expect(
+      new ProductsService(fastify).adminCreateProduct({
+        name: 'Another shirt',
+        slug: 'tshirt',
+        description: 'other',
+        categoryId: 'cat_1',
+        isActive: true,
+        ...extra
+      })
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      message:
+        'A deactivated or draft product already uses this address. Open it to change or restore it, or choose another address.'
+    });
+    expect(product.update).not.toHaveBeenCalled();
+    expect(product.create).not.toHaveBeenCalled();
+  });
+
+  it('updates the attributes of a deactivated product when it is created again by slug', async () => {
     const existingProduct = {
       id: 'prod_1',
       slug: 'tshirt',
@@ -193,7 +242,7 @@ describe('ProductsService adminCreateProduct', () => {
       tags: [],
       attributes: {},
       isFeatured: false,
-      isActive: true,
+      isActive: false,
       metaTitle: null,
       metaDescription: null,
       category: { id: 'cat_1' },
@@ -370,6 +419,28 @@ describe('ProductsService adminUpdateProduct', () => {
     });
   });
 
+  it('returns inactive variants and their stock figures after an update (ADM-12)', async () => {
+    const updated = {
+      id: 'prod_1',
+      category: {},
+      images: [],
+      variants: [{ id: 'v2', isActive: false, inventory: { quantity: 3, lowStockThreshold: 5 } }]
+    };
+    const fastify = makeBaseFastify();
+    const readBack = vi.fn().mockResolvedValue(updated);
+    Object.assign(fastify.prisma.product, {
+      findUnique: vi.fn().mockResolvedValue({ id: 'prod_1', updatedAt: new Date() }),
+      findUniqueOrThrow: readBack
+    });
+
+    const service = new ProductsService(fastify);
+    expect(await service.adminUpdateProduct('prod_1', { name: 'Updated' })).toEqual(updated);
+
+    const variants = (readBack.mock.calls[0]?.[0] as { include: { variants: Record<string, unknown> } }).include.variants;
+    expect(variants).not.toHaveProperty('where');
+    expect(variants.include).toEqual({ inventory: { select: { quantity: true, lowStockThreshold: true } } });
+  });
+
   it('throws 400 when product attributes contain invalid HSN', async () => {
     const existing = { id: 'prod_1', updatedAt: new Date() };
     const fastify = makeBaseFastify();
@@ -422,7 +493,7 @@ describe('ProductsService adminDeleteProduct', () => {
     expect(result).toMatchObject({ message: 'Product deactivated' });
   });
 
-  it('purges cart lines and reservations for all variants on deactivation', async () => {
+  it('purges the cart lines of all variants on deactivation and leaves their stock holds to lapse', async () => {
     const existing = { id: 'prod_1', isActive: true };
     const fastify = makeBaseFastify();
     (fastify.prisma.product as unknown as { findUnique: ReturnType<typeof vi.fn> }).findUnique = vi.fn().mockResolvedValue(existing);
@@ -433,18 +504,19 @@ describe('ProductsService adminDeleteProduct', () => {
     const service = new ProductsService(fastify);
     await service.adminDeleteProduct('prod_1');
 
-    // Deactivated product must disappear from live carts (lines + stock reservations).
+    // The product must disappear from live carts. A hold may belong to a payment that is open now,
+    // and is what stops the product from being deleted meanwhile (STK2-3).
     expect((fastify.prisma as unknown as { cartItem: { deleteMany: ReturnType<typeof vi.fn> } }).cartItem.deleteMany)
       .toHaveBeenCalledWith({ where: { variantId: { in: ['v1', 'v2'] } } });
     expect((fastify.prisma as unknown as { cartReservation: { deleteMany: ReturnType<typeof vi.fn> } }).cartReservation.deleteMany)
-      .toHaveBeenCalledWith({ where: { variantId: { in: ['v1', 'v2'] } } });
+      .not.toHaveBeenCalled();
   });
 });
 
 // ── adminUpdateProductVariant deactivation ───────────────────────────────────
 
 describe('ProductsService adminUpdateProductVariant deactivation', () => {
-  it('purges cart lines and reservations when a variant is deactivated', async () => {
+  it('purges the cart lines of a deactivated variant and leaves its stock holds to lapse', async () => {
     const fastify = makeBaseFastify();
     const variant = { id: 'v1', productId: 'prod_1', isActive: true, price: 1000, compareAtPrice: null, updatedAt: new Date(), inventory: null };
     (fastify.prisma.productVariant as unknown as { findFirst: ReturnType<typeof vi.fn> }).findFirst = vi.fn().mockResolvedValue(variant);
@@ -457,7 +529,23 @@ describe('ProductsService adminUpdateProductVariant deactivation', () => {
     expect((fastify.prisma as unknown as { cartItem: { deleteMany: ReturnType<typeof vi.fn> } }).cartItem.deleteMany)
       .toHaveBeenCalledWith({ where: { variantId: 'v1' } });
     expect((fastify.prisma as unknown as { cartReservation: { deleteMany: ReturnType<typeof vi.fn> } }).cartReservation.deleteMany)
-      .toHaveBeenCalledWith({ where: { variantId: 'v1' } });
+      .not.toHaveBeenCalled();
+  });
+
+  it('stores null when weight and box sizes are cleared (ADM-1, ADM-2)', async () => {
+    const fastify = makeBaseFastify();
+    const variant = { id: 'v1', productId: 'prod_1', isActive: true, price: 1000, compareAtPrice: null, updatedAt: new Date(), inventory: null };
+    const updateFn = vi.fn().mockResolvedValue(variant);
+    Object.assign(fastify.prisma.productVariant, {
+      findFirst: vi.fn().mockResolvedValue(variant),
+      update: updateFn,
+      findUniqueOrThrow: vi.fn().mockResolvedValue(variant)
+    });
+
+    const cleared = { weight: null, packageLengthCm: null, packageWidthCm: null, packageHeightCm: null };
+    await new ProductsService(fastify).adminUpdateProductVariant('prod_1', 'v1', cleared);
+
+    expect(updateFn).toHaveBeenCalledWith({ where: { id: 'v1' }, data: cleared });
   });
 
   it('does NOT purge cart lines on a regular (non-deactivating) update', async () => {
@@ -472,6 +560,142 @@ describe('ProductsService adminUpdateProductVariant deactivation', () => {
 
     expect((fastify.prisma as unknown as { cartItem: { deleteMany: ReturnType<typeof vi.fn> } }).cartItem.deleteMany)
       .not.toHaveBeenCalled();
+  });
+});
+
+describe('ProductsService adminUpdateCategory image', () => {
+  it('keeps the old image file when the edit is refused, and removes it once the edit is stored (JADM-9)', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'category-image-'));
+    vi.stubEnv('MEDIA_STORAGE_ROOT', root);
+    vi.stubEnv('CLIENT_ID', 'client');
+    vi.stubEnv('MEDIA_STORAGE_PROVIDER', 'local');
+    resetProductMediaStorageCache();
+    try {
+      const file = path.join(root, 'client', 'categories', 'cat_1', 'a.webp');
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, 'image');
+
+      const fastify = makeBaseFastify();
+      const imageUrl = '/api/v1/media/categories/cat_1/a.webp';
+      const updateMany = vi
+        .fn()
+        .mockRejectedValueOnce(Object.assign(new Error('Unique constraint failed'), { code: 'P2002' }))
+        .mockResolvedValue({ count: 1 });
+      Object.assign(fastify.prisma.category, {
+        findUnique: vi.fn().mockResolvedValue({ id: 'cat_1', slug: 'old', imageUrl, updatedAt: new Date() }),
+        findUniqueOrThrow: vi.fn().mockResolvedValue({ id: 'cat_1', slug: 'taken', imageUrl: null }),
+        update: undefined,
+        updateMany
+      });
+      const service = new ProductsService(fastify);
+
+      const edit = () => service.adminUpdateCategory('cat_1', { slug: 'taken', imageUrl: null });
+      await expect(edit()).rejects.toMatchObject({ statusCode: 409 });
+      expect(existsSync(file)).toBe(true);
+      await edit();
+      expect(existsSync(file)).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      resetProductMediaStorageCache();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('ProductsService category image storage', () => {
+  const oldImage = '/api/v1/media/categories/cat_1/old.webp';
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    'base64'
+  );
+
+  /** One category row that writes change, and a real local storage folder holding its image. */
+  async function withCategory(
+    run: (ctx: {
+      service: ProductsService;
+      row: { current: Record<string, unknown> | null };
+      category: Record<string, ReturnType<typeof vi.fn>>;
+      file: string;
+      fastify: FastifyInstance;
+    }) => Promise<void>
+  ): Promise<void> {
+    const root = mkdtempSync(path.join(tmpdir(), 'category-image-'));
+    vi.stubEnv('MEDIA_STORAGE_ROOT', root);
+    vi.stubEnv('CLIENT_ID', 'client');
+    vi.stubEnv('MEDIA_STORAGE_PROVIDER', 'local');
+    resetProductMediaStorageCache();
+    try {
+      const file = path.join(root, 'client', 'categories', 'cat_1', 'old.webp');
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, 'image');
+      const row: { current: Record<string, unknown> | null } = {
+        current: { id: 'cat_1', slug: 'pantry', name: 'Pantry', imageUrl: oldImage, updatedAt: new Date() }
+      };
+      const write = async ({ data }: { data: Record<string, unknown> }) => {
+        row.current = { ...row.current, ...data };
+        return { ...row.current, count: 1 };
+      };
+      const fastify = makeBaseFastify();
+      const category = fastify.prisma.category as unknown as Record<string, ReturnType<typeof vi.fn>>;
+      Object.assign(category, {
+        findUnique: vi.fn(async () => row.current && { ...row.current }),
+        findUniqueOrThrow: vi.fn(async () => ({ ...row.current })),
+        update: vi.fn(write),
+        delete: vi.fn(async () => {
+          row.current = null;
+        })
+      });
+      (fastify.prisma.product as unknown as Record<string, unknown>).count = vi.fn().mockResolvedValue(0);
+      (fastify.redis as unknown as Record<string, unknown>).scan = vi.fn().mockResolvedValue(['0', ['products:list:x']]);
+      await run({ service: new ProductsService(fastify), row, category, file, fastify });
+    } finally {
+      vi.unstubAllEnvs();
+      resetProductMediaStorageCache();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  const changes: Array<[string, 'update' | 'delete', (service: ProductsService) => Promise<unknown>]> = [
+    ['upload', 'update', (service) => service.adminUploadCategoryImage('cat_1', { buffer: png, mimeType: 'image/png' })],
+    ['permanent delete', 'delete', (service) => service.adminHardDeleteCategory('cat_1')],
+    ['edit', 'update', (service) => service.adminUpdateCategory('cat_1', { imageUrl: null })]
+  ];
+
+  it.each(changes)('%s keeps the old file while the row still points to it (PX-7)', async (_name, method, change) => {
+    await withCategory(async ({ service, category, file }) => {
+      category[method]!.mockRejectedValueOnce(new Error('write failed'));
+      await expect(change(service)).rejects.toThrow('write failed');
+      expect(existsSync(file)).toBe(true);
+      await change(service);
+      expect(existsSync(file)).toBe(false);
+    });
+  });
+
+  it.each(changes)('%s succeeds and refreshes the lists when the old file cannot be removed (PX-7)', async (_name, _method, change) => {
+    await withCategory(async ({ service, row, file, fastify }) => {
+      // A folder in its place makes the real storage refuse the removal.
+      rmSync(file);
+      mkdirSync(path.join(file, 'x'), { recursive: true });
+      await change(service);
+      expect(row.current?.imageUrl).not.toBe(oldImage);
+      expect(fastify.log.error).toHaveBeenCalledWith(
+        expect.objectContaining({ categoryId: 'cat_1', url: oldImage }),
+        expect.any(String)
+      );
+      expect(fastify.redis.del).toHaveBeenCalledWith('products:list:x');
+    });
+  });
+
+  it('saves other fields of a category whose stored image is a local path on an R2 store (PX-2)', async () => {
+    await withCategory(async ({ service, row, file }) => {
+      vi.stubEnv('MEDIA_STORAGE_PROVIDER', 'r2');
+      await service.adminUpdateCategory('cat_1', { name: 'New name', slug: 'pantry', imageUrl: oldImage });
+      expect(row.current).toMatchObject({ name: 'New name', imageUrl: oldImage });
+      expect(existsSync(file)).toBe(true);
+      await expect(
+        service.adminUpdateCategory('cat_1', { imageUrl: '/api/v1/media/categories/cat_1/other.webp' })
+      ).rejects.toMatchObject({ statusCode: 400 });
+    });
   });
 });
 
@@ -508,15 +732,20 @@ describe('ProductsService adminCreateCategory', () => {
     expect(result).toMatchObject({ id: 'cat_1', isActive: true });
   });
 
-  it('returns existing category unchanged when all fields already match', async () => {
-    const existing = { id: 'cat_1', name: 'Shoes', slug: 'shoes', isActive: true, parentId: null, imageUrl: null, updatedAt: new Date() };
+  it('answers 409 and changes nothing when an active category has the slug (ADM-19)', async () => {
+    const existing = { id: 'cat_1', name: 'Sarees', slug: 'sarees', isActive: true, parentId: 'women', imageUrl: null, updatedAt: new Date() };
     const fastify = makeBaseFastify();
-    (fastify.prisma.category as unknown as { findUnique: ReturnType<typeof vi.fn> }).findUnique = vi.fn().mockResolvedValue(existing);
+    const createFn = vi.fn();
+    const updateFn = vi.fn();
+    Object.assign(fastify.prisma.category, { findUnique: vi.fn().mockResolvedValue(existing), create: createFn, update: updateFn });
 
     const service = new ProductsService(fastify);
-    const result = await service.adminCreateCategory({ name: 'Shoes', slug: 'shoes' });
+    await expect(
+      service.adminCreateCategory({ name: 'sarees', slug: 'sarees', isActive: false })
+    ).rejects.toMatchObject({ statusCode: 409, message: 'A category with this slug already exists' });
 
-    expect(result.id).toBe('cat_1');
+    expect(createFn).not.toHaveBeenCalled();
+    expect(updateFn).not.toHaveBeenCalled();
   });
 });
 
@@ -656,6 +885,44 @@ describe('ProductsService adminImportProductsCsv', () => {
     expect(deleteMany).toHaveBeenCalledWith({ where: { variantId: { in: ['var_1'] } } });
     expect(deleteFn).toHaveBeenCalledWith({ where: { id: 'prod_1' } });
     expect(result.message).toBe('Product permanently deleted');
+  });
+
+  it('adminHardDeleteProduct removes the image files only once the row is gone (STK2-3)', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'product-delete-'));
+    vi.stubEnv('MEDIA_STORAGE_ROOT', root);
+    vi.stubEnv('CLIENT_ID', 'client');
+    vi.stubEnv('MEDIA_STORAGE_PROVIDER', 'local');
+    resetProductMediaStorageCache();
+    try {
+      const file = path.join(root, 'client', 'products', 'prod_1', 'a.webp');
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, 'image');
+
+      const fastify = makeBaseFastify();
+      const deleteRow = vi.fn().mockRejectedValueOnce(new Error('foreign key')).mockResolvedValue({ id: 'prod_1' });
+      Object.assign(fastify.prisma.product, {
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'prod_1',
+          images: [{ url: '/api/v1/media/products/prod_1/a.webp' }],
+          variants: []
+        }),
+        delete: deleteRow
+      });
+      Object.assign(fastify.prisma, {
+        orderItem: { count: vi.fn().mockResolvedValue(0) },
+        review: { count: vi.fn().mockResolvedValue(0) }
+      });
+      const service = new ProductsService(fastify);
+
+      await expect(service.adminHardDeleteProduct('prod_1')).rejects.toThrow('foreign key');
+      expect(existsSync(file)).toBe(true);
+      await service.adminHardDeleteProduct('prod_1');
+      expect(existsSync(file)).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      resetProductMediaStorageCache();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('adminHardDeleteProduct throws 409 when product has order history', async () => {

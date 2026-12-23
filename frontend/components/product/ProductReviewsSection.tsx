@@ -14,6 +14,7 @@ interface ProductReviewsSectionProps {
 
 export function ProductReviewsSection({ productSlug }: ProductReviewsSectionProps) {
   const [reviews, setReviews] = useState<Review[]>([]);
+  const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -26,6 +27,7 @@ export function ProductReviewsSection({ productSlug }: ProductReviewsSectionProp
         const result = await getProductReviews(productSlug, { limit: 12 });
         if (!cancelled) {
           setReviews(Array.isArray(result.items) ? result.items : []);
+          setTotal(result.meta.total);
         }
       } catch {
         if (!cancelled) {
@@ -105,6 +107,11 @@ export function ProductReviewsSection({ productSlug }: ProductReviewsSectionProp
           </article>
         ))}
       </div>
+      {total > reviews.length ? (
+        <p className="mt-6 text-sm text-[#767676]">
+          {`Showing the latest ${reviews.length} of ${total} reviews`}
+        </p>
+      ) : null}
     </section>
   );
 }

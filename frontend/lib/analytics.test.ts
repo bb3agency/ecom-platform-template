@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetAnalyticsStateForTests, trackEvent, trackEventOnce } from "@/lib/analytics";
+import { useAuthStore } from "@/stores/auth";
 
 const fetchMock = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
 
@@ -63,5 +64,17 @@ describe("analytics", () => {
     expect(trackEventOnce("purchase:o1", "PURCHASE", { orderId: "o1" }, "user_1")).toBe(false);
     expect(trackEventOnce("purchase:o2", "PURCHASE", { orderId: "o2" })).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("names the shopper by the access token, not in the body", () => {
+    installWindow({ getItem: () => "sid", setItem: () => undefined });
+    const headers = (call: number) => fetchMock.mock.calls[call]?.[1].headers;
+    trackEvent("PRODUCT_VIEW", { productId: "p1" }, "user_1");
+    expect(headers(0)).not.toHaveProperty("Authorization");
+    useAuthStore.setState({ accessToken: "token-1" });
+    trackEvent("PAYMENT_INITIATED", { orderId: "o1" }, "user_1");
+    useAuthStore.setState({ accessToken: null });
+    expect(headers(1)).toMatchObject({ Authorization: "Bearer token-1" });
+    expect(sentBody(1)).not.toHaveProperty("userId");
   });
 });

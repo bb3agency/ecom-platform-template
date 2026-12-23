@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { requestOpsOtpChallenge, updateMerchantAdminPermissionsClient } from "@/lib/ops-client-api";
+import { createOpsInviteClient, requestOpsOtpChallenge, updateMerchantAdminPermissionsClient } from "@/lib/ops-client-api";
 
 const fetchMock = vi.fn();
 
@@ -32,6 +32,17 @@ describe("ops client requests", () => {
   it("omits targetId for actions without one, so an older API accepts the request", async () => {
     await requestOpsOtpChallenge("system-restart");
     expect(lastRequest().body).toEqual({ action: "system-restart" });
+  });
+
+  it("invites an operator with view and change access, as the invite form says", async () => {
+    await createOpsInviteClient({
+      email: "operator@example.com",
+      name: "Asha Rao",
+      setupBaseUrl: "https://shop.example.com",
+      ipAllowlist: [],
+    });
+    expect(lastRequest().url).toContain("/ops/invites");
+    expect(lastRequest().body).toMatchObject({ permissions: ["OPS_READ", "OPS_WRITE"] });
   });
 
   it("sends the full permission set with the reason and code", async () => {

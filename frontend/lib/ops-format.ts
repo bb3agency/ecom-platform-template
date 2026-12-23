@@ -8,8 +8,8 @@ export function formatOpsDateTime(value: string | null | undefined): string {
   });
 }
 
-export function formatOpsRelativeExpiry(expiresAt: string): string {
-  const ms = new Date(expiresAt).getTime() - Date.now();
+export function formatOpsRelativeExpiry(expiresAt: string, now: number = Date.now()): string {
+  const ms = new Date(expiresAt).getTime() - now;
   if (ms <= 0) {
     return "Expired";
   }

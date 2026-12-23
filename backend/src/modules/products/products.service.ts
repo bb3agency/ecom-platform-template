@@ -1,7 +1,8 @@
-import { AnalyticsEventType, Prisma, PrismaClient, StockActorType, StockMovementType } from '@prisma/client';
+import { Prisma, StockActorType, StockMovementType } from '@prisma/client';
 import { FastifyInstance } from 'fastify';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { lockInventoryRows } from '@common/inventory/lock-inventory-rows';
 import { buildProductsListCacheKey, invalidateProductsListCache } from '@common/cache/products-list-cache';
 import {
   applyStockMovement,
@@ -31,6 +32,7 @@ import {
   assertValidProductHsnAttribute,
   resolveVariantTaxFieldsFromProductAttributes
 } from '@common/shipping/product-tax-fields';
+import { parseCsv } from './parse-csv';
 import {
   AdminCategoryListQuery,
   CreateProductImageInput,
@@ -53,6 +55,51 @@ export type ProductStockActor = {
   adminUserId?: string | null;
   label?: string | null;
 };
+
+/** Stock figures the admin product detail carries per variant. */
+const adminVariantInventorySelect = { select: { quantity: true, lowStockThreshold: true } } as const;
+
+/** Whole number for an optional variant measure; null means "not set" and stays null. */
+function floorOrNull(value: number | null): number | null {
+  return value === null ? null : Math.floor(value);
+}
+
+/** The part every address of one stored file shares (`products/<id>/<file>`), whatever its host. */
+function hostedFilePathFromUrl(url: string): string | null {
+  const reference = hostedStorageReferenceFromUrl(url);
+  return reference ? reference.slice(reference.indexOf('/') + 1) : null;
+}
+
+/**
+ * Refuses a slug that would not work as a web address. Call it for a new or changed slug only, so
+ * a product or category with an older slug can still be saved. The underscore is allowed because
+ * the slug the editor makes from a name can hold one.
+ */
+function assertValidNewSlug(slug: string): void {
+  if (/^[a-z0-9_-]{1,200}$/.test(slug) && /[a-z0-9]/.test(slug)) {
+    return;
+  }
+  const message = 'Slug can contain only lowercase letters, numbers and hyphens';
+  throw new AppError(ERROR_CODES.VALIDATION_ERROR, message, 400, {
+    fields: [{ field: 'slug', rule: 'pattern', message }]
+  });
+}
+
+/** A 409 with `message` when the database refused a duplicate value; any other error unchanged. */
+function duplicateAsConflict(error: unknown, message: string): unknown {
+  return (error as { code?: string } | null)?.code === 'P2002'
+    ? new AppError(ERROR_CODES.CONFLICT, message, 409)
+    : error;
+}
+
+const PRODUCT_SLUG_TAKEN = 'A product with this slug already exists';
+const INACTIVE_PRODUCT_SLUG_TAKEN =
+  'A deactivated or draft product already uses this address. Open it to change or restore it, or choose another address.';
+const VARIANT_SKU_TAKEN = 'A variant with this SKU already exists. Please use a unique SKU.';
+const CATEGORY_SLUG_TAKEN = 'A category with this slug already exists';
+
+/** The shop asks for 20 products a page, about 4 kB each in a full catalogue. */
+const MAX_CACHED_LIST_BYTES = 120_000;
 
 export class ProductsService {
   private static readonly maxProductImages = PRODUCT_MAX_IMAGES_PER_PRODUCT;
@@ -164,8 +211,14 @@ export class ProductsService {
     const inStockOnly = query.inStock ?? true;
     const variantWhereBase: Prisma.ProductVariantWhereInput = {
       isActive: true,
-      ...(query.minPrice !== undefined ? { price: { gte: query.minPrice } } : {}),
-      ...(query.maxPrice !== undefined ? { price: { lte: query.maxPrice } } : {})
+      ...(query.minPrice !== undefined || query.maxPrice !== undefined
+        ? {
+            price: {
+              ...(query.minPrice !== undefined ? { gte: query.minPrice } : {}),
+              ...(query.maxPrice !== undefined ? { lte: query.maxPrice } : {})
+            }
+          }
+        : {})
     };
     const inStockVariantWhere: Prisma.ProductVariantWhereInput = inStockOnly
       ? {
@@ -182,6 +235,8 @@ export class ProductsService {
 
     const normalizedSearch = query.search?.trim();
     const cacheKey = buildProductsListCacheKey({
+      // Raise when the shape or meaning of the answer changes, so an older cached one is not served.
+      version: 2,
       category: categorySlug ?? null,
       search: normalizedSearch ?? null,
       minPrice: query.minPrice ?? null,
@@ -189,13 +244,15 @@ export class ProductsService {
       tags: tagsFilter,
       sort: query.sort ?? 'newest',
       inStock: inStockOnly,
+      featured: query.featured ?? null,
       page,
       limit
     });
 
-    const cachedResponse = await this.getCachedProductList(cacheKey);
+    // Any amount can be asked for, so lists with a price limit are rarely asked for twice.
+    const cacheable = query.minPrice === undefined && query.maxPrice === undefined;
+    const cachedResponse = cacheable ? await this.getCachedProductList(cacheKey) : null;
     if (cachedResponse) {
-      await this.enqueueListAnalytics(categorySlug, normalizedSearch, page, limit, cachedResponse.meta.total);
       return cachedResponse;
     }
 
@@ -205,16 +262,13 @@ export class ProductsService {
         some: inStockVariantWhere
       },
       ...(categorySlug ? { category: { slug: categorySlug } } : {}),
-      ...(tagsFilter.length > 0 ? { tags: { hasSome: tagsFilter } } : {})
+      ...(tagsFilter.length > 0 ? { tags: { hasSome: tagsFilter } } : {}),
+      ...(query.featured !== undefined ? { isFeatured: query.featured } : {})
     };
 
-    let orderBy: Prisma.ProductOrderByWithRelationInput = { createdAt: 'desc' };
-    if (query.sort === 'newest') {
-      orderBy = { createdAt: 'desc' };
-    }
-
-    const { items, total } = query.sort === 'popularity'
-      ? await this.queryProductsByPopularity({
+    const { items, total } = query.sort === 'popularity' || query.sort === 'price_asc' || query.sort === 'price_desc'
+      ? await this.queryProductsRanked({
+          sort: query.sort,
           tagsFilter,
           inStockOnly,
           skip,
@@ -222,6 +276,7 @@ export class ProductsService {
           inStockVariantWhere,
           ...(normalizedSearch !== undefined ? { search: normalizedSearch } : {}),
           ...(categorySlug !== undefined ? { categorySlug } : {}),
+          ...(query.featured !== undefined ? { featured: query.featured } : {}),
           ...(query.minPrice !== undefined ? { minPrice: query.minPrice } : {}),
           ...(query.maxPrice !== undefined ? { maxPrice: query.maxPrice } : {})
         })
@@ -231,9 +286,9 @@ export class ProductsService {
             tagsFilter,
             skip,
             limit,
-            variantOrder: query.sort === 'price_desc' ? 'desc' : 'asc',
             inStockVariantWhere,
             ...(categorySlug !== undefined ? { categorySlug } : {}),
+            ...(query.featured !== undefined ? { featured: query.featured } : {}),
             ...(query.minPrice !== undefined ? { minPrice: query.minPrice } : {}),
             ...(query.maxPrice !== undefined ? { maxPrice: query.maxPrice } : {})
           })
@@ -241,9 +296,8 @@ export class ProductsService {
             where,
             skip,
             limit,
-            orderBy,
-            inStockVariantWhere,
-            variantOrder: query.sort === 'price_desc' ? 'desc' : 'asc'
+            orderBy: { createdAt: 'desc' },
+            inStockVariantWhere
           });
 
     const { products: reservationAwareItems, reservedByVariant } = await this.applyReservationAwareAvailability(
@@ -271,14 +325,14 @@ export class ProductsService {
       }
     };
 
-    await this.setCachedProductList(cacheKey, response);
-    await this.enqueueListAnalytics(categorySlug, normalizedSearch, page, limit, total);
+    if (cacheable) {
+      await this.setCachedProductList(cacheKey, response);
+    }
 
     return response;
   }
 
   async getProductBySlug(slug: string) {
-    const reviewsEnabled = await isStorefrontReviewsEnabled(this.fastify.prisma);
     const product = await this.fastify.prisma.product.findFirst({
       where: {
         slug,
@@ -298,18 +352,6 @@ export class ProductsService {
           },
           orderBy: [{ sortOrder: 'asc' }, { price: 'asc' }],
           include: { inventory: true }
-        },
-        reviews: {
-          where: reviewsEnabled ? { approved: true } : { id: '__reviews_disabled__' },
-          orderBy: { createdAt: 'desc' },
-          include: {
-            user: {
-              select: {
-                firstName: true,
-                lastName: true
-              }
-            }
-          }
         }
       }
     });
@@ -344,35 +386,17 @@ export class ProductsService {
 
     const inStock = variants.some((variant) => variant.inStock);
 
-    await this.enqueueAnalyticsEvent(AnalyticsEventType.PRODUCT_VIEW, `product:${slug}`, {
-      productId: resolvedProduct.id,
-      slug: resolvedProduct.slug
-    });
-
-    const approvedReviews = Array.isArray(resolvedProduct.reviews) ? resolvedProduct.reviews : [];
-    const reviewCount = approvedReviews.length;
-    const rating =
-      reviewCount > 0
-        ? Math.round((approvedReviews.reduce((sum, review) => sum + review.rating, 0) / reviewCount) * 10) / 10
-        : 0;
+    const aggregate = (await this.getReviewAggregates([resolvedProduct.id])).get(resolvedProduct.id);
 
     return {
       ...resolvedProduct,
       inStock,
-      rating,
-      reviewCount,
+      rating: aggregate?.rating ?? 0,
+      reviewCount: aggregate?.reviewCount ?? 0,
       variants,
-      reviews: approvedReviews.map((review) => ({
-        id: review.id,
-        rating: review.rating,
-        body: review.body,
-        images: review.images,
-        createdAt: review.createdAt.toISOString(),
-        author: {
-          firstName: review.user.firstName,
-          lastName: review.user.lastName
-        }
-      }))
+      // Always empty: the reviews are read in pages from GET /reviews/product/:slug. Not a part of
+      // them either, because the storefront counts the entries when there are any.
+      reviews: []
     };
   }
 
@@ -447,6 +471,9 @@ export class ProductsService {
   /**
    * Create a product (optionally with variants and images).
    *
+   * A slug held by an active product is refused with 409. One held by an inactive product updates that
+   * product, or is refused with 409 when variants or images are sent, because it has its own.
+   *
    * @param input - Product payload; each variant's `quantity` is its opening stock.
    * @param actor - Acting admin, recorded on each variant's INITIAL stock movement.
    */
@@ -486,6 +513,12 @@ export class ProductsService {
       }
     });
     if (existing) {
+      if (existing.isActive) {
+        throw new AppError(ERROR_CODES.CONFLICT, PRODUCT_SLUG_TAKEN, 409);
+      }
+      if (variantsInput.length > 0 || imagesInput.length > 0) {
+        throw new AppError(ERROR_CODES.CONFLICT, INACTIVE_PRODUCT_SLUG_TAKEN, 409);
+      }
       const updatePayload: UpdateProductInput = {};
 
       if (input.name !== existing.name) {
@@ -526,7 +559,14 @@ export class ProductsService {
         input.attributes !== undefined &&
         JSON.stringify(input.attributes ?? {}) !== JSON.stringify(existing.attributes ?? {})
       ) {
-        updatePayload.attributes = input.attributes;
+        // The update merges, and this path replaces: null removes what was stored before. The two
+        // tax fields are always named, because the sizes can hold them when the product does not.
+        updatePayload.attributes = {
+          hsnCode: null,
+          gstRate: null,
+          ...Object.fromEntries(Object.keys(existing.attributes ?? {}).map((key) => [key, null])),
+          ...input.attributes
+        };
       }
 
       if (Object.keys(updatePayload).length > 0) {
@@ -535,6 +575,7 @@ export class ProductsService {
 
       return existing;
     }
+    assertValidNewSlug(input.slug);
 
     const stockActor = {
       adminUserId: actor.adminUserId ?? null,
@@ -573,10 +614,10 @@ export class ProductsService {
                   price: Math.floor(variant.price),
                   sortOrder: variantIndex,
                   ...(variant.compareAtPrice !== undefined ? { compareAtPrice: variant.compareAtPrice != null && variant.compareAtPrice > 0 ? Math.floor(variant.compareAtPrice) : null } : {}),
-                  ...(variant.weight !== undefined ? { weight: Math.floor(variant.weight) } : {}),
-                  ...(variant.packageLengthCm !== undefined ? { packageLengthCm: Math.floor(variant.packageLengthCm) } : {}),
-                  ...(variant.packageWidthCm !== undefined ? { packageWidthCm: Math.floor(variant.packageWidthCm) } : {}),
-                  ...(variant.packageHeightCm !== undefined ? { packageHeightCm: Math.floor(variant.packageHeightCm) } : {}),
+                  ...(variant.weight !== undefined ? { weight: floorOrNull(variant.weight) } : {}),
+                  ...(variant.packageLengthCm !== undefined ? { packageLengthCm: floorOrNull(variant.packageLengthCm) } : {}),
+                  ...(variant.packageWidthCm !== undefined ? { packageWidthCm: floorOrNull(variant.packageWidthCm) } : {}),
+                  ...(variant.packageHeightCm !== undefined ? { packageHeightCm: floorOrNull(variant.packageHeightCm) } : {}),
                   ...(variant.keepUpright !== undefined ? { keepUpright: variant.keepUpright } : {}),
                   ...(variant.attributes !== undefined ? { attributes: variant.attributes as Prisma.InputJsonValue } : {}),
                   ...(variantTaxFields.hsnCode ? { hsnCode: variantTaxFields.hsnCode } : {}),
@@ -624,7 +665,7 @@ export class ProductsService {
         prismaErr.code === 'P2002' ||
         (typeof prismaErr.message === 'string' && prismaErr.message.includes('Unique constraint failed'))
       ) {
-        throw new AppError(ERROR_CODES.CONFLICT, 'A variant with this SKU already exists. Please use a unique SKU.', 409);
+        throw new AppError(ERROR_CODES.CONFLICT, VARIANT_SKU_TAKEN, 409);
       }
       throw err;
     }
@@ -659,24 +700,24 @@ export class ProductsService {
    * CSV catalogue import.
    *
    * Per-row error collection is preserved on purpose (the UI expects a partial import with a
-   * per-line error list, not all-or-nothing). What changed is that each row's stock write is
-   * now atomic with its ledger row, and every movement of the run shares one `batchId`, so a
-   * partially failed import can be read back exactly: which quantities landed, and which did not.
+   * per-line error list, not all-or-nothing). Each row (product, variant, stock and ledger) is
+   * one transaction, and every movement of the run shares one `batchId`, so a partially failed
+   * import can be read back exactly: which quantities landed, and which did not.
+   *
+   * A missing column or a blank cell means "not given": an existing product or variant keeps its
+   * stored value, a new one takes the default.
    *
    * @param input - Raw CSV text.
    * @param actor - Acting admin, recorded on every stock movement of the run.
    * @returns Counts, per-line errors, and the run's `batchId`.
    */
   async adminImportProductsCsv(input: ProductCsvImportInput, actor: ProductStockActor = {}) {
-    const lines = input.csv
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
-    if (lines.length <= 1) {
+    const rows = parseCsv(input.csv);
+    if (rows.length <= 1) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'CSV must include header and at least one row', 400);
     }
 
-    const header = (lines[0] ?? '').split(',').map((col) => col.trim().toLowerCase());
+    const header = (rows[0] ?? []).map((col) => col.toLowerCase());
     const requiredColumns = ['name', 'slug', 'description', 'categoryslug'];
     for (const column of requiredColumns) {
       if (!header.includes(column)) {
@@ -695,27 +736,40 @@ export class ProductsService {
     let createdCount = 0;
     let updatedCount = 0;
     const errors: Array<{ line: number; message: string }> = [];
+    const seenSkus = new Set<string>();
 
-    for (let lineNumber = 2; lineNumber <= lines.length; lineNumber += 1) {
-      const raw = lines[lineNumber - 1] ?? '';
-      const cols = raw.split(',').map((value) => value.trim());
-      const name = cols[columnIndex.get('name') ?? -1];
-      const slug = cols[columnIndex.get('slug') ?? -1];
-      const description = cols[columnIndex.get('description') ?? -1];
-      const categorySlug = cols[columnIndex.get('categoryslug') ?? -1];
-      const tagsRaw = cols[columnIndex.get('tags') ?? -1] ?? '';
-      const isFeaturedRaw = cols[columnIndex.get('isfeatured') ?? -1] ?? 'false';
-      // Optional column — absent means courier-shippable, matching the schema default.
-      const isLocalDeliveryOnlyRaw = cols[columnIndex.get('islocaldeliveryonly') ?? -1] ?? 'false';
-      const sku = cols[columnIndex.get('sku') ?? -1];
-      const variantName = cols[columnIndex.get('variantname') ?? -1];
-      const priceRaw = cols[columnIndex.get('price') ?? -1];
-      const compareAtPriceRaw = cols[columnIndex.get('compareatprice') ?? -1];
-      const weightRaw = cols[columnIndex.get('weight') ?? -1];
-      const quantityRaw = cols[columnIndex.get('quantity') ?? -1];
-      const lowStockThresholdRaw = cols[columnIndex.get('lowstockthreshold') ?? -1];
-      const hsnCodeRaw = cols[columnIndex.get('hsncode') ?? -1];
-      const gstRateRaw = cols[columnIndex.get('gstrate') ?? -1];
+    for (let lineNumber = 2; lineNumber <= rows.length; lineNumber += 1) {
+      const cols = rows[lineNumber - 1] ?? [];
+      // Undefined when the file has no such column or the cell is blank: not given.
+      const cell = (column: string): string | undefined => cols[columnIndex.get(column) ?? -1] || undefined;
+      const name = cell('name');
+      const slug = cell('slug');
+      const description = cell('description');
+      const categorySlug = cell('categoryslug');
+      const sku = cell('sku');
+      const numberCell = (column: string): number | undefined => {
+        const raw = cell(column);
+        if (raw === undefined) {
+          return undefined;
+        }
+        const value = Number(raw);
+        if (!Number.isFinite(value) || value < 0 || value > 1_000_000_000) {
+          throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Invalid ${column} for sku ${sku}`, 422);
+        }
+        return Math.floor(value);
+      };
+
+      // Two lines for one SKU give two prices and two stock counts: only one can be meant.
+      if (sku) {
+        if (seenSkus.has(sku)) {
+          errors.push({
+            line: lineNumber,
+            message: `SKU ${sku} appears more than once in this file. Only its first line was used.`
+          });
+          continue;
+        }
+        seenSkus.add(sku);
+      }
 
       if (!name || !slug || !description || !categorySlug) {
         errors.push({ line: lineNumber, message: 'Missing required values (name, slug, description, categorySlug)' });
@@ -732,134 +786,169 @@ export class ProductsService {
       }
 
       try {
-        const existingProduct = await this.fastify.prisma.product.findUnique({
-          where: { slug },
-          select: { id: true }
-        });
-        const baseData = {
-          name,
-          slug,
-          description,
-          categoryId: category.id,
-          tags: tagsRaw
-            .split('|')
-            .map((tag) => tag.trim())
-            .filter((tag) => tag.length > 0),
-          isFeatured: isFeaturedRaw.toLowerCase() === 'true',
-          isLocalDeliveryOnly: isLocalDeliveryOnlyRaw.toLowerCase() === 'true',
-          ...(hsnCodeRaw || gstRateRaw
-            ? {
-                attributes: {
-                  ...(hsnCodeRaw && hsnCodeRaw.trim().length > 0 ? { hsnCode: hsnCodeRaw.trim() } : {}),
-                  ...(gstRateRaw && gstRateRaw.trim().length > 0 && Number.isFinite(Number(gstRateRaw))
-                    ? { gstRate: Math.min(100, Math.max(0, Math.round(Number(gstRateRaw)))) }
-                    : {})
-                }
-              }
-            : {})
-        };
-        if (baseData.attributes) {
-          assertValidProductHsnAttribute(baseData.attributes);
+        const tagsRaw = cell('tags');
+        const isFeaturedRaw = cell('isfeatured');
+        const isLocalDeliveryOnlyRaw = cell('islocaldeliveryonly');
+        const hsnCode = cell('hsncode');
+        const gstRateRaw = cell('gstrate');
+        if (gstRateRaw !== undefined && !Number.isFinite(Number(gstRateRaw))) {
+          throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Invalid gstrate: ${gstRateRaw}. Use a number such as 18`, 422);
         }
-        const variantTaxFields = resolveVariantTaxFieldsFromProductAttributes(baseData.attributes);
+        const gstRate =
+          gstRateRaw !== undefined ? Math.min(100, Math.max(0, Math.round(Number(gstRateRaw)))) : undefined;
+        const hasTaxCells = hsnCode !== undefined || gstRate !== undefined;
 
-        let productId = existingProduct?.id;
-        if (!productId) {
-          const created = await this.fastify.prisma.product.create({
-            data: baseData,
-            select: { id: true }
+        // One transaction per row, so a row reported as failed leaves nothing behind.
+        const isNewProduct = await this.fastify.prisma.$transaction(async (tx) => {
+          // The attributes are read, merged and written back: hold the row as adminUpdateProduct does.
+          await tx.$queryRaw`SELECT "id" FROM "Product" WHERE "slug" = ${slug} FOR NO KEY UPDATE`;
+          const existingProduct = await tx.product.findUnique({
+            where: { slug },
+            select: { id: true, attributes: true }
           });
-          productId = created.id;
+          if (!existingProduct) {
+            assertValidNewSlug(slug);
+          }
+          const storedAttributes = existingProduct?.attributes;
+          const attributes = {
+            ...(storedAttributes && typeof storedAttributes === 'object' && !Array.isArray(storedAttributes)
+              ? storedAttributes
+              : {}),
+            ...(hsnCode !== undefined ? { hsnCode } : {}),
+            ...(gstRate !== undefined ? { gstRate } : {})
+          } as Prisma.InputJsonObject;
+          if (hasTaxCells) {
+            assertValidProductHsnAttribute(attributes);
+          }
+          // HSN codes have 2, 4, 6 or 8 digits.
+          if (hsnCode !== undefined && hsnCode.length % 2 === 1) {
+            throw new AppError(
+              ERROR_CODES.VALIDATION_ERROR,
+              `HSN ${hsnCode} has an odd number of digits; Excel removes a leading 0. Format the column as text.`,
+              422
+            );
+          }
+          const variantTaxFields = resolveVariantTaxFieldsFromProductAttributes(attributes);
+
+          // A value the file does not give is not written: an existing product keeps what it
+          // has, a new one takes the schema default.
+          const baseData = {
+            name,
+            slug,
+            description,
+            categoryId: category.id,
+            ...(tagsRaw !== undefined
+              ? {
+                  tags: tagsRaw
+                    .split('|')
+                    .map((tag) => tag.trim())
+                    .filter((tag) => tag.length > 0)
+                }
+              : {}),
+            ...(isFeaturedRaw !== undefined ? { isFeatured: isFeaturedRaw.toLowerCase() === 'true' } : {}),
+            ...(isLocalDeliveryOnlyRaw !== undefined
+              ? { isLocalDeliveryOnly: isLocalDeliveryOnlyRaw.toLowerCase() === 'true' }
+              : {}),
+            ...(hasTaxCells ? { attributes } : {})
+          };
+
+          let productId = existingProduct?.id;
+          if (!productId) {
+            productId = (await tx.product.create({ data: baseData, select: { id: true } })).id;
+          } else {
+            await tx.product.update({ where: { id: productId }, data: baseData });
+            if (hasTaxCells) {
+              await tx.productVariant.updateMany({
+                where: { productId },
+                data: {
+                  ...(hsnCode !== undefined ? { hsnCode: variantTaxFields.hsnCode } : {}),
+                  ...(gstRate !== undefined ? { gstRatePercent: variantTaxFields.gstRatePercent } : {})
+                }
+              });
+            }
+          }
+
+          if (sku) {
+            const price = numberCell('price');
+            const compareAtPrice = numberCell('compareatprice');
+            const weight = numberCell('weight');
+            const quantity = numberCell('quantity');
+            const lowStockThreshold = numberCell('lowstockthreshold');
+            const variantName = cell('variantname');
+
+            const existingVariant = await tx.productVariant.findUnique({
+              where: { sku },
+              select: { id: true, productId: true, price: true, compareAtPrice: true }
+            });
+            if (existingVariant && existingVariant.productId !== productId) {
+              throw new AppError(ERROR_CODES.CONFLICT, `SKU ${sku} already belongs to another product`, 409);
+            }
+            const nextPrice = price ?? existingVariant?.price;
+            if (nextPrice === undefined) {
+              throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Invalid price for sku ${sku}`, 422);
+            }
+            if (price !== undefined || compareAtPrice !== undefined) {
+              this.assertValidCompareAtPrice(nextPrice, compareAtPrice ?? existingVariant?.compareAtPrice);
+            }
+
+            const variantData = {
+              ...(price !== undefined ? { price } : {}),
+              // 0 means no compare price, as in the editor.
+              ...(compareAtPrice !== undefined ? { compareAtPrice: compareAtPrice > 0 ? compareAtPrice : null } : {}),
+              ...(weight !== undefined ? { weight } : {}),
+              isActive: true
+            };
+            let variantId = existingVariant?.id;
+            if (variantId) {
+              await tx.productVariant.update({
+                where: { id: variantId },
+                data: { ...variantData, ...(variantName ? { name: variantName } : {}) }
+              });
+            } else {
+              const createdVariant = await tx.productVariant.create({
+                data: {
+                  ...variantData,
+                  price: nextPrice,
+                  productId,
+                  sku,
+                  name: variantName ?? name,
+                  ...(variantTaxFields.hsnCode ? { hsnCode: variantTaxFields.hsnCode } : {}),
+                  gstRatePercent: variantTaxFields.gstRatePercent
+                },
+                select: { id: true }
+              });
+              variantId = createdVariant.id;
+            }
+            await this.applyImportStock(
+              tx,
+              variantId,
+              { quantity, lowStockThreshold, defaultLowStockThreshold },
+              stockActor,
+              batchId
+            );
+          }
+
+          return !existingProduct;
+        });
+
+        if (isNewProduct) {
           createdCount += 1;
         } else {
-          await this.fastify.prisma.product.update({
-            where: { id: productId },
-            data: baseData
-          });
           updatedCount += 1;
         }
-
-        if (hsnCodeRaw || gstRateRaw) {
-          await this.syncVariantTaxFieldsFromProduct(productId, baseData.attributes);
+      } catch (caught) {
+        const error = this.toHttpStockError(caught);
+        if (!(error instanceof AppError)) {
+          this.fastify.log.warn({ err: error, line: lineNumber, batchId }, 'CSV import line failed unexpectedly');
         }
-
-        if (sku && sku.trim().length > 0) {
-          const parsedPrice = Number(priceRaw);
-          if (Number.isNaN(parsedPrice) || parsedPrice < 0) {
-            throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Invalid price for sku ${sku}`, 422);
-          }
-          const parsedCompareAtPrice =
-            compareAtPriceRaw && compareAtPriceRaw.length > 0 ? Number(compareAtPriceRaw) : undefined;
-          const parsedWeight = weightRaw && weightRaw.length > 0 ? Number(weightRaw) : undefined;
-          const parsedQuantity = quantityRaw && quantityRaw.length > 0 ? Number(quantityRaw) : 0;
-          const parsedThreshold =
-            lowStockThresholdRaw && lowStockThresholdRaw.length > 0
-              ? Number(lowStockThresholdRaw)
-              : defaultLowStockThreshold;
-          this.assertValidCompareAtPrice(parsedPrice, parsedCompareAtPrice);
-
-          const existingVariant = await this.fastify.prisma.productVariant.findUnique({
-            where: { sku: sku.trim() },
-            select: { id: true, productId: true }
-          });
-
-          if (existingVariant && existingVariant.productId !== productId) {
-            throw new AppError(ERROR_CODES.CONFLICT, `SKU ${sku} already belongs to another product`, 409);
-          }
-
-          if (existingVariant) {
-            await this.fastify.prisma.productVariant.update({
-              where: { id: existingVariant.id },
-              data: {
-                name: variantName && variantName.trim().length > 0 ? variantName.trim() : name,
-                price: Math.floor(parsedPrice),
-                ...(parsedCompareAtPrice !== undefined ? { compareAtPrice: Math.floor(parsedCompareAtPrice) } : {}),
-                ...(parsedWeight !== undefined ? { weight: Math.floor(parsedWeight) } : {}),
-                ...(variantTaxFields.hsnCode ? { hsnCode: variantTaxFields.hsnCode } : {}),
-                gstRatePercent: variantTaxFields.gstRatePercent,
-                isActive: true
-              }
-            });
-            await this.applyImportStock(
-              existingVariant.id,
-              Math.floor(parsedQuantity),
-              Math.floor(parsedThreshold),
-              stockActor,
-              batchId
-            );
-          } else {
-            const createdVariant = await this.fastify.prisma.productVariant.create({
-              data: {
-                productId,
-                sku: sku.trim(),
-                name: variantName && variantName.trim().length > 0 ? variantName.trim() : name,
-                price: Math.floor(parsedPrice),
-                ...(parsedCompareAtPrice !== undefined ? { compareAtPrice: Math.floor(parsedCompareAtPrice) } : {}),
-                ...(parsedWeight !== undefined ? { weight: Math.floor(parsedWeight) } : {}),
-                ...(variantTaxFields.hsnCode ? { hsnCode: variantTaxFields.hsnCode } : {}),
-                gstRatePercent: variantTaxFields.gstRatePercent,
-                isActive: true
-              },
-              select: { id: true }
-            });
-            await this.applyImportStock(
-              createdVariant.id,
-              Math.floor(parsedQuantity),
-              Math.floor(parsedThreshold),
-              stockActor,
-              batchId
-            );
-          }
-        }
-      } catch (error) {
         errors.push({
           line: lineNumber,
-          message: error instanceof Error ? error.message : 'Failed to create product'
+          message: error instanceof AppError ? error.message : 'This line could not be saved. Check its values.'
         });
       }
     }
 
-    if (createdCount > 0) {
+    if (createdCount > 0 || updatedCount > 0) {
       await this.invalidateProductListCacheSafe();
     }
 
@@ -873,66 +962,71 @@ export class ProductsService {
   }
 
   /**
-   * One CSV row's stock write: the inventory row and its ledger row in a single transaction.
+   * One CSV row's stock write, inside that row's transaction.
    *
    * The CSV carries an ABSOLUTE quantity. The current value is read inside the transaction and
    * the delta derived there, then applied RELATIVELY by the helper — so a sale that commits
    * mid-import is not clobbered. Unlike the admin editor this path deliberately does not fail
    * on a concurrent change: one transient overlap must not abort an otherwise good import run.
    *
+   * @param tx - The row's transaction.
    * @param variantId - Variant being stocked.
-   * @param quantity - Absolute target quantity from the CSV.
-   * @param lowStockThreshold - Absolute target threshold from the CSV.
+   * @param stock - Absolute targets from the CSV; undefined leaves the stored value alone. The
+   *   default threshold applies only when the variant has no inventory row yet.
    * @param actor - Acting admin for the ledger row.
    * @param batchId - The import run's batch id.
    */
   private async applyImportStock(
+    tx: Prisma.TransactionClient,
     variantId: string,
-    quantity: number,
-    lowStockThreshold: number,
+    stock: { quantity: number | undefined; lowStockThreshold: number | undefined; defaultLowStockThreshold: number },
     actor: ProductStockActor,
     batchId: string
   ): Promise<void> {
-    try {
-      await this.fastify.prisma.$transaction(async (tx) => {
-        const current = await tx.inventory.findUnique({
-          where: { variantId },
-          select: { quantity: true }
-        });
+    const current = await tx.inventory.findUnique({
+      where: { variantId },
+      select: { quantity: true }
+    });
 
-        if (!current) {
-          await tx.inventory.create({ data: { variantId, quantity, lowStockThreshold } });
-          await this.recordInitialStock(tx, variantId, quantity, actor, 'Opening stock from CSV import', batchId);
-          return;
-        }
-
-        await tx.inventory.updateMany({
-          where: { variantId },
-          data: {
-            lowStockThreshold,
-            ...(quantity > lowStockThreshold ? { lowStockAlerted: false } : {})
-          }
-        });
-
-        const delta = quantity - current.quantity;
-        if (delta !== 0) {
-          await applyStockMovement(tx, {
-            variantId,
-            delta,
-            type: StockMovementType.IMPORT,
-            idempotencyKey: buildStockIdempotencyKey('import', batchId, variantId),
-            reason: 'CSV import',
-            actor: {
-              type: actor.adminUserId ? StockActorType.ADMIN : StockActorType.SYSTEM,
-              adminUserId: actor.adminUserId ?? null,
-              label: actor.label ?? null
-            },
-            batchId
-          });
+    if (!current) {
+      const opening = stock.quantity ?? 0;
+      await tx.inventory.create({
+        data: {
+          variantId,
+          quantity: opening,
+          lowStockThreshold: stock.lowStockThreshold ?? stock.defaultLowStockThreshold
         }
       });
-    } catch (error) {
-      throw this.toHttpStockError(error);
+      await this.recordInitialStock(tx, variantId, opening, actor, 'Opening stock from CSV import', batchId);
+      return;
+    }
+
+    const quantity = stock.quantity ?? current.quantity;
+    if (stock.lowStockThreshold !== undefined) {
+      await tx.inventory.updateMany({
+        where: { variantId },
+        data: {
+          lowStockThreshold: stock.lowStockThreshold,
+          ...(quantity > stock.lowStockThreshold ? { lowStockAlerted: false } : {})
+        }
+      });
+    }
+
+    const delta = quantity - current.quantity;
+    if (delta !== 0) {
+      await applyStockMovement(tx, {
+        variantId,
+        delta,
+        type: StockMovementType.IMPORT,
+        idempotencyKey: buildStockIdempotencyKey('import', batchId, variantId),
+        reason: 'CSV import',
+        actor: {
+          type: actor.adminUserId ? StockActorType.ADMIN : StockActorType.SYSTEM,
+          adminUserId: actor.adminUserId ?? null,
+          label: actor.label ?? null
+        },
+        batchId
+      });
     }
   }
 
@@ -985,10 +1079,10 @@ export class ProductsService {
           price: Math.floor(input.price),
           sortOrder: nextSortOrder,
           ...(input.compareAtPrice !== undefined ? { compareAtPrice: input.compareAtPrice != null && input.compareAtPrice > 0 ? Math.floor(input.compareAtPrice) : null } : {}),
-          ...(input.weight !== undefined ? { weight: Math.floor(input.weight) } : {}),
-          ...(input.packageLengthCm !== undefined ? { packageLengthCm: Math.floor(input.packageLengthCm) } : {}),
-          ...(input.packageWidthCm !== undefined ? { packageWidthCm: Math.floor(input.packageWidthCm) } : {}),
-          ...(input.packageHeightCm !== undefined ? { packageHeightCm: Math.floor(input.packageHeightCm) } : {}),
+          ...(input.weight !== undefined ? { weight: floorOrNull(input.weight) } : {}),
+          ...(input.packageLengthCm !== undefined ? { packageLengthCm: floorOrNull(input.packageLengthCm) } : {}),
+          ...(input.packageWidthCm !== undefined ? { packageWidthCm: floorOrNull(input.packageWidthCm) } : {}),
+          ...(input.packageHeightCm !== undefined ? { packageHeightCm: floorOrNull(input.packageHeightCm) } : {}),
           ...(input.keepUpright !== undefined ? { keepUpright: input.keepUpright } : {}),
           ...(input.attributes !== undefined ? { attributes: input.attributes as Prisma.InputJsonValue } : {}),
           ...(variantTaxFields.hsnCode ? { hsnCode: variantTaxFields.hsnCode } : {}),
@@ -1019,7 +1113,7 @@ export class ProductsService {
         prismaErr.code === 'P2002' ||
         (typeof prismaErr.message === 'string' && prismaErr.message.includes('Unique constraint failed'))
       ) {
-        throw new AppError(ERROR_CODES.CONFLICT, 'A variant with this SKU already exists. Please use a unique SKU.', 409);
+        throw new AppError(ERROR_CODES.CONFLICT, VARIANT_SKU_TAKEN, 409);
       }
       throw err;
     }
@@ -1053,12 +1147,11 @@ export class ProductsService {
     }
 
     await this.fastify.prisma.$transaction(
-      variantIds.map((id, index) =>
-        this.fastify.prisma.productVariant.update({
-          where: { id },
-          data: { sortOrder: index }
-        })
-      )
+      // Always in the same order, so that two requests at the same moment wait instead of deadlocking.
+      variantIds
+        .map((id, sortOrder) => ({ id, sortOrder }))
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map(({ id, sortOrder }) => this.fastify.prisma.productVariant.update({ where: { id }, data: { sortOrder } }))
     );
 
     await this.invalidateProductListCacheSafe();
@@ -1090,19 +1183,21 @@ export class ProductsService {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Variant not found', 404);
     }
 
-    const nextPrice = input.price !== undefined ? input.price : variant.price;
-    const nextCompareAtPrice = input.compareAtPrice !== undefined ? input.compareAtPrice : variant.compareAtPrice ?? undefined;
-    this.assertValidCompareAtPrice(nextPrice, nextCompareAtPrice);
+    if (input.price !== undefined || input.compareAtPrice !== undefined) {
+      const nextPrice = input.price !== undefined ? input.price : variant.price;
+      const nextCompareAtPrice = input.compareAtPrice !== undefined ? input.compareAtPrice : variant.compareAtPrice ?? undefined;
+      this.assertValidCompareAtPrice(nextPrice, nextCompareAtPrice);
+    }
 
     const variantUpdateData = {
       ...(input.sku !== undefined ? { sku: input.sku.trim() } : {}),
       ...(input.name !== undefined ? { name: input.name } : {}),
       ...(input.price !== undefined ? { price: Math.floor(input.price) } : {}),
       ...(input.compareAtPrice !== undefined ? { compareAtPrice: input.compareAtPrice != null && input.compareAtPrice > 0 ? Math.floor(input.compareAtPrice) : null } : {}),
-      ...(input.weight !== undefined ? { weight: Math.floor(input.weight) } : {}),
-      ...(input.packageLengthCm !== undefined ? { packageLengthCm: Math.floor(input.packageLengthCm) } : {}),
-      ...(input.packageWidthCm !== undefined ? { packageWidthCm: Math.floor(input.packageWidthCm) } : {}),
-      ...(input.packageHeightCm !== undefined ? { packageHeightCm: Math.floor(input.packageHeightCm) } : {}),
+      ...(input.weight !== undefined ? { weight: floorOrNull(input.weight) } : {}),
+      ...(input.packageLengthCm !== undefined ? { packageLengthCm: floorOrNull(input.packageLengthCm) } : {}),
+      ...(input.packageWidthCm !== undefined ? { packageWidthCm: floorOrNull(input.packageWidthCm) } : {}),
+      ...(input.packageHeightCm !== undefined ? { packageHeightCm: floorOrNull(input.packageHeightCm) } : {}),
       ...(input.keepUpright !== undefined ? { keepUpright: input.keepUpright } : {}),
       ...(input.attributes !== undefined ? { attributes: input.attributes as Prisma.InputJsonValue } : {}),
       ...(input.isActive !== undefined ? { isActive: input.isActive } : {})
@@ -1116,14 +1211,21 @@ export class ProductsService {
       typeof variantDelegate.update === 'function' &&
       'mock' in (variantDelegate.update as unknown as Record<string, unknown>);
 
-    if (variantDelegate.updateMany && !preferUpdateForMock) {
-      const updateResult = await variantDelegate.updateMany({
-        where: {
-          id: variant.id,
-          updatedAt: variant.updatedAt
-        },
-        data: variantUpdateData
-      });
+    if (Object.keys(variantUpdateData).length === 0) {
+      // Only stock or threshold was sent, and those live on the inventory row (below). updateMany
+      // with nothing to write reports 0 rows, which would look like a concurrent change.
+    } else if (variantDelegate.updateMany && !preferUpdateForMock) {
+      const updateResult = await variantDelegate
+        .updateMany({
+          where: {
+            id: variant.id,
+            updatedAt: variant.updatedAt
+          },
+          data: variantUpdateData
+        })
+        .catch((error: unknown) => {
+          throw duplicateAsConflict(error, VARIANT_SKU_TAKEN);
+        });
 
       if (updateResult.count === 0) {
         throw new AppError(ERROR_CODES.CONFLICT, 'Variant changed concurrently. Please retry.', 409);
@@ -1139,17 +1241,12 @@ export class ProductsService {
       where: { id: variant.id }
     });
 
-    // Deactivating a variant removes it from live carts immediately (lines + stock reservations):
-    // shoppers must not carry — or check out — a variant the merchant has pulled. Existing ORDERS
-    // are untouched (they snapshot the variant) and keep flowing through packing/delivery.
+    // Deactivating a variant removes it from live carts immediately: shoppers must not carry — or
+    // check out — a variant the merchant has pulled. Existing ORDERS are untouched (they snapshot
+    // the variant) and keep flowing through packing/delivery. Its stock holds stay until they lapse:
+    // one may belong to a payment that is open now (see assertVariantsDeletable).
     if (input.isActive === false && variant.isActive) {
       await this.fastify.prisma.cartItem.deleteMany({ where: { variantId: variant.id } });
-      const reservationDelegate = (
-        this.fastify.prisma as unknown as { cartReservation?: { deleteMany: (args: { where: Record<string, unknown> }) => Promise<{ count: number }> } }
-      ).cartReservation;
-      if (reservationDelegate) {
-        await reservationDelegate.deleteMany({ where: { variantId: variant.id } });
-      }
     }
 
     if (input.quantity !== undefined || input.lowStockThreshold !== undefined) {
@@ -1232,13 +1329,23 @@ export class ProductsService {
     return updatedVariant;
   }
 
+  /**
+   * Admin product edit. Only the sent fields change.
+   *
+   * `attributes` is merged into the stored object under a row lock, so two edits of different keys
+   * both survive: a sent key replaces the stored one, null removes it, other keys stay. The sizes'
+   * own HSN code and GST rate are rewritten only when that key was sent.
+   *
+   * @param id - Product to edit.
+   * @param input - Partial product fields.
+   */
   async adminUpdateProduct(id: string, input: UpdateProductInput) {
     const existing = await this.fastify.prisma.product.findUnique({ where: { id } });
     if (!existing) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Product not found', 404);
     }
-    if (input.attributes !== undefined) {
-      assertValidProductHsnAttribute(input.attributes);
+    if (input.slug !== undefined && input.slug.trim() !== existing.slug.trim()) {
+      assertValidNewSlug(input.slug);
     }
 
     const updateData: Prisma.ProductUpdateInput = {};
@@ -1265,10 +1372,6 @@ export class ProductsService {
       updateData.tags = input.tags;
       updateManyData.tags = input.tags;
     }
-    if (input.attributes !== undefined) {
-      updateData.attributes = input.attributes as Prisma.InputJsonValue;
-      updateManyData.attributes = input.attributes as Prisma.InputJsonValue;
-    }
     if (input.metaTitle !== undefined) {
       updateData.metaTitle = input.metaTitle;
       updateManyData.metaTitle = input.metaTitle;
@@ -1290,7 +1393,58 @@ export class ProductsService {
       updateManyData.isActive = input.isActive;
     }
 
-    const productDelegate = this.fastify.prisma.product as unknown as {
+    const { attributes } = input;
+    if (attributes === undefined) {
+      await this.writeProductFields(this.fastify.prisma, existing, updateData, updateManyData);
+    } else {
+      await this.fastify.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT "id" FROM "Product" WHERE "id" = ${id} FOR NO KEY UPDATE`;
+        const locked = await tx.product.findUnique({
+          where: { id },
+          select: { id: true, updatedAt: true, attributes: true }
+        });
+        if (!locked) {
+          throw new AppError(ERROR_CODES.NOT_FOUND, 'Product not found', 404);
+        }
+        const merged = Object.fromEntries(
+          Object.entries({ ...((locked.attributes ?? {}) as Record<string, unknown>), ...attributes }).filter(
+            ([, value]) => value !== null
+          )
+        ) as Prisma.InputJsonObject;
+        assertValidProductHsnAttribute(merged);
+        await this.writeProductFields(
+          tx,
+          locked,
+          { ...updateData, attributes: merged },
+          { ...updateManyData, attributes: merged }
+        );
+        await this.syncVariantTaxFieldsFromProduct(tx, id, attributes, merged);
+      });
+    }
+    // Same variants as adminGetProductById, inactive ones included: the editor renders this.
+    const updatedProduct = await this.fastify.prisma.product.findUniqueOrThrow({
+      where: { id },
+      include: {
+        category: true,
+        images: { orderBy: { sortOrder: 'asc' } },
+        variants: {
+          orderBy: [{ sortOrder: 'asc' }, { price: 'asc' }],
+          include: { inventory: adminVariantInventorySelect }
+        }
+      }
+    });
+    await this.invalidateProductListCacheSafe();
+    return updatedProduct;
+  }
+
+  /** Writes a product edit if the row is still the one that was read; 409 otherwise or on a taken slug. */
+  private async writeProductFields(
+    db: Prisma.TransactionClient,
+    read: { id: string; updatedAt: Date },
+    updateData: Prisma.ProductUpdateInput,
+    updateManyData: Prisma.ProductUncheckedUpdateManyInput
+  ): Promise<void> {
+    const productDelegate = db.product as unknown as {
       updateMany?: (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => Promise<{ count: number }>;
       update: (args: { where: { id: string }; data: Record<string, unknown> }) => Promise<unknown>;
     };
@@ -1298,48 +1452,30 @@ export class ProductsService {
       typeof productDelegate.update === 'function' &&
       'mock' in (productDelegate.update as unknown as Record<string, unknown>);
 
-    if (productDelegate.updateMany && !preferUpdateForMock) {
-      const updateResult = await productDelegate.updateMany({
-        where: {
-          id,
-          updatedAt: existing.updatedAt
-        },
-        data: updateManyData as unknown as Record<string, unknown>
-      });
+    if (Object.keys(updateManyData).length === 0) {
+      // Nothing to write: updateMany would report 0 rows and look like a concurrent change.
+    } else if (productDelegate.updateMany && !preferUpdateForMock) {
+      const updateResult = await productDelegate
+        .updateMany({
+          where: {
+            id: read.id,
+            updatedAt: read.updatedAt
+          },
+          data: updateManyData as unknown as Record<string, unknown>
+        })
+        .catch((error: unknown) => {
+          throw duplicateAsConflict(error, PRODUCT_SLUG_TAKEN);
+        });
 
       if (updateResult.count === 0) {
         throw new AppError(ERROR_CODES.CONFLICT, 'Product changed concurrently. Please retry.', 409);
       }
     } else {
       await productDelegate.update({
-        where: { id },
+        where: { id: read.id },
         data: updateData as unknown as Record<string, unknown>
       });
     }
-
-    const updatedProduct = await this.fastify.prisma.product.findUniqueOrThrow({
-      where: { id },
-      include: {
-        category: true,
-        images: { orderBy: { sortOrder: 'asc' } },
-        variants: { where: { isActive: true }, orderBy: [{ sortOrder: 'asc' }, { price: 'asc' }] }
-      }
-    });
-    if (input.attributes !== undefined) {
-      await this.syncVariantTaxFieldsFromProduct(id, input.attributes);
-      const syncedProduct = await this.fastify.prisma.product.findUniqueOrThrow({
-        where: { id },
-        include: {
-          category: true,
-          images: { orderBy: { sortOrder: 'asc' } },
-          variants: { where: { isActive: true }, orderBy: [{ sortOrder: 'asc' }, { price: 'asc' }] }
-        }
-      });
-      await this.invalidateProductListCacheSafe();
-      return syncedProduct;
-    }
-    await this.invalidateProductListCacheSafe();
-    return updatedProduct;
   }
 
   async adminDeleteProduct(id: string) {
@@ -1374,8 +1510,9 @@ export class ProductsService {
       });
     }
 
-    // Deactivating a product removes ALL its variants from live carts (lines + reservations) so
-    // shoppers can neither see nor check out a pulled product. Existing orders are unaffected.
+    // Deactivating a product removes ALL its variants from live carts so shoppers can neither see
+    // nor check out a pulled product. Existing orders are unaffected. The stock holds stay until
+    // they lapse: one may belong to a payment that is open now (see assertVariantsDeletable).
     const variantIdRows = await this.fastify.prisma.productVariant.findMany({
       where: { productId: id },
       select: { id: true }
@@ -1383,12 +1520,6 @@ export class ProductsService {
     const variantIds = variantIdRows.map((row) => row.id);
     if (variantIds.length > 0) {
       await this.fastify.prisma.cartItem.deleteMany({ where: { variantId: { in: variantIds } } });
-      const reservationDelegate = (
-        this.fastify.prisma as unknown as { cartReservation?: { deleteMany: (args: { where: Record<string, unknown> }) => Promise<{ count: number }> } }
-      ).cartReservation;
-      if (reservationDelegate) {
-        await reservationDelegate.deleteMany({ where: { variantId: { in: variantIds } } });
-      }
     }
 
     await this.invalidateProductListCacheSafe();
@@ -1408,34 +1539,62 @@ export class ProductsService {
     }
 
     const variantIds = existing.variants.map((variant) => variant.id);
-    const [orderItemCount, reviewCount] = await Promise.all([
-      variantIds.length > 0
-        ? this.fastify.prisma.orderItem.count({ where: { variantId: { in: variantIds } } })
-        : Promise.resolve(0),
-      this.fastify.prisma.review.count({ where: { productId: id } })
-    ]);
+    await this.fastify.prisma.$transaction(async (tx) => {
+      const inUseMessage = 'Cannot permanently delete a product with order history or customer reviews';
+      if ((await tx.review.count({ where: { productId: id } })) > 0) {
+        throw new AppError(ERROR_CODES.CONFLICT, inUseMessage, 409);
+      }
+      await this.assertVariantsDeletable(tx, variantIds, inUseMessage);
+      await tx.cartItem.deleteMany({ where: { variantId: { in: variantIds } } });
+      await tx.product.delete({ where: { id } });
+    });
 
-    if (orderItemCount > 0 || reviewCount > 0) {
+    // Only once the product is really gone.
+    await Promise.all(existing.images.map((image) => this.deleteUnusedProductImageFile(id, image.url)));
+
+    await this.invalidateProductListCacheSafe();
+    return { message: 'Product permanently deleted' };
+  }
+
+  /**
+   * Removes a product image file unless another image row still shows it: a hosted address can be
+   * added to a second product. Call it after the row is gone. A file that cannot be removed is only
+   * a leftover, so it is logged and the delete still counts.
+   */
+  private async deleteUnusedProductImageFile(productId: string, url: string): Promise<void> {
+    if (!isHostedProductImageUrl(url)) return;
+    try {
+      const file = hostedFilePathFromUrl(url);
+      if (file && (await this.fastify.prisma.productImage.count({ where: { url: { contains: file } } })) > 0) return;
+      await deleteHostedProductImage(url);
+    } catch (error) {
+      this.fastify.log.error({ err: error, productId, url }, 'Failed to delete the file of a deleted product image');
+    }
+  }
+
+  /**
+   * Refuse to delete variants that an order refers to or a customer may be paying for right now. A
+   * prepaid order is written only after the payment, so until then the checkout's stock hold is the
+   * only sign of it. The stock rows stay locked, so a checkout cannot take a hold in between.
+   */
+  private async assertVariantsDeletable(
+    tx: Prisma.TransactionClient,
+    variantIds: string[],
+    inUseMessage: string
+  ): Promise<void> {
+    await lockInventoryRows(tx, variantIds);
+    const ofVariants = { variantId: { in: variantIds } };
+    // OrderItem.variant is onDelete: Restrict: orders keep the variant for invoices and history.
+    if ((await tx.orderItem.count({ where: ofVariants })) > 0) {
+      throw new AppError(ERROR_CODES.CONFLICT, inUseMessage, 409);
+    }
+    if ((await tx.cartReservation.count({ where: { ...ofVariants, expiresAt: { gt: new Date() } } })) > 0) {
       throw new AppError(
         ERROR_CODES.CONFLICT,
-        'Cannot permanently delete a product with order history or customer reviews',
+        'A customer has this in their cart or is paying for it. Deactivate it instead, or try again later.',
         409
       );
     }
-
-    if (variantIds.length > 0) {
-      await this.fastify.prisma.cartItem.deleteMany({ where: { variantId: { in: variantIds } } });
-    }
-
-    for (const image of existing.images) {
-      if (isHostedProductImageUrl(image.url)) {
-        await deleteHostedProductImage(image.url);
-      }
-    }
-
-    await this.fastify.prisma.product.delete({ where: { id } });
-    await this.invalidateProductListCacheSafe();
-    return { message: 'Product permanently deleted' };
   }
 
   async adminListProducts(query: ProductListQuery) {
@@ -1498,6 +1657,7 @@ export class ProductsService {
 
     const where: Prisma.ProductWhereInput = {
       ...(query.category ? { category: { slug: query.category } } : {}),
+      ...(query.featured !== undefined ? { isFeatured: query.featured } : {}),
       ...(query.isActive !== undefined ? { isActive: query.isActive } : {}),
       ...(query.search
         ? {
@@ -1565,9 +1725,7 @@ export class ProductsService {
         variants: {
           orderBy: [{ sortOrder: 'asc' }, { price: 'asc' }],
           include: {
-            inventory: {
-              select: { quantity: true, lowStockThreshold: true }
-            }
+            inventory: adminVariantInventorySelect
           }
         }
       }
@@ -1752,12 +1910,10 @@ export class ProductsService {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'One or more product images were not found', 404);
     }
     await this.fastify.prisma.$transaction(
-      input.images.map((entry) =>
-        this.fastify.prisma.productImage.update({
-          where: { id: entry.id },
-          data: { sortOrder: entry.sortOrder }
-        })
-      )
+      // Always in the same order, so that two requests at the same moment wait instead of deadlocking.
+      [...input.images]
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map(({ id, sortOrder }) => this.fastify.prisma.productImage.update({ where: { id }, data: { sortOrder } }))
     );
     await this.invalidateProductListCacheSafe();
     return { updated: input.images.length };
@@ -1776,25 +1932,18 @@ export class ProductsService {
     if (variantCount <= 1) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Cannot delete the last variant of a product', 400);
     }
-    // OrderItem.variant is onDelete: Restrict — a variant that appears in any order cannot be
-    // hard-deleted (it anchors invoices, analytics and order history). Return a clean 409 instead
-    // of letting Prisma throw an unhandled P2003 foreign-key error (which surfaced as a 500).
-    // Deactivating the variant is the correct action for sold items.
-    const orderItemCount = await this.fastify.prisma.orderItem.count({ where: { variantId } });
-    if (orderItemCount > 0) {
-      throw new AppError(
-        ERROR_CODES.CONFLICT,
-        'Cannot delete a variant that appears in existing orders. Deactivate it instead.',
-        409
+    await this.fastify.prisma.$transaction(async (tx) => {
+      await this.assertVariantsDeletable(
+        tx,
+        [variantId],
+        'Cannot delete a variant that appears in existing orders. Deactivate it instead.'
       );
-    }
-    // CartItem.variant is also onDelete: Restrict, but live cart lines are transient — clear them
-    // in the same transaction so the delete succeeds. Inventory, InventoryAdjustment and
-    // CartReservation all cascade automatically.
-    await this.fastify.prisma.$transaction([
-      this.fastify.prisma.cartItem.deleteMany({ where: { variantId } }),
-      this.fastify.prisma.productVariant.delete({ where: { id: variantId } })
-    ]);
+      // CartItem.variant is also onDelete: Restrict, but live cart lines are transient — clear them
+      // in the same transaction so the delete succeeds. Inventory, InventoryAdjustment and
+      // CartReservation all cascade automatically.
+      await tx.cartItem.deleteMany({ where: { variantId } });
+      await tx.productVariant.delete({ where: { id: variantId } });
+    });
     await this.invalidateProductListCacheSafe();
     return { message: 'Product variant deleted' };
   }
@@ -1808,10 +1957,8 @@ export class ProductsService {
     if (!image) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Product image not found', 404);
     }
-    if (isHostedProductImageUrl(image.url)) {
-      await deleteHostedProductImage(image.url);
-    }
     await this.fastify.prisma.productImage.delete({ where: { id: imageId } });
+    await this.deleteUnusedProductImageFile(productId, image.url);
     await this.invalidateProductListCacheSafe();
     return { message: 'Product image deleted' };
   }
@@ -1912,6 +2059,9 @@ export class ProductsService {
 
     const existing = await this.fastify.prisma.category.findUnique({ where: { slug: input.slug } });
     if (existing) {
+      if (existing.isActive) {
+        throw new AppError(ERROR_CODES.CONFLICT, CATEGORY_SLUG_TAKEN, 409);
+      }
       const updatePayload: UpdateCategoryInput = {};
       if (input.name !== existing.name) updatePayload.name = input.name;
       if (input.parentId !== undefined && input.parentId !== existing.parentId) updatePayload.parentId = input.parentId;
@@ -1923,6 +2073,7 @@ export class ProductsService {
       }
       return existing;
     }
+    assertValidNewSlug(input.slug);
 
     const createdCategory = await this.fastify.prisma.category.create({ data });
     if (input.imageUrl !== undefined && input.imageUrl.trim()) {
@@ -1944,6 +2095,9 @@ export class ProductsService {
     if (!existing) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Category not found', 404);
     }
+    if (input.slug !== undefined && input.slug.trim() !== existing.slug.trim()) {
+      assertValidNewSlug(input.slug);
+    }
 
     if (input.parentId !== undefined) {
       await this.assertValidCategoryParent(id, input.parentId);
@@ -1963,11 +2117,9 @@ export class ProductsService {
       updateData.parent = input.parentId ? { connect: { id: input.parentId } } : { disconnect: true };
       updateManyData.parentId = input.parentId ?? null;
     }
-    if (input.imageUrl !== undefined) {
+    // An image that stays the same needs no check or new copy.
+    if (input.imageUrl !== undefined && input.imageUrl !== existing.imageUrl) {
       const nextImageUrl = await this.resolveCategoryImageUrlForStorage(id, input.imageUrl);
-      if (existing.imageUrl && isHostedCategoryImageUrl(existing.imageUrl) && existing.imageUrl !== nextImageUrl) {
-        await deleteHostedProductImage(existing.imageUrl);
-      }
       updateData.imageUrl = nextImageUrl;
       updateManyData.imageUrl = nextImageUrl;
     }
@@ -1984,14 +2136,20 @@ export class ProductsService {
       typeof categoryDelegate.update === 'function' &&
       'mock' in (categoryDelegate.update as unknown as Record<string, unknown>);
 
-    if (categoryDelegate.updateMany && !preferUpdateForMock) {
-      const updateResult = await categoryDelegate.updateMany({
-        where: {
-          id,
-          updatedAt: existing.updatedAt
-        },
-        data: updateManyData as unknown as Record<string, unknown>
-      });
+    if (Object.keys(updateManyData).length === 0) {
+      // Nothing to write: updateMany would report 0 rows and look like a concurrent change.
+    } else if (categoryDelegate.updateMany && !preferUpdateForMock) {
+      const updateResult = await categoryDelegate
+        .updateMany({
+          where: {
+            id,
+            updatedAt: existing.updatedAt
+          },
+          data: updateManyData as unknown as Record<string, unknown>
+        })
+        .catch((error: unknown) => {
+          throw duplicateAsConflict(error, CATEGORY_SLUG_TAKEN);
+        });
 
       if (updateResult.count === 0) {
         throw new AppError(ERROR_CODES.CONFLICT, 'Category changed concurrently. Please retry.', 409);
@@ -2006,8 +2164,27 @@ export class ProductsService {
     const updatedCategory = await this.fastify.prisma.category.findUniqueOrThrow({
       where: { id }
     });
+    // Only after the edit is stored: a refused edit must keep the image it still points to.
+    if (existing.imageUrl !== updatedCategory.imageUrl) {
+      await this.deleteReplacedCategoryImage(id, existing.imageUrl);
+    }
     await this.invalidateProductListCacheSafe();
     return updatedCategory;
+  }
+
+  /**
+   * Removes a category image file unless another category still shows it. Call it after the row is written: a
+   * file that cannot be removed is only a leftover, so it is logged and the change still counts.
+   */
+  private async deleteReplacedCategoryImage(categoryId: string, url: string | null): Promise<void> {
+    if (!url || !isHostedCategoryImageUrl(url)) return;
+    try {
+      const file = hostedFilePathFromUrl(url);
+      if (file && (await this.fastify.prisma.category.count({ where: { imageUrl: { contains: file } } })) > 0) return;
+      await deleteHostedProductImage(url);
+    } catch (error) {
+      this.fastify.log.error({ err: error, categoryId, url }, 'Failed to delete the old image of a category');
+    }
   }
 
   /**
@@ -2036,14 +2213,11 @@ export class ProductsService {
       content: input.buffer
     });
 
-    if (existing.imageUrl && isHostedCategoryImageUrl(existing.imageUrl)) {
-      await deleteHostedProductImage(existing.imageUrl);
-    }
-
     const updated = await this.fastify.prisma.category.update({
       where: { id: categoryId },
       data: { imageUrl: saved.publicUrl }
     });
+    await this.deleteReplacedCategoryImage(categoryId, existing.imageUrl);
     await this.invalidateProductListCacheSafe();
     return updated;
   }
@@ -2057,10 +2231,8 @@ export class ProductsService {
     if (productCount > 0) {
       throw new AppError(ERROR_CODES.CONFLICT, `Cannot permanently delete: ${productCount} product(s) use this category. Reassign or delete them first.`, 409);
     }
-    if (existing.imageUrl && isHostedCategoryImageUrl(existing.imageUrl)) {
-      await deleteHostedProductImage(existing.imageUrl);
-    }
     await this.fastify.prisma.category.delete({ where: { id } });
+    await this.deleteReplacedCategoryImage(id, existing.imageUrl);
     await this.invalidateProductListCacheSafe();
     return { message: 'Category permanently deleted' };
   }
@@ -2096,19 +2268,20 @@ export class ProductsService {
   private async queryProductsWithContainsSearch(input: {
     search: string;
     categorySlug?: string;
+    featured?: boolean;
     tagsFilter: string[];
     minPrice?: number;
     maxPrice?: number;
     skip: number;
     limit: number;
     inStockVariantWhere: Prisma.ProductVariantWhereInput;
-    variantOrder: 'asc' | 'desc';
   }) {
     const where: Prisma.ProductWhereInput = {
       isActive: true,
       variants: { some: input.inStockVariantWhere },
       ...(input.categorySlug ? { category: { slug: input.categorySlug } } : {}),
       ...(input.tagsFilter.length > 0 ? { tags: { hasSome: input.tagsFilter } } : {}),
+      ...(input.featured !== undefined ? { isFeatured: input.featured } : {}),
       OR: [
         { name: { contains: input.search, mode: 'insensitive' } },
         { description: { contains: input.search, mode: 'insensitive' } },
@@ -2134,8 +2307,7 @@ export class ProductsService {
       skip: input.skip,
       limit: input.limit,
       orderBy: { createdAt: 'desc' },
-      inStockVariantWhere: input.inStockVariantWhere,
-      variantOrder: input.variantOrder
+      inStockVariantWhere: input.inStockVariantWhere
     });
   }
 
@@ -2145,7 +2317,6 @@ export class ProductsService {
     limit: number;
     orderBy: Prisma.ProductOrderByWithRelationInput;
     inStockVariantWhere: Prisma.ProductVariantWhereInput;
-    variantOrder: 'asc' | 'desc';
   }) {
     const [items, total] = await this.fastify.prisma.$transaction([
       this.fastify.prisma.product.findMany({
@@ -2158,7 +2329,7 @@ export class ProductsService {
           images: { orderBy: { sortOrder: 'asc' } },
           variants: {
             where: input.inStockVariantWhere,
-            orderBy: { price: input.variantOrder },
+            orderBy: { price: 'asc' },
             include: { inventory: true }
           }
         }
@@ -2234,9 +2405,20 @@ export class ProductsService {
     }
   }
 
-  private async queryProductsByPopularity(input: {
+  /**
+   * One page of products in an order Prisma cannot express: units sold, or the price the product
+   * card shows.
+   *
+   * The card prices the first variant of the answer that can be bought, or the first one when all
+   * are sold out. Variants come cheapest first (dearest first for `price_desc`), so a product is
+   * placed by its lowest (highest) price among the matching variants that are available, and by
+   * its lowest (highest) matching price when none is.
+   */
+  private async queryProductsRanked(input: {
+    sort: 'popularity' | 'price_asc' | 'price_desc';
     search?: string;
     categorySlug?: string;
+    featured?: boolean;
     tagsFilter: string[];
     minPrice?: number;
     maxPrice?: number;
@@ -2251,6 +2433,9 @@ export class ProductsService {
     const tagsCondition = input.tagsFilter.length > 0
       ? Prisma.sql`AND p.tags && ARRAY[${Prisma.join(input.tagsFilter)}]::text[]`
       : Prisma.empty;
+    const featuredCondition = input.featured !== undefined
+      ? Prisma.sql`AND p."isFeatured" = ${input.featured}`
+      : Prisma.empty;
     const minPriceCondition = input.minPrice !== undefined
       ? Prisma.sql`AND v.price >= ${input.minPrice}`
       : Prisma.empty;
@@ -2258,6 +2443,17 @@ export class ProductsService {
       ? Prisma.sql`AND v.price <= ${input.maxPrice}`
       : Prisma.empty;
     const inStockCondition = input.inStockOnly ? Prisma.sql`AND i.quantity > 0` : Prisma.empty;
+    // The same variants as `inStockVariantWhere`. LEFT JOIN: a variant that was never stocked has
+    // no inventory row, and is listed as sold out like in the other sort orders.
+    const matchingVariants = Prisma.sql`
+      FROM "ProductVariant" v
+      LEFT JOIN "Inventory" i ON i."variantId" = v.id
+      WHERE v."productId" = p.id
+        AND v."isActive" = true
+        ${inStockCondition}
+        ${minPriceCondition}
+        ${maxPriceCondition}
+    `;
     const searchPattern =
       input.search && input.search.length > 0 ? `%${input.search}%` : null;
     const searchCondition = searchPattern
@@ -2266,17 +2462,22 @@ export class ProductsService {
           OR p.description ILIKE ${searchPattern}
           OR c.name ILIKE ${searchPattern}
           OR ${input.search} = ANY(p.tags)
-          OR EXISTS (
-            SELECT 1
-            FROM "ProductVariant" v_search
-            WHERE v_search."productId" = p.id
-              AND v_search."isActive" = true
-              AND v_search.sku ILIKE ${searchPattern}
-          )
+          OR EXISTS (SELECT 1 ${matchingVariants} AND v.sku ILIKE ${searchPattern})
         )`
       : Prisma.empty;
+    const matchingProducts = Prisma.sql`
+      p."isActive" = true
+        ${searchCondition}
+        ${categoryCondition}
+        ${tagsCondition}
+        ${featuredCondition}
+        AND EXISTS (SELECT 1 ${matchingVariants})
+    `;
 
-    const rankedRows = await this.fastify.prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+    const edgePrice = input.sort === 'price_desc' ? Prisma.sql`MAX(v.price)` : Prisma.sql`MIN(v.price)`;
+    const rankedRows = await this.fastify.prisma.$queryRaw<Array<{ id: string }>>(
+      input.sort === 'popularity'
+        ? Prisma.sql`
       SELECT
         p.id
       FROM "Product" p
@@ -2284,45 +2485,43 @@ export class ProductsService {
       LEFT JOIN "ProductVariant" pv ON pv."productId" = p.id
       LEFT JOIN "OrderItem" oi ON oi."variantId" = pv.id
       LEFT JOIN "Order" o ON o.id = oi."orderId"
-      WHERE p."isActive" = true
-        ${searchCondition}
-        ${categoryCondition}
-        ${tagsCondition}
-        AND EXISTS (
-          SELECT 1
-          FROM "ProductVariant" v
-          INNER JOIN "Inventory" i ON i."variantId" = v.id
-          WHERE v."productId" = p.id
-            AND v."isActive" = true
-            ${inStockCondition}
-            ${minPriceCondition}
-            ${maxPriceCondition}
-        )
+      WHERE ${matchingProducts}
       GROUP BY p.id, p."createdAt"
       ORDER BY COALESCE(SUM(CASE WHEN o.status NOT IN ('PENDING_PAYMENT', 'PAYMENT_FAILED', 'CANCELLED') THEN oi.quantity ELSE 0 END), 0) DESC,
         p."createdAt" DESC
       LIMIT ${input.limit}
       OFFSET ${input.skip}
-    `);
+    `
+        : Prisma.sql`
+      SELECT
+        p.id
+      FROM "Product" p
+      LEFT JOIN "Category" c ON c.id = p."categoryId"
+      WHERE ${matchingProducts}
+      ORDER BY (
+          SELECT COALESCE(
+            ${edgePrice} FILTER (
+              WHERE COALESCE(i.quantity, 0) > COALESCE((
+                SELECT SUM(r.quantity)
+                FROM "CartReservation" r
+                WHERE r."variantId" = v.id AND r."expiresAt" > ${new Date().toISOString()}::timestamp
+              ), 0)
+            ),
+            ${edgePrice}
+          )
+          ${matchingVariants}
+        ) ${input.sort === 'price_desc' ? Prisma.sql`DESC` : Prisma.sql`ASC`},
+        p.id
+      LIMIT ${input.limit}
+      OFFSET ${input.skip}
+    `
+    );
 
     const countRows = await this.fastify.prisma.$queryRaw<Array<{ total: bigint }>>(Prisma.sql`
       SELECT COUNT(*)::bigint AS total
       FROM "Product" p
       LEFT JOIN "Category" c ON c.id = p."categoryId"
-      WHERE p."isActive" = true
-        ${searchCondition}
-        ${categoryCondition}
-        ${tagsCondition}
-        AND EXISTS (
-          SELECT 1
-          FROM "ProductVariant" v
-          INNER JOIN "Inventory" i ON i."variantId" = v.id
-          WHERE v."productId" = p.id
-            AND v."isActive" = true
-            ${inStockCondition}
-            ${minPriceCondition}
-            ${maxPriceCondition}
-        )
+      WHERE ${matchingProducts}
     `);
 
     const rankedIds = rankedRows.map((row) => row.id);
@@ -2338,7 +2537,10 @@ export class ProductsService {
         images: { orderBy: { sortOrder: 'asc' } },
         variants: {
           where: input.inStockVariantWhere,
-          orderBy: [{ sortOrder: 'asc' }, { price: 'asc' }],
+          orderBy:
+            input.sort === 'popularity'
+              ? [{ sortOrder: 'asc' }, { price: 'asc' }]
+              : [{ price: input.sort === 'price_desc' ? 'desc' : 'asc' }],
           include: { inventory: true }
         }
       }
@@ -2383,7 +2585,10 @@ export class ProductsService {
     response: { items: unknown[]; meta: { page: number; limit: number; total: number; totalPages: number } }
   ): Promise<void> {
     try {
-      await this.fastify.redis.set(cacheKey, JSON.stringify(response), 'EX', 60);
+      const payload = JSON.stringify(response);
+      // Large lists are read from the database each time.
+      if (Buffer.byteLength(payload) > MAX_CACHED_LIST_BYTES) return;
+      await this.fastify.redis.set(cacheKey, payload, 'EX', 60);
     } catch (error) {
       await sendTechnicalFailureAlert({
         prisma: this.fastify.prisma,
@@ -2423,94 +2628,9 @@ export class ProductsService {
     }
   }
 
-  private async enqueueListAnalytics(
-    categorySlug: string | undefined,
-    normalizedSearch: string | undefined,
-    page: number,
-    limit: number,
-    total: number
-  ) {
-    if (normalizedSearch && normalizedSearch.length > 0) {
-      await this.enqueueAnalyticsEvent(AnalyticsEventType.SEARCH, `search:${normalizedSearch.toLowerCase()}`, {
-        search: normalizedSearch,
-        page,
-        limit,
-        total
-      });
-      return;
-    }
-
-    await this.enqueueAnalyticsEvent(AnalyticsEventType.PAGE_VIEW, `catalog:${categorySlug ?? 'all'}`, {
-      category: categorySlug ?? null,
-      page,
-      limit,
-      total
-    });
-  }
-
-  private async enqueueAnalyticsEvent(
-    eventType: AnalyticsEventType,
-    sessionId: string,
-    payload: Record<string, unknown>
-  ) {
-    try {
-      await this.enqueueOutboxMessage('analytics', 'record-event', {
-        eventType,
-        sessionId,
-        payload,
-        occurredAt: new Date().toISOString()
-      }, `analytics:${eventType}:${sessionId}:${Date.now()}`);
-    } catch (error) {
-      await sendTechnicalFailureAlert({
-        prisma: this.fastify.prisma,
-        template: eventType,
-        channel: 'UNKNOWN',
-        recipient: sessionId,
-        errorMessage: error instanceof Error ? error.message : 'Unknown analytics enqueue error',
-        failureStage: 'QUEUE_ENQUEUE',
-        domain: 'analytics',
-        component: 'products-service',
-        queueName: 'analytics',
-        jobName: 'record-event'
-      });
-      this.fastify.log.error(
-        {
-          eventType,
-          sessionId,
-          error: error instanceof Error ? error.message : 'Unknown analytics enqueue error'
-        },
-        'Failed to enqueue analytics event'
-      );
-    }
-  }
-
-  private async enqueueOutboxMessage(
-    queueName: 'analytics',
-    jobName: string,
-    payload: Record<string, unknown>,
-    jobId?: string
-  ): Promise<void> {
-    // BullMQ does not allow colons in jobIds. Sanitize by replacing with hyphens.
-    const sanitizedJobId = jobId ? jobId.replace(/:/g, '-') : undefined;
-
-    const outboxDelegate = (this.fastify as { prisma?: PrismaClient }).prisma?.outboxMessage;
-    if (outboxDelegate) {
-      await outboxDelegate.create({
-        data: {
-          queueName,
-          jobName,
-          payload: payload as Prisma.InputJsonValue,
-          ...(sanitizedJobId ? { jobId: sanitizedJobId } : {})
-        }
-      });
-      return;
-    }
-
-    await this.fastify.queues[queueName].add(jobName, payload, sanitizedJobId ? { jobId: sanitizedJobId } : undefined);
-  }
-
   /**
-   * Product-card payload: reservation-aware `inStock`, and no inventory internals.
+   * Product-card payload: reservation-aware `inStock` for the product and each variant (counted as
+   * on the product page), and no inventory internals.
    *
    * @param product - Product with its variants' inventory loaded.
    * @param reservedByVariant - Live reserved units per variant id.
@@ -2530,25 +2650,32 @@ export class ProductsService {
     },
     reservedByVariant: Map<string, number>
   ) {
-    const inStock = product.variants.some(
-      (variant) => (variant.inventory?.quantity ?? 0) - (reservedByVariant.get(variant.id) ?? 0) > 0
-    );
+    const variants = product.variants.map(({ inventory, ...variant }) => ({
+      ...variant,
+      inStock: (inventory?.quantity ?? 0) - (reservedByVariant.get(variant.id) ?? 0) > 0
+    }));
     return {
       ...product,
-      inStock,
-      variants: product.variants.map(({ inventory: _inventory, ...variant }) => variant)
+      inStock: variants.some((variant) => variant.inStock),
+      variants
     };
   }
 
-  private async syncVariantTaxFieldsFromProduct(productId: string, attributes: unknown): Promise<void> {
-    const taxFields = resolveVariantTaxFieldsFromProductAttributes(attributes);
-    await this.fastify.prisma.productVariant.updateMany({
-      where: { productId },
-      data: {
-        hsnCode: taxFields.hsnCode,
-        gstRatePercent: taxFields.gstRatePercent
-      }
-    });
+  /** Copies the tax fields named in `sent` (null counts) from the product's `merged` attributes to all sizes. */
+  private async syncVariantTaxFieldsFromProduct(
+    tx: Prisma.TransactionClient,
+    productId: string,
+    sent: Record<string, unknown>,
+    merged: unknown
+  ): Promise<void> {
+    const taxFields = resolveVariantTaxFieldsFromProductAttributes(merged);
+    const data = {
+      ...(sent.hsnCode !== undefined ? { hsnCode: taxFields.hsnCode } : {}),
+      ...(sent.gstRate !== undefined ? { gstRatePercent: taxFields.gstRatePercent } : {})
+    };
+    if (Object.keys(data).length > 0) {
+      await tx.productVariant.updateMany({ where: { productId }, data });
+    }
   }
 
   /**

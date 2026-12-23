@@ -9,6 +9,11 @@ type ResendAdapterOptions = {
   baseUrl?: string;
 };
 
+/** Resend looked at this message and refused it. Sending the same message again gives the same answer. */
+export class EmailRejectedError extends AppError {}
+
+const REJECTED_MESSAGE_STATUSES: ReadonlySet<number> = new Set([400, 422]);
+
 export class ResendAdapter implements EmailProviderAdapter {
   private readonly apiKey: string;
   private readonly fromEmail: string;
@@ -56,7 +61,8 @@ export class ResendAdapter implements EmailProviderAdapter {
       const detail = providerMessage
         ? ` — ${providerName ? `[${providerName}] ` : ''}${providerMessage}`
         : '';
-      throw new AppError(
+      const FailureError = REJECTED_MESSAGE_STATUSES.has(response.status) ? EmailRejectedError : AppError;
+      throw new FailureError(
         ERROR_CODES.INTERNAL_ERROR,
         `Resend request failed: ${response.status}${detail}`,
         502

@@ -13,12 +13,13 @@ import {
   Upload,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { AdminLoadError } from "@/components/admin/ui/admin-ui";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
-import { getApiErrorMessage } from "@/lib/error-messages";
+import { getApiErrorMessage, getImageUploadErrorMessage } from "@/lib/error-messages";
 import {
   deleteGalleryImage,
   fetchAdminGallery,
@@ -49,9 +50,11 @@ export function AdminGalleryManager() {
   const canWrite = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.settingsWrite);
 
   const [images, setImages] = useState<GalleryImage[]>([]);
-  const [enabled, setEnabled] = useState(false);
+  /** null until the stored value is known: the switch stays locked, or a click would overwrite it. */
+  const [enabled, setEnabled] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const { confirm, confirmDialog } = useConfirm();
   const [uploading, setUploading] = useState(false);
@@ -61,6 +64,7 @@ export function AdminGalleryManager() {
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
+    setLoadError(null);
     try {
       const [items, isEnabled] = await Promise.all([
         fetchAdminGallery(api),
@@ -69,7 +73,7 @@ export function AdminGalleryManager() {
       setImages(items);
       setEnabled(isEnabled);
     } catch (err) {
-      setError(getApiErrorMessage(err));
+      setLoadError(getApiErrorMessage(err));
     } finally {
       setLoading(false);
     }
@@ -80,7 +84,7 @@ export function AdminGalleryManager() {
   }, [load]);
 
   const handleToggleEnabled = async () => {
-    if (savingToggle) return;
+    if (savingToggle || enabled === null) return;
     setSavingToggle(true);
     setError(null);
     try {
@@ -103,7 +107,7 @@ export function AdminGalleryManager() {
         setImages((prev) => [...prev, created]);
       }
     } catch (err) {
-      setError(getApiErrorMessage(err));
+      setError(getImageUploadErrorMessage(err));
     } finally {
       setUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -111,16 +115,23 @@ export function AdminGalleryManager() {
   };
 
   const patchImage = async (id: string, patch: Parameters<typeof updateGalleryImage>[2]) => {
-    setBusyId(id);
     setError(null);
     try {
       const updated = await updateGalleryImage(api, id, patch);
-      setImages((prev) => prev.map((img) => (img.id === id ? updated : img)));
+      // Only what this request changed: another save of the same picture may be on its way.
+      const saved = Object.fromEntries(
+        Object.keys(patch).map((key) => [key, updated[key as keyof GalleryImage]]),
+      );
+      setImages((prev) => prev.map((img) => (img.id === id ? { ...img, ...saved } : img)));
     } catch (err) {
       setError(getApiErrorMessage(err));
-    } finally {
-      setBusyId(null);
     }
+  };
+
+  const toggleVisible = async (img: GalleryImage) => {
+    setBusyId(img.id);
+    await patchImage(img.id, { isActive: !img.isActive });
+    setBusyId((current) => (current === img.id ? null : current));
   };
 
   const handleDelete = async (id: string) => {
@@ -150,11 +161,10 @@ export function AdminGalleryManager() {
     reordered.splice(target, 0, moved!);
     setImages(reordered);
     try {
-      const saved = await reorderGallery(
+      await reorderGallery(
         api,
         reordered.map((img) => img.id),
       );
-      setImages(saved);
     } catch (err) {
       setError(getApiErrorMessage(err));
       void load();
@@ -176,9 +186,9 @@ export function AdminGalleryManager() {
         <button
           type="button"
           role="switch"
-          aria-checked={enabled}
+          aria-checked={enabled === true}
           aria-label="Toggle storefront gallery"
-          disabled={!canWrite || savingToggle}
+          disabled={!canWrite || savingToggle || enabled === null}
           onClick={handleToggleEnabled}
           className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
  enabled ? "bg-primary" : "bg-muted"
@@ -230,6 +240,8 @@ export function AdminGalleryManager() {
         </p>
       )}
 
+      {loadError ? <AdminLoadError message={loadError} onRetry={() => void load()} /> : null}
+
       {/* List */}
       {loading ? (
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
@@ -243,7 +255,7 @@ export function AdminGalleryManager() {
             </div>
           ))}
         </div>
-      ) : images.length === 0 ? (
+      ) : images.length === 0 && loadError ? null : images.length === 0 ? (
         <EmptyState
           icon={ImageOff}
           headline="No media uploaded"
@@ -289,7 +301,7 @@ export function AdminGalleryManager() {
                   <input
                     type="text"
                     defaultValue={img.caption ?? ""}
-                    disabled={!canWrite || busyId === img.id}
+                    disabled={!canWrite}
                     onBlur={(e) => {
                       const value = e.target.value.trim();
                       if (value !== (img.caption ?? "")) void patchImage(img.id, { caption: value || null });
@@ -303,7 +315,7 @@ export function AdminGalleryManager() {
                   <input
                     type="text"
                     defaultValue={img.altText}
-                    disabled={!canWrite || busyId === img.id}
+                    disabled={!canWrite}
                     onBlur={(e) => {
                       const value = e.target.value.trim();
                       if (value !== img.altText) void patchImage(img.id, { altText: value });
@@ -321,8 +333,10 @@ export function AdminGalleryManager() {
                     type="date"
                     defaultValue={toDateInputValue(img.capturedAt)}
                     max={toDateInputValue(new Date().toISOString())}
-                    disabled={!canWrite || busyId === img.id}
-                    onChange={(e) => {
+                    disabled={!canWrite}
+                    onBlur={(e) => {
+                      // A half-typed date reads as empty; it must not clear the saved one.
+                      if (e.target.validity.badInput) return;
                       const value = e.target.value;
                       const next = value ? new Date(`${value}T12:00:00`).toISOString() : null;
                       if (toDateInputValue(next) !== toDateInputValue(img.capturedAt)) {
@@ -367,7 +381,7 @@ export function AdminGalleryManager() {
                     variant="ghost"
                     aria-label={img.isActive ? "Hide image" : "Show image"}
                     disabled={busyId === img.id}
-                    onClick={() => void patchImage(img.id, { isActive: !img.isActive })}
+                    onClick={() => void toggleVisible(img)}
                   >
                     {img.isActive ? <Eye aria-hidden /> : <EyeOff aria-hidden />}
                   </Button>

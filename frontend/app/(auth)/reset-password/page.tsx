@@ -1,6 +1,8 @@
 import Link from "next/link";
 import { ResetPasswordForm } from "@/components/auth/ResetPasswordForm";
 
+export const metadata = { title: "Reset password" };
+
 interface ResetPasswordPageProps {
   searchParams: Promise<{ token?: string }>;
 }

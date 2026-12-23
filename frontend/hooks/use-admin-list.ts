@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
 
 import { useAdminDataRefreshEffect } from "@/hooks/use-admin-data-refresh-effect";
 import { useRequestSequence } from "@/hooks/use-request-sequence";
@@ -12,9 +13,12 @@ import {
   adminListStatus,
   applyFilterPatch,
   applyPageChange,
+  followListAddress,
+  pageToReturnTo,
   readAdminListQuery,
   runAdminListRequest,
   writeAdminListQuery,
+  type AdminListAddressState,
   type AdminListFilterSpecs,
   type AdminListFilters,
   type AdminListLoadState,
@@ -22,19 +26,20 @@ import {
   type AdminListStatus,
 } from "@/lib/admin-list";
 import { getApiErrorMessage } from "@/lib/error-messages";
+import { replaceAddress } from "@/lib/url-filter-params";
 
 export interface UseAdminListOptions<F extends AdminListFilters> {
   /** Filter definitions. Read once on mount — keep them static. */
   filters: AdminListFilterSpecs<F>;
   /**
    * Fetch one page. Must be memoised (`useCallback`): a new identity refetches.
-   * Put values that live outside the hook (date range, …) in its deps AND in `resetKey`.
+   * Values from outside the hook go in its deps. The date range comes from
+   * `useAdminDateRange`, which returns the list to page 1 when it changes; for any other
+   * outside value call `setPage(1)` together with the change.
    */
   fetchPage: (query: AdminListQuery<F>) => Promise<unknown>;
   /** Data scopes whose `notifyAdminDataChanged` should refetch this list. */
   refreshScopes: AdminDataScope | AdminDataScope[];
-  /** Values outside the hook (e.g. the page date range) that also return the list to page 1. */
-  resetKey?: string;
   /** Query-string key for the page number; `false` keeps it out of the URL. */
   pageParam?: string | false;
 }
@@ -58,44 +63,64 @@ export interface UseAdminListResult<T, F extends AdminListFilters> {
 }
 
 /**
- * Shared state for paginated admin lists: URL-synced filters + page, page reset
- * on filter change, last-request-wins loading, and loading/empty/error states.
+ * Shared state for paginated admin lists: filters + page that follow the address, page
+ * reset on filter change, last-request-wins loading, and loading/empty/error states.
+ * The address comes from `useSearchParams()`: `window.location` still holds the previous
+ * page's address while a clicked page is being rendered.
  * Rules and tests live in lib/admin-list.ts.
  */
 export function useAdminList<T, F extends AdminListFilters>({
   filters: specs,
   fetchPage,
   refreshScopes,
-  resetKey = "",
   pageParam = ADMIN_LIST_PAGE_PARAM,
 }: UseAdminListOptions<F>): UseAdminListResult<T, F> {
   // Specs and the page key are read once — a list's filter shape never changes.
   const [config] = useState(() => ({ specs, pageParam }));
 
-  // Admin lists render only after the client-side session gate, so reading
-  // `window.location` in the initializer cannot cause a hydration mismatch.
-  const [query, setQuery] = useState<AdminListQuery<F>>(() =>
-    readAdminListQuery(config.specs, typeof window === "undefined" ? "" : window.location.search, config.pageParam),
+  const search = useSearchParams().toString();
+  const [stored, setAddress] = useState<AdminListAddressState<F>>(() => ({
+    query: readAdminListQuery(config.specs, search, config.pageParam),
+    search,
+    written: [],
+  }));
+  // Followed during render, so there is never a fetch for the old filters after a link or Back.
+  const address = followListAddress(stored, search, config.specs, config.pageParam);
+  if (address !== stored) setAddress(address);
+  const { query } = address;
+
+  /** What the next change starts from, so two changes in one event add up. */
+  const latest = useRef(query);
+  useLayoutEffect(() => {
+    latest.current = query;
+  }, [query]);
+
+  /** The path of this list. By the time effects run, Next has put it into the address bar. */
+  const path = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    path.current = window.location.pathname;
+  }, []);
+
+  const change = useCallback(
+    (next: AdminListQuery<F>) => {
+      if (next === latest.current) return;
+      // After Back the bar shows the next page while this list is still on screen.
+      if (window.location.pathname !== path.current) return;
+      latest.current = next;
+      const href = writeAdminListQuery(window.location.href, config.specs, next, config.pageParam);
+      const written = new URL(href, window.location.href).searchParams.toString();
+      const moves = written !== new URL(window.location.href).searchParams.toString();
+      setAddress((current) => ({
+        ...current,
+        query: next,
+        written: moves ? [...current.written, written] : current.written,
+      }));
+      replaceAddress(href);
+    },
+    [config],
   );
 
-  // A change to outside inputs (date range) resets the page during render, so the
-  // fetch below never runs for "new range, old page".
-  const [seenResetKey, setSeenResetKey] = useState(resetKey);
-  if (seenResetKey !== resetKey) {
-    setSeenResetKey(resetKey);
-    setQuery((current) => applyPageChange(current, 1));
-  }
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const next = writeAdminListQuery(window.location.href, config.specs, query, config.pageParam);
-    const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
-    if (next !== current) window.history.replaceState(window.history.state, "", next);
-  }, [config, query]);
-
-  const setFilters = useCallback((patch: Partial<F>) => {
-    setQuery((current) => applyFilterPatch(current, patch));
-  }, []);
+  const setFilters = useCallback((patch: Partial<F>) => change(applyFilterPatch(latest.current, patch)), [change]);
   const setFilter = useCallback(
     <K extends keyof F>(key: K, value: F[K]) => {
       const patch: Partial<F> = {};
@@ -104,9 +129,7 @@ export function useAdminList<T, F extends AdminListFilters>({
     },
     [setFilters],
   );
-  const setPage = useCallback((page: number) => {
-    setQuery((current) => applyPageChange(current, page));
-  }, []);
+  const setPage = useCallback((page: number) => change(applyPageChange(latest.current, page)), [change]);
 
   const [state, setState] = useState<AdminListLoadState<T>>(INITIAL_ADMIN_LIST_LOAD_STATE);
   const sequence = useRequestSequence();
@@ -117,6 +140,16 @@ export function useAdminList<T, F extends AdminListFilters>({
         () => fetchPage(query),
         (patch) => setState((current) => ({ ...current, ...patch })),
         getApiErrorMessage,
+        (answer) => {
+          const page = pageToReturnTo(query.page, answer);
+          // Not written to the address: the admin may have clicked on to another page already.
+          if (page !== null) {
+            setAddress((current) =>
+              current.query === query ? { ...current, query: applyPageChange(query, page) } : current,
+            );
+          }
+          return page !== null;
+        },
       ),
     [sequence, fetchPage, query],
   );

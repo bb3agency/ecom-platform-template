@@ -61,6 +61,7 @@ describe('CartService mergeGuestCart coupon preservation', () => {
         }),
         update: vi.fn().mockResolvedValue(undefined),
         delete: vi.fn().mockResolvedValue(undefined),
+        count: vi.fn().mockResolvedValue(1),
         findUniqueOrThrow: vi
           .fn()
           .mockResolvedValueOnce({
@@ -91,7 +92,9 @@ describe('CartService mergeGuestCart coupon preservation', () => {
             items: []
           })
       },
+      $queryRaw: vi.fn().mockResolvedValue([]),
       cartItem: {
+        findMany: vi.fn().mockResolvedValue([]),
         findFirst: vi.fn().mockResolvedValue(null),
         create: vi.fn().mockResolvedValue(undefined),
         update: vi.fn().mockResolvedValue(undefined)
@@ -169,6 +172,7 @@ describe('CartService mergeGuestCart coupon preservation', () => {
         findUnique: vi.fn().mockResolvedValue(guestCart),
         update: vi.fn().mockResolvedValue(undefined),
         delete: vi.fn().mockResolvedValue(undefined),
+        count: vi.fn().mockResolvedValue(1),
         findUniqueOrThrow: vi.fn().mockResolvedValue({
           id: 'user_cart_1',
           userId: 'user_1',
@@ -192,7 +196,9 @@ describe('CartService mergeGuestCart coupon preservation', () => {
           ]
         })
       },
+      $queryRaw: vi.fn().mockResolvedValue([]),
       cartItem: {
+        findMany: vi.fn().mockResolvedValue([]),
         findFirst: vi.fn().mockResolvedValue(null),
         create: vi.fn().mockResolvedValue(undefined)
       },

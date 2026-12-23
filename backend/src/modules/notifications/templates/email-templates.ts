@@ -7,6 +7,7 @@ import {
   AccountIdentifierChangedEmail,
   AdminInviteSetupEmail,
   CustomerOtpVerificationEmail,
+  IdentifierChangeCodeEmail,
   LowStockAlertEmail,
   NotificationDeliveryFailureEmail,
   OtpVerificationEmail,
@@ -17,6 +18,7 @@ import {
   AdminLocalOrderEmail,
   AdminShipmentReviewEmail,
   OrderDeliveredEmail,
+  FailedDeliveryEmail,
   OrderShippedEmail,
   OutForDeliveryEmail,
   LocalOrderOutForDeliveryEmail,
@@ -34,6 +36,7 @@ export const supportedEmailTemplates = [
   'OutForDelivery',
   'LocalOrderOutForDelivery',
   'OrderDelivered',
+  'FailedDelivery',
   'OrderCancelled',
   'AdminNewOrder',
   'AdminLocalOrder',
@@ -59,6 +62,10 @@ type RenderedEmail = {
   html: string;
 };
 
+/**
+ * For link targets only. Every other value is passed on as plain text: React escapes it on
+ * render and subjects are plain text, so escaping it here too shows "&#39;" to the reader.
+ */
 function escapeHtml(input: unknown): string {
   return String(input)
     .replaceAll('&', '&amp;')
@@ -68,12 +75,14 @@ function escapeHtml(input: unknown): string {
     .replaceAll("'", '&#39;');
 }
 
+const toText = (value: unknown): string => String(value);
+
 const textOr = (value: unknown, fallback: string): string => (typeof value === 'string' && value ? value : fallback);
 
-/** A date a customer can read, in the store's time zone. */
-function formatChangedAt(value: unknown): string {
-  const date = new Date(typeof value === 'string' ? value : Date.now());
-  if (Number.isNaN(date.getTime())) return textOr(value, 'just now');
+/** A date a person can read, in the store's time zone. */
+function formatTime(value: unknown, fallback: string): string {
+  const date = new Date(typeof value === 'string' ? value : NaN);
+  if (Number.isNaN(date.getTime())) return textOr(value, fallback);
   return `${date.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' })} (IST)`;
 }
 
@@ -82,9 +91,9 @@ export async function renderNotificationEmail(template: string, data: Record<str
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Unsupported email template: ${template}`, 400);
   }
 
-  const orderId = data.orderId ? escapeHtml(data.orderId) : 'N/A';
+  const orderId = data.orderId ? toText(data.orderId) : 'N/A';
   // Use human-readable orderNumber when available, fall back to orderId UUID
-  const orderRef = data.orderNumber ? escapeHtml(data.orderNumber) : orderId;
+  const orderRef = data.orderNumber ? toText(data.orderNumber) : orderId;
 
   switch (template as EmailTemplateName) {
     case 'OrderConfirmed':
@@ -108,20 +117,20 @@ export async function renderNotificationEmail(template: string, data: Record<str
       };
     }
     case 'AdminNewOrder': {
-      const customerName = typeof data.customerName === 'string' && data.customerName.trim() ? escapeHtml(data.customerName.trim()) : 'A customer';
-      const amount = typeof data.amount === 'string' ? escapeHtml(data.amount) : '';
-      const paymentMode = typeof data.paymentMode === 'string' ? escapeHtml(data.paymentMode) : '';
+      const customerName = typeof data.customerName === 'string' && data.customerName.trim() ? data.customerName.trim() : 'A customer';
+      const amount = typeof data.amount === 'string' ? data.amount : '';
+      const paymentMode = typeof data.paymentMode === 'string' ? data.paymentMode : '';
       return {
         subject: 'New order ' + orderRef + ' — ' + (amount || 'review in admin panel'),
         html: await render(AdminNewOrderEmail({ orderRef, customerName, amount, paymentMode }))
       };
     }
     case 'AdminLocalOrder': {
-      const customerName = typeof data.customerName === 'string' && data.customerName.trim() ? escapeHtml(data.customerName.trim()) : 'A customer';
-      const amount = typeof data.amount === 'string' ? escapeHtml(data.amount) : '';
-      const paymentMode = typeof data.paymentMode === 'string' ? escapeHtml(data.paymentMode) : '';
-      const deliveryAddress = typeof data.deliveryAddress === 'string' ? escapeHtml(data.deliveryAddress) : '';
-      const customerPhone = typeof data.customerPhone === 'string' ? escapeHtml(data.customerPhone) : '';
+      const customerName = typeof data.customerName === 'string' && data.customerName.trim() ? data.customerName.trim() : 'A customer';
+      const amount = typeof data.amount === 'string' ? data.amount : '';
+      const paymentMode = typeof data.paymentMode === 'string' ? data.paymentMode : '';
+      const deliveryAddress = typeof data.deliveryAddress === 'string' ? data.deliveryAddress : '';
+      const customerPhone = typeof data.customerPhone === 'string' ? data.customerPhone : '';
       return {
         subject: 'Local delivery order ' + orderRef + ' — ' + (amount || 'review in admin panel'),
         html: await render(
@@ -130,7 +139,6 @@ export async function renderNotificationEmail(template: string, data: Record<str
       };
     }
     case 'AdminShipmentReview': {
-      // Plain text: React escapes it on render.
       const headline = typeof data.headline === 'string' && data.headline ? data.headline : 'The courier reports a problem';
       const detail = typeof data.detail === 'string' ? data.detail : '';
       const awb = typeof data.awb === 'string' && data.awb ? data.awb : 'n/a';
@@ -154,6 +162,11 @@ export async function renderNotificationEmail(template: string, data: Record<str
         subject: `Your order ${orderRef} has been delivered`,
         html: await render(OrderDeliveredEmail(orderRef))
       };
+    case 'FailedDelivery':
+      return {
+        subject: `We could not deliver your order ${orderRef}`,
+        html: await render(FailedDeliveryEmail(orderRef, textOr(data.awb, '')))
+      };
     case 'OrderCancelled':
       return {
         subject: `Your order ${orderRef} has been cancelled`,
@@ -162,13 +175,15 @@ export async function renderNotificationEmail(template: string, data: Record<str
     case 'ReturnRequestUpdate': {
       const returnStatus =
         typeof data.returnStatus === 'string' && data.returnStatus.trim()
-          ? escapeHtml(data.returnStatus.trim())
+          ? data.returnStatus.trim()
           : 'updated';
       const note =
-        typeof data.note === 'string' && data.note.trim() ? escapeHtml(data.note.trim()) : undefined;
+        typeof data.note === 'string' && data.note.trim() ? data.note.trim() : undefined;
       return {
         subject: `Update on your return request for ${orderRef}`,
-        html: await render(ReturnRequestUpdateEmail(orderRef, returnStatus, note))
+        html: await render(
+          ReturnRequestUpdateEmail(orderRef, returnStatus, note, textOr(data.returnStatusLine, ''))
+        )
       };
     }
     case 'LowStockAlert':
@@ -181,7 +196,7 @@ export async function renderNotificationEmail(template: string, data: Record<str
                 }
                 const row = item as Record<string, unknown>;
                 return {
-                  sku: escapeHtml(row.sku ?? 'N/A'),
+                  sku: toText(row.sku ?? 'N/A'),
                   quantity: Number(row.quantity ?? 0),
                   lowStockThreshold: Number(row.lowStockThreshold ?? 0)
                 };
@@ -196,7 +211,7 @@ export async function renderNotificationEmail(template: string, data: Record<str
       }
     case 'OtpVerification':
       {
-        const otp = escapeHtml(data.otp ?? 'N/A');
+        const otp = toText(data.otp ?? 'N/A');
       return {
         subject: 'Your admin login code — Raghava Organics',
         html: await render(OtpVerificationEmail(otp))
@@ -204,8 +219,14 @@ export async function renderNotificationEmail(template: string, data: Record<str
       }
     case 'CustomerOtpVerification':
       {
-        const otp = escapeHtml(data.otp ?? 'N/A');
-        const storeName = escapeHtml(data.storeName ?? 'Our Store');
+        const otp = toText(data.otp ?? 'N/A');
+        const storeName = toText(data.storeName ?? 'Our Store');
+        if (data.purpose === 'identifier-change') {
+          return {
+            subject: `Your code to confirm a change to your ${storeName} account`,
+            html: await render(IdentifierChangeCodeEmail(otp, storeName, Number(data.expiresInMinutes)))
+          };
+        }
         return {
           subject: `Your sign-in code for ${storeName}`,
           html: await render(CustomerOtpVerificationEmail(otp, storeName))
@@ -213,7 +234,6 @@ export async function renderNotificationEmail(template: string, data: Record<str
       }
     case 'AccountIdentifierChanged':
       {
-        // Plain strings: React escapes them, and escaping twice shows "&#39;" to the reader.
         const identifierLabel = textOr(data.identifierLabel, 'account details');
         return {
           subject: `Security alert: your ${identifierLabel} was changed`,
@@ -221,14 +241,13 @@ export async function renderNotificationEmail(template: string, data: Record<str
             AccountIdentifierChangedEmail(
               textOr(data.storeName, 'Our Store'),
               identifierLabel,
-              formatChangedAt(data.changedAt)
+              formatTime(data.changedAt ?? new Date().toISOString(), 'just now')
             )
           )
         };
       }
     case 'StoreSetupIncomplete':
       {
-        // Plain strings: React escapes them, and escaping twice shows "&#39;" to the reader.
         const storeName = textOr(data.clientName, 'Your store');
         const missing = Array.isArray(data.missing) ? (data.missing as MissingStoreDetailRow[]) : [];
         return {
@@ -238,23 +257,23 @@ export async function renderNotificationEmail(template: string, data: Record<str
       }
     case 'NotificationDeliveryFailure':
       {
-        const template = escapeHtml(data.template ?? 'UnknownTemplate');
-        const channel = escapeHtml(data.channel ?? 'UNKNOWN');
-        const recipient = escapeHtml(data.recipient ?? 'unknown');
-        const errorMessage = escapeHtml(data.errorMessage ?? 'Unknown delivery error');
-        const domain = escapeHtml(data.domain ?? 'system');
-        const component = escapeHtml(data.component ?? 'unknown-component');
-        const failureStage = escapeHtml(data.failureStage ?? 'UNKNOWN');
-        const queueName = escapeHtml(data.queueName ?? 'unknown');
-        const jobName = escapeHtml(data.jobName ?? 'unknown');
-        const jobId = escapeHtml(data.jobId ?? 'unknown');
-        const outboxMessageId = escapeHtml(data.outboxMessageId ?? 'n/a');
-        const route = escapeHtml(data.route ?? 'n/a');
-        const method = escapeHtml(data.method ?? 'n/a');
-        const statusCode = escapeHtml(data.statusCode ?? 500);
-        const terminalFailure = escapeHtml(data.terminalFailure ?? false);
-        const clientName = escapeHtml(data.clientName ?? 'Unknown Client');
-        const websiteUrl = escapeHtml(data.websiteUrl ?? 'https://unknown-client.local');
+        const template = toText(data.template ?? 'UnknownTemplate');
+        const channel = toText(data.channel ?? 'UNKNOWN');
+        const recipient = toText(data.recipient ?? 'unknown');
+        const errorMessage = toText(data.errorMessage ?? 'Unknown delivery error');
+        const domain = toText(data.domain ?? 'system');
+        const component = toText(data.component ?? 'unknown-component');
+        const failureStage = toText(data.failureStage ?? 'UNKNOWN');
+        const queueName = toText(data.queueName ?? 'unknown');
+        const jobName = toText(data.jobName ?? 'unknown');
+        const jobId = toText(data.jobId ?? 'unknown');
+        const outboxMessageId = toText(data.outboxMessageId ?? 'n/a');
+        const route = toText(data.route ?? 'n/a');
+        const method = toText(data.method ?? 'n/a');
+        const statusCode = toText(data.statusCode ?? 500);
+        const terminalFailure = toText(data.terminalFailure ?? false);
+        const clientName = toText(data.clientName ?? 'Unknown Client');
+        const websiteUrl = toText(data.websiteUrl ?? 'https://unknown-client.local');
         return {
           subject: `[Alert] Notification delivery failure — ${template}`,
           html: await render(
@@ -282,8 +301,8 @@ export async function renderNotificationEmail(template: string, data: Record<str
       }
     case 'PasswordReset':
       {
-        const email = escapeHtml(data.email ?? 'N/A');
-        // Escaped like every sibling template: this value is interpolated into an
+        const email = toText(data.email ?? 'N/A');
+        // Escaped as a link target: this value is interpolated into an
         // href and link text, so an unescaped quote would break out of the attribute.
         // The URL is server-built today, but the template must not depend on that.
         const resetUrl = escapeHtml(typeof data.resetUrl === 'string' ? data.resetUrl : 'N/A');
@@ -294,9 +313,9 @@ export async function renderNotificationEmail(template: string, data: Record<str
       }
     case 'OpsInviteSetup':
       {
-        const email = escapeHtml(data.email ?? 'N/A');
+        const email = toText(data.email ?? 'N/A');
         const setupUrl = escapeHtml(data.setupUrl ?? 'N/A');
-        const expiresAt = escapeHtml(data.expiresAt ?? 'N/A');
+        const expiresAt = formatTime(data.expiresAt, 'N/A');
         return {
           subject: 'Your Raghava Organics ops account setup invite',
           html: await render(OpsInviteSetupEmail(email, setupUrl, expiresAt))
@@ -304,9 +323,9 @@ export async function renderNotificationEmail(template: string, data: Record<str
       }
     case 'AdminInviteSetup':
       {
-        const email = escapeHtml(data.email ?? 'N/A');
+        const email = toText(data.email ?? 'N/A');
         const setupUrl = escapeHtml(data.setupUrl ?? 'N/A');
-        const expiresAt = escapeHtml(data.expiresAt ?? 'N/A');
+        const expiresAt = formatTime(data.expiresAt, 'N/A');
         return {
           subject: 'Your Raghava Organics merchant admin setup invite',
           html: await render(AdminInviteSetupEmail(email, setupUrl, expiresAt))
@@ -314,9 +333,9 @@ export async function renderNotificationEmail(template: string, data: Record<str
       }
     case 'OpsActionOtp':
       {
-        const action = escapeHtml(data.action ?? 'ops-write');
-        const code = escapeHtml(data.code ?? 'N/A');
-        const expiresAt = escapeHtml(data.expiresAt ?? 'N/A');
+        const action = toText(data.action ?? 'ops-write');
+        const code = toText(data.code ?? 'N/A');
+        const expiresAt = formatTime(data.expiresAt, 'N/A');
         return {
           subject: `Ops authorization code — ${action}`,
           html: await render(OpsActionOtpEmail(action, code, expiresAt))
@@ -324,11 +343,11 @@ export async function renderNotificationEmail(template: string, data: Record<str
       }
     case 'ProcessRestartAlert':
       {
-        const requestedBy = escapeHtml(data.requestedBy ?? 'unknown');
-        const scheduledFor = escapeHtml(data.scheduledFor ?? 'unknown');
-        const jobId = escapeHtml(data.jobId ?? 'unknown');
-        const clientName = escapeHtml(data.clientName ?? 'Unknown Client');
-        const websiteUrl = escapeHtml(data.websiteUrl ?? 'https://unknown-client.local');
+        const requestedBy = toText(data.requestedBy ?? 'unknown');
+        const scheduledFor = formatTime(data.scheduledFor, 'unknown');
+        const jobId = toText(data.jobId ?? 'unknown');
+        const clientName = toText(data.clientName ?? 'Unknown Client');
+        const websiteUrl = toText(data.websiteUrl ?? 'https://unknown-client.local');
         return {
           subject: `[ACTION REQUIRED] Process restart triggered — ${clientName}`,
           html: await render(ProcessRestartAlertEmail({ requestedBy, scheduledFor, jobId, clientName, websiteUrl }))

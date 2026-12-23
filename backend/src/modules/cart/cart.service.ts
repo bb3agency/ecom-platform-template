@@ -16,6 +16,7 @@ import {
   buildRedeemableStorefrontCouponWhere,
   isStorefrontCouponsEnabled
 } from '@common/coupons/coupons-feature';
+import { courierRefusingLogin } from '@common/shipping/courier-refusal';
 import { NoopShippingAdapter } from '@modules/shipping/adapters/noop-shipping.adapter';
 import { resolveDualShippingRuntime } from '@modules/shipping/shipping-provider';
 import { computeChargeableWeightGrams } from '@common/shipping/chargeable-weight';
@@ -31,11 +32,14 @@ import { couponScopeCoversLine, parseCouponScope, type CouponScope } from '@comm
 import { buildOrderGstTaxLines, summarizeGstTaxLines } from '@common/gst/inclusive-gst';
 import { resolveGstCheckoutContext } from '@common/gst/gst-billing';
 import { classifyInterStateSupply } from '@common/gst/pincode-state';
+import { lockInventoryRows } from '@common/inventory/lock-inventory-rows';
+import { countInWindow } from '@common/redis/window-counter';
 import { sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
 import {
   buildShippingQuoteFingerprint,
   type ShippingQuoteFingerprintItem
 } from './shipping-quote-fingerprint';
+import { positiveNumberOr } from '@config/positive-number';
 import { AddCartItemInput, ApplyCouponInput, UpdateCartItemInput } from './cart.types';
 
 /**
@@ -54,9 +58,17 @@ function isConfigNotReadyRejection(result: PromiseSettledResult<unknown>): boole
   );
 }
 
+/**
+ * As in orders.service.ts: these transactions wait for the stock lock of everybody else who buys
+ * the same item, which in a rush takes longer than Prisma's 2 and 5 seconds.
+ */
+const STOCK_LOCK_TRANSACTION = { maxWait: 10_000, timeout: 15_000 };
 const GUEST_CART_TTL_DAYS = 30;
+/** A refused courier login is mailed about at most this often; it stays wrong until someone corrects it. */
+const LOGIN_REFUSED_ALERT_EVERY_MS = 60 * 60 * 1000;
+const loginAlertedAt = new Map<string, number>();
 const GUEST_COUPON_USAGE_TTL_SECONDS = 365 * 24 * 60 * 60;
-const CART_RESERVATION_TTL_MINUTES = Number(process.env.CART_RESERVATION_TTL_MINUTES ?? 20);
+const CART_RESERVATION_TTL_MINUTES = positiveNumberOr(process.env.CART_RESERVATION_TTL_MINUTES, 20);
 /**
  * Longest a cart may keep renewing one hold, counted from when the hold was first taken.
  * Every cart touch pushes the expiry forward, so without a ceiling a shopper (or script)
@@ -64,7 +76,7 @@ const CART_RESERVATION_TTL_MINUTES = Number(process.env.CART_RESERVATION_TTL_MIN
  * Never shorter than one TTL.
  */
 const CART_RESERVATION_MAX_HOLD_MINUTES = Math.max(
-  Number(process.env.CART_RESERVATION_MAX_HOLD_MINUTES ?? 120) || 120,
+  positiveNumberOr(process.env.CART_RESERVATION_MAX_HOLD_MINUTES, 120),
   CART_RESERVATION_TTL_MINUTES
 );
 const HOT_SKU_VARIANT_IDS = new Set(
@@ -73,10 +85,10 @@ const HOT_SKU_VARIANT_IDS = new Set(
     .map((value) => value.trim())
     .filter((value) => value.length > 0)
 );
-const HOT_SKU_ADMISSION_BUDGET_PER_MINUTE = Number(process.env.HOT_SKU_ADMISSION_BUDGET_PER_MINUTE ?? 120);
-const HOT_SKU_USER_RESERVE_CAP = Number(process.env.HOT_SKU_USER_RESERVE_CAP ?? 2);
-const HOT_SKU_COOLDOWN_SECONDS = Number(process.env.HOT_SKU_COOLDOWN_SECONDS ?? 15);
-const HOT_SKU_SHARD_COUNT = Number(process.env.HOT_SKU_SHARD_COUNT ?? 8);
+const HOT_SKU_ADMISSION_BUDGET_PER_MINUTE = positiveNumberOr(process.env.HOT_SKU_ADMISSION_BUDGET_PER_MINUTE, 120);
+const HOT_SKU_USER_RESERVE_CAP = positiveNumberOr(process.env.HOT_SKU_USER_RESERVE_CAP, 2);
+const HOT_SKU_COOLDOWN_SECONDS = positiveNumberOr(process.env.HOT_SKU_COOLDOWN_SECONDS, 15);
+const HOT_SKU_SHARD_COUNT = positiveNumberOr(process.env.HOT_SKU_SHARD_COUNT, 8);
 
 const CART_ITEM_PRODUCT_SELECT = {
   categoryId: true,
@@ -97,6 +109,9 @@ const CART_ITEM_PRODUCT_SELECT = {
 } as const;
 
 const CART_ITEMS_INCLUDE = {
+  // Without an order Postgres returns a line that was just changed last, so the lines would
+  // swap places under the shopper's finger.
+  orderBy: { id: 'asc' },
   include: {
     variant: {
       include: {
@@ -186,10 +201,14 @@ export class CartService {
         subtotal,
         cart.userId ?? undefined,
         cart.sessionToken,
-        cart.items
+        cart.items,
+        true,
+        tx
       );
       return cart;
-    } catch {
+    } catch (error) {
+      // Only a refusal of the coupon is an answer; after a failed read it stays on the cart.
+      if (!(error instanceof AppError)) throw error;
       if (!cart.userId && cart.sessionToken) {
         await this.decrementGuestCouponUsage(cart.coupon.id, cart.sessionToken);
       }
@@ -252,16 +271,23 @@ export class CartService {
     const cart = await this.resolveOrCreateCart(userId, sessionToken, true);
     await this.runInTransaction(async (tx) => {
       const variant = await this.requirePurchasableVariant(input.variantId, tx);
-      const existing = await tx.cartItem.findFirst({
-        where: { cartId: cart.id, variantId: input.variantId }
-      });
-      const requestedQuantity = (existing?.quantity ?? 0) + input.quantity;
+      const readLine = () =>
+        tx.cartItem.findFirst({
+          where: { cartId: cart.id, variantId: input.variantId }
+        });
+      // A hot item is refused before the request waits for its stock row.
+      const inCart = this.isHotVariant(variant.id) ? ((await readLine())?.quantity ?? 0) : 0;
       await this.enforceHotSkuAdmission({
         userId,
         cartId: cart.id,
         variantId: variant.id,
-        requestedQuantity
+        requestedQuantity: inCart + input.quantity
       });
+      const lockedVariantIds = await this.lockCartStock([cart.id], tx, variant.id);
+      // Read under the lock: another request may have put the same item in the cart meanwhile.
+      const existing = await readLine();
+      const requestedQuantity = (existing?.quantity ?? 0) + input.quantity;
+      this.assertHotSkuUserCap(variant.id, requestedQuantity);
       const available = await this.resolveAvailableInventory(variant.id, cart.id, tx);
       this.assertInventory(available, requestedQuantity);
 
@@ -283,7 +309,7 @@ export class CartService {
       }
       await this.upsertReservation(cart.id, variant.id, requestedQuantity, tx);
       await this.extendCartReservationWindow(cart.id, tx);
-      await this.restoreLapsedReservations(cart.id, tx);
+      await this.restoreLapsedReservations(cart.id, tx, lockedVariantIds);
     });
 
     const updated = await this.getCartWithItems(cart.id);
@@ -316,6 +342,7 @@ export class CartService {
         variantId: item.variant.id,
         requestedQuantity: input.quantity
       });
+      const lockedVariantIds = await this.lockCartStock([cart.id], tx);
       const available = await this.resolveAvailableInventory(item.variant.id, cart.id, tx);
       this.assertInventory(available, input.quantity);
       await this.updateCartItemQuantityWithCas(tx, {
@@ -325,7 +352,7 @@ export class CartService {
       });
       await this.upsertReservation(cart.id, item.variant.id, input.quantity, tx);
       await this.extendCartReservationWindow(cart.id, tx);
-      await this.restoreLapsedReservations(cart.id, tx);
+      await this.restoreLapsedReservations(cart.id, tx, lockedVariantIds);
     });
 
     const updated = await this.getCartWithItems(cart.id);
@@ -341,10 +368,12 @@ export class CartService {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Cart item not found', 404);
     }
     await this.runInTransaction(async (tx) => {
-      await tx.cartItem.delete({ where: { id: item.id } });
+      const lockedVariantIds = await this.lockCartStock([cart.id], tx);
+      // Another tab, or an order placed meanwhile, may have taken the line. Then the hold is not ours.
+      const removed = await tx.cartItem.deleteMany({ where: { id: item.id } });
       const reservationDelegate = (tx as unknown as { cartReservation?: Prisma.TransactionClient['cartReservation'] })
         .cartReservation;
-      if (reservationDelegate) {
+      if (reservationDelegate && removed.count > 0) {
         await reservationDelegate.deleteMany({
           where: {
             cartId: cart.id,
@@ -353,7 +382,7 @@ export class CartService {
         });
       }
       await this.extendCartReservationWindow(cart.id, tx);
-      await this.restoreLapsedReservations(cart.id, tx);
+      await this.restoreLapsedReservations(cart.id, tx, lockedVariantIds);
     });
     const updated = await this.getCartWithItems(cart.id);
     await this.enqueueAnalyticsEvent(
@@ -376,11 +405,17 @@ export class CartService {
         ? { couponId: fullCart.coupon.id, sessionToken: fullCart.sessionToken }
         : null;
     await this.runInTransaction(async (tx) => {
-      await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
+      await this.lockCartStock([cart.id], tx);
+      // Read under the lock: an order placed a moment ago has taken its lines. Their holds belong
+      // to that order until its job has taken the stock, so only what is still here is given back.
+      const lines = await tx.cartItem.findMany({ where: { cartId: cart.id }, select: { id: true, variantId: true } });
+      await tx.cartItem.deleteMany({ where: { id: { in: lines.map(({ id }) => id) } } });
       const reservationDelegate = (tx as unknown as { cartReservation?: Prisma.TransactionClient['cartReservation'] })
         .cartReservation;
       if (reservationDelegate) {
-        await reservationDelegate.deleteMany({ where: { cartId: cart.id } });
+        await reservationDelegate.deleteMany({
+          where: { cartId: cart.id, variantId: { in: lines.map(({ variantId }) => variantId) } }
+        });
       }
       await tx.cart.update({ where: { id: cart.id }, data: { couponId: null } });
       await this.extendCartReservationWindow(cart.id, tx);
@@ -399,18 +434,25 @@ export class CartService {
     }
 
     const mergeResult = await this.fastify.prisma.$transaction(async (tx) => {
+      const guestCart = await tx.cart.findUnique({
+        where: { sessionToken },
+        include: { items: true, coupon: true }
+      });
+      // The stock rows before the cart row, like checkout, so a sign-in and an order placed at the
+      // same moment cannot wait for each other.
+      const ownCart = await tx.cart.findUnique({ where: { userId }, select: { id: true } });
+      const lockedVariantIds = await this.lockCartStock(
+        [guestCart, ownCart].flatMap((cart) => (cart ? [cart.id] : [])),
+        tx
+      );
       const userCart = await tx.cart.upsert({
         where: { userId },
         update: { expiresAt: this.buildExpiryDate() },
         create: { userId, expiresAt: this.buildExpiryDate() }
       });
 
-      const guestCart = await tx.cart.findUnique({
-        where: { sessionToken },
-        include: { items: true, coupon: true }
-      });
-
-      if (!guestCart || guestCart.items.length === 0) {
+      // Another sign-in may have merged this guest cart while this one waited for the locks.
+      if (!guestCart || guestCart.items.length === 0 || (await tx.cart.count({ where: { id: guestCart.id } })) === 0) {
         const merged = await this.getCartWithItems(userCart.id, tx);
         return {
           cart: await this.serializeCartForClient(merged, false, tx),
@@ -490,25 +532,28 @@ export class CartService {
         const mergedPreview = await this.getCartWithItems(userCart.id, tx);
         const subtotal = mergedPreview.items.reduce((sum, item) => sum + item.priceSnapshot * item.quantity, 0);
         try {
-          await this.validateCoupon(guestCart.coupon, subtotal, userId, mergedPreview.sessionToken, mergedPreview.items);
+          await this.validateCoupon(
+            guestCart.coupon, subtotal, userId, mergedPreview.sessionToken, mergedPreview.items, false, tx
+          );
           await tx.cart.update({
             where: { id: userCart.id },
             data: { couponId: guestCart.coupon.id }
           });
-        } catch {
+        } catch (error) {
+          if (!(error instanceof AppError)) throw error;
           // Guest coupon may no longer be valid or applicable; merge continues with items only.
         }
       }
 
       await tx.cart.delete({ where: { id: guestCart.id } });
       await this.extendCartReservationWindow(userCart.id, tx);
-      await this.restoreLapsedReservations(userCart.id, tx);
+      await this.restoreLapsedReservations(userCart.id, tx, lockedVariantIds);
       const merged = await this.getCartWithItems(userCart.id, tx);
       return {
         cart: await this.serializeCartForClient(merged, false, tx),
         guestCouponRelease
       };
-    });
+    }, STOCK_LOCK_TRANSACTION);
 
     if (mergeResult.guestCouponRelease) {
       await this.decrementGuestCouponUsage(
@@ -538,15 +583,19 @@ export class CartService {
 
     const fullCart = await this.getCartWithItems(cart.id);
     const subtotal = fullCart.items.reduce((sum, item) => sum + item.priceSnapshot * item.quantity, 0);
-    await this.validateCoupon(coupon, subtotal, userId, fullCart.sessionToken, fullCart.items);
+    const alreadyOnCart = fullCart.coupon?.id === coupon.id;
+    await this.validateCoupon(coupon, subtotal, userId, fullCart.sessionToken, fullCart.items, alreadyOnCart);
 
     await this.fastify.prisma.cart.update({
       where: { id: cart.id },
       data: { couponId: coupon.id }
     });
     const updated = await this.getCartWithItems(cart.id);
-    if (!userId && updated.sessionToken) {
+    if (!userId && updated.sessionToken && !alreadyOnCart) {
       await this.incrementGuestCouponUsage(coupon.id, updated.sessionToken);
+      if (fullCart.coupon) {
+        await this.decrementGuestCouponUsage(fullCart.coupon.id, updated.sessionToken);
+      }
     }
     return this.serializeCartForClient(updated, !userId);
   }
@@ -563,6 +612,50 @@ export class CartService {
     });
     const updated = await this.getCartWithItems(cart.id);
     return this.serializeCartForClient(updated, !userId);
+  }
+
+  /**
+   * A courier that fails here only drops out of the comparison, so its answer is logged, and staff
+   * are told when it turns down the login saved for it: until that is corrected, every order goes to
+   * the other courier at its price, or checkout is closed.
+   *
+   * @param mayMail - False while the caller's transaction is open: the mail reads the database.
+   */
+  private reportFailedCouriers(
+    couriers: Array<{ key: string }>,
+    results: PromiseSettledResult<unknown>[],
+    call: string,
+    mayMail: boolean
+  ): void {
+    results.forEach((result, index) => {
+      if (
+        result.status === 'fulfilled' ||
+        (result.reason instanceof AppError && result.reason.code === ERROR_CODES.PINCODE_NOT_SERVICEABLE)
+      ) {
+        return;
+      }
+      const error = result.reason instanceof Error ? result.reason.message : String(result.reason);
+      this.fastify.log?.warn({ courier: couriers[index]?.key, call, error }, 'A courier did not answer a checkout question');
+      const refusing = courierRefusingLogin(result.reason);
+      if (!mayMail || !refusing || Date.now() - (loginAlertedAt.get(refusing) ?? 0) < LOGIN_REFUSED_ALERT_EVERY_MS) {
+        return;
+      }
+      loginAlertedAt.set(refusing, Date.now());
+      void sendTechnicalFailureAlert({
+        prisma: this.fastify.prisma,
+        template: 'CourierLoginRefused',
+        channel: 'UNKNOWN',
+        recipient: refusing,
+        errorMessage:
+          `${refusing} refuses the login saved in the Ops settings, so rates, bookings and tracking with it fail. ` +
+          `Its answer: ${error}`,
+        failureStage: 'PROVIDER_RUNTIME',
+        domain: 'shipping',
+        component: 'courier-login'
+      }).then((outcome) => {
+        if (outcome === 'failed') loginAlertedAt.delete(refusing);
+      });
+    });
   }
 
   private isNoopMode(): boolean {
@@ -616,13 +709,15 @@ export class CartService {
     // deliverable if ANY provider can serve it. Only report "not deliverable" when every
     // provider that could answer EXPLICITLY said no — a provider that errors (timeout/5xx)
     // has not said "no", so its silence must never block a pincode the other provider serves.
-    const adapters = [runtime.delhivery?.adapter, runtime.shiprocket?.adapter].filter(
-      (a): a is ShippingProviderAdapter => a != null
-    );
+    const couriers = [
+      { key: 'DELHIVERY', adapter: runtime.delhivery?.adapter },
+      { key: 'SHIPROCKET', adapter: runtime.shiprocket?.adapter }
+    ].filter((c): c is { key: string; adapter: ShippingProviderAdapter } => c.adapter != null);
     try {
       const results = await Promise.allSettled(
-        adapters.map((a) => a.checkServiceability(pincode, originPincode, options))
+        couriers.map(({ adapter }) => adapter.checkServiceability(pincode, originPincode, options))
       );
+      this.reportFailedCouriers(couriers, results, 'pincode check', true);
       const responded = results.filter(
         (r): r is PromiseFulfilledResult<ServiceabilityResult> => r.status === 'fulfilled'
       );
@@ -720,20 +815,20 @@ export class CartService {
       ? this.calculateDiscount(subtotal, cart.coupon, cart.items)
       : 0;
     const taxProfile = await this.resolveDeliveryTaxProfile(pincode);
-    const buildTaxBreakup = (opts?: { forceIntraState?: boolean }) =>
+    const buildTaxBreakup = () =>
       taxProfile
         ? this.buildDeliveryTaxBreakup({
             items: cart.items,
             couponScope: parseCouponScope(cart.coupon?.applicableTo),
             discountPaise: discountForTax,
-            // Merchant-fulfilled local delivery is same-city by construction.
-            isInterState: opts?.forceIntraState ? false : taxProfile.isInterState
+            // Also for local delivery: the invoice looks at the two states, not at who delivers.
+            isInterState: taxProfile.isInterState
           })
         : null;
 
     if (plan.mode === 'ALL_LOCAL') {
       const quote = localQuote!;
-      const taxBreakup = buildTaxBreakup({ forceIntraState: true });
+      const taxBreakup = buildTaxBreakup();
       // Persist so checkout consumes the exact same fee (shown rate == charged rate).
       await this.persistShippingQuote(userId, sessionToken, cart.id, pincode, paymentMode, {
         provider: 'LOCAL',
@@ -807,7 +902,7 @@ export class CartService {
     };
   }
 
-  /** `GET /cart/delivery-rates` while the delivery switch is off: zero charge, no provider. */
+  /** `GET /cart/delivery-rates` while the delivery switch is off: the store's flat charge, no provider. */
   private async buildDeliveryDisabledRates(
     cart: {
       coupon: Coupon | null;
@@ -939,12 +1034,14 @@ export class CartService {
     paymentMode: 'COD' | 'PREPAID';
     delhiveryAdapter: ShippingProviderAdapter | null;
     shiprocketAdapter: ShippingProviderAdapter | null;
+    db?: Prisma.TransactionClient | PrismaClient;
   }) {
+    const db = input.db ?? this.fastify.prisma;
     // Quote on the chargeable weight the courier will actually bill — max(dead weight, volumetric
     // weight of the box). Quoting on dead weight alone underprices bulky parcels: the quote looks
     // cheap, but Shiprocket later bills on the volumetric weight derived from the box dimensions
     // the AWB sends, charging far more than was shown.
-    const { presets: boxPresets, packagingWeightGramsOverride } = await this.loadBoxPresets();
+    const { presets: boxPresets, packagingWeightGramsOverride } = await this.loadBoxPresets(db);
     const totalWeightGrams = computeChargeableWeightGrams({
       boxPresets,
       packagingWeightGramsOverride,
@@ -972,6 +1069,8 @@ export class CartService {
         })
       )
     );
+    const mayMail = db === this.fastify.prisma;
+    this.reportFailedCouriers(activeAdapters, serviceabilityResults, 'serviceability', mayMail);
 
     // Quote from every provider that either explicitly reported serviceable, OR failed
     // transiently (timeout/5xx) — a transient failure is "unknown", not a "no", so we
@@ -991,7 +1090,7 @@ export class CartService {
     }
     const serviceableAdapters = adaptersToQuote;
 
-    const couponsEnabled = await isStorefrontCouponsEnabled(this.fastify.prisma);
+    const couponsEnabled = await isStorefrontCouponsEnabled(db);
     const isFreeShipping = couponsEnabled && input.cart.coupon?.type === CouponType.FREE_SHIPPING;
 
     const rateResults = await Promise.allSettled(
@@ -1004,6 +1103,7 @@ export class CartService {
         })
       )
     );
+    this.reportFailedCouriers(serviceableAdapters, rateResults, 'rate', mayMail);
 
     type CandidateRate = {
       provider: 'DELHIVERY' | 'SHIPROCKET';
@@ -1069,12 +1169,12 @@ export class CartService {
    * what the courier bills at AWB. Returns [] on any error — chargeable weight then falls back to
    * the adapter's default box, which is still correct.
    */
-  private async loadBoxPresets(): Promise<{
+  private async loadBoxPresets(db: Prisma.TransactionClient | PrismaClient): Promise<{
     presets: BoxPreset[];
     packagingWeightGramsOverride: number | null;
   }> {
     try {
-      const settings = await this.fastify.prisma.storeSettings.findUnique({
+      const settings = await db.storeSettings.findUnique({
         where: { singletonKey: 'default' },
         select: { boxPresets: true, packagingWeightGrams: true }
       });
@@ -1166,13 +1266,18 @@ export class CartService {
    * cart + pincode + paymentMode. Checkout uses this to charge/lock the same rate and courier the
    * customer saw, avoiding divergence from Shiprocket's non-deterministic serviceability API.
    * Returns null when no matching quote is cached — caller must fall back to re-computation.
+   *
+   * A caller inside a transaction passes it as `db`, here and in the other checkout quotes below:
+   * asking the pool for a second connection stops the store once every connection holds a
+   * transaction that waits for one.
    */
   async getStoredShippingQuote(
     userId: string | undefined,
     sessionToken: string | undefined,
     cartId: string,
     pincode: string,
-    paymentMode: 'COD' | 'PREPAID'
+    paymentMode: 'COD' | 'PREPAID',
+    db: Prisma.TransactionClient | PrismaClient = this.fastify.prisma
   ): Promise<{
     provider: 'DELHIVERY' | 'SHIPROCKET' | 'LOCAL';
     shippingChargePaise: number;
@@ -1193,7 +1298,7 @@ export class CartService {
     // Re-derive the fingerprint from the cart AS IT STANDS NOW. `cartId` alone is not a
     // validity check: `Cart.userId` is @unique, so a signed-in customer's cart row (and
     // therefore its id) survives every add/remove/re-quantify.
-    const currentCart = await this.fastify.prisma.cart.findUnique({
+    const currentCart = await db.cart.findUnique({
       where: { id: cartId },
       include: { coupon: true, items: CART_ITEMS_INCLUDE }
     });
@@ -1271,6 +1376,47 @@ export class CartService {
   }
 
   /**
+   * Make sure the courier quote a checkout needs is stored before its database transaction opens:
+   * a slow courier inside the transaction makes the order fail. Does nothing when no courier is
+   * needed or the stored quote still fits the cart.
+   *
+   * @returns True when the new charge differs from the one the customer was shown. It is then not
+   *   stored, and the caller must ask the customer to review the new total.
+   */
+  async storeCourierQuoteForCheckout(
+    userId: string,
+    pincode: string,
+    paymentMode: 'COD' | 'PREPAID'
+  ): Promise<boolean> {
+    if (this.usesNoopShipping()) return false;
+    const cart = await this.getExistingCartWithItems(userId, undefined);
+    if (!cart || cart.items.length === 0) return false;
+    const stored = await this.getStoredShippingQuote(userId, undefined, cart.id, pincode, paymentMode);
+    if (stored && stored.provider !== 'LOCAL') return false;
+    // Delivered by the merchant, or refused by the checkout: neither asks a courier.
+    if (await this.getLocalDeliveryQuoteForCheckout(pincode, 0, false)) return false;
+    if (cart.items.some((item) => item.variant.product.isLocalDeliveryOnly)) return false;
+    const pickupPincode = await resolvePickupPincode(this.fastify.prisma, { noopFallback: null });
+    if (!pickupPincode) return false;
+
+    const quote = await this.getCheapestProviderQuoteForCart({
+      cart,
+      destinationPincode: pincode,
+      pickupPincode,
+      paymentMode
+    });
+    if (!quote) return false;
+    const chargePaise = quote.shippingChargePaise;
+    if (await this.discardMovedShippingQuote({ userId, cartId: cart.id, pincode, paymentMode, chargePaise })) {
+      return true;
+    }
+    await this.persistShippingQuote(
+      userId, undefined, cart.id, pincode, paymentMode, quote, this.buildCartQuoteFingerprint(cart)
+    );
+    return false;
+  }
+
+  /**
    * Authoritative cheapest-provider quote for checkout. Re-runs the SAME cross-provider comparison
    * as getDeliveryRates (Delhivery vs Shiprocket, on chargeable weight), so the order is always
    * assigned to the genuinely cheapest serviceable provider — independent of what the client sent.
@@ -1295,6 +1441,7 @@ export class CartService {
     destinationPincode: string;
     pickupPincode: string;
     paymentMode: 'COD' | 'PREPAID';
+    db?: Prisma.TransactionClient | PrismaClient;
   }): Promise<{
     provider: 'DELHIVERY' | 'SHIPROCKET';
     shippingChargePaise: number;
@@ -1309,7 +1456,8 @@ export class CartService {
       pickupPincode: input.pickupPincode,
       paymentMode: input.paymentMode,
       delhiveryAdapter: providerRuntime.delhivery?.adapter ?? null,
-      shiprocketAdapter: providerRuntime.shiprocket?.adapter ?? null
+      shiprocketAdapter: providerRuntime.shiprocket?.adapter ?? null,
+      ...(input.db ? { db: input.db } : {})
     });
     return {
       provider: result.selectedShippingProvider,
@@ -1328,9 +1476,10 @@ export class CartService {
   async getLocalDeliveryQuoteForCheckout(
     destinationPincode: string,
     subtotalPaise: number,
-    freeShippingCoupon: boolean
+    freeShippingCoupon: boolean,
+    db: Prisma.TransactionClient | PrismaClient = this.fastify.prisma
   ): Promise<{ provider: 'LOCAL'; shippingChargePaise: number; estimatedDays: number } | null> {
-    const settings = await resolveLocalDeliverySettings(this.fastify.prisma);
+    const settings = await resolveLocalDeliverySettings(db);
     return resolveLocalDeliveryQuote(settings, destinationPincode, {
       subtotalPaise,
       freeShippingCoupon
@@ -1357,6 +1506,7 @@ export class CartService {
     provider?: ShippingProviderAdapter;
     usingNoop?: boolean;
     paymentMode?: 'COD' | 'PREPAID';
+    db?: Prisma.TransactionClient | PrismaClient;
   }): Promise<{
     shippingChargePaise: number;
     estimatedDays: number;
@@ -1364,6 +1514,7 @@ export class CartService {
     courierCompanyId?: number;
     availableCouriers?: DeliveryRateResult['availableCouriers'];
   }> {
+    const db = input.db ?? this.fastify.prisma;
     const usingNoop = input.usingNoop ?? !resolveDualShippingRuntime().hasAny;
     if (!input.provider && !usingNoop) {
       throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Shipping provider is required', 503);
@@ -1374,7 +1525,7 @@ export class CartService {
     // matches what the provider bills at AWB. See computeChargeableWeightGrams.
     const { presets: boxPresets, packagingWeightGramsOverride } = usingNoop
       ? { presets: [] as BoxPreset[], packagingWeightGramsOverride: null }
-      : await this.loadBoxPresets();
+      : await this.loadBoxPresets(db);
     const totalWeightGrams = computeChargeableWeightGrams({
       boxPresets,
       packagingWeightGramsOverride,
@@ -1395,7 +1546,7 @@ export class CartService {
       paymentMode: input.paymentMode ?? 'PREPAID'
     });
 
-    const couponsEnabled = await isStorefrontCouponsEnabled(this.fastify.prisma);
+    const couponsEnabled = await isStorefrontCouponsEnabled(db);
     const effectiveCoupon = couponsEnabled ? input.cart.coupon : null;
     const shippingChargePaise =
       effectiveCoupon?.type === CouponType.FREE_SHIPPING
@@ -1415,7 +1566,11 @@ export class CartService {
     subtotal: number,
     userId: string | undefined,
     sessionToken: string | null,
-    items: Array<{ priceSnapshot: number; quantity: number; variant: { productId: string; product: { categoryId: string } } }>
+    items: Array<{ priceSnapshot: number; quantity: number; variant: { productId: string; product: { categoryId: string } } }>,
+    /** The cart already holds this coupon, so the guest counter includes this cart's own use. */
+    alreadyOnCart = false,
+    /** The open transaction, when there is one. */
+    db: Prisma.TransactionClient | PrismaClient = this.fastify.prisma
   ) {
     if (!coupon.isActive || coupon.deletedAt) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Coupon not found', 404);
@@ -1433,11 +1588,11 @@ export class CartService {
     // coupon from a cart it was applied to before the switch (see stripInvalidCouponFromCart).
     if (
       coupon.type === CouponType.FREE_SHIPPING &&
-      !(await isDeliveryEnabled(this.fastify.prisma, this.fastify.log))
+      !(await isDeliveryEnabled(db, this.fastify.log))
     ) {
       throw new AppError(
         ERROR_CODES.VALIDATION_ERROR,
-        'This coupon only covers delivery charges, and this store does not charge for delivery.',
+        "Free-delivery coupons can't be used in this store right now.",
         400
       );
     }
@@ -1459,9 +1614,9 @@ export class CartService {
       throw new AppError(ERROR_CODES.UNAUTHORISED, 'Sign in to apply this coupon', 401);
     }
 
-    await assertCouponWithinUsageLimits(this.fastify.prisma, coupon, userId);
+    await assertCouponWithinUsageLimits(db, coupon, userId);
 
-    if (!userId && sessionToken) {
+    if (!userId && sessionToken && !alreadyOnCart) {
       await this.migrateGuestCouponUsageKeysIfNeeded(coupon.id, sessionToken);
       const guestUsage = Number(
         (await this.fastify.redis.get(this.getGuestCouponUsageKeyV2(coupon.id, sessionToken))) ?? '0'
@@ -1537,16 +1692,14 @@ export class CartService {
 
   private async resolveOrCreateCart(userId: string | undefined, sessionToken: string | undefined, extendReservation = false) {
     if (userId) {
-      const cart = await this.fastify.prisma.cart.upsert({
+      // No `include`: only a plain upsert is one statement in the database. With relations Prisma
+      // reads first and then inserts, and one of two first requests fails.
+      const { id } = await this.fastify.prisma.cart.upsert({
         where: { userId },
         update: { expiresAt: this.buildExpiryDate() },
-        create: { userId, expiresAt: this.buildExpiryDate() },
-        include: {
-          coupon: true,
-          reservations: true,
-          items: CART_ITEMS_INCLUDE
-        }
+        create: { userId, expiresAt: this.buildExpiryDate() }
       });
+      const cart = await this.getCartWithItems(id);
       if (extendReservation) {
         await this.extendCartReservationWindow(cart.id);
       }
@@ -1559,7 +1712,9 @@ export class CartService {
     // and every such guest would collide on a single shared `sessionToken: ''` row.
     const normalizedSessionToken = sessionToken?.trim() ? sessionToken.trim() : undefined;
 
-    if (normalizedSessionToken) {
+    // A guest cart in use goes on to the upsert below, which also renews its 30 days (the
+    // browser's cookie is renewed at the same time).
+    if (normalizedSessionToken && !extendReservation) {
       const existing = await this.fastify.prisma.cart.findUnique({
         where: { sessionToken: normalizedSessionToken },
         include: {
@@ -1569,9 +1724,6 @@ export class CartService {
         }
       });
       if (existing) {
-        if (extendReservation) {
-          await this.extendCartReservationWindow(existing.id);
-        }
         return existing;
       }
     }
@@ -1582,8 +1734,8 @@ export class CartService {
     // looks it up, misses, and creates yet another empty cart — so a guest cart could
     // never accumulate items and the post-login merge would find nothing. Only fall back
     // to a random token when the caller supplied none (truly first-touch guest).
-    // upsert (not create) makes the first-touch path race-safe against the unique
-    // sessionToken when two concurrent requests share a freshly-issued token.
+    // upsert (not create, and without `include`: see above) makes the first-touch path race-safe
+    // against the unique sessionToken when two concurrent requests share a freshly-issued token.
     const tokenForNewCart = normalizedSessionToken ?? randomUUID();
     const created = await this.fastify.prisma.cart.upsert({
       where: { sessionToken: tokenForNewCart },
@@ -1591,17 +1743,13 @@ export class CartService {
       create: {
         sessionToken: tokenForNewCart,
         expiresAt: this.buildExpiryDate()
-      },
-      include: {
-        coupon: true,
-        reservations: true,
-        items: CART_ITEMS_INCLUDE
       }
     });
+    const cart = await this.getCartWithItems(created.id);
     if (extendReservation) {
-      await this.extendCartReservationWindow(created.id);
+      await this.extendCartReservationWindow(cart.id);
     }
-    return created;
+    return cart;
   }
 
   private async getCartWithItems(cartId: string, tx?: Prisma.TransactionClient) {
@@ -1725,6 +1873,26 @@ export class CartService {
     };
   }
 
+  /**
+   * Lock the stock rows of everything in these carts (plus an item about to be added) before
+   * working out what is available, so two carts can never both hold the last unit. Called once
+   * per transaction, before it writes to a cart line or a hold: see `lockInventoryRows`.
+   */
+  private async lockCartStock(
+    cartIds: string[],
+    tx: Prisma.TransactionClient,
+    addedVariantId?: string
+  ): Promise<ReadonlySet<string>> {
+    const items = await tx.cartItem.findMany({
+      where: { cartId: { in: cartIds } },
+      select: { variantId: true }
+    });
+    const variantIds = new Set(items.map((item) => item.variantId));
+    if (addedVariantId) variantIds.add(addedVariantId);
+    await lockInventoryRows(tx, [...variantIds]);
+    return variantIds;
+  }
+
   private async resolveAvailableInventory(
     variantId: string,
     currentCartId: string,
@@ -1825,15 +1993,21 @@ export class CartService {
       return;
     }
     const expiresAt = this.buildReservationExpiryDate();
-    await reservationDelegate.updateMany({
-      where: {
-        cartId,
-        // Live holds only, and never backwards: checkout grants a longer window than the cart.
-        expiresAt: { gt: new Date(), lt: expiresAt },
-        createdAt: { gt: this.reservationRenewalCutoff() }
-      },
-      data: { expiresAt }
-    });
+    const where = {
+      cartId,
+      // Live holds only, and never backwards: checkout grants a longer window than the cart.
+      expiresAt: { gt: new Date(), lt: expiresAt },
+      createdAt: { gt: this.reservationRenewalCutoff() }
+    };
+    if (tx) {
+      await reservationDelegate.updateMany({ where, data: { expiresAt } });
+      return;
+    }
+    // Without the stock lock another request can be changing this cart's holds. One row per
+    // statement: whoever waits for a row then holds no other one, so the two cannot deadlock.
+    for (const { id } of await reservationDelegate.findMany({ where, select: { id: true } })) {
+      await reservationDelegate.updateMany({ where: { ...where, id }, data: { expiresAt } });
+    }
   }
 
   /**
@@ -1841,8 +2015,13 @@ export class CartService {
    * Extending only touches holds that are still alive, so without this one idle period left
    * the rest of the cart unprotected for good. Each line takes what is available now (other
    * carts may have claimed the stock since); a line that finds nothing simply stays unheld.
+   * A line outside `lockedVariantIds` was added by another request a moment ago, with its own hold.
    */
-  private async restoreLapsedReservations(cartId: string, tx: Prisma.TransactionClient): Promise<void> {
+  private async restoreLapsedReservations(
+    cartId: string,
+    tx: Prisma.TransactionClient,
+    lockedVariantIds: ReadonlySet<string>
+  ): Promise<void> {
     const reservationDelegate = (tx as unknown as { cartReservation?: Prisma.TransactionClient['cartReservation'] })
       .cartReservation;
     if (!reservationDelegate) {
@@ -1859,6 +2038,9 @@ export class CartService {
     const now = new Date();
     const holdByVariant = new Map(reservations.map((reservation) => [reservation.variantId, reservation]));
     for (const item of items) {
+      if (!lockedVariantIds.has(item.variantId)) {
+        continue;
+      }
       const hold = holdByVariant.get(item.variantId);
       if (hold && (hold.expiresAt > now || this.isReservationHoldCapped(hold.createdAt))) {
         continue;
@@ -1922,10 +2104,7 @@ export class CartService {
     try {
       await this.migrateGuestCouponUsageKeysIfNeeded(couponId, sessionToken);
       const key = this.getGuestCouponUsageKeyV2(couponId, sessionToken);
-      const usage = await this.fastify.redis.incr(key);
-      if (usage === 1) {
-        await this.fastify.redis.expire(key, GUEST_COUPON_USAGE_TTL_SECONDS);
-      }
+      await countInWindow(this.fastify.redis, key, GUEST_COUPON_USAGE_TTL_SECONDS);
     } catch (error) {
       await sendTechnicalFailureAlert({
         prisma: this.fastify.prisma,
@@ -1990,7 +2169,7 @@ export class CartService {
     if (!prismaClient.$transaction) {
       return callback(this.fastify.prisma as unknown as Prisma.TransactionClient);
     }
-    return prismaClient.$transaction(callback);
+    return prismaClient.$transaction(callback, STOCK_LOCK_TRANSACTION);
   }
 
   private resolveAnalyticsSessionId(sessionToken: string | null, userId: string | undefined): string {
@@ -2087,6 +2266,15 @@ export class CartService {
     return value % Math.max(1, HOT_SKU_SHARD_COUNT);
   }
 
+  private assertHotSkuUserCap(variantId: string, requestedQuantity: number): void {
+    if (this.isHotVariant(variantId) && requestedQuantity > HOT_SKU_USER_RESERVE_CAP) {
+      recordFlashSaleAdmission(variantId, 'rejected', 'user_cap');
+      throw new AppError(ERROR_CODES.RATE_LIMIT_EXCEEDED, 'Per-user reservation cap reached for this hot SKU', 429, {
+        retryAfterSeconds: HOT_SKU_COOLDOWN_SECONDS
+      });
+    }
+  }
+
   private async enforceHotSkuAdmission(input: {
     userId: string | undefined;
     cartId: string;
@@ -2099,12 +2287,7 @@ export class CartService {
     }
 
     const subject = this.resolveHotSubject(input.userId, input.cartId);
-    if (input.requestedQuantity > HOT_SKU_USER_RESERVE_CAP) {
-      recordFlashSaleAdmission(input.variantId, 'rejected', 'user_cap');
-      throw new AppError(ERROR_CODES.RATE_LIMIT_EXCEEDED, 'Per-user reservation cap reached for this hot SKU', 429, {
-        retryAfterSeconds: HOT_SKU_COOLDOWN_SECONDS
-      });
-    }
+    this.assertHotSkuUserCap(input.variantId, input.requestedQuantity);
 
     const cooldownKey = `hot:cooldown:${input.variantId}:${subject}`;
     const cooldownTtl = await this.fastify.redis.ttl(cooldownKey);
@@ -2118,10 +2301,7 @@ export class CartService {
     const currentMinute = Math.floor(Date.now() / 60000);
     const shard = this.resolveShard(subject);
     const budgetKey = `hot:admission:${input.variantId}:${currentMinute}:shard:${shard}`;
-    const used = await this.fastify.redis.incr(budgetKey);
-    if (used === 1) {
-      await this.fastify.redis.expire(budgetKey, 120);
-    }
+    const used = await countInWindow(this.fastify.redis, budgetKey, 120);
 
     // Record shard utilization for contention monitoring
     recordFlashSaleShardContention(shard, used, HOT_SKU_ADMISSION_BUDGET_PER_MINUTE);

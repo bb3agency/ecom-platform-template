@@ -36,7 +36,7 @@ Phase 4 frontend build evidence must follow the mandatory sequence: Foundation -
 | **`REDIS_PASSWORD`** unique per client and non-placeholder | Verified |
 | **`REDIS_URL`** uses auth format (`redis://:<password>@redis:6379` in Compose) | Verified |
 | **`JWT_SECRET`**, **`JWT_REFRESH_SECRET`** unique — **never** shared across clients (`ECOM_MASTER.md` §5). Both fail-fast if missing/empty (config `requireEnv()` + auth service `resolveRefreshSecret()`) | Verified |
-| `PAYMENT_PROVIDER` is **not** `noop` — must be `razorpay` (or `cod` for COD-only deployments) | Never `noop` in production-like profiles (`NODE_ENV` is not `development`/`test`) |
+| `PAYMENT_PROVIDER` is **not** `noop` — must be `razorpay` (`cod` does not hide online payment, see `ENV_VS_DB_CONFIG_REFERENCE.md`) | Never `noop` in production-like profiles (`NODE_ENV` is not `development`/`test`) |
 | **Shipping provider credentials present** — `DELHIVERY_API_KEY` (Delhivery) and/or `SHIPROCKET_EMAIL`+`SHIPROCKET_PASSWORD` (Shiprocket). Both can coexist. `SHIPPING_PROVIDER` is not a valid config key — detection is credential-based. | At least one provider active in production |
 | Razorpay **live** keys for production (`RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`) | Match Razorpay dashboard |
 | **Shipping provider credentials verified** — at least one of: Delhivery (`DELHIVERY_API_KEY` + `DELHIVERY_BASE_URL`) or Shiprocket (`SHIPROCKET_EMAIL` + `SHIPROCKET_PASSWORD`) set via Ops UI | Verified via `/api/v1/health/ready` `runtimeConfigMissingKeys: []` |
@@ -44,8 +44,8 @@ Phase 4 frontend build evidence must follow the mandatory sequence: Foundation -
 | **`OPS_METRICS_TOKEN`** (production required) + optional **`OPS_METRICS_ALLOWLIST`** defense-in-depth for `/api/v1/ops/metrics` | Scraper can authenticate |
 | Admin permission snapshot caveat acknowledged in ops SOP | Mid-window permission grant/revoke changes require token revocation/logout for immediate effect |
 | Fresh-admin fail-closed provisioning validated | Admin with no `AdminPermissionGrant` rows gets no effective privileged access until explicit grants are created |
-| Optional **`RAZORPAY_WEBHOOK_ALLOWLIST_CIDR`**, **`SHIPPING_WEBHOOK_ALLOWLIST_CIDR`** (provider-agnostic fallback), **`DELHIVERY_WEBHOOK_ALLOWLIST_CIDR`**, **`SHIPROCKET_WEBHOOK_ALLOWLIST_CIDR`** | Match provider egress; test with real webhook |
-| Skew windows **`RAZORPAY_WEBHOOK_MAX_SKEW_SECONDS`**, **`DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS`** / **`SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS`** | NTP ok on VPS |
+| Optional **`RAZORPAY_WEBHOOK_ALLOWLIST_CIDR`**, **`SHIPPING_WEBHOOK_ALLOWLIST_CIDR`** (one list for all couriers) | Match provider egress; test with real webhook |
+| Skew windows **`RAZORPAY_WEBHOOK_MAX_SKEW_SECONDS`**, **`DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS`** | NTP ok on VPS |
 | **`STOREFRONT_URL`**, **`ADMIN_URL`** | Exact HTTPS origins |
 | **`NOTIFY_EMAIL_ENABLED`**, **`NOTIFY_SMS_ENABLED`**, **`NOTIFY_WHATSAPP_ENABLED`** | Match contracted customer/merchant communication channels for AC-04/AC-10/AC-16 flows |
 | **`RESEND_API_KEY`**, **`RESEND_FROM`** | Resend email provider credentials (runtime) |
@@ -118,7 +118,7 @@ Map each test to evidence (screenshot, request log, admin UI export). Criteria r
 | **AC-13** | Dashboard KPIs | Revenue / orders / AOV match manual sum for statuses **CONFIRMED + PROCESSING + SHIPPED + DELIVERED** |
 | **AC-14** | Client isolation | Cross-client negative tests — order on domain A **not** visible on client B admin, and client A API keys/database are inaccessible from client B environment |
 | **AC-15** | Second client deploy time | Second stack from **`git clone`** to live HTTPS with **working Razorpay checkout** **&lt; 30 min** (`ECOM_MASTER.md` timing table) |
-| **AC-17** | Coupon admin lifecycle | (Only when `FEATURE_COUPONS_ENABLED=true`) Admin creates coupon → applies at storefront checkout → pauses coupon → storefront rejects paused coupon → admin soft-deletes → coupon absent from active list → admin restores → coupon active again. Audit log at `GET /api/v1/admin/coupons/:id/audit` shows all six actions with non-null `chainHash` entries. |
+| **AC-17** | Coupon admin lifecycle | (Only when coupons are switched on in Admin → Coupons) Admin creates coupon → applies at storefront checkout → pauses coupon → storefront rejects paused coupon → admin soft-deletes → coupon absent from active list → admin restores → coupon active again. Audit log at `GET /api/v1/admin/coupons/:id/audit` shows all six actions with non-null `chainHash` entries. |
 
 ---
 

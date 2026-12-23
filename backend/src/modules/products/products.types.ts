@@ -11,6 +11,8 @@ export type ProductListQuery = {
   tags?: string;
   sort?: 'price_asc' | 'price_desc' | 'newest' | 'popularity';
   inStock?: boolean;
+  /** Only featured (true) or only non-featured (false) products. Omitted: no filter. */
+  featured?: boolean;
   isActive?: boolean;
   page?: number;
   limit?: number;
@@ -43,10 +45,10 @@ export type CreateProductInput = {
     name: string;
     price: number;
     compareAtPrice?: number | null;
-    weight?: number;
-    packageLengthCm?: number;
-    packageWidthCm?: number;
-    packageHeightCm?: number;
+    weight?: number | null;
+    packageLengthCm?: number | null;
+    packageWidthCm?: number | null;
+    packageHeightCm?: number | null;
     keepUpright?: boolean;
     quantity?: number;
     lowStockThreshold?: number;
@@ -89,10 +91,10 @@ export type CreateProductVariantInput = {
   name: string;
   price: number;
   compareAtPrice?: number | null;
-  weight?: number;
-  packageLengthCm?: number;
-  packageWidthCm?: number;
-  packageHeightCm?: number;
+  weight?: number | null;
+  packageLengthCm?: number | null;
+  packageWidthCm?: number | null;
+  packageHeightCm?: number | null;
   keepUpright?: boolean;
   quantity?: number;
   lowStockThreshold?: number;

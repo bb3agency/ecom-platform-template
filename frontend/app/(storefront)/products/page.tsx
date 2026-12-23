@@ -1,9 +1,12 @@
 import Link from "next/link";
-import { Suspense } from "react";
+import { cache, Suspense } from "react";
 import { Leaf, SlidersHorizontal, ChevronRight, Sparkles } from "lucide-react";
+import { listPath, mainAddress } from "@/components/storefront/page-metadata";
 import { ProductGrid } from "@/components/product/ProductGrid";
 import { PlpSortSelect } from "@/components/product/PlpSortSelect";
 import { StorefrontPagination } from "@/components/product/StorefrontPagination";
+import { getStoreCategories } from "@/lib/categories";
+import { NOINDEX_METADATA } from "@/lib/seo";
 import {
   fetchStorefrontProducts,
   type StorefrontProductSort,
@@ -19,11 +22,22 @@ interface ProductsPageProps {
   }>;
 }
 
-export const metadata = {
-  title: "Shop Naturally Grown & Natural Products",
-  description:
-    "Browse our full range of naturally grown produce, staples, and everyday essentials.",
-};
+/** Undefined when there is none, or when it cannot be loaded. */
+const getCategory = cache(async (slug: string) => (await getStoreCategories()).find((c) => c.slug === slug));
+
+export async function generateMetadata({ searchParams }: ProductsPageProps) {
+  const { q, category, page } = await searchParams;
+  const texts = {
+    title: "Shop Naturally Grown & Natural Products",
+    description:
+      "Browse our full range of naturally grown produce, staples, and everyday essentials.",
+  };
+  if (q) return { ...texts, ...NOINDEX_METADATA }; // As /search.
+  if (!category) return { ...texts, alternates: mainAddress(listPath("/products", page)) };
+  // The same products as on the category's own page.
+  const known = await getCategory(category);
+  return { ...texts, alternates: known && mainAddress(listPath(`/categories/${known.slug}`, page)) };
+}
 
 const VALID_SORTS = new Set<StorefrontProductSort>([
   "newest",
@@ -42,7 +56,7 @@ export default async function ProductsPage({ searchParams }: ProductsPageProps) 
   const q = params.q ?? "";
   const category = params.category ?? "";
 
-  const { products, meta } = await fetchStorefrontProducts({
+  const { products, meta, failure } = await fetchStorefrontProducts({
     page,
     limit,
     sort,
@@ -50,14 +64,18 @@ export default async function ProductsPage({ searchParams }: ProductsPageProps) 
     category: category || undefined,
   });
 
+  // The merchant's own name; made from the address when it cannot be loaded.
+  const categoryName = category ? (await getCategory(category))?.name || category.replace(/-/g, " ") : "";
+
   const title = q
     ? `Results for "${q}"`
     : category
-      ? category.replace(/-/g, " ")
+      ? categoryName
       : "Shop All Products";
 
   const totalPages = meta?.totalPages ?? 1;
   const totalProducts = meta?.total ?? products.length;
+  const pastLastPage = page > 1 && totalProducts > 0;
 
   return (
     <div className="flex min-h-screen flex-col bg-[#f4f7f2] pb-16">
@@ -90,7 +108,7 @@ export default async function ProductsPage({ searchParams }: ProductsPageProps) 
             </Link>
             <ChevronRight className="size-3" />
             <span className="capitalize text-[#c5dac2]">
-              {q ? "Search" : category ? category.replace(/-/g, " ") : "Shop"}
+              {q ? "Search" : category ? categoryName : "Shop"}
             </span>
           </nav>
 
@@ -130,7 +148,7 @@ export default async function ProductsPage({ searchParams }: ProductsPageProps) 
                   )}
                 </>
               ) : (
-                <span className="text-[#999]">No products found</span>
+                <span className="text-[#999]">{failure ? "Products unavailable" : pastLastPage ? "Nothing on this page" : "No products found"}</span>
               )}
             </p>
           </div>
@@ -168,7 +186,7 @@ export default async function ProductsPage({ searchParams }: ProductsPageProps) 
                 href={`/products?${new URLSearchParams({ sort, q }).toString()}`}
                 className="flex items-center gap-1.5 rounded-full border border-[#e8ede7] bg-white px-3 py-1 text-xs font-semibold text-[#23403d] transition-colors hover:border-[#ec6e55] hover:text-[#ec6e55]"
               >
-                {category.replace(/-/g, " ")} ×
+                {categoryName} ×
               </Link>
             )}
             <Link
@@ -197,12 +215,22 @@ export default async function ProductsPage({ searchParams }: ProductsPageProps) 
               <Leaf className="size-10 text-[#ec6e55]" aria-hidden />
             </div>
             <h2 className="mb-3 font-heading text-2xl font-bold text-[#23403d]">
-              {q ? "No products matched your search" : "No active products yet"}
+              {failure
+                ? "We could not load our products"
+                : pastLastPage
+                  ? "There are no products on this page"
+                  : q
+                  ? "No products matched your search"
+                  : "No products here yet"}
             </h2>
             <p className="mb-8 max-w-md text-sm font-medium text-[#767676]">
-              {q
-                ? "Try checking your spelling or use more general terms."
-                : "Add products in the admin console and set their status to Active — they will show up here automatically."}
+              {failure
+                ? "This is a problem on our side. Please try again in a few minutes."
+                : pastLastPage
+                  ? "Please go back to an earlier page."
+                  : q
+                  ? "Try checking your spelling or use more general terms."
+                  : "Please check back soon."}
             </p>
             <Link
               href="/products"

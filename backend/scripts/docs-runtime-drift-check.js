@@ -61,7 +61,8 @@ function collectDocsRuntimeDriftErrors(sources) {
   assertRegex(edgePolicy, /cart:\s*\{[\s\S]*?appLimitPerMinute:\s*90/, 'edge policy cart app limit', errors);
   assertRegex(edgePolicy, /health:\s*\{[\s\S]*?appLimitPerMinute:\s*30/, 'edge policy health app limit', errors);
   assertRegex(edgePolicy, /default:\s*\{[\s\S]*?appLimitPerMinute:\s*120/, 'edge policy default app limit', errors);
-  assertIncludes(trd, '| Auth sensitive (`/auth/send-otp`, `/auth/verify-otp`, `/auth/forgot-password`, `/auth/register`, `/auth/refresh`) | 6 per minute |', 'TRD auth-sensitive app limit', errors);
+  assertIncludes(trd, '| Auth sensitive (`/auth/send-otp`, `/auth/verify-otp`, `/auth/forgot-password`, `/auth/register`) | 6 per minute |', 'TRD auth-sensitive app limit', errors);
+  assertIncludes(trd, '| Auth session (`/auth/refresh`, `/auth/logout`) | 12 per minute per session; 120 per minute per address without a refresh cookie |', 'TRD auth-session app limit', errors);
   assertIncludes(trd, '| Auth login (`/auth/login`, `/auth/admin/login/request-otp`, `/auth/admin/login/verify-otp`) | 12 per minute + progressive lockout on failed credentials |', 'TRD auth-login app limit', errors);
   assertIncludes(trd, '| Catalogue reads (`/products*`, `/reviews/product/*`, `/reviews/recent`) | 300 per minute (route profile) |', 'TRD catalog app limit', errors);
   assertIncludes(trd, '| Cart/user-session flows (`/cart*`, `/wishlist*`, `/users/me*`) | 90 per minute (route profile) |', 'TRD cart app limit', errors);

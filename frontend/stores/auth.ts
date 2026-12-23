@@ -2,6 +2,8 @@
 
 import { create } from "zustand";
 import { resetAuthSessionRestoreState } from "@/hooks/use-auth-session-restore";
+import { isTokenOfAccount, noteAccessTokenReceived } from "@/lib/jwt-utils";
+import { withTokenPermissions } from "@/lib/permissions";
 import { registerStorefrontAuth } from "@/lib/storefront-api-client";
 import type { User } from "@/types/user";
 
@@ -13,7 +15,7 @@ interface AuthState {
   permissions: string[];
   /** Storefront cookie-restore lifecycle — drives mobile nav account section. */
   storefrontSessionStatus: StorefrontSessionStatus;
-  /** Bumped on logoutLocalSession so restore hooks re-run even when tokens were already null. */
+  /** Bumped on logoutLocalSession and when the token turns out to be another account's, so restore hooks re-run even when tokens were already null. */
   sessionRestoreNonce: number;
   setSession: (accessToken: string, user: User) => void;
   setAccessToken: (accessToken: string) => void;
@@ -29,14 +31,37 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   permissions: [],
   storefrontSessionStatus: "checking",
   sessionRestoreNonce: 0,
-  setSession: (accessToken, user) =>
+  setSession: (accessToken, profile) => {
+    noteAccessTokenReceived(accessToken);
+    const user = withTokenPermissions(profile, accessToken);
     set({
       accessToken,
       user,
       permissions: user.permissions ?? [],
       storefrontSessionStatus: "authenticated",
-    }),
-  setAccessToken: (accessToken) => set({ accessToken }),
+    });
+  },
+  /**
+   * After a refresh: the new token may carry changed admin permissions. All tabs share the
+   * refresh cookie, so after a sign-in in another tab it can also belong to another account or
+   * role: then the shown user is dropped and the restore hooks load the right one.
+   */
+  setAccessToken: (accessToken) => {
+    noteAccessTokenReceived(accessToken);
+    set((state) => {
+      if (!state.user) return { accessToken };
+      if (!isTokenOfAccount(accessToken, state.user)) {
+        return {
+          accessToken,
+          user: null,
+          permissions: [],
+          sessionRestoreNonce: state.sessionRestoreNonce + 1,
+        };
+      }
+      const user = withTokenPermissions(state.user, accessToken);
+      return { accessToken, user, permissions: user.permissions ?? [] };
+    });
+  },
   setStorefrontSessionStatus: (status) => set({ storefrontSessionStatus: status }),
   /** Clears in-memory session only. Does not reset cookie-restore guards (see `logoutLocalSession`). */
   clearSession: () =>

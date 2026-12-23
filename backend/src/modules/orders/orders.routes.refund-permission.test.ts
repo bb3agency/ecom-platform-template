@@ -37,9 +37,16 @@ describe('requireRefundPermission preHandler', () => {
     await app.close();
   });
 
-  it('allows REFUNDED with orders:refund', async () => {
+  it('asks for orders:refund to set CANCELLED, like the cancel route', async () => {
+    const app = await appWithPermissions(['orders:write']);
+    const res = await app.inject({ method: 'PATCH', url: '/status', payload: { status: 'CANCELLED' } });
+    expect(res.statusCode).toBe(403);
+    await app.close();
+  });
+
+  it.each(['REFUNDED', 'CANCELLED'])('allows %s with orders:refund', async (status) => {
     const app = await appWithPermissions(['orders:write', 'orders:refund']);
-    const res = await app.inject({ method: 'PATCH', url: '/status', payload: { status: 'REFUNDED' } });
+    const res = await app.inject({ method: 'PATCH', url: '/status', payload: { status } });
     expect(res.statusCode).toBe(200);
     await app.close();
   });

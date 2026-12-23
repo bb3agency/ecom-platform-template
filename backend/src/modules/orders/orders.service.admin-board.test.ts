@@ -1,6 +1,8 @@
 import { OrderStatus } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
+import fastJson from 'fast-json-stringify';
+import { adminOrderBoardSchema } from './orders.schemas';
 import { OrdersService } from './orders.service';
 
 function buildOrder(overrides?: Partial<Record<string, unknown>>) {
@@ -21,7 +23,24 @@ function buildFastify(orders: unknown[]) {
   return {
     prisma: {
       order: {
-        findMany: vi.fn().mockResolvedValue(orders)
+        // Answers like the database: by status, in the asked order, up to the asked number.
+        findMany: vi.fn(
+          async (args: { where: { status: unknown }; orderBy: { createdAt: 'asc' | 'desc' }; take: number }) => {
+            const { status } = args.where;
+            const wanted = typeof status === 'string' ? [status] : (status as { in: string[] }).in;
+            const direction = args.orderBy.createdAt === 'asc' ? 1 : -1;
+            return (orders as Array<{ status: string; createdAt: Date }>)
+              .filter((order) => wanted.includes(order.status))
+              .sort((a, b) => direction * (a.createdAt.getTime() - b.createdAt.getTime()))
+              .slice(0, args.take);
+          }
+        ),
+        groupBy: vi.fn(async () =>
+          [...new Set((orders as Array<{ status: string }>).map(({ status }) => status))].map((status) => ({
+            status,
+            _count: { _all: (orders as Array<{ status: string }>).filter((order) => order.status === status).length }
+          }))
+        )
       }
     },
     log: { error: vi.fn() }
@@ -117,5 +136,59 @@ describe('OrdersService adminGetOrderBoard', () => {
     const result = await service.adminGetOrderBoard();
 
     expect(result.columns.CONFIRMED![0]!.customerName).toBe('John Doe');
+  });
+
+  const daysAgo = (days: number) => new Date(Date.parse('2026-05-01T00:00:00.000Z') - days * 86_400_000);
+
+  it('keeps the oldest open order on the board, however many newer orders there are', async () => {
+    const orders = [
+      buildOrder({ id: 'stuck', status: OrderStatus.CONFIRMED, createdAt: daysAgo(400) }),
+      ...Array.from({ length: 120 }, (_, i) =>
+        buildOrder({ id: `new_${i}`, status: OrderStatus.CONFIRMED, createdAt: daysAgo(i / 24) })
+      ),
+      ...Array.from({ length: 600 }, (_, i) =>
+        buildOrder({ id: `done_${i}`, status: OrderStatus.DELIVERED, createdAt: daysAgo(i / 24) })
+      )
+    ];
+    const result = await new OrdersService(buildFastify(orders)).adminGetOrderBoard();
+
+    expect(result.columns.CONFIRMED).toHaveLength(100);
+    // Shown newest first, as before.
+    expect(result.columns.CONFIRMED.at(-1)?.id).toBe('stuck');
+    // Finished orders: the latest ones matter.
+    expect(result.columns.DELIVERED[0]?.id).toBe('done_0');
+    expect(result.totals).toMatchObject({ CONFIRMED: 121, DELIVERED: 600, SHIPPED: 0 });
+  });
+
+  it('sends the totals through the response schema', async () => {
+    const result = await new OrdersService(buildFastify([buildOrder()])).adminGetOrderBoard();
+    const stringify = fastJson(
+      adminOrderBoardSchema.response[200] as unknown as Parameters<typeof fastJson>[0]
+    );
+    const sent = JSON.parse(stringify(result));
+    expect(sent.totals.CONFIRMED).toBe(1);
+    expect(sent.columns.CONFIRMED).toHaveLength(1);
+  });
+
+  it('offers Ship again on a booking the courier refused, and not while one may be running', async () => {
+    const shipment = (meta: Record<string, unknown>) => ({
+      awbNumber: null,
+      labelUrl: null,
+      status: 'PENDING',
+      webhookPayload: { bookingIntent: { clientReference: 'ORD-1', startedAt: '2026-05-01T00:00:00.000Z', sweepRequeues: 0, ...meta } }
+    });
+    const orders = [
+      buildOrder({ id: 'refused', payment: { status: 'CAPTURED' }, shipment: shipment({ refusedAt: '2026-05-01T01:00:00.000Z' }) }),
+      buildOrder({ id: 'running', payment: { status: 'CAPTURED' }, shipment: shipment({}) })
+    ];
+    const fastify = buildFastify(orders);
+    const { columns } = await new OrdersService(fastify).adminGetOrderBoard();
+    expect(Object.fromEntries((columns.CONFIRMED ?? []).map((card) => [card.id, card.canShipNow]))).toEqual({
+      refused: true,
+      running: false
+    });
+    expect(JSON.stringify(columns)).not.toContain('bookingIntent');
+    const findMany = vi.mocked(fastify.prisma.order.findMany);
+    expect(findMany.mock.calls[0]?.[0]?.select?.shipment).toMatchObject({ select: { webhookPayload: true } });
   });
 });

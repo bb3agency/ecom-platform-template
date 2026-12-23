@@ -110,7 +110,8 @@ export function Panel({
   const hasHeader = title || description || actions;
   return (
     <section
-      className={cn("grid min-w-0 grid-cols-1 content-start overflow-hidden rounded-xl border border-border bg-card", className)}
+      // Clip, not hidden: hidden makes the panel a scroll box, and StickyActions inside would stick to it.
+      className={cn("grid min-w-0 grid-cols-1 content-start overflow-clip rounded-xl border border-border bg-card", className)}
       {...props}
     >
       {hasHeader ? (
@@ -508,10 +509,14 @@ export function DataTable<T>({
                         col.className,
                       )}
                     >
-                      {/* The first cell carries the row link so the whole row is one target
-                          without nesting interactive elements inside an anchor. */}
-                      {href && i === 0 ? (
-                        <Link href={href} className="absolute inset-0" aria-label="Open" tabIndex={-1} />
+                      {/* Every cell lies over its own link, so the whole row opens the record without
+                          nesting controls inside an anchor. Only the first is in the tab order. */}
+                      {href ? (
+                        <Link
+                          href={href}
+                          className="absolute inset-0"
+                          {...(i === 0 ? { "aria-label": "Open" } : { "aria-hidden": true, tabIndex: -1 })}
+                        />
                       ) : null}
                       <div className={cn("relative", href ? "pointer-events-none [&_a]:pointer-events-auto [&_button]:pointer-events-auto [&_input]:pointer-events-auto [&_label]:pointer-events-auto" : "")}>
                         {col.cell(row)}
@@ -619,8 +624,8 @@ export function StickyActions({ children, className }: { children: React.ReactNo
   return (
     <div
       className={cn(
-        // Phones/tablets: stick just above the 56px bottom tab bar. Desktop: inline.
-        "sticky bottom-14 z-20 -mx-4 flex min-w-0 items-center justify-end gap-2 border-t border-border bg-card px-4 py-3 sm:-mx-6 sm:px-6 lg:static lg:mx-0 lg:border-0 lg:bg-transparent lg:px-0 lg:py-0",
+        // Phones/tablets: stick to the lower edge of the scrolling page, across its padding. Desktop: inline.
+        "sticky -bottom-5 z-20 -mx-4 flex min-w-0 items-center justify-end gap-2 border-t border-border bg-card px-4 py-3 sm:-bottom-6 sm:-mx-6 sm:px-6 lg:static lg:mx-0 lg:border-0 lg:bg-transparent lg:px-0 lg:py-0",
         className,
       )}
     >

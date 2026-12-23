@@ -1,5 +1,8 @@
+import { createHmac } from 'node:crypto';
 import { OrderStatus, PaymentStatus } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
+import { ABANDONED_REQUEST_AFTER_MS } from '@common/idempotency/idempotency';
+import { RazorpayAdapter } from '@modules/payments/adapters/razorpay.adapter';
 import { OrdersService, findStaleCartPrices } from './orders.service';
 
 type ServiceDeps = ConstructorParameters<typeof OrdersService>[0];
@@ -181,6 +184,17 @@ describe('OrdersService confirmPrepaid money safety', () => {
     expect(h.redisDel).not.toHaveBeenCalledWith(expect.stringContaining('rzp:confirm-prepaid'));
   });
 
+  it('lets the confirmation lock lapse before an unfinished request may be run again', async () => {
+    const h = buildConfirmPrepaidHarness({ usesCount: 1, maxUsesTotal: 10, maxUsesPerUser: null });
+    const { redis } = (h.service as unknown as { fastify: { redis: { set: ReturnType<typeof vi.fn> } } }).fastify;
+
+    await h.service.confirmPrepaid('user_1', confirmInput);
+
+    const lock = redis.set.mock.calls.find(([key]) => String(key).includes('rzp:confirm-prepaid'));
+    expect(lock?.[2]).toBe('EX');
+    expect(Number(lock?.[3]) * 1000).toBeLessThan(ABANDONED_REQUEST_AFTER_MS);
+  });
+
   it('releases the confirmation lock when the order did not commit, so the customer can retry', async () => {
     const h = buildConfirmPrepaidHarness({ usesCount: 1, maxUsesTotal: 10, maxUsesPerUser: null });
     h.tx.order.create.mockRejectedValue(new Error('db down'));
@@ -284,11 +298,102 @@ describe('OrdersService confirmPrepaid money safety', () => {
   });
 });
 
+/** The gateway's own signature check, with a key of this test. */
+const KEY_SECRET = 'test-key-secret';
+const realSignatureCheck = () => new RazorpayAdapter('rzp_test_key', KEY_SECRET, 'webhook-secret');
+const signatureFor = (razorpayOrderId: string, razorpayPaymentId: string) =>
+  createHmac('sha256', KEY_SECRET).update(`${razorpayOrderId}|${razorpayPaymentId}`).digest('hex');
+
+describe('OrdersService confirmPrepaid stores an order only for the payment of its own checkout', () => {
+  const signedInput = { ...confirmInput, razorpaySignature: signatureFor('order_rzp_1', 'pay_1') };
+  const build = () => {
+    const h = buildConfirmPrepaidHarness({ usesCount: 1, maxUsesTotal: 10, maxUsesPerUser: null });
+    Object.assign(h.service, { razorpayAdapter: realSignatureCheck() });
+    return h;
+  };
+
+  it.each([
+    [
+      'the signature is of another payment',
+      'user_1',
+      { ...signedInput, razorpaySignature: signatureFor('order_rzp_1', 'pay_2') },
+      { code: 'PAYMENT_VERIFICATION_FAILED', statusCode: 401 }
+    ],
+    ['the checkout is of another customer', 'user_2', signedInput, { code: 'FORBIDDEN', statusCode: 403 }],
+    [
+      'the payment is for another Razorpay order',
+      'user_1',
+      {
+        ...confirmInput,
+        razorpayOrderId: 'order_rzp_cheaper',
+        razorpaySignature: signatureFor('order_rzp_cheaper', 'pay_1')
+      },
+      { code: 'VALIDATION_ERROR', statusCode: 400 }
+    ]
+  ])('refuses when %s', async (_name, userId, input, refusal) => {
+    const h = build();
+    await expect(h.service.confirmPrepaid(userId, input)).rejects.toMatchObject(refusal);
+    expect(h.tx.order.create).not.toHaveBeenCalled();
+    expect(h.tx.payment.create).not.toHaveBeenCalled();
+    // The customer can still confirm this checkout with the right payment.
+    expect(h.redisDel).not.toHaveBeenCalled();
+  });
+
+  it('stores it when payment, customer and signature belong to the checkout', async () => {
+    const h = build();
+    await expect(h.service.confirmPrepaid('user_1', signedInput)).resolves.toMatchObject({ status: OrderStatus.CONFIRMED });
+    expect(h.tx.order.create).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('OrdersService verifyPayment', () => {
+  const build = () => {
+    const outboxCreate = vi.fn().mockResolvedValue(undefined);
+    const redisSet = vi.fn().mockResolvedValue('OK');
+    const service = new OrdersService({
+      log: { warn: vi.fn(), error: vi.fn() },
+      redis: { set: redisSet, del: vi.fn() },
+      prisma: {
+        order: {
+          findFirst: vi.fn().mockResolvedValue({
+            id: 'order_1',
+            userId: 'user_1',
+            status: OrderStatus.PENDING_PAYMENT,
+            payment: { providerOrderId: 'order_rzp_1', providerPaymentId: null, status: PaymentStatus.CREATED }
+          })
+        },
+        outboxMessage: { create: outboxCreate }
+      },
+      queues: {},
+      checkoutRisk: {}
+    } as unknown as ServiceDeps);
+    Object.assign(service, { razorpayAdapter: realSignatureCheck() });
+    return { service, outboxCreate, redisSet };
+  };
+  const input = { orderId: 'order_1', razorpayPaymentId: 'pay_1' };
+
+  it('queues nothing when the signature is not of this order and payment', async () => {
+    const h = build();
+    await expect(
+      h.service.verifyPayment('user_1', { ...input, razorpaySignature: signatureFor('order_rzp_other', 'pay_1') })
+    ).rejects.toMatchObject({ code: 'PAYMENT_VERIFICATION_FAILED', statusCode: 401 });
+    expect(h.outboxCreate).not.toHaveBeenCalled();
+    expect(h.redisSet).not.toHaveBeenCalled();
+  });
+
+  it('queues the confirmation when it is', async () => {
+    const h = build();
+    await h.service.verifyPayment('user_1', { ...input, razorpaySignature: signatureFor('order_rzp_1', 'pay_1') });
+    expect(h.outboxCreate).toHaveBeenCalledExactlyOnceWith({
+      data: expect.objectContaining({ queueName: 'orderProcessing', jobName: 'deduct-inventory' })
+    });
+  });
+});
+
 describe('OrdersService initiatePayment reuses the live Razorpay order', () => {
-  function build(payment: Record<string, unknown> | null) {
+  function build(payment: Record<string, unknown> | null, total = 9000) {
     const createOrder = vi.fn().mockResolvedValue({ providerOrderId: 'order_rzp_new', amount: 9000, currency: 'INR' });
-    const paymentUpdate = vi.fn().mockImplementation(async (args: { data: Record<string, unknown> }) => ({ ...payment, ...args.data }));
-    const paymentUpsert = vi.fn().mockResolvedValue({ provider: 'RAZORPAY', providerOrderId: 'order_rzp_new', amount: 9000, currency: 'INR' });
+    const paymentUpdate = vi.fn().mockResolvedValue({ count: 1 });
     const service = new OrdersService({
       log: { error: vi.fn() },
       prisma: {
@@ -299,17 +404,20 @@ describe('OrdersService initiatePayment reuses the live Razorpay order', () => {
             orderNumber: 'ORD-ABC123',
             paymentMode: 'PREPAID',
             status: OrderStatus.PENDING_PAYMENT,
-            total: 9000,
+            total,
             payment
           })
         },
-        payment: { upsert: paymentUpsert, update: paymentUpdate }
+        payment: {
+          updateMany: paymentUpdate,
+          findUniqueOrThrow: async () => ({ ...payment, status: PaymentStatus.CREATED })
+        }
       },
       queues: { analytics: { add: vi.fn() } },
       checkoutRisk: { assertInitiatePaymentAllowed: vi.fn().mockResolvedValue(undefined) }
     } as unknown as ServiceDeps);
     (service as unknown as { razorpayAdapter: { createOrder: typeof createOrder } }).razorpayAdapter = { createOrder };
-    return { service, createOrder, paymentUpsert, paymentUpdate };
+    return { service, createOrder, paymentUpdate };
   }
 
   const existingPayment = {
@@ -327,7 +435,7 @@ describe('OrdersService initiatePayment reuses the live Razorpay order', () => {
 
     expect(result).toMatchObject({ providerOrderId: 'order_rzp_first', amount: 9000 });
     expect(h.createOrder).not.toHaveBeenCalled();
-    expect(h.paymentUpsert).not.toHaveBeenCalled();
+    expect(h.paymentUpdate).not.toHaveBeenCalled();
   });
 
   it('reuses the order_id after a failed attempt and resets the payment to CREATED', async () => {
@@ -336,9 +444,34 @@ describe('OrdersService initiatePayment reuses the live Razorpay order', () => {
     const result = await h.service.initiatePayment('user_1', { orderId: 'order_1' });
 
     expect(result).toMatchObject({ providerOrderId: 'order_rzp_first' });
-    expect(h.paymentUpdate).toHaveBeenCalledWith({ where: { id: 'payment_1' }, data: { status: PaymentStatus.CREATED } });
+    expect(h.paymentUpdate).toHaveBeenCalledExactlyOnceWith({
+      where: { id: 'payment_1', status: PaymentStatus.FAILED },
+      data: { status: PaymentStatus.CREATED }
+    });
     expect(h.createOrder).not.toHaveBeenCalled();
   });
+
+  it('refuses an online total under one rupee before the gateway is called', async () => {
+    const h = build(null, 99);
+    await expect(h.service.initiatePayment('user_1', { orderId: 'order_1' })).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+      statusCode: 400
+    });
+    expect(h.createOrder).not.toHaveBeenCalled();
+  });
+
+  it.each([PaymentStatus.CAPTURED, PaymentStatus.PARTIALLY_REFUNDED, PaymentStatus.REFUNDED])(
+    'asks for no second payment when the first one is %s',
+    async (status) => {
+      const h = build({ ...existingPayment, amount: 12000, status });
+      await expect(h.service.initiatePayment('user_1', { orderId: 'order_1' })).rejects.toMatchObject({
+        code: 'ORDER_PAYMENT_CAPTURED',
+        statusCode: 409
+      });
+      expect(h.createOrder).not.toHaveBeenCalled();
+      expect(h.paymentUpdate).not.toHaveBeenCalled();
+    }
+  );
 
   it('issues a new Razorpay order when the amount changed', async () => {
     const h = build({ ...existingPayment, amount: 12000, status: PaymentStatus.CREATED });
@@ -346,6 +479,10 @@ describe('OrdersService initiatePayment reuses the live Razorpay order', () => {
     const result = await h.service.initiatePayment('user_1', { orderId: 'order_1' });
 
     expect(h.createOrder).toHaveBeenCalledOnce();
+    expect(h.paymentUpdate).toHaveBeenCalledExactlyOnceWith({
+      where: { id: 'payment_1', status: { in: [PaymentStatus.CREATED, PaymentStatus.FAILED] } },
+      data: expect.objectContaining({ providerOrderId: 'order_rzp_new', status: PaymentStatus.CREATED })
+    });
     expect(result).toMatchObject({ providerOrderId: 'order_rzp_new' });
   });
 });
@@ -374,7 +511,7 @@ describe('OrdersService prepareCheckout guards', () => {
       prisma: {
         address: { findFirst: vi.fn() },
         cart: { findFirst: vi.fn().mockResolvedValue({ id: 'cart_1', coupon: null, reservations: [], items: cartItems }) },
-        cartItem: { update: cartItemUpdate },
+        cartItem: { updateMany: cartItemUpdate },
         cartReservation: { aggregate: vi.fn().mockResolvedValue({ _sum: { quantity: reservedByOthers } }) },
         storeSettings: { findUnique: vi.fn().mockResolvedValue({ minOrderValuePaise: 0 }) },
         pincodeServiceability: { findFirst: vi.fn() }
@@ -447,5 +584,45 @@ describe('OrdersService prepareCheckout guards', () => {
     });
 
     expect(h.createOrder).not.toHaveBeenCalled();
+  });
+});
+
+describe('OrdersService confirmPrepaid after the session is gone', () => {
+  function buildRepeat(opts: { signatureValid?: boolean; order: Record<string, unknown> | null }) {
+    const findFirst = vi.fn().mockResolvedValue(opts.order ? { order: opts.order } : null);
+    const service = new OrdersService({
+      log: { warn: vi.fn(), error: vi.fn() },
+      redis: { get: vi.fn().mockResolvedValue(null) },
+      prisma: { payment: { findFirst } },
+      queues: {},
+      checkoutRisk: {}
+    } as unknown as ServiceDeps);
+    const verifyPaymentSignature = vi.fn(() => opts.signatureValid ?? true);
+    Object.assign(service, { razorpayAdapter: { verifyPaymentSignature } });
+    return { service, findFirst, verifyPaymentSignature };
+  }
+
+  it('returns the order that the first confirmation created', async () => {
+    const h = buildRepeat({ order: serializedOrder() });
+    const result = await h.service.confirmPrepaid('user_1', confirmInput);
+    expect(result).toMatchObject({ id: 'order_1', status: OrderStatus.CONFIRMED });
+    expect(h.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { providerOrderId: 'order_rzp_1' } }));
+    expect(h.verifyPaymentSignature).toHaveBeenCalledWith({
+      providerOrderId: 'order_rzp_1',
+      providerPaymentId: 'pay_1',
+      signature: 'sig'
+    });
+  });
+
+  it.each([
+    ['there is no order for the payment', { order: null }],
+    ['the order is of another customer', { order: serializedOrder({ userId: 'user_2' }) }],
+    ['the signature does not match', { order: serializedOrder(), signatureValid: false }]
+  ])('reports an expired session when %s', async (_name, opts) => {
+    const h = buildRepeat(opts);
+    await expect(h.service.confirmPrepaid('user_1', confirmInput)).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+      statusCode: 404
+    });
   });
 });

@@ -13,8 +13,10 @@ const sessionDeps: AuthenticatedApiDeps = {
   onAuthFailure: () => {
     const path = window.location.pathname;
     if (path.startsWith("/admin")) {
+      // Read before clearing: a request still running after sign-out has no session to lose.
+      const sessionEnded = useAuthStore.getState().accessToken !== null;
       useAuthStore.getState().logoutLocalSession();
-      redirectToAdminLogin();
+      redirectToAdminLogin({ sessionEnded });
     } else {
       useAuthStore.getState().clearSession();
       window.location.assign("/login");

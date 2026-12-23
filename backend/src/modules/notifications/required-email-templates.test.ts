@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { renderNotificationEmail } from './templates/email-templates';
+import { ShipmentStatus } from '@prisma/client';
+import { buildShipmentStatusNotification } from '@common/shipping/shipment-status-notification';
+import { renderNotificationEmail, supportedEmailTemplates } from './templates/email-templates';
 
 /**
  * Email templates are owned by each client repo and are never synced, but shared code sends
@@ -13,6 +15,7 @@ const REQUIRED_TEMPLATES = [
   'OutForDelivery',
   'LocalOrderOutForDelivery',
   'OrderDelivered',
+  'FailedDelivery',
   'OrderCancelled',
   'AdminNewOrder',
   'AdminLocalOrder',
@@ -36,6 +39,25 @@ describe('email templates shared code depends on', () => {
     const rendered = await renderNotificationEmail(template, {});
     expect(rendered.subject.trim()).not.toBe('');
     expect(rendered.html).toContain('<html');
+  });
+
+  it('has an email for every message a courier status can trigger', () => {
+    const order = {
+      id: 'o1',
+      orderNumber: 'ORD-1',
+      status: 'SHIPPED' as const,
+      previousStatus: 'SHIPPED' as const,
+      email: 'c@example.com',
+      phone: null,
+      estimatedDelivery: null,
+      trackingUrl: null
+    };
+    const sent = Object.values(ShipmentStatus).flatMap((status) => {
+      const current = status === 'CANCELLED' ? { ...order, status: 'CANCELLED' as const } : order;
+      return buildShipmentStatusNotification(current, status, 'AWB-1', status)?.payload.template ?? [];
+    });
+    expect(sent).toContain('FailedDelivery');
+    expect(supportedEmailTemplates).toEqual(expect.arrayContaining(sent));
   });
 
   it('names the store, the missing details and where to enter them', async () => {

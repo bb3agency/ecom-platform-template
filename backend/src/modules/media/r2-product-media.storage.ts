@@ -29,7 +29,11 @@ export function createR2ProductMediaStorage(options: R2ProductMediaStorageOption
     credentials: {
       accessKeyId: options.accessKeyId,
       secretAccessKey: options.secretAccessKey
-    }
+    },
+    // Without limits a call to R2 that gets no answer never ends. The client tries three times, so
+    // it gives up before the 60 s after which nginx answers for the API. Without
+    // throwOnRequestTimeout the client only logs a warning.
+    requestHandler: { connectionTimeout: 5_000, requestTimeout: 15_000, throwOnRequestTimeout: true }
   });
 
   function sanitizeSegment(value: string, label: string): string {

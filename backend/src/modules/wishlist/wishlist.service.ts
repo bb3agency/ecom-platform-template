@@ -59,12 +59,15 @@ export class WishlistService {
       items.map((item) => item.product.id),
       reviewsEnabled
     );
+    const reservedByVariant = await this.getReservedUnits(
+      items.flatMap((item) => item.product.variants.map((variant) => variant.id))
+    );
 
     return {
       items: items.map((item) => ({
         id: item.id,
         createdAt: item.createdAt.toISOString(),
-        product: this.serializeWishlistProduct(item.product, aggregates)
+        product: this.serializeWishlistProduct(item.product, aggregates, reservedByVariant)
       })),
       meta: {
         page,
@@ -78,7 +81,7 @@ export class WishlistService {
   /**
    * Maps a Prisma product (with category, images and active variants) to the
    * storefront product-list item shape used by the ProductCard. Strips the
-   * per-variant inventory (derived into `inStock`) so we never leak stock counts.
+   * per-variant inventory (derived into `inStock` of the size and the product) so we never leak stock counts.
    */
   private serializeWishlistProduct(
     product: {
@@ -94,11 +97,13 @@ export class WishlistService {
       images: Array<{ id: string; url: string; altText: string; sortOrder: number }>;
       variants: WishlistVariant[];
     },
-    aggregates: Map<string, { rating: number; reviewCount: number }>
+    aggregates: Map<string, { rating: number; reviewCount: number }>,
+    reservedByVariant: Map<string, number>
   ) {
-    const inStock = product.variants.some(
-      (variant) => (variant.inventory?.quantity ?? 0) > 0
-    );
+    const variants = product.variants.map(({ inventory, ...variant }) => ({
+      ...variant,
+      inStock: (inventory?.quantity ?? 0) - (reservedByVariant.get(variant.id) ?? 0) > 0
+    }));
     const aggregate = aggregates.get(product.id);
     return {
       id: product.id,
@@ -109,7 +114,7 @@ export class WishlistService {
       isFeatured: product.isFeatured,
       isActive: product.isActive,
       metaDescription: product.metaDescription ?? null,
-      inStock,
+      inStock: variants.some((variant) => variant.inStock),
       rating: aggregate?.rating ?? 0,
       reviewCount: aggregate?.reviewCount ?? 0,
       category: product.category
@@ -121,8 +126,21 @@ export class WishlistService {
         altText: image.altText,
         sortOrder: image.sortOrder
       })),
-      variants: product.variants.map(({ inventory: _inventory, ...variant }) => variant)
+      variants
     };
+  }
+
+  /** Units held by live carts per variant, so a card says the same as the product page. */
+  private async getReservedUnits(variantIds: string[]): Promise<Map<string, number>> {
+    if (variantIds.length === 0) {
+      return new Map();
+    }
+    const rows = await this.fastify.prisma.cartReservation.groupBy({
+      by: ['variantId'],
+      where: { variantId: { in: variantIds }, expiresAt: { gt: new Date() } },
+      _sum: { quantity: true }
+    });
+    return new Map(rows.map((row) => [row.variantId, row._sum.quantity ?? 0]));
   }
 
   /**
@@ -180,12 +198,20 @@ export class WishlistService {
       throw new AppError(ERROR_CODES.CONFLICT, 'Product already in wishlist', 409);
     }
 
-    const item = await this.fastify.prisma.wishlistItem.create({
-      data: {
-        userId,
-        productId: input.productId
-      }
-    });
+    const item = await this.fastify.prisma.wishlistItem
+      .create({
+        data: {
+          userId,
+          productId: input.productId
+        }
+      })
+      .catch((error: unknown) => {
+        // A second click added it between the check above and this write.
+        if ((error as { code?: string }).code === 'P2002') {
+          throw new AppError(ERROR_CODES.CONFLICT, 'Product already in wishlist', 409);
+        }
+        throw error;
+      });
 
     return {
       id: item.id,
@@ -196,22 +222,10 @@ export class WishlistService {
 
   async removeWishlistItem(userId: string, productId: string) {
     this.assertWishlistEnabled();
-    const existing = await this.fastify.prisma.wishlistItem.findUnique({
-      where: {
-        userId_productId: {
-          userId,
-          productId
-        }
-      },
-      select: { id: true }
-    });
-    if (!existing) {
+    const removed = await this.fastify.prisma.wishlistItem.deleteMany({ where: { userId, productId } });
+    if (removed.count === 0) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Wishlist item not found', 404);
     }
-
-    await this.fastify.prisma.wishlistItem.delete({
-      where: { id: existing.id }
-    });
 
     return { message: 'Wishlist item removed' };
   }

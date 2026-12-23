@@ -2,6 +2,7 @@ import { PaymentProviderAdapter } from '@common/interfaces/payment-provider.inte
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { PaymentProviderError, isPaymentProviderRejection } from '@common/errors/payment-provider-error';
+import { positiveNumberOr } from '@config/positive-number';
 import { CodPaymentAdapter } from './adapters/cod-payment.adapter';
 import { NoopPaymentAdapter } from './adapters/noop-payment.adapter';
 import { RazorpayAdapter } from './adapters/razorpay.adapter';
@@ -143,7 +144,10 @@ class CircuitBreakerPaymentAdapter implements PaymentProviderAdapter {
       this.recordSuccess();
       return result;
     } catch (error) {
-      this.recordFailure();
+      // A refusal concerns this one order; it must not close online payment for everyone.
+      if (!isPaymentProviderRejection(error)) {
+        this.recordFailure();
+      }
       throw error;
     }
   }
@@ -277,7 +281,7 @@ export function resolvePaymentProviderRuntime(runtimeConfig: NodeJS.ProcessEnv =
 }
 
 export function createPaymentProvider(runtimeConfig: NodeJS.ProcessEnv = process.env): PaymentProviderAdapter {
-  const failureThreshold = Number(runtimeConfig.PAYMENT_CB_FAILURE_THRESHOLD ?? 5);
-  const cooldownMs = Number(runtimeConfig.PAYMENT_CB_COOLDOWN_MS ?? 30_000);
+  const failureThreshold = positiveNumberOr(runtimeConfig.PAYMENT_CB_FAILURE_THRESHOLD, 5);
+  const cooldownMs = positiveNumberOr(runtimeConfig.PAYMENT_CB_COOLDOWN_MS, 30_000, { zeroAllowed: true });
   return new CircuitBreakerPaymentAdapter(resolvePaymentProviderRuntime(runtimeConfig), failureThreshold, cooldownMs);
 }

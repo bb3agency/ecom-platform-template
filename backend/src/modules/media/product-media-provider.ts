@@ -27,6 +27,11 @@ function resolvePublicBaseUrl(): string {
     .replace(/\/$/, '');
 }
 
+/** Stored image addresses must be https:// or a relative media path; the response schemas allow nothing else. */
+function isHttpsBaseUrl(baseUrl: string): boolean {
+  return baseUrl.startsWith('https://') && URL.canParse(baseUrl);
+}
+
 function assertR2Config(): void {
   const missing: string[] = [];
   if (!(process.env.R2_ACCOUNT_ID ?? '').trim()) missing.push('R2_ACCOUNT_ID');
@@ -43,6 +48,14 @@ function assertR2Config(): void {
     throw new AppError(
       ERROR_CODES.VALIDATION_ERROR,
       `Product image storage is misconfigured. MEDIA_STORAGE_PROVIDER=r2 requires (configure in Ops panel → Product Media): ${missing.join(', ')}`,
+      422
+    );
+  }
+  if (!isHttpsBaseUrl(resolvePublicBaseUrl())) {
+    const key = ['R2_PUBLIC_BASE_URL', 'MEDIA_CDN_BASE_URL', 'PUBLIC_STORE_URL'].find((name) => process.env[name] !== undefined);
+    throw new AppError(
+      ERROR_CODES.VALIDATION_ERROR,
+      `Product image storage is misconfigured. ${key} must start with https:// (configure in Ops panel → Product Media)`,
       422
     );
   }
@@ -76,7 +89,8 @@ export function getProductMediaStorage(): ProductMediaStorage {
   cachedStorage = createLocalProductMediaStorage({
     rootDir,
     clientId,
-    publicBaseUrl
+    // Any other base (http://localhost on a test machine) is left out: the stored path is relative.
+    publicBaseUrl: isHttpsBaseUrl(publicBaseUrl) ? publicBaseUrl : ''
   });
   return cachedStorage;
 }

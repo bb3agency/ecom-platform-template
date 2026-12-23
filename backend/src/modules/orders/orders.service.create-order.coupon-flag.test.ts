@@ -118,7 +118,8 @@ describe('OrdersService createOrder coupon merchant toggle', () => {
       },
       orderItem: { create: vi.fn().mockResolvedValue(undefined) },
       orderStatusHistory: { create: vi.fn().mockResolvedValue(undefined) },
-      cartItem: { deleteMany: vi.fn().mockResolvedValue(undefined) },
+      cartItem: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+      inventory: { findMany: vi.fn().mockResolvedValue([{ variantId: 'variant_1', quantity: 10 }]) },
       storeSettings: {
         findUnique: vi.fn().mockImplementation(({ select }: { select?: Record<string, boolean> }) => {
           if (select?.couponsEnabled) {
@@ -131,6 +132,7 @@ describe('OrdersService createOrder coupon merchant toggle', () => {
 
     const fastify = {
       prisma: {
+        cart: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: {
           findUnique: vi.fn().mockResolvedValue({ minOrderValuePaise: 0 })
         },

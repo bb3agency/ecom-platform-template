@@ -1,3 +1,6 @@
+import { parseAccessTokenClaims } from "@/lib/jwt-utils";
+import type { User } from "@/types/user";
+
 /** Merchant admin permission tokens — must match backend admin-permissions.ts */
 export const ADMIN_PERMISSIONS = {
   ordersRead: "orders:read",
@@ -57,28 +60,36 @@ export function canAccessAdmin(user: {
   return isAdminUser(user);
 }
 
-export function hasAdminPermission(
-  user: { role?: string; permissions?: string[] } | null,
-  permission: string,
-): boolean {
+type PermissionHolder = { role?: string; permissions?: string[] } | null;
+
+/**
+ * Whether to offer a control. The API checks every request again.
+ * An admin whose permissions are not known yet (no list at all) is offered everything, so a slow
+ * or older session never hides the console; an empty list means no permissions.
+ */
+export function hasAdminPermission(user: PermissionHolder, permission: string): boolean {
   if (!user) return false;
-  if (user.role === "ADMIN") return true;
-  const permissions = user.permissions ?? [];
-  return permissions.includes("*") || permissions.includes(permission);
+  if (!user.permissions) return user.role === "ADMIN";
+  return user.permissions.includes("*") || user.permissions.includes(permission);
 }
 
-function hasPermissionPrefix(
-  user: { role?: string; permissions?: string[] } | null,
-  prefix: string,
-): boolean {
-  if (!user) return false;
-  if (user.role === "ADMIN") return true;
-  const permissions = user.permissions ?? [];
-  return permissions.includes("*") || permissions.some((permission) => permission.startsWith(prefix));
+/**
+ * The user with the permissions of this access token, which is where the API reads them from.
+ * GET /users/me does not return them. Returns the same object when nothing changes.
+ */
+export function withTokenPermissions(user: User, accessToken: string): User {
+  const permissions = parseAccessTokenClaims(accessToken)?.permissions;
+  if (!Array.isArray(permissions)) return user;
+  const current = user.permissions;
+  if (current?.length === permissions.length && permissions.every((p) => current.includes(p))) {
+    return user;
+  }
+  return { ...user, permissions };
 }
 
 export type AdminRouteKey =
   | "dashboard"
+  | "analytics"
   | "orders"
   | "products"
   | "categories"
@@ -93,51 +104,31 @@ export type AdminRouteKey =
   | "gallery"
   | "settings";
 
-export function canViewAdminRoute(
-  user: { role?: string; permissions?: string[] } | null,
-  route: AdminRouteKey,
-): boolean {
-  if (user?.role === "ADMIN") {
-    return true;
-  }
+/** What the API needs for the first request of each screen. Any one of them opens it. */
+const ROUTE_PERMISSIONS: Record<AdminRouteKey, readonly string[]> = {
+  dashboard: [ADMIN_PERMISSIONS.dashboardRead],
+  analytics: [ADMIN_PERMISSIONS.analyticsRead],
+  orders: [ADMIN_PERMISSIONS.ordersRead],
+  returns: [ADMIN_PERMISSIONS.ordersRead],
+  mutations: [ADMIN_PERMISSIONS.ordersWrite],
+  shipments: [ADMIN_PERMISSIONS.shipmentsRead],
+  payments: [ADMIN_PERMISSIONS.paymentsRead],
+  products: [ADMIN_PERMISSIONS.productsRead],
+  categories: [ADMIN_PERMISSIONS.categoriesRead, ADMIN_PERMISSIONS.productsRead],
+  inventory: [ADMIN_PERMISSIONS.inventoryRead],
+  customers: [ADMIN_PERMISSIONS.usersRead],
+  reviews: [ADMIN_PERMISSIONS.reviewsRead],
+  coupons: [ADMIN_PERMISSIONS.couponsRead],
+  gallery: [ADMIN_PERMISSIONS.settingsRead],
+  settings: [ADMIN_PERMISSIONS.settingsRead],
+};
 
-  switch (route) {
-    case "dashboard":
-      return (
-        hasPermissionPrefix(user, "orders:") ||
-        hasPermissionPrefix(user, "products:") ||
-        hasPermissionPrefix(user, "categories:") ||
-        hasPermissionPrefix(user, "inventory:") ||
-        hasPermissionPrefix(user, "users:") ||
-        hasPermissionPrefix(user, "settings:") ||
-        hasPermissionPrefix(user, "analytics:")
-      );
-    case "orders":
-    case "returns":
-    case "mutations":
-      return hasPermissionPrefix(user, "orders:");
-    case "shipments":
-      return hasAdminPermission(user, ADMIN_PERMISSIONS.shipmentsRead);
-    case "payments":
-      return hasAdminPermission(user, ADMIN_PERMISSIONS.paymentsRead);
-    case "categories":
-      return hasPermissionPrefix(user, "categories:") || hasPermissionPrefix(user, "products:");
-    case "products":
-    case "coupons":
-      return hasPermissionPrefix(user, "products:") || hasPermissionPrefix(user, "coupons:");
-    case "reviews":
-      return hasPermissionPrefix(user, "reviews:");
-    case "inventory":
-      return hasPermissionPrefix(user, "inventory:");
-    case "customers":
-      return hasPermissionPrefix(user, "users:");
-    case "gallery":
-    case "settings":
-      return hasPermissionPrefix(user, "settings:");
-    default:
-      return false;
-  }
+export function canViewAdminRoute(user: PermissionHolder, route: AdminRouteKey): boolean {
+  return ROUTE_PERMISSIONS[route].some((permission) => hasAdminPermission(user, permission));
 }
+
+/** Holds the signed-in admin's own order alerts, which every admin may change. */
+export const ADMIN_ORDER_ALERTS_PATH = "/admin/settings/notifications";
 
 export function resolveAdminRouteFromPathname(pathname: string): AdminRouteKey | null {
   if (pathname === "/admin" || pathname === "/admin/") {
@@ -180,7 +171,7 @@ export function resolveAdminRouteFromPathname(pathname: string): AdminRouteKey |
     return "gallery";
   }
   if (pathname.startsWith("/admin/analytics")) {
-    return "dashboard";
+    return "analytics";
   }
   if (pathname.startsWith("/admin/settings")) {
     return "settings";
@@ -188,12 +179,9 @@ export function resolveAdminRouteFromPathname(pathname: string): AdminRouteKey |
   return null;
 }
 
-export function canViewAdminPath(
-  user: { role?: string; permissions?: string[] } | null,
-  pathname: string,
-): boolean {
+export function canViewAdminPath(user: PermissionHolder, pathname: string): boolean {
   const route = resolveAdminRouteFromPathname(pathname);
-  if (!route) {
+  if (!route || pathname.startsWith(ADMIN_ORDER_ALERTS_PATH)) {
     return canAccessAdmin(user);
   }
   return canViewAdminRoute(user, route);

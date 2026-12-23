@@ -22,17 +22,23 @@ import { resolveDownloadFilename } from "@/lib/download-filename";
 import { createRequestSequence, runLatest } from "@/lib/request-sequence";
 import { createRetryableAction } from "@/lib/retryable-action";
 import { notifyAdminDataChanged } from "@/lib/admin-data-refresh";
+import { ApiError } from "@/lib/api";
 import { getAdminOrderErrorMessage } from "@/lib/delivery-errors";
-import { getOpsErrorDetail } from "@/lib/error-messages";
 import { deliveryOffOrderNotice } from "@/lib/delivery-mode";
-import { resolveOrderFulfilment } from "@/lib/order-fulfilment";
+import {
+  buildCancelReason,
+  CANCEL_NOTE_MAX_LENGTH,
+  CANCEL_REASONS,
+  hasNewAwb,
+  resolveOrderFulfilment,
+} from "@/lib/order-fulfilment";
 import { isInvoiceEligibleOrderStatus } from "@/lib/order-status-ui";
 import { toast } from "@/lib/toast";
 import { shippingProviderLabel } from "@/lib/shipping-provider-labels";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { useAuthStore } from "@/stores/auth";
 import { cn } from "@/lib/utils";
-import { orderStatusDisplay, paymentStatusDisplay, sentenceCaseEnum } from "@/lib/admin-format";
+import { formatAdminDate, orderStatusDisplay, paymentStatusDisplay, sentenceCaseEnum } from "@/lib/admin-format";
 import { getPaginatedItems } from "@/lib/admin-api";
 import {
   Dialog,
@@ -44,6 +50,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import { Notice } from "@/components/ui/console";
 import { Textarea } from "@/components/ui/textarea";
 import type {
@@ -58,6 +65,10 @@ interface AdminOrderFulfillmentPanelProps {
   hideOrderPicker?: boolean;
 }
 
+/** Couriers an AWB can be attached for. */
+const ATTACH_COURIERS = ["DELHIVERY", "SHIPROCKET"] as const;
+type AttachCourier = (typeof ATTACH_COURIERS)[number];
+
 function codCollectionCopy(
   paymentMode: AdminOrderDetail["paymentMode"],
   paymentStatus: string | null | undefined,
@@ -70,17 +81,21 @@ function codCollectionCopy(
   }
   if (paymentStatus === "REFUNDED") return "The cash has been refunded to the customer.";
   if (orderStatus === "CANCELLED") return "Nothing to collect — the order was cancelled.";
+  // Money can only go back after it came in, so a partly refunded order was collected.
+  const collected = paymentStatus === "CAPTURED" || paymentStatus === "PARTIALLY_REFUNDED";
+  const refundedPart =
+    paymentStatus === "PARTIALLY_REFUNDED" ? " Part of it has been refunded to the customer." : "";
   if (isLocalDelivery) {
-    if (paymentStatus === "CAPTURED") {
-      return "Cash collected when the order was marked delivered.";
+    if (collected) {
+      return `Cash collected when the order was marked delivered.${refundedPart}`;
     }
     return "You collect the cash. The order shows as paid when you mark it delivered.";
   }
   const providerLabel = shippingProvider
     ? (shippingProviderLabel(shippingProvider) === "—" ? "the courier" : shippingProviderLabel(shippingProvider))
     : "the courier";
-  if (paymentStatus === "CAPTURED") {
-    return `Cash collected by ${providerLabel}.`;
+  if (collected) {
+    return `Cash collected by ${providerLabel}.${refundedPart}`;
   }
   if (orderStatus === "DELIVERED") {
     return "Delivered. Waiting for the cash to be confirmed.";
@@ -94,6 +109,7 @@ export function AdminOrderFulfillmentPanel({
 }: AdminOrderFulfillmentPanelProps) {
   const api = useAuthenticatedApi();
   const files = useFileDownloader();
+  const { confirm, confirmDialog } = useConfirm();
   const user = useAuthStore((s) => s.user);
   const canWrite = hasAdminPermission(user, ADMIN_PERMISSIONS.ordersWrite);
   const canNotify = hasAdminPermission(user, ADMIN_PERMISSIONS.ordersNotify);
@@ -121,11 +137,15 @@ export function AdminOrderFulfillmentPanel({
   // courier recognises it; typed in from the dashboard when it does not. Label and pickup
   // are keyed by this id, not the AWB.
   const [attachShipmentId, setAttachShipmentId] = useState("");
+  // Only once the merchant picks one; until then the server takes the order's own courier.
+  const [attachCourier, setAttachCourier] = useState<AttachCourier | null>(null);
   // Cancel-order modal (reason + optional note per the design system's cancel flow).
   const [cancelOpen, setCancelOpen] = useState(false);
-  const [cancelReason, setCancelReason] = useState("Customer Request");
+  const [cancelReason, setCancelReason] = useState<string>(CANCEL_REASONS[0]);
   const [cancelNote, setCancelNote] = useState("");
   const [pickupWasScheduled, setPickupWasScheduled] = useState(false);
+  // A requested booking whose AWB has not arrived yet. Shipping stays off meanwhile.
+  const [awaitingAwb, setAwaitingAwb] = useState(false);
   const pollCancelRef = useRef<(() => void) | null>(null);
   // A retry after a timeout replays the same action (booking, pickup, cancel) instead of
   // requesting it twice, and a double click sends one request.
@@ -178,7 +198,7 @@ export function AdminOrderFulfillmentPanel({
     if (initialOrderId) setSelectedOrderId(initialOrderId);
   }, [initialOrderId]);
 
-  useEffect(() => { setPickupWasScheduled(false); }, [selectedOrderId]);
+  useEffect(() => { setPickupWasScheduled(false); setAttachCourier(null); }, [selectedOrderId]);
 
   useEffect(() => {
     if (!selectedOrderId) return;
@@ -239,10 +259,25 @@ export function AdminOrderFulfillmentPanel({
   }, [api, selectedOrderId, detail?.id, detail?.invoice?.hasPdf, detail?.status]);
 
   const pollUntilShipped = useCallback(
-    (orderId: string) => {
+    (orderId: string, previousAwb: string | null, previousFailedAt: string | null) => {
       let cancelled = false;
       pollCancelRef.current?.();
-      pollCancelRef.current = () => { cancelled = true; };
+      pollCancelRef.current = () => {
+        cancelled = true;
+        setAwaitingAwb(false);
+      };
+      setAwaitingAwb(true);
+      // This is a failure, not a success: show the courier's reason, which the worker records on
+      // the order, instead of a green banner.
+      const reportFailure = (reason: string | null) => {
+        setAwaitingAwb(false);
+        setSuccess(null);
+        setError(
+          reason
+            ? `The parcel was not booked. ${reason}`
+            : "The courier has not returned an AWB yet. Refresh in a minute — if it stays empty, the booking failed and the reason will appear here.",
+        );
+      };
       void (async () => {
         const maxAttempts = 12;
         for (let i = 0; i < maxAttempts; i++) {
@@ -252,7 +287,8 @@ export function AdminOrderFulfillmentPanel({
             const data = await api<AdminOrderDetail>(`/admin/orders/${orderId}`);
             if (cancelled) return;
             setDetail(data);
-            if (data.status === "SHIPPED" || data.shipment?.awb) {
+            if (hasNewAwb(data, previousAwb)) {
+              setAwaitingAwb(false);
               setSuccess("Shipment booked! AWB has been assigned.");
               notifyAdminDataChanged(["orders", "shipments", "dashboard"]);
               await new Promise<void>((res) => setTimeout(res, 3000));
@@ -263,25 +299,21 @@ export function AdminOrderFulfillmentPanel({
               } catch { /* ignore */ }
               return;
             }
+            // Until the new job starts, the order still has the reason of the attempt before it.
+            if (data.shipmentBookingError && data.shipmentBookingFailedAt !== previousFailedAt) {
+              reportFailure(data.shipmentBookingError);
+              return;
+            }
           } catch { /* ignore transient */ }
         }
         if (!cancelled) {
-          // This is a failure, not a success. The worker records the courier's reason on
-          // the order, so re-read it and show that instead of a green banner telling a
-          // merchant to go and read worker logs they have no access to.
           let reason: string | null = null;
           try {
             const latest = await api<AdminOrderDetail>(`/admin/orders/${orderId}`);
             if (!cancelled) setDetail(latest);
             reason = latest.shipmentBookingError ?? null;
           } catch { /* fall through to the generic message */ }
-          if (cancelled) return;
-          setSuccess(null);
-          setError(
-            reason
-              ? `Courier did not return an AWB: ${reason}`
-              : "The courier has not returned an AWB yet. Refresh in a minute — if it stays empty, the booking failed and the reason will appear here.",
-          );
+          if (!cancelled) reportFailure(reason);
         }
       })();
     },
@@ -299,6 +331,8 @@ export function AdminOrderFulfillmentPanel({
     setError(null);
     setSuccess(null);
     let accepted = false;
+    const previousAwb = detail?.shipment?.awb ?? null;
+    const previousFailedAt = detail?.shipmentBookingFailedAt ?? null;
     try {
       const method = options.method ?? "POST";
       const url = endpoint.replace(":id", selectedOrderId);
@@ -311,7 +345,7 @@ export function AdminOrderFulfillmentPanel({
         setSuccess("Shipment booking queued — polling for AWB (up to 60s)…");
         await loadDetail(selectedOrderId);
         if (!hideOrderPicker) await loadOrders();
-        pollUntilShipped(selectedOrderId);
+        pollUntilShipped(selectedOrderId, previousAwb, previousFailedAt);
       } else {
         setSuccess("Action completed. Refreshing order state…");
         await loadDetail(selectedOrderId);
@@ -326,6 +360,11 @@ export function AdminOrderFulfillmentPanel({
     return accepted;
   };
 
+  /** The courier an AWB is attached for: the merchant's choice, or the one the server takes without it. */
+  const parcelCourier: AttachCourier =
+    attachCourier ??
+    ((detail?.shipment?.provider ?? detail?.selectedShippingProvider) === "DELHIVERY" ? "DELHIVERY" : "SHIPROCKET");
+
   const runAttachAwb = async () => {
     if (!selectedOrderId) return;
     const awb = attachAwbValue.trim();
@@ -335,24 +374,46 @@ export function AdminOrderFulfillmentPanel({
     setSuccess(null);
     try {
       const url = `/admin/orders/${selectedOrderId}/attach-awb`;
-      const body = {
-        awbNumber: awb,
-        ...(attachShipmentId.trim() ? { shiprocketShipmentId: attachShipmentId.trim() } : {}),
+      const attach = (extra: { confirmDuplicateAwb?: true }) => {
+        const body = {
+          awbNumber: awb,
+          ...(attachCourier ? { provider: attachCourier } : {}),
+          ...(parcelCourier === "SHIPROCKET" && attachShipmentId.trim()
+            ? { shiprocketShipmentId: attachShipmentId.trim() }
+            : {}),
+          ...extra,
+        };
+        return orderAction.run({ url, body }, (idempotencyKey) =>
+          api<{ awbNumber: string; customerNotified: boolean }>(url, {
+            method: "POST",
+            idempotencyKey,
+            body: JSON.stringify(body),
+          }),
+        );
       };
-      const result = await orderAction.run({ url, body }, (idempotencyKey) =>
-        api<{ awbNumber: string; customerNotified: boolean }>(url, {
-          method: "POST",
-          idempotencyKey,
-          body: JSON.stringify(body),
-        }),
-      );
+      let result;
+      try {
+        result = await attach({});
+      } catch (err) {
+        if (!(err instanceof ApiError && err.details?.hintKey === "awb_on_other_order")) throw err;
+        // Usually a wrong number, but two orders can travel in one parcel.
+        const inOneParcel = await confirm({
+          title: "Attach the same AWB to this order too?",
+          description: `${getAdminOrderErrorMessage(err)} Both orders then follow the same tracking.`,
+          confirmLabel: "Attach anyway",
+          tone: "primary",
+        });
+        if (!inOneParcel) return;
+        result = await attach({ confirmDuplicateAwb: true });
+      }
       setAttachAwbValue("");
       setAttachShipmentId("");
+      setAttachCourier(null);
       setAttachAwbOpen(false);
       setSuccess(
         result.customerNotified
           ? `AWB ${result.awbNumber} attached. The customer has been sent the tracking details.`
-          : `AWB ${result.awbNumber} attached, but the customer notification could not be queued — resend it from More actions.`,
+          : `AWB ${result.awbNumber} attached, but the customer was not told. Use Resend notification in More actions to see why.`,
       );
       await loadDetail(selectedOrderId);
       if (!hideOrderPicker) await loadOrders();
@@ -434,23 +495,14 @@ export function AdminOrderFulfillmentPanel({
       } else {
         setSuccess(
           result.pickupScheduledDate
-            ? `Pickup scheduled for ${result.pickupScheduledDate}${pickupRef}.`
+            ? `Pickup scheduled for ${formatAdminDate(result.pickupScheduledDate)}${pickupRef}.`
             : `Pickup scheduled${pickupRef}.`,
         );
       }
       await loadDetail(selectedOrderId);
       notifyAdminDataChanged(["orders", "shipments", "dashboard"]);
     } catch (err) {
-      // Surface the provider's real reason (e.g. Delhivery pickup-window
-      // rejection, or Shiprocket refusing a pickup for a shipment already past
-      // that stage) INSTEAD of the generic copy, not after it. The generic line
-      // ("This status change is not allowed right now.") describes an action the
-      // operator never took, so prefixing it with that misreads a benign no-op
-      // as a system failure. Fall back to the generic copy only when the backend
-      // gave nothing specific.
-      const detail = getOpsErrorDetail(err);
-      const specificReason = detail?.replace(/^Server:\s*/, "").trim();
-      setError(specificReason || getAdminOrderErrorMessage(err));
+      setError(getAdminOrderErrorMessage(err));
     } finally {
       setBusyAction(null);
     }
@@ -534,6 +586,7 @@ export function AdminOrderFulfillmentPanel({
     orderTerminal,
     delivered,
     fulfilmentActive,
+    showCourierSteps,
     canRebookCancelled,
     canShip,
     canCancel,
@@ -581,17 +634,9 @@ export function AdminOrderFulfillmentPanel({
     }
   };
 
-  const CANCEL_REASONS = [
-    "Customer Request",
-    "Out of Stock",
-    "Duplicate Order",
-    "Pricing Error",
-    "Suspected Fraud",
-    "Other",
-  ];
-
   return (
     <section className="grid min-w-0 grid-cols-1 overflow-hidden rounded-xl border border-border bg-card">
+      {confirmDialog}
       {/* Cancel-order modal: reason + optional note. Cancelling recalls the shipment,
           restocks items and auto-refunds prepaid payments (backend side-effects). */}
       <Dialog open={cancelOpen} onOpenChange={(open) => busyAction === null && setCancelOpen(open)}>
@@ -641,6 +686,7 @@ export function AdminOrderFulfillmentPanel({
                 onChange={(event) => setCancelNote(event.target.value)}
                 placeholder="Anything worth recording about this cancellation…"
                 rows={3}
+                maxLength={CANCEL_NOTE_MAX_LENGTH}
                 disabled={busyAction !== null}
               />
             </label>
@@ -660,11 +706,7 @@ export function AdminOrderFulfillmentPanel({
               loading={busyAction === "cancel"}
               onClick={() => {
                 void runAction("cancel", "/admin/orders/:id/cancel", {
-                  body: {
-                    reason: cancelNote.trim()
-                      ? `${cancelReason} — ${cancelNote.trim()}`
-                      : cancelReason,
-                  },
+                  body: { reason: buildCancelReason(cancelReason, cancelNote) },
                 }).then((accepted) => {
                   if (accepted) setCancelOpen(false);
                 });
@@ -753,16 +795,15 @@ export function AdminOrderFulfillmentPanel({
         {bookingFailed ? (
           <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-3">
             <p className="text-sm font-semibold text-destructive">
-              Courier did not return an AWB
+              The parcel was not booked
             </p>
             <p className="mt-1 break-words text-sm text-foreground">
               {detail?.shipmentBookingError}
             </p>
             <p className="mt-2 text-xs text-muted-foreground">
-              Fix the cause with{" "}
-              {shippingProviderLabel(detail?.selectedShippingProvider ?? null)} (wallet
-              balance, pickup address activated, destination serviceable), then press
-              “Ship order” again.
+              Fix the cause, then press “Ship order” again. If the courier refused, check the
+              wallet balance, the pickup address and the destination with{" "}
+              {shippingProviderLabel(detail?.selectedShippingProvider ?? null)}.
               {detail?.shipmentBookingFailedAt
                 ? ` Last attempt ${new Date(detail.shipmentBookingFailedAt).toLocaleString()}.`
                 : ""}
@@ -811,22 +852,46 @@ export function AdminOrderFulfillmentPanel({
                   className="h-10 rounded-lg border border-border bg-background px-3 text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
                   disabled={busyAction !== null}
                 />
-                <label className="text-sm font-medium text-foreground" htmlFor="attach-shipment-id">
-                  Shiprocket Shipment ID <span className="font-normal text-muted-foreground">(optional)</span>
+                <label className="text-sm font-medium text-foreground" htmlFor="attach-courier">
+                  Courier that carries the parcel
                 </label>
                 <p className="text-xs text-muted-foreground">
-                  Only needed if printing the label or scheduling pickup here fails
-                  afterwards — normally this is found from the AWB automatically. It is
-                  shown on the shipment in the Shiprocket dashboard.
+                  The account the parcel was booked in. The customer&apos;s tracking link and all
+                  status updates come from it.
                 </p>
-                <input
-                  id="attach-shipment-id"
-                  value={attachShipmentId}
-                  onChange={(event) => setAttachShipmentId(event.target.value)}
-                  placeholder="e.g. 123456789"
+                <select
+                  id="attach-courier"
+                  value={parcelCourier}
+                  onChange={(event) => setAttachCourier(event.target.value as AttachCourier)}
                   className="h-10 rounded-lg border border-border bg-background px-3 text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
                   disabled={busyAction !== null}
-                />
+                >
+                  {ATTACH_COURIERS.map((courier) => (
+                    <option key={courier} value={courier}>
+                      {shippingProviderLabel(courier)}
+                    </option>
+                  ))}
+                </select>
+                {parcelCourier === "SHIPROCKET" ? (
+                  <>
+                    <label className="text-sm font-medium text-foreground" htmlFor="attach-shipment-id">
+                      Shiprocket Shipment ID <span className="font-normal text-muted-foreground">(optional)</span>
+                    </label>
+                    <p className="text-xs text-muted-foreground">
+                      Only needed if printing the label or scheduling pickup here fails
+                      afterwards — normally this is found from the AWB automatically. It is
+                      shown on the shipment in the Shiprocket dashboard.
+                    </p>
+                    <input
+                      id="attach-shipment-id"
+                      value={attachShipmentId}
+                      onChange={(event) => setAttachShipmentId(event.target.value)}
+                      placeholder="e.g. 123456789"
+                      className="h-10 rounded-lg border border-border bg-background px-3 text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
+                      disabled={busyAction !== null}
+                    />
+                  </>
+                ) : null}
                 <div className="flex gap-2">
                   <button
                     type="button"
@@ -838,7 +903,7 @@ export function AdminOrderFulfillmentPanel({
                   </button>
                   <button
                     type="button"
-                    onClick={() => { setAttachAwbOpen(false); setAttachAwbValue(""); setAttachShipmentId(""); }}
+                    onClick={() => { setAttachAwbOpen(false); setAttachAwbValue(""); setAttachShipmentId(""); setAttachCourier(null); }}
                     disabled={busyAction !== null}
                     className="rounded-lg border border-border px-3 py-1.5 text-sm"
                   >
@@ -929,11 +994,11 @@ export function AdminOrderFulfillmentPanel({
                             badge used to show on any order with a provider locked at
                             checkout, so an order nobody had tried to ship still read
                             "Awaiting AWB" — which made a failed booking look pending. */}
-                        {!shipment?.awb && bookingFailed ? (
+                        {bookingFailed ? (
                           <span className="rounded-sm bg-destructive/10 px-1.5 py-0.5 text-xs font-medium text-destructive">
                             Booking failed
                           </span>
-                        ) : !shipment?.awb && busyAction === "ship" ? (
+                        ) : !shipment?.awb && (busyAction === "ship" || awaitingAwb) ? (
                           <span className="rounded-sm bg-warning-soft px-1.5 py-0.5 text-xs font-medium text-warning">
                             Awaiting AWB
                           </span>
@@ -941,9 +1006,10 @@ export function AdminOrderFulfillmentPanel({
                       </span>
                     }
                   />
-                ) : shipment?.provider ? (
+                ) : null}
+                {shipment?.provider && shipment.provider !== detail.selectedShippingProvider ? (
                   <InfoChip
-                    label="Shipping provider"
+                    label="Courier of the parcel"
                     value={shippingProviderLabel(shipment.provider)}
                   />
                 ) : null}
@@ -991,8 +1057,11 @@ export function AdminOrderFulfillmentPanel({
             <InfoChip
               label="Pickup scheduled"
               value={
-                shipment?.pickupScheduledDate ??
-                (pickupWasScheduled ? "Scheduled (date not returned)" : "Not yet")
+                shipment?.pickupScheduledDate
+                  ? formatAdminDate(shipment.pickupScheduledDate)
+                  : pickupWasScheduled
+                    ? "Scheduled (date not returned)"
+                    : "Not yet"
               }
             />
             {labelUrl ? (
@@ -1042,22 +1111,22 @@ export function AdminOrderFulfillmentPanel({
                 ? "This local order has been delivered. Nothing more to do here."
                 : orderTerminal
                   ? `This local order is ${(detail.status ?? "cancelled").toLowerCase()}.`
-                  : "Deliver the package yourself, then advance the status (Processing → Out for delivery → Delivered) in “Update order status” below — each change notifies the customer on your active channels."}
+                  : "Deliver the package yourself, then advance the status (Processing → Out for delivery → Delivered) under “Order progress”. The customer is notified when it goes out for delivery and when it is delivered."}
             </div>
           </div>
         ) : null}
 
         {/* Primary action steps — hidden entirely once the order/shipment is terminal
             (cancelled/refunded): shipping, pickup and label no longer apply. */}
-        {isLocal || deliveryOff ? null : fulfilmentActive ? (
+        {isLocal || deliveryOff ? null : showCourierSteps ? (
           <div className="grid min-w-0 grid-cols-1 gap-2">
             <ActionButton
               step={1}
               label="Ship order"
               sublabel="Book AWB"
               icon={<Truck className="h-4 w-4" />}
-              busy={busyAction === "ship"}
-              disabled={!canWrite || !canShip || busyAction !== null}
+              busy={busyAction === "ship" || awaitingAwb}
+              disabled={!canWrite || !canShip || awaitingAwb || busyAction !== null}
               onClick={() => runAction("ship", "/admin/orders/:id/ship")}
               primary
             />
@@ -1130,7 +1199,7 @@ export function AdminOrderFulfillmentPanel({
               action on a live order only invited mistakes. Refund state still shows in the
               payment chip; the backend refund route remains for the status-management surface. */}
           <div className="flex flex-wrap gap-2">
-            {canWrite ? (
+            {hasAdminPermission(user, ADMIN_PERMISSIONS.ordersRefund) ? (
               <SecondaryButton
                 icon={<Ban className="h-3.5 w-3.5" />}
                 label="Cancel order"
@@ -1144,7 +1213,7 @@ export function AdminOrderFulfillmentPanel({
                 }
                 variant="warning"
                 onClick={() => {
-                  setCancelReason("Customer Request");
+                  setCancelReason(CANCEL_REASONS[0]);
                   setCancelNote("");
                   setError(null); // only this attempt's error belongs in the dialog
                   setCancelOpen(true);
@@ -1157,15 +1226,14 @@ export function AdminOrderFulfillmentPanel({
                 label="Resend notification"
                 title={
                   deliveryOff
-                    ? "Resends the notification matching the order's CURRENT status (confirmed / cancelled) to the customer by email"
-                    : "Resends the notification matching the order's CURRENT status (confirmed / shipped / out for delivery / delivered / cancelled) to the customer by email"
+                    ? "Resends the notification matching the order's CURRENT status (confirmed / cancelled) to the customer, on the channels chosen in Settings"
+                    : "Resends the notification matching the order's CURRENT status (confirmed / shipped / out for delivery / delivered / cancelled) to the customer, on the channels chosen in Settings"
                 }
                 disabled={busyAction !== null}
                 onClick={() =>
-                  runAction("retrigger", "/admin/orders/:id/notifications/retrigger", {
-                    // No template — the backend derives it from the order's current status.
-                    body: { channels: ["EMAIL"] },
-                  })
+                  // Empty body: the backend takes the message from the order's current status and
+                  // the channels from the store's notification settings.
+                  runAction("retrigger", "/admin/orders/:id/notifications/retrigger")
                 }
               />
             ) : null}

@@ -6,6 +6,7 @@ import type {
   ShippingProviderAdapter
 } from '@common/interfaces/shipping-provider.interface';
 import { AppError } from '@common/errors/app-error';
+import { isCourierAnswer } from '@common/shipping/courier-refusal';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import DelhiveryAdapter from './adapters/delhivery.adapter';
 import ShiprocketAdapter from './adapters/shiprocket.adapter';
@@ -13,7 +14,6 @@ import { NoopShippingAdapter } from './adapters/noop-shipping.adapter';
 
 export type ShippingProviderRuntime = {
   provider: 'delhivery' | 'shiprocket' | 'noop' | 'unconfigured';
-  failoverEnabled: boolean;
   capabilities: {
     supportsCreateShipment: boolean;
     supportsTracking: boolean;
@@ -68,10 +68,6 @@ class MissingConfigShippingAdapter implements ShippingProviderAdapter {
   }
 }
 
-function parseBooleanFlag(value: string | undefined): boolean {
-  return value === '1' || value === 'true';
-}
-
 class CircuitBreakerShippingAdapter implements ShippingProviderAdapter {
   private failures = 0;
   private openUntil = 0;
@@ -90,7 +86,7 @@ class CircuitBreakerShippingAdapter implements ShippingProviderAdapter {
           this.recordSuccess();
           return result;
         } catch (error) {
-          this.recordFailure();
+          this.recordFailure(error);
           throw error;
         }
       };
@@ -110,7 +106,7 @@ class CircuitBreakerShippingAdapter implements ShippingProviderAdapter {
           this.recordSuccess();
           return result;
         } catch (error) {
-          this.recordFailure();
+          this.recordFailure(error);
           throw error;
         }
       };
@@ -133,7 +129,7 @@ class CircuitBreakerShippingAdapter implements ShippingProviderAdapter {
       this.recordSuccess();
       return result;
     } catch (error) {
-      this.recordFailure();
+      this.recordFailure(error);
       throw error;
     }
   }
@@ -149,7 +145,11 @@ class CircuitBreakerShippingAdapter implements ShippingProviderAdapter {
     this.openUntil = 0;
   }
 
-  private recordFailure(): void {
+  private recordFailure(error: unknown): void {
+    if (isCourierAnswer(error)) {
+      this.recordSuccess();
+      return;
+    }
     this.failures += 1;
     if (this.failures >= this.failureThreshold) {
       this.openUntil = Date.now() + this.cooldownMs;
@@ -164,7 +164,7 @@ class CircuitBreakerShippingAdapter implements ShippingProviderAdapter {
       this.recordSuccess();
       return result;
     } catch (error) {
-      this.recordFailure();
+      this.recordFailure(error);
       throw error;
     }
   }
@@ -176,7 +176,7 @@ class CircuitBreakerShippingAdapter implements ShippingProviderAdapter {
       this.recordSuccess();
       return result;
     } catch (error) {
-      this.recordFailure();
+      this.recordFailure(error);
       throw error;
     }
   }
@@ -188,7 +188,7 @@ class CircuitBreakerShippingAdapter implements ShippingProviderAdapter {
       this.recordSuccess();
       return result;
     } catch (error) {
-      this.recordFailure();
+      this.recordFailure(error);
       throw error;
     }
   }
@@ -200,7 +200,7 @@ class CircuitBreakerShippingAdapter implements ShippingProviderAdapter {
       this.recordSuccess();
       return result;
     } catch (error) {
-      this.recordFailure();
+      this.recordFailure(error);
       throw error;
     }
   }
@@ -212,7 +212,7 @@ class CircuitBreakerShippingAdapter implements ShippingProviderAdapter {
       this.recordSuccess();
       return result;
     } catch (error) {
-      this.recordFailure();
+      this.recordFailure(error);
       throw error;
     }
   }
@@ -231,14 +231,26 @@ class CircuitBreakerShippingAdapter implements ShippingProviderAdapter {
   generateLabel?: (shipmentId: string) => Promise<GenerateLabelResult>;
 }
 
+let shiprocketAdapter: { account: string; adapter: ShiprocketAdapter } | null = null;
+
+/**
+ * One Shiprocket adapter per process for the saved account: it holds the sign-in token, so
+ * parcels, rate requests and polls share one sign-in. A changed setting gets a new adapter.
+ */
+function sharedShiprocketAdapter(options: ConstructorParameters<typeof ShiprocketAdapter>[0]): ShiprocketAdapter {
+  const account = JSON.stringify(options);
+  if (shiprocketAdapter?.account !== account) {
+    shiprocketAdapter = { account, adapter: new ShiprocketAdapter(options) };
+  }
+  return shiprocketAdapter.adapter;
+}
+
 export function resolveShippingProviderRuntime(runtimeConfig: NodeJS.ProcessEnv = process.env): ShippingProviderRuntime {
   const explicitProvider = runtimeConfig.SHIPPING_PROVIDER?.trim().toLowerCase();
   const hasExplicitProvider = Boolean(explicitProvider && explicitProvider.length > 0);
-  const failoverEnabled = parseBooleanFlag(runtimeConfig.SHIPPING_PROVIDER_FAILOVER_ENABLED);
 
   const noopRuntime = (): ShippingProviderRuntime => ({
     provider: 'noop',
-    failoverEnabled,
     capabilities: {
       supportsCreateShipment: false,
       supportsTracking: false,
@@ -265,7 +277,6 @@ export function resolveShippingProviderRuntime(runtimeConfig: NodeJS.ProcessEnv 
     if (!email || !password) {
       return {
         provider: 'unconfigured',
-        failoverEnabled,
         capabilities: {
           supportsCreateShipment: false,
           supportsTracking: false,
@@ -286,10 +297,9 @@ export function resolveShippingProviderRuntime(runtimeConfig: NodeJS.ProcessEnv 
       ...(baseUrl ? { baseUrl } : {}),
       ...(pickupLocation ? { pickupLocation } : {})
     };
-    const adapter = new ShiprocketAdapter(adapterOptions);
+    const adapter = sharedShiprocketAdapter(adapterOptions);
     return {
       provider: 'shiprocket',
-      failoverEnabled,
       capabilities: {
         supportsCreateShipment: true,
         supportsTracking: true,
@@ -304,7 +314,6 @@ export function resolveShippingProviderRuntime(runtimeConfig: NodeJS.ProcessEnv 
   if (primary !== 'delhivery') {
     return {
       provider: 'unconfigured',
-      failoverEnabled,
       capabilities: {
         supportsCreateShipment: false,
         supportsTracking: false,
@@ -322,7 +331,6 @@ export function resolveShippingProviderRuntime(runtimeConfig: NodeJS.ProcessEnv 
   if (!apiKey) {
     return {
       provider: 'unconfigured',
-      failoverEnabled,
       capabilities: {
         supportsCreateShipment: false,
         supportsTracking: false,
@@ -358,7 +366,6 @@ export function resolveShippingProviderRuntime(runtimeConfig: NodeJS.ProcessEnv 
   });
   return {
     provider: 'delhivery',
-    failoverEnabled,
     capabilities: {
       supportsCreateShipment: true,
       supportsTracking: true,

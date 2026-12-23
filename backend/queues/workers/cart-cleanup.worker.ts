@@ -1,4 +1,4 @@
-import { Worker, type ConnectionOptions, type Queue } from 'bullmq';
+import { UnrecoverableError, Worker, type ConnectionOptions, type Queue } from 'bullmq';
 import { PrismaClient as RealPrismaClient } from '@prisma/client';
 import IORedis from 'ioredis';
 import pino from 'pino';
@@ -25,7 +25,7 @@ import {
   pruneAuditChain,
   verifyAuditChain
 } from '@common/audit/audit-chain';
-import { createQueueRegistry as createRealQueueRegistry, type QueueRegistry } from '@queues/queue-registry';
+import { createQueueRegistry as createRealQueueRegistry, MAX_STALLED_COUNT, type QueueRegistry } from '@queues/queue-registry';
 
 /**
  * Module-level logger for the cart-cleanup worker. `attachWorkerLogging` covers
@@ -275,13 +275,15 @@ export function createCartCleanupWorker(
       }
 
       if (job.name === 'release-expired-reservations') {
-        await prisma.cartReservation.deleteMany({
-          where: {
-            expiresAt: {
-              lt: new Date()
-            }
-          }
-        });
+        // An order renews its lapsed holds one by one. Waiting for one of them here while the order
+        // waits for another would end one of the two, so a row in use is left for the next run.
+        // The column holds UTC without a time zone.
+        await prisma.$executeRaw`
+          DELETE FROM "CartReservation" WHERE "id" IN (
+            SELECT "id" FROM "CartReservation"
+            WHERE "expiresAt" < (now() AT TIME ZONE 'UTC')
+            FOR UPDATE SKIP LOCKED
+          )`;
         return;
       }
 
@@ -297,13 +299,22 @@ export function createCartCleanupWorker(
       }
 
       if (job.name === 'purge-published-outbox-messages') {
-        const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+        const daysAgo = (days: number) => new Date(Date.now() - days * 24 * 60 * 60 * 1000);
         await prisma.outboxMessage.deleteMany({
           where: {
             status: 'PUBLISHED',
-            createdAt: {
-              lt: cutoff
-            }
+            OR: [
+              {
+                createdAt: { lt: daysAgo(7) },
+                // The row of a "shipped" message is what stops a second one (`wasShipmentAnnounced`),
+                // and a parcel can get its first scan weeks after it was booked.
+                OR: [
+                  { queueName: { not: 'notifications' } },
+                  { NOT: { payload: { path: ['template'], equals: 'OrderShipped' } } }
+                ]
+              },
+              { createdAt: { lt: daysAgo(60) } }
+            ]
           }
         });
         return;
@@ -369,7 +380,7 @@ export function createCartCleanupWorker(
             channel: 'UNKNOWN',
             recipient: chain,
             errorMessage: `Audit chain "${chain}" is broken at entry ${result.firstBreak?.sequence ?? 'unknown'}: ${result.firstBreak?.reason ?? 'unknown'}`,
-            failureStage: 'WORKER_DELIVERY',
+            failureStage: 'CORE_LOGIC',
             queueName: 'cart-cleanup',
             jobName: job.name,
             jobId: String(job.id ?? 'unknown'),
@@ -608,11 +619,13 @@ export function createCartCleanupWorker(
           // resume fails the operator can manually resume via Bull Board.
           if (registry) {
             const paused = registry;
+            const stillPaused: string[] = [];
             await Promise.all(
               PAUSED_QUEUE_KEYS.map(async (key) => {
                 try {
                   await (paused[key] as Queue).resume();
                 } catch (resumeErr) {
+                  stillPaused.push(key);
                   log.error(
                     { err: resumeErr, jobId: activationJobId, queue: key },
                     '[maintenance-activation] queue resume failed; resume it by hand'
@@ -620,8 +633,22 @@ export function createCartCleanupWorker(
                 }
               })
             );
+            if (stillPaused.length > 0) {
+              await sendTechnicalFailureAlert({
+                prisma,
+                template: 'ProcessRestartQueueResumeFailed',
+                channel: 'UNKNOWN',
+                recipient: 'ops-maintenance',
+                errorMessage: `Queue.resume() failed on ${stillPaused.join(', ')} after the maintenance cutover. Jobs on these queues are not processed until they are resumed: restart the workers or run scripts/resume-paused-queues.js.`,
+                failureStage: 'CORE_LOGIC',
+                domain: 'ops',
+                component: 'maintenance-activation',
+                jobId: activationJobId,
+                terminalFailure: true
+              });
+            }
             await Promise.allSettled(Object.values(paused).map((q) => (q as Queue).close()));
-            log.info({ jobId: activationJobId }, '[maintenance-activation] background queues resumed');
+            log.info({ jobId: activationJobId, stillPaused }, '[maintenance-activation] background queues resumed');
           }
           // Always close the local Redis client created for state writes.
           if (redisForState && typeof (redisForState as { quit?: () => Promise<unknown> }).quit === 'function') {
@@ -649,6 +676,13 @@ export function createCartCleanupWorker(
             '[scheduled-process-restart] restart already carried out; nothing to do'
           );
           return;
+        }
+        // Without that mark every run would end the process once more, so this job gets one more run
+        // after a crash and no third.
+        if ((job.stalledCounter ?? 0) > 1) {
+          throw new UnrecoverableError(
+            'The restart was cut off twice and is not tried again. If the new settings are not in use yet, schedule a new restart from Ops > System.'
+          );
         }
 
         // ── Pause checkout while the restart runs ──────────────────────────────
@@ -791,21 +825,31 @@ export function createCartCleanupWorker(
 
         if (orderDelegate?.count) {
           const drainDeadline = Date.now() + paymentDrainTimeoutMs;
-          let pendingCount = await orderDelegate.count({ where: { status: 'PENDING_PAYMENT' } });
+          // Null when the database did not answer. The queues are paused by now, so an error must
+          // not end the job here: it asks again until the deadline and then goes on.
+          const countPending = async (): Promise<number | null> => {
+            try {
+              return await orderDelegate.count({ where: { status: 'PENDING_PAYMENT' } });
+            } catch (countErr) {
+              log.warn({ err: countErr, jobId }, '[scheduled-process-restart] open payments could not be counted');
+              return null;
+            }
+          };
+          let pendingCount = await countPending();
 
-          while (pendingCount > 0 && Date.now() < drainDeadline) {
+          while (pendingCount !== 0 && Date.now() < drainDeadline) {
             await sleepFn(PAYMENT_DRAIN_POLL_INTERVAL_MS);
-            pendingCount = await orderDelegate.count({ where: { status: 'PENDING_PAYMENT' } });
+            pendingCount = await countPending();
           }
 
-          if (pendingCount > 0) {
+          if (pendingCount !== 0) {
             // Timeout elapsed — alert ops/admin that restart is proceeding with in-flight payments.
             await sendTechnicalFailureAlert({
               prisma,
               template: 'ProcessRestartPaymentDrainTimeout',
               channel: 'UNKNOWN',
               recipient: 'ops-restart',
-              errorMessage: `Restart proceeding with ${pendingCount} PENDING_PAYMENT order(s) still in-flight after ${paymentDrainTimeoutMs}ms drain timeout. Manual reconciliation may be required.`,
+              errorMessage: `Restart proceeding with ${pendingCount ?? 'an unknown number of'} PENDING_PAYMENT order(s) still in-flight after ${paymentDrainTimeoutMs}ms drain timeout. Manual reconciliation may be required.`,
               failureStage: 'PROCESS_RESTART',
               domain: 'ops',
               component: 'scheduled-process-restart',
@@ -819,16 +863,14 @@ export function createCartCleanupWorker(
         // We resume BEFORE publishing the restart signal so the queue state in
         // Redis is 'resumed' by the time the new worker containers boot. Any
         // jobs added during the pause window are sitting in waiting state and
-        // get picked up on the very first poll after boot. The tiny race window
-        // between resume and process.exit (where the current worker process
-        // could theoretically pick up a job) is handled by BullMQ's stalled-job
-        // detection — if a handler is interrupted by exit, the job is
-        // automatically re-queued on the post-restart worker, preserving
-        // at-least-once semantics. No work lost.
+        // get picked up on the very first poll after boot. A job picked up between
+        // resume and process.exit is handed over by BullMQ's stalled-job detection.
+        // Refunds stay paused: a refund must not start right before the exit, when its
+        // answer would be lost. The worker resumes paused queues when it boots.
         if (registry) {
           try {
             await Promise.all(
-              [...DRAINABLE_QUEUE_KEYS, 'outboxDispatch' as const].map(async (key) => {
+              PAUSED_QUEUE_KEYS.filter((key) => key !== 'refunds').map(async (key) => {
                 try {
                   const q = registry![key as keyof QueueRegistry] as Queue;
                   await q.resume();
@@ -933,7 +975,7 @@ export function createCartCleanupWorker(
         process.exit(0);
       }
     },
-    { connection }
+    { connection, maxStalledCount: MAX_STALLED_COUNT }
   );
 }
 

@@ -1,16 +1,18 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useState } from "react";
 import { Package, FileDown, ChevronRight, Loader2 } from "lucide-react";
 import { useAuthStore } from "@/stores/auth";
-import { getMyOrders, type UserOrder } from "@/lib/users-api";
+import { getMyOrdersPage, type UserOrder, type UserOrdersPage } from "@/lib/users-api";
 import { downloadCustomerInvoicePdf } from "@/lib/orders-api";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { formatPrice } from "@/lib/format-price";
 import { formatPaymentModeLabel } from "@/lib/format-payment-mode";
 import { toast } from "@/lib/toast";
 import { EmptyState } from "@/components/shared/EmptyState";
+import { StorefrontPagination } from "@/components/product/StorefrontPagination";
 import {
   formatOrderDate,
   isInvoiceEligibleOrderStatus,
@@ -19,9 +21,14 @@ import {
 } from "@/lib/order-status-ui";
 
 
-export default function AccountOrdersPage() {
+function OrdersContent() {
   const accessToken = useAuthStore((s) => s.accessToken);
-  const [orders, setOrders] = useState<UserOrder[]>([]);
+  const page = Math.max(1, Math.floor(Number(useSearchParams().get("page"))) || 1);
+  const [{ orders, total, totalPages }, setOrdersPage] = useState<UserOrdersPage>({
+    orders: [],
+    total: 0,
+    totalPages: 0,
+  });
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [invoiceBusyId, setInvoiceBusyId] = useState<string | null>(null);
@@ -46,9 +53,10 @@ export default function AccountOrdersPage() {
         return;
       }
       setLoading(true);
+      setError(null);
       try {
-        const data = await getMyOrders(accessToken);
-        if (!cancelled) setOrders(data);
+        const data = await getMyOrdersPage(accessToken, page);
+        if (!cancelled) setOrdersPage(data);
       } catch (err) {
         if (!cancelled) setError(getApiErrorMessage(err));
       } finally {
@@ -59,7 +67,7 @@ export default function AccountOrdersPage() {
     return () => {
       cancelled = true;
     };
-  }, [accessToken]);
+  }, [accessToken, page]);
 
   if (loading) {
     return (
@@ -74,7 +82,7 @@ export default function AccountOrdersPage() {
     );
   }
 
-  if (!orders.length && !error) {
+  if (total === 0 && !error) {
     return (
       <EmptyState title="No orders yet" description="Your placed orders will appear here." />
     );
@@ -85,7 +93,7 @@ export default function AccountOrdersPage() {
       <div>
         <h1 className="font-heading text-xl font-bold text-[#23403d] sm:text-2xl">Order History</h1>
         <p className="mt-1 text-sm text-[#767676]">
-          {orders.length} order{orders.length === 1 ? "" : "s"} placed
+          {total} order{total === 1 ? "" : "s"} placed
         </p>
       </div>
 
@@ -158,6 +166,16 @@ export default function AccountOrdersPage() {
           );
         })}
       </div>
+
+      <StorefrontPagination page={page} totalPages={totalPages} basePath="/orders" label="Order pages" />
     </section>
+  );
+}
+
+export default function AccountOrdersPage() {
+  return (
+    <Suspense fallback={null}>
+      <OrdersContent />
+    </Suspense>
   );
 }

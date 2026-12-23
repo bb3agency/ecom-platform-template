@@ -31,6 +31,20 @@ export async function reportSoldStockShortage(input: {
   if (known) {
     return;
   }
+  const result = await input.alert({
+    prisma,
+    template: 'SoldStockNotDeducted',
+    channel: 'UNKNOWN',
+    recipient: orderId,
+    errorMessage: `Order ${orderNumber} is already ${orderStatus}, but its stock was never deducted and the stock count is now too low to do it (${reason}). The order was kept. Correct the stock count of its products so the sale can be recorded; the hourly check then finishes the order (stock, confirmation message, invoice).`,
+    failureStage: 'CORE_LOGIC',
+    domain: 'orders',
+    component: 'sold-stock-shortage',
+    queueName: 'order-processing',
+    terminalFailure: false
+  });
+  // An issue on record is not mailed again, so the next try has to find it new.
+  if (result === 'failed') return;
   await prisma.reconciliationIssue.create({
     data: {
       aggregateRef,
@@ -44,17 +58,5 @@ export async function reportSoldStockShortage(input: {
         healPolicy: 'manual_review'
       } as Prisma.InputJsonValue
     }
-  });
-  void input.alert({
-    prisma,
-    template: 'SoldStockNotDeducted',
-    channel: 'UNKNOWN',
-    recipient: orderId,
-    errorMessage: `Order ${orderNumber} is already ${orderStatus}, but its stock was never deducted and the stock count is now too low to do it (${reason}). The order was kept. Correct the stock count of its products so the sale can be recorded; the hourly check then finishes the order (stock, confirmation message, invoice).`,
-    failureStage: 'CORE_LOGIC',
-    domain: 'orders',
-    component: 'sold-stock-shortage',
-    queueName: 'order-processing',
-    terminalFailure: false
   });
 }

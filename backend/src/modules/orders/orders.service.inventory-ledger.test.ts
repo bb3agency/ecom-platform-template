@@ -40,6 +40,7 @@ function makeStockTx(extra: Record<string, unknown>) {
     }))
   };
   const inventoryAdjustment = {
+    findUnique: async ({ where }: { where: { idempotencyKey: string } }) => (ledger.has(where.idempotencyKey) ? { id: 'adj' } : null),
     create: vi.fn(async (args: { data: { idempotencyKey: string } }) => {
       if (ledger.has(args.data.idempotencyKey)) {
         throw new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
@@ -69,6 +70,7 @@ describe('OrdersService return restock', () => {
     };
     const returnRequestUpdateMany = vi.fn().mockResolvedValue({ count: 1 });
     const stock = makeStockTx({
+      outboxMessage: { create: vi.fn().mockResolvedValue(undefined) },
       returnRequest: {
         updateMany: returnRequestUpdateMany,
         findUniqueOrThrow: vi.fn().mockResolvedValue({
@@ -91,7 +93,8 @@ describe('OrdersService return restock', () => {
       prisma: {
         returnRequest: {
           findUnique: vi.fn().mockResolvedValue(returnRow),
-          update: vi.fn().mockResolvedValue({
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+          findUniqueOrThrow: vi.fn().mockResolvedValue({
             id: 'rr_1',
             orderId: 'order_1',
             status,
@@ -178,9 +181,12 @@ describe('OrdersService return restock', () => {
 
 describe('OrdersService adminSyncShipmentStatus cancel race', () => {
   function buildSyncHarness(casWins: boolean) {
+    const transaction = vi.fn(async (fn: (arg: unknown) => Promise<unknown>) => fn(stock.tx));
     const orderUpdateMany = vi.fn().mockResolvedValue({ count: casWins ? 1 : 0 });
     const historyCreate = vi.fn().mockResolvedValue(undefined);
+    const enqueue = vi.fn().mockResolvedValue(undefined);
     const stock = makeStockTx({
+      outboxMessage: { create: enqueue },
       orderStatusHistory: {
         create: historyCreate,
         findFirst: vi.fn().mockResolvedValue(null)
@@ -215,7 +221,7 @@ describe('OrdersService adminSyncShipmentStatus cancel race', () => {
             }
           })
         },
-        $transaction: vi.fn(async (fn: (arg: unknown) => Promise<unknown>) => fn(stock.tx))
+        $transaction: transaction
       },
       log: { error: vi.fn(), warn: vi.fn(), info: vi.fn() },
       queues: { notifications: { add: vi.fn() }, refunds: { add: vi.fn() } },
@@ -223,14 +229,7 @@ describe('OrdersService adminSyncShipmentStatus cancel race', () => {
     } as unknown as FastifyInstance;
 
     const service = new OrdersService(fastify);
-    // Outbox enqueues are covered by their own tests and are deduped by job id; stub so a
-    // queue failure cannot mask the race behaviour under test.
-    vi.spyOn(
-      service as unknown as { enqueueOutboxMessage: () => Promise<void> },
-      'enqueueOutboxMessage'
-    ).mockResolvedValue(undefined);
-
-    return { service, stock, orderUpdateMany, historyCreate };
+    return { service, stock, orderUpdateMany, historyCreate, transaction, enqueue };
   }
 
   // Regression: this path used a plain `tx.order.update`, so two concurrent manual syncs
@@ -263,5 +262,16 @@ describe('OrdersService adminSyncShipmentStatus cancel race', () => {
     expect(stock.inventory.updateMany).not.toHaveBeenCalled();
     expect(stock.inventoryAdjustment.create).not.toHaveBeenCalled();
     expect(historyCreate).not.toHaveBeenCalled();
+  });
+
+  it('undoes the shipment change and tells the customer nothing when the order was cancelled meanwhile (S5-2)', async () => {
+    trackShipment.mockResolvedValue({ status: 'DELIVERED', events: [] });
+    const { service, transaction, enqueue } = buildSyncHarness(false);
+
+    const result = await service.adminSyncShipmentStatus('ship_1');
+
+    await expect(transaction.mock.results[0]!.value).rejects.toThrow('order moved');
+    expect(result).toMatchObject({ synced: false, message: expect.stringContaining('updated at the same moment') });
+    expect(enqueue).not.toHaveBeenCalled();
   });
 });

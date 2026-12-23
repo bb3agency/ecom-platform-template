@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invalidateStorefrontCouponsCache } from '@common/coupons/coupons-feature';
 import { CartService } from './cart.service';
+import { fakeCounterMulti } from '@common/redis/window-counter.fake';
 
 function mockStoreSettings(couponsEnabled: boolean) {
   return {
@@ -92,6 +93,9 @@ describe('CartService applyCoupon guest redis failure', () => {
       },
       redis: {
         get: vi.fn().mockResolvedValue('0'),
+        multi() {
+          return fakeCounterMulti(this);
+        },
         incr: vi.fn().mockRejectedValue(new Error('redis unavailable')),
         expire: vi.fn(),
         set: vi.fn(),

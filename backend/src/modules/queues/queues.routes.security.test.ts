@@ -168,6 +168,18 @@ describe('ops queues surface — Bull Board authorisation', () => {
     await app.close();
   });
 
+  it('gives every mutation its own audit id, also after a restart starts counting requests again', async () => {
+    sessionPermissions.current = ['OPS_READ', 'OPS_WRITE'];
+    for (let start = 0; start < 2; start += 1) {
+      const app = await buildApp();
+      await app.inject({ method: 'PUT', url: '/api/v1/ops/queues/api/queues/orderProcessing/pause' });
+      await app.close();
+    }
+    const ids = auditSpy.mock.calls.map(([input]) => input.requestId);
+    expect(ids).toHaveLength(2);
+    expect(new Set(ids).size).toBe(2);
+  });
+
   it('fails the mutation closed when the audit append throws', async () => {
     sessionPermissions.current = ['OPS_READ', 'OPS_WRITE'];
     auditSpy.mockRejectedValue(new Error('audit chain locked'));

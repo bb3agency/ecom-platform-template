@@ -31,7 +31,7 @@ import {
   showsDeliveryCharge,
 } from "@/lib/delivery-mode";
 import { getReturnRequestErrorMessage } from "@/lib/delivery-errors";
-import { getApiErrorMessage } from "@/lib/error-messages";
+import { getApiErrorMessage, getCancelOrderErrorMessage } from "@/lib/error-messages";
 import { formatPrice } from "@/lib/format-price";
 import { formatPaymentModeLabel } from "@/lib/format-payment-mode";
 import { shippingProviderLabel } from "@/lib/shipping-provider-labels";
@@ -125,10 +125,21 @@ function OrderItemRow({ item }: { item: OrderLineItem }) {
   return <div className="flex items-center gap-3 p-2 sm:gap-4">{content}</div>;
 }
 
+/** The shop's own date format: "23 Dec 2026, 8:15 am", whatever language the phone is set to. */
+function formatEventTime(iso: string): string {
+  return new Date(iso).toLocaleString("en-IN", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
 export default function AccountOrderDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
-  const { returnsEnabled, deliveryEnabled } = useStoreConfig();
+  const { returnsEnabled, deliveryEnabled, contactPhone, contactEmail } = useStoreConfig();
   const accessToken = useAuthStore((s) => s.accessToken);
   const [order, setOrder] = useState<OrderSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -138,7 +149,7 @@ export default function AccountOrderDetailPage() {
   const [cancelAction] = useState(createRetryableAction);
   const [returnAction] = useState(createRetryableAction);
 
-  // Return request states
+  // Return request states. Items not in `returnItems` are not selected.
   const [showReturnForm, setShowReturnForm] = useState(false);
   const [returnReason, setReturnReason] = useState("");
   const [returnItems, setReturnItems] = useState<
@@ -155,16 +166,6 @@ export default function AccountOrderDetailPage() {
         const result = await getMyOrder(params.id, accessToken);
         if (!cancelled) {
           setOrder(result);
-          // Initialize return items configuration
-          const initialReturnConfig: Record<string, { quantity: number; reason: string; selected: boolean }> = {};
-          result.items?.forEach((item) => {
-            initialReturnConfig[item.id] = {
-              quantity: item.quantity,
-              reason: "",
-              selected: false,
-            };
-          });
-          setReturnItems(initialReturnConfig);
         }
       } catch (err) {
         if (!cancelled) {
@@ -178,6 +179,15 @@ export default function AccountOrderDetailPage() {
     };
   }, [accessToken, params.id]);
 
+  /** After a change that has already succeeded, so a failure here must not look like one there. */
+  const reloadOrder = async (orderId: string, token: string) => {
+    try {
+      setOrder(await getMyOrder(orderId, token));
+    } catch {
+      toast.warning("We could not load the updated order. Reload the page to see the current status.");
+    }
+  };
+
   const handleCancel = async () => {
     if (!accessToken || !order) return;
     if (!confirm("Are you sure you want to cancel this order?")) return;
@@ -186,11 +196,11 @@ export default function AccountOrderDetailPage() {
       await cancelAction.run(order.id, (key) =>
         cancelMyOrder(order.id, accessToken, "Cancelled by customer", key),
       );
-      const result = await getMyOrder(order.id, accessToken);
-      setOrder(result);
       toast.success("Order cancelled");
+      await reloadOrder(order.id, accessToken);
     } catch (err) {
-      toast.error(getApiErrorMessage(err));
+      // Longer than usual: the text holds the store's contact details.
+      toast.error(getCancelOrderErrorMessage(err, { contactPhone, contactEmail }), { duration: 10_000 });
     } finally {
       setBusyAction(null);
     }
@@ -265,15 +275,8 @@ export default function AccountOrderDetailPage() {
       setShowReturnForm(false);
       setReturnReason("");
       setReturnItems({});
-      const result = await getMyOrder(order.id, accessToken);
-      setOrder(result);
-      // Re-initialise return item config from refreshed order
-      const refreshed: Record<string, { quantity: number; reason: string; selected: boolean }> = {};
-      result.items?.forEach((item) => {
-        refreshed[item.id] = { quantity: item.quantity, reason: "", selected: false };
-      });
-      setReturnItems(refreshed);
       toast.success("Return request submitted");
+      await reloadOrder(order.id, accessToken);
     } catch (err) {
       toast.error(getReturnRequestErrorMessage(err));
     } finally {
@@ -310,8 +313,14 @@ export default function AccountOrderDetailPage() {
   const deliveredByStore = isDeliveryOrder(order);
   /** No courier, but the owner charged for delivering it. */
   const deliveredByOwner = isSelfDeliveredOrder(order);
-  const canRequestReturn = 
-    canRequestOrderReturn(order, { returnsEnabled, deliveryEnabled }) && !hasOpenReturn;
+  // Units of an earlier return do not come back into the form.
+  const returnableItems = items
+    .map((item) => ({ item, max: item.returnableQuantity ?? item.quantity }))
+    .filter(({ max }) => max > 0);
+  const canRequestReturn =
+    canRequestOrderReturn(order, { returnsEnabled, deliveryEnabled }) &&
+    !hasOpenReturn &&
+    returnableItems.length > 0;
 
   return (
     <section className="flex flex-col gap-4 sm:gap-5">
@@ -608,8 +617,8 @@ export default function AccountOrderDetailPage() {
           </p>
 
           <div className="grid gap-4">
-            {order.items?.map((item) => {
-              const config = returnItems[item.id] || { selected: false, quantity: item.quantity, reason: "" };
+            {returnableItems.map(({ item, max }) => {
+              const config = returnItems[item.id] || { selected: false, quantity: max, reason: "" };
               return (
                 <div key={item.id} className="grid gap-2 rounded-xl border border-[#efe8e4] bg-white p-3 text-sm">
                   <div className="flex items-start gap-3">
@@ -632,11 +641,12 @@ export default function AccountOrderDetailPage() {
                   {config.selected && (
                     <div className="mt-2 grid gap-3 pl-7">
                       <div>
-                        <label className="mb-1 block text-xs font-medium">Quantity</label>
+                        <label htmlFor={`return-quantity-${item.id}`} className="mb-1 block text-xs font-medium">Quantity</label>
                         <input
+                          id={`return-quantity-${item.id}`}
                           type="number"
                           min={1}
-                          max={item.quantity}
+                          max={max}
                           className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                           value={config.quantity}
                           onChange={(e) =>
@@ -644,15 +654,16 @@ export default function AccountOrderDetailPage() {
                               ...returnItems,
                               [item.id]: {
                                 ...config,
-                                quantity: Math.min(item.quantity, Math.max(1, parseInt(e.target.value) || 1)),
+                                quantity: Math.min(max, Math.max(1, parseInt(e.target.value) || 1)),
                               },
                             })
                           }
                         />
                       </div>
                       <div className="sm:col-span-2">
-                        <label className="mb-1 block text-xs font-medium">Reason for this item (Optional)</label>
+                        <label htmlFor={`return-reason-${item.id}`} className="mb-1 block text-xs font-medium">Reason for this item (Optional)</label>
                         <input
+                          id={`return-reason-${item.id}`}
                           type="text"
                           placeholder="e.g. damaged, wrong size"
                           className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
@@ -673,8 +684,9 @@ export default function AccountOrderDetailPage() {
           </div>
 
           <div className="mt-2 grid gap-1.5">
-            <label className="block text-xs font-bold">Overall return reason</label>
+            <label htmlFor="return-overall-reason" className="block text-xs font-bold">Overall return reason</label>
             <textarea
+              id="return-overall-reason"
               className="flex min-h-[80px] w-full rounded-md border border-input bg-background px-3 py-2 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               placeholder="Please specify why you are raising this return request..."
               value={returnReason}
@@ -750,7 +762,7 @@ export default function AccountOrderDetailPage() {
                     <p className="font-bold text-[#23403d]">{event.status}</p>
                     <p className="text-[#767676]">{event.description}</p>
                     <p className="mt-0.5 text-[#767676]/80">
-                      {new Date(event.occurredAt).toLocaleString()} {event.location ? `· ${event.location}` : ""}
+                      {formatEventTime(event.occurredAt)} {event.location ? `· ${event.location}` : ""}
                     </p>
                   </li>
                 ))}

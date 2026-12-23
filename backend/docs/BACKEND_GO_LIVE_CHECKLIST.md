@@ -58,7 +58,7 @@ This checklist validates both:
 - [ ] Admin permission snapshot behavior is acknowledged in runbook and operator SOP: admin access tokens embed permissions at issuance and mid-window grant/revoke changes require token revocation/logout to take immediate effect.
 
 ### 2.4 Payment and shipping providers
-- [ ] `PAYMENT_PROVIDER` is valid for business mode (`razorpay` or `cod`). Invalid/missing runtime config yields call-time `CONFIG_NOT_READY` and must be resolved before launch.
+- [ ] `PAYMENT_PROVIDER` is `razorpay`, also for a store that mostly sells cash on delivery (`cod` does not hide online payment, see `ENV_VS_DB_CONFIG_REFERENCE.md`). Invalid/missing runtime config yields call-time `CONFIG_NOT_READY` and must be resolved before launch.
 - [ ] At least one shipping provider's credentials are set: `DELHIVERY_API_KEY` (Delhivery) and/or `SHIPROCKET_EMAIL`+`SHIPROCKET_PASSWORD` (Shiprocket). Both can be active simultaneously — cheapest rate wins at checkout. `SHIPPING_PROVIDER` env var is ignored (detection is credential-based). Missing all credentials yields noop mode — not acceptable in production.
 - [ ] `PAYMENT_PROVIDER=noop` is not used in production-like profiles (startup guard rejects it).
 - [ ] Production-like startup guard rejects placeholder secrets (`replace_with_*`, `change_me*`, `<...>`) for **any provider key that is actually set** (boot tolerance — May 2026 — does **not** require missing provider chain keys at startup; readiness gate enforces completeness).
@@ -76,7 +76,7 @@ This checklist validates both:
 - [ ] Meta webhook POST event deliveries include valid `x-hub-signature-256` HMAC signatures and are rejected when signature verification fails.
 - [ ] Webhook IP allowlists are configured for production-like profiles (`RAZORPAY_WEBHOOK_ALLOWLIST_CIDR` and shipping allowlist via `SHIPPING_WEBHOOK_ALLOWLIST_CIDR` or provider fallback envs). Allowlists hard-fail in production-like profiles if missing.
 - [ ] Webhook raw body preserved as `Buffer` for HMAC integrity (no UTF-8 roundtrip).
-- [ ] Webhook skew controls are explicitly configured per provider (`RAZORPAY_WEBHOOK_MAX_SKEW_SECONDS`, `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS`, `SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS`) per policy.
+- [ ] Webhook skew controls are explicitly configured for Razorpay and Delhivery (`RAZORPAY_WEBHOOK_MAX_SKEW_SECONDS`, `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS`) per policy.
 - [ ] `REPLAY_APPROVAL_TOKEN` and replay controls match ops approval policy.
 - [ ] Duplicate webhook deliveries are confirmed idempotent (single downstream state transition).
 - [ ] Razorpay webhook subscribes to `payment.captured`, `payment.failed`, `refund.processed` **and `refund.failed`** (0.4.0+; without it a refund Razorpay fails after accepting stays reserved and is never retried).
@@ -126,7 +126,7 @@ This checklist validates both:
 - [ ] Coupon soft delete and audit trail (`CouponAuditLog`) are operational: deleted coupons have `deletedAt` and `deletedBy` populated, are excluded from active coupon lists, and can be restored via `POST /api/v1/admin/coupons/:id/restore` (**no request body**). `DELETE /api/v1/admin/coupons/:id` is **bodyless**. All mutations create corresponding audit log entries.
 - [ ] Coupon `CouponAuditLog` tamper-evident hash chain is intact: every row contains a non-null `chainHash` (SHA-256 of `previousChainHash + payload`), and the first row for each coupon has `previousChainHash = 'GENESIS'`. Verify via `GET /api/v1/admin/coupons/:id/audit` that consecutive entries chain correctly.
 - [ ] Per-admin coupon mutation rate limits are enforced by `AdminRateLimitStore` (Redis-backed, local fallback): create 10/min, update 20/min, status 20/min, delete 5/min, restore 5/min. Exceeding limits returns `429` with `RATE_LIMIT_EXCEEDED` code.
-- [ ] `FEATURE_COUPONS_ENABLED=true` is set only when the client actively wants promo codes. Disabled by default to prevent unused endpoint exposure.
+- [ ] Coupons are switched on in Admin → Coupons only when the client actively wants promo codes. Off by default.
 - [ ] DB-backed ops config secrets are encrypted at rest (`OpsConfigSecret`) and only masked values are returned by read APIs.
 - [ ] Ops config key lifecycle is contract-driven (`src/modules/ops/ops-config-contract.ts`) with deny-by-default mutability.
 - [ ] Current contract policy is validated in release evidence: bootstrap-only keys (`DATABASE_URL`, initial `REDIS_URL`, `OPS_DB_ENCRYPTION_KEY`) are real-env only, while DB-overlay keys are editable only through developer Ops UI/API with ops auth + verified OTP + encrypted persistence + restart-required behavior.

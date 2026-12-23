@@ -155,4 +155,20 @@ describe('CartService delivery-rates GST tax breakup', () => {
     const result = await service.getDeliveryRates('user_1', undefined, '500090');
     expect(result).not.toHaveProperty('taxBreakup');
   });
+
+  it('shows IGST for a local delivery across a state border, like the invoice', async () => {
+    const service = new CartService(
+      createFastify({
+        ...STORE_SETTINGS,
+        localDeliveryEnabled: true,
+        localDeliveryPincodes: [{ pincode: '560037', feePaise: 0 }]
+      })
+    );
+    const result = await service.getDeliveryRates('user_1', undefined, '560037');
+
+    expect(result).toMatchObject({
+      selectedShippingProvider: 'LOCAL',
+      taxBreakup: { isInterState: true, cgstPaise: 0, sgstPaise: 0, igstPaise: 8959 }
+    });
+  });
 });

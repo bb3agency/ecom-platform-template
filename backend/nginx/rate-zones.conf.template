@@ -1,12 +1,17 @@
 # Rate-limit zones for nginx http {} context
 # Include this file from your top-level nginx.conf inside http {}:
 #   include /etc/nginx/snippets/rate-zones.conf;
+#
+# One file for every store on the server. Deploys do not copy it: after a change here, copy it by
+# hand (CLIENT_VPS_SETUP_GUIDE.md 11.1). The numbers count per address, and an address can stand
+# for many visitors (a mobile operator, an office), so they are far above what one visitor needs.
+# The same numbers are in src/common/security/edge-policy.ts.
 
 limit_req_zone $binary_remote_addr zone=api_auth:10m rate=20r/m;
-limit_req_zone $binary_remote_addr zone=api_checkout:10m rate=35r/m;
+limit_req_zone $binary_remote_addr zone=api_checkout:10m rate=120r/m;
 limit_req_zone $binary_remote_addr zone=api_admin:10m rate=180r/m;
-limit_req_zone $binary_remote_addr zone=api_catalog:10m rate=240r/m;
-limit_req_zone $binary_remote_addr zone=api_cart:10m rate=90r/m;
+limit_req_zone $binary_remote_addr zone=api_catalog:10m rate=600r/m;
+limit_req_zone $binary_remote_addr zone=api_cart:10m rate=600r/m;
 limit_req_zone $binary_remote_addr zone=api_webhook:10m rate=300r/m;
 limit_req_zone $binary_remote_addr zone=api_health:10m rate=60r/m;
-limit_req_zone $binary_remote_addr zone=api_default:10m rate=90r/m;
+limit_req_zone $binary_remote_addr zone=api_default:10m rate=1200r/m;

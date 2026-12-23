@@ -8,12 +8,13 @@ import { AdminLoginForm } from "@/components/auth/AdminLoginForm";
 import type { AuthSession } from "@/types/user";
 import { useAuthStore } from "@/stores/auth";
 import { resetAuthSessionRestoreState } from "@/hooks/use-auth-session-restore";
-import { safeAdminNextPath } from "@/lib/admin-auth-navigation";
+import { isSessionEndedSignIn, safeAdminNextPath } from "@/lib/admin-auth-navigation";
 
 function AdminLoginContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const setSession = useAuthStore((state) => state.setSession);
+  const sessionEnded = isSessionEndedSignIn(searchParams);
   const enrollmentHint = searchParams.get("mfaEnrollment") === "1";
   // Return to the admin page that sent us here (validated: same-origin /admin paths only).
   const nextPath = safeAdminNextPath(searchParams.get("next"));
@@ -35,6 +36,15 @@ function AdminLoginContent() {
             Merchant admin access only. Use your admin email and password.
           </p>
         </div>
+
+        {sessionEnded ? (
+          <p
+            role="status"
+            className="rounded-md border border-border bg-muted/40 px-3 py-2 text-sm text-foreground"
+          >
+            Your session ended. Changes you had not saved yet were not saved. Sign in to continue.
+          </p>
+        ) : null}
 
         <AdminLoginForm onSuccess={handleSuccess} enrollmentHint={enrollmentHint} />
 

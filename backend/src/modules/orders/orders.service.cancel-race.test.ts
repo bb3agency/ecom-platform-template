@@ -60,7 +60,7 @@ function build(change: { quantity: number }) {
       },
       findUnique: async () => ({ quantity: 10, lowStockThreshold: 0, lowStockAlerted: false })
     },
-    inventoryAdjustment: { create: async () => ({ id: 'adj' }) },
+    inventoryAdjustment: { findUnique: async () => null, create: async () => ({ id: 'adj' }) },
     couponUsage: { findMany: async () => [] },
     storeSettings: { findUnique: async () => ({ cancellationWindowHours: 24 }) },
     outboxMessage: { create: async () => undefined }

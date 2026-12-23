@@ -1,33 +1,27 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback } from "react";
+import { useSearchParams } from "next/navigation";
 
-import { readFilterParam, writeFilterParam } from "@/lib/url-filter-params";
+import { readFilterParam, replaceAddress, writeFilterParam } from "@/lib/url-filter-params";
 
 /**
- * A list filter mirrored to the URL query string. Reads the initial value once
- * (so `/admin/orders?status=CONFIRMED` opens filtered) and replaces — not pushes —
- * history entries on change, so filtering doesn't flood the Back button.
+ * A list filter that lives in the query string, so `/admin/returns?status=REQUESTED` opens
+ * filtered, and a link to the list that is already open changes it. Changing it replaces
+ * (does not push) the history entry, so filtering doesn't flood the Back button.
  *
- * Admin lists render only after the client-side session gate, so reading
- * `window.location` in the initializer cannot cause a hydration mismatch.
+ * Read from `useSearchParams()`, not `window.location`: while a clicked page is being
+ * rendered, `window.location` still holds the address of the page before it.
  */
 export function useUrlFilterState(
   key: string,
   defaultValue: string,
   allowed?: readonly string[],
 ): [string, (value: string) => void] {
-  const [value, setValue] = useState(() =>
-    typeof window === "undefined" ? defaultValue : readFilterParam(window.location.search, key, defaultValue, allowed),
-  );
+  const value = readFilterParam(useSearchParams().toString(), key, defaultValue, allowed);
 
   const update = useCallback(
-    (next: string) => {
-      setValue(next);
-      if (typeof window !== "undefined") {
-        window.history.replaceState(window.history.state, "", writeFilterParam(window.location.href, key, next, defaultValue));
-      }
-    },
+    (next: string) => replaceAddress(writeFilterParam(window.location.href, key, next, defaultValue)),
     [key, defaultValue],
   );
 

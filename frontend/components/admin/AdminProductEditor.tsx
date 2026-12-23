@@ -5,17 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ChevronDown,
-  Bold,
-  Italic,
-  Underline,
-  Strikethrough,
-  Link2,
-  AlignLeft,
-  List,
-  ListOrdered,
-  Quote,
   Image as ImageIcon,
-  Maximize2,
   X,
   Plus,
   UploadCloud,
@@ -32,6 +22,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AdminRowActionsMenu } from "@/components/admin/AdminRowActionsMenu";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -50,12 +41,11 @@ import {
   type AdminProductVariant,
   buildProductTaxAttributes,
   isValidProductHsnCode,
-  resolveAdminProductHsnCode,
   type PaginatedResponse,
 } from "@/lib/admin-api";
 import { formatPaise } from "@/lib/admin-format";
 import { parseStockInteger, summarizeVariantThresholds } from "@/lib/inventory-status";
-import { getApiErrorMessage, isApiErrorWithCode } from "@/lib/error-messages";
+import { getApiErrorMessage, getImageUploadErrorMessage, isApiErrorWithCode } from "@/lib/error-messages";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { createIdempotencyKey } from "@/lib/idempotency";
@@ -70,12 +60,16 @@ import { STOREFRONT_URL } from "@/lib/constants";
 import { AdminCopyLinkButton } from "@/components/admin/AdminCopyLinkButton";
 import { AdminTableScroll } from "@/components/admin/AdminTableScroll";
 import { useConfirm } from "@/components/ui/confirm-dialog";
+import { mergeSavedVariant, primaryVariantPricingFromApi } from "@/lib/admin-product-pricing";
+import { readVariantNumbers } from "@/lib/admin-variant-form";
 import {
-  buildPrimaryVariantPricePatch,
-  mergePrimaryVariantPrices,
-  parseRupeesToPaise,
-  primaryVariantPricingFromApi,
-} from "@/lib/admin-product-pricing";
+  parseTags,
+  productChanges,
+  productFormOf,
+  variantChanges,
+  type ProductForm,
+} from "@/lib/admin-product-changes";
+import { createRetryableAction } from "@/lib/retryable-action";
 import {
   assertClientProductImageFile,
   MAX_PRODUCT_IMAGES,
@@ -94,7 +88,8 @@ function slugify(value: string): string {
     .trim()
     .replace(/[^\w\s-]/g, "")
     .replace(/\s+/g, "-")
-    .replace(/-+/g, "-");
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
 }
 
 interface VariantDraft {
@@ -140,6 +135,25 @@ function variantFieldSignature(
   ]);
 }
 
+/** What the inputs of a size show for a saved variant. */
+function variantDraftOf(variant: AdminProductVariant): VariantDraft {
+  const { priceRupees, compareAtPriceRupees } = primaryVariantPricingFromApi(variant);
+  const text = (value: number | null | undefined) => (value != null ? String(value) : "");
+  return {
+    sku: variant.sku,
+    name: variant.name,
+    pricePaise: priceRupees,
+    compareAtPricePaise: compareAtPriceRupees,
+    weightGrams: text(variant.weight),
+    packageLengthCm: text(variant.packageLengthCm),
+    packageWidthCm: text(variant.packageWidthCm),
+    packageHeightCm: text(variant.packageHeightCm),
+    keepUpright: variant.keepUpright === true,
+    initialQuantity: "",
+    isActive: variant.isActive,
+  };
+}
+
 interface ImageDraft {
   url: string;
   altText: string;
@@ -173,6 +187,18 @@ function emptyVariant(): VariantDraft {
   };
 }
 
+/** The fields of the first size that the Pricing card at the top of the page shows too. */
+type PrimaryInputs = Pick<
+  VariantDraft,
+  | "pricePaise"
+  | "compareAtPricePaise"
+  | "weightGrams"
+  | "packageLengthCm"
+  | "packageWidthCm"
+  | "packageHeightCm"
+  | "keepUpright"
+>;
+
 interface AdminProductEditorProps {
   productId?: string;
 }
@@ -192,19 +218,24 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
   );
 
   const [loading, setLoading] = useState(!isCreate);
-  const [error, setError] = useState<string | null>(null);
+  const [notFound, setNotFound] = useState(false);
+  const [error, setErrorState] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [uploadTick, setUploadTick] = useState(false);
 
   // Surface error/success as small left-anchored toast popups instead of large top-of-page banners.
   // The state is kept because it also drives inline field highlighting via useAdminFormValidation.
-  useEffect(() => {
-    if (error) toast.error(error);
-  }, [error]);
+  // The error is shown where it is set: the same mistake twice in a row is not a state change.
+  const setError = useCallback((message: string | null) => {
+    setErrorState(message);
+    if (message) toast.error(message);
+  }, []);
   useEffect(() => {
     if (success) toast.success(success);
   }, [success]);
   const [saving, setSaving] = useState(false);
+  // Pressing Save again after a timeout or a server error repeats the same create request.
+  const [createAction] = useState(() => createRetryableAction());
   const { confirm, confirmDialog } = useConfirm();
   const [gstInvoicingEnabled, setGstInvoicingEnabled] = useState(false);
 
@@ -228,7 +259,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
   const [slugTouched, setSlugTouched] = useState(false);
   const [description, setDescription] = useState("");
   const [shortDesc, setShortDesc] = useState("");
-  const [lowStockThreshold, setLowStockThreshold] = useState("10");
+  const [lowStockThreshold, setLowStockThreshold] = useState("");
   // The threshold lives per-variant in the data model, but this form has one
   // product-level box. It is only written when the merchant actually edits it,
   // so an unrelated save never stamps one value over differing per-variant
@@ -296,10 +327,13 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
     applyFieldErrors,
   } = useAdminFormValidation();
 
-  // Signature of the primary variant as of the last time the top-of-page
-  // Pricing fields were seeded from it — see the `seedFields: false` branch of
-  // loadProduct.
-  const primarySignatureRef = useRef<string>("");
+  // The server values the product inputs were last filled from. A save sends only what differs
+  // from these. `product` cannot serve: it is refreshed without touching the inputs.
+  const loadedFormRef = useRef<ProductForm | null>(null);
+  // The same for the Pricing fields at the top: the variant they were filled from.
+  const loadedPrimaryRef = useRef<AdminProductVariant | undefined>(undefined);
+  // What those fields held when they were last filled or saved; anything else is unsaved typing.
+  const seededPrimaryRef = useRef<PrimaryInputs | null>(null);
 
   const loadCategories = useCallback(async () => {
     const items = await fetchAllPaginatedItems<AdminCategoryListItem>(
@@ -315,6 +349,54 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
   }, [api, categoryId, isCreate]);
 
   /**
+   * Fill the top-of-page Pricing fields from the primary variant. For the same size, a field
+   * with unsaved typing keeps it.
+   */
+  const seedPrimary = useCallback((primaryVariant: AdminProductVariant | undefined) => {
+    const seeded =
+      loadedPrimaryRef.current?.id === primaryVariant?.id ? seededPrimaryRef.current : null;
+    loadedPrimaryRef.current = primaryVariant;
+    if (!primaryVariant) return;
+    const next = variantDraftOf(primaryVariant);
+    seededPrimaryRef.current = next;
+    const fill =
+      <K extends keyof PrimaryInputs>(key: K) =>
+      (current: PrimaryInputs[K]) =>
+        !seeded || current === seeded[key] ? next[key] : current;
+    setEditPrimaryPrice(fill("pricePaise"));
+    setEditPrimaryCompareAtPrice(fill("compareAtPricePaise"));
+    setEditPrimaryWeight(fill("weightGrams"));
+    setEditPrimaryLength(fill("packageLengthCm"));
+    setEditPrimaryWidth(fill("packageWidthCm"));
+    setEditPrimaryHeight(fill("packageHeightCm"));
+    setEditPrimaryKeepUpright(fill("keepUpright"));
+  }, []);
+
+  /**
+   * Fill the product inputs from the server. After a save, `sent` is the form as it was sent:
+   * an input changed since then keeps what was typed.
+   */
+  const seedProductFields = useCallback((detail: AdminProductDetail, sent?: ProductForm) => {
+    const next = productFormOf(detail);
+    loadedFormRef.current = next;
+    const fill =
+      <K extends keyof ProductForm>(key: K) =>
+      (current: ProductForm[K]) =>
+        !sent || current === sent[key] ? next[key] : current;
+    setName(fill("name"));
+    setSlug(fill("slug"));
+    setDescription(fill("description"));
+    setShortDesc(fill("shortDesc"));
+    setCategoryId(fill("categoryId"));
+    setTagsText(fill("tagsText"));
+    setIsFeatured(fill("isFeatured"));
+    setIsLocalDeliveryOnly(fill("isLocalDeliveryOnly"));
+    setGstRate(fill("gstRate"));
+    setHsnCode(fill("hsnCode"));
+    setStatus(fill("status"));
+  }, []);
+
+  /**
    * Re-fetch the product.
    *
    * `seedFields` controls whether the top-level form inputs are re-seeded from
@@ -328,33 +410,10 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
   const loadProduct = useCallback(async (options?: { seedFields?: boolean }) => {
     if (!productId) return;
     const seedFields = options?.seedFields ?? true;
-    const seedPrimary = (primaryVariant: AdminProductVariant | undefined) => {
-      if (!primaryVariant) return;
-      const pricing = primaryVariantPricingFromApi(primaryVariant);
-      setEditPrimaryPrice(pricing.priceRupees);
-      setEditPrimaryCompareAtPrice(pricing.compareAtPriceRupees);
-      setEditPrimaryWeight(
-        primaryVariant.weight !== null ? String(primaryVariant.weight) : "",
-      );
-      setEditPrimaryLength(
-        primaryVariant.packageLengthCm !== null
-          ? String(primaryVariant.packageLengthCm)
-          : "",
-      );
-      setEditPrimaryWidth(
-        primaryVariant.packageWidthCm !== null
-          ? String(primaryVariant.packageWidthCm)
-          : "",
-      );
-      setEditPrimaryHeight(
-        primaryVariant.packageHeightCm !== null
-          ? String(primaryVariant.packageHeightCm)
-          : "",
-      );
-      setEditPrimaryKeepUpright(primaryVariant.keepUpright === true);
-    };
-    setLoading(true);
+    // The skeleton replaces the form and would drop unsaved typing in the variant rows.
+    if (seedFields) setLoading(true);
     setError(null);
+    setNotFound(false);
     try {
       const detail = await api<AdminProductDetail>(
         `/admin/products/${productId}`,
@@ -362,7 +421,6 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
       const normalized = normalizeProductDetail(detail);
       setProduct(normalized);
       const primaryVariant = normalized.variants[0];
-      const primarySignature = variantFieldSignature(primaryVariant);
       if (!seedFields) {
         // The Pricing card at the top of the page is a *mirror* of the primary
         // variant, which is also editable down in the Variants table. When a
@@ -371,38 +429,26 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
         // that used to be first), re-sync the mirror so the two stop
         // disagreeing. Guarded by the signature so an unrelated refetch still
         // leaves unsaved edits to those fields alone.
-        if (primarySignature !== primarySignatureRef.current) {
+        if (variantFieldSignature(primaryVariant) !== variantFieldSignature(loadedPrimaryRef.current)) {
           seedPrimary(primaryVariant);
-          primarySignatureRef.current = primarySignature;
         }
         return;
       }
-      primarySignatureRef.current = primarySignature;
-      setName(normalized.name);
-      setSlug(normalized.slug);
+      seedProductFields(normalized);
       setSlugTouched(true);
-      setDescription(normalized.description);
-      // metaDescription maps to the shortDesc UI field
-      setShortDesc(normalized.metaDescription ?? "");
-      setCategoryId(normalized.category.id);
-      setTagsText(normalized.tags.join(", "));
-      setIsFeatured(normalized.isFeatured);
-      setIsLocalDeliveryOnly(normalized.isLocalDeliveryOnly === true);
-      setGstRate(String(normalized.attributes?.gstRate ?? 5));
-      setHsnCode(resolveAdminProductHsnCode(normalized));
-      // Map isActive → Status dropdown: true = "Active", false = "Draft"
-      setStatus(normalized.isActive ? "Active" : "Draft");
+      seededPrimaryRef.current = null;
       seedPrimary(primaryVariant);
     } catch (err) {
-      setError(getApiErrorMessage(err));
+      if (isApiErrorWithCode(err, "NOT_FOUND")) setNotFound(true);
+      else setError(getApiErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [api, productId]);
+  }, [api, productId, seedPrimary, seedProductFields, setError]);
 
   useEffect(() => {
     void loadCategories().catch((err) => setError(getApiErrorMessage(err)));
-  }, [loadCategories]);
+  }, [loadCategories, setError]);
 
   // Ephemeral green-tick confirmation after a successful image upload (auto-hides after 2s).
   useEffect(() => {
@@ -532,7 +578,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
           label: "Weight (g)",
           isEmpty: () => {
             const value = createVariants[0]?.weightGrams.trim() ?? "";
-            return !value || !Number.isFinite(Number(value)) || Number(value) <= 0;
+            return !value || Number(value) <= 0;
           },
         });
       }
@@ -561,6 +607,16 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
       return;
     }
 
+    // An unreadable rate must not be saved as "no rate": the invoice would then use the default.
+    const rate = Number(gstRate.trim());
+    if (gstInvoicingEnabled && !(rate >= 0 && rate <= 100)) {
+      const rateError = { gstRate: "GST rate must be a number from 0 to 100, without the % sign." };
+      applyFieldErrors(rateError);
+      setError(formatAdminValidationSummary(rateError));
+      setSaving(false);
+      return;
+    }
+
     // The threshold box is only validated when it holds something: on edit a
     // blank box means "leave the per-variant thresholds alone".
     const thresholdInput = lowStockThreshold.trim()
@@ -575,73 +631,50 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
       return;
     }
 
-    const tags = tagsText
-      .split(",")
-      .map((tag) => tag.trim())
-      .filter(Boolean);
+    const primaryVariant = loadedPrimaryRef.current;
+    const primaryInputs: PrimaryInputs = {
+      pricePaise: editPrimaryPrice,
+      compareAtPricePaise: editPrimaryCompareAtPrice,
+      weightGrams: editPrimaryWeight,
+      packageLengthCm: editPrimaryLength,
+      packageWidthCm: editPrimaryWidth,
+      packageHeightCm: editPrimaryHeight,
+      keepUpright: editPrimaryKeepUpright,
+    };
+    const numbers = isCreate
+      ? readVariantNumbers(createVariants[0] ?? emptyVariant())
+      : readVariantNumbers(primaryInputs);
+    if (!numbers.ok && (isCreate || primaryVariant)) {
+      applyFieldErrors(numbers.errors);
+      setError(formatAdminValidationSummary(numbers.errors));
+      setSaving(false);
+      return;
+    }
 
     try {
       if (isCreate) {
         const variants = createVariants
           .map((variant) => {
-            const price = parseRupeesToPaise(variant.pricePaise);
-            if (
-              !variant.sku.trim() ||
-              !variant.name.trim() ||
-              price === undefined
-            ) {
+            const numbers = readVariantNumbers(variant);
+            if (!numbers.ok || !variant.sku.trim() || !variant.name.trim()) {
               return null;
             }
-            const compareAtPrice = parseRupeesToPaise(
-              variant.compareAtPricePaise,
-            );
-            // Blank opening stock means the same thing on both paths: the key is
-            // omitted and the backend's own default (0) applies — identical to
-            // "add a variant to an existing product". The field says so.
-            const parsedQuantity = parseStockInteger(variant.initialQuantity, {
-              label: "Opening stock",
-              min: 0,
-            });
-            const quantity = parsedQuantity.ok ? parsedQuantity.value : undefined;
-            const parsedThreshold = parseStockInteger(lowStockThreshold, {
-              label: "Low stock threshold",
-              min: 0,
-            });
-            const wgStr = variant.weightGrams.trim();
-            const weightGrams =
-              wgStr !== "" && Number.isFinite(Number(wgStr)) && Number(wgStr) > 0
-                ? Math.floor(Number(wgStr))
-                : undefined;
-            const lengthStr = variant.packageLengthCm.trim();
-            const packageLengthCm =
-              lengthStr !== "" && Number.isFinite(Number(lengthStr)) && Number(lengthStr) > 0
-                ? Math.floor(Number(lengthStr))
-                : undefined;
-            const widthStr = variant.packageWidthCm.trim();
-            const packageWidthCm =
-              widthStr !== "" && Number.isFinite(Number(widthStr)) && Number(widthStr) > 0
-                ? Math.floor(Number(widthStr))
-                : undefined;
-            const heightStr = variant.packageHeightCm.trim();
-            const packageHeightCm =
-              heightStr !== "" && Number.isFinite(Number(heightStr)) && Number(heightStr) > 0
-                ? Math.floor(Number(heightStr))
-                : undefined;
+            // A blank number is left out, so the backend's own default applies.
+            const { price, compareAtPrice, weight, packageLengthCm, packageWidthCm, packageHeightCm } =
+              numbers.values;
             return {
               sku: variant.sku.trim(),
               name: variant.name.trim(),
               price,
-              ...(compareAtPrice !== undefined ? { compareAtPrice } : {}),
-              ...(weightGrams !== undefined ? { weight: weightGrams } : {}),
-              ...(packageLengthCm !== undefined ? { packageLengthCm } : {}),
-              ...(packageWidthCm !== undefined ? { packageWidthCm } : {}),
-              ...(packageHeightCm !== undefined ? { packageHeightCm } : {}),
+              ...(compareAtPrice !== null ? { compareAtPrice } : {}),
+              ...(weight !== null ? { weight } : {}),
+              ...(packageLengthCm !== null ? { packageLengthCm } : {}),
+              ...(packageWidthCm !== null ? { packageWidthCm } : {}),
+              ...(packageHeightCm !== null ? { packageHeightCm } : {}),
               ...(variant.keepUpright ? { keepUpright: true } : {}),
-              ...(quantity !== undefined ? { quantity } : {}),
+              ...(numbers.quantity !== null ? { quantity: numbers.quantity } : {}),
               isActive: variant.isActive,
-              ...(parsedThreshold.ok
-                ? { lowStockThreshold: parsedThreshold.value }
-                : {}),
+              ...(thresholdInput?.ok ? { lowStockThreshold: thresholdInput.value } : {}),
             };
           })
           .filter(
@@ -667,7 +700,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
           slug: slug.trim(),
           description: description.trim(),
           categoryId,
-          tags,
+          tags: parseTags(tagsText),
           isFeatured,
           isLocalDeliveryOnly,
           isActive: productIsActive,
@@ -681,11 +714,13 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
           // Images are uploaded separately after creation — never send blob: URLs here.
         };
 
-        const created = await api<AdminProductDetail>("/admin/products", {
-          method: "POST",
-          idempotencyKey: createIdempotencyKey(),
-          body: JSON.stringify(payload),
-        });
+        const created = await createAction.run(payload, (idempotencyKey) =>
+          api<AdminProductDetail>("/admin/products", {
+            method: "POST",
+            idempotencyKey,
+            body: JSON.stringify(payload),
+          }),
+        );
 
         // Upload any pending image files to the newly-created product.
         if (createImageFiles.length > 0) {
@@ -700,7 +735,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
             // Product was created; images failed. Surface as a warning rather
             // than hiding the product. Admin can add images from the edit page.
             setError(
-              `Product created but image upload failed: ${getApiErrorMessage(uploadErr)} You can add images from the edit page.`,
+              `Product created but image upload failed: ${getImageUploadErrorMessage(uploadErr)} You can add images from the edit page.`,
             );
             notifyAdminDataChanged(["products", "inventory", "dashboard"]);
             router.push(`/admin/products/${created.id}`);
@@ -716,105 +751,73 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
         return;
       }
 
-      if (!productId) return;
-      const primaryVariant = product?.variants[0];
-      const pricePatch = primaryVariant
-        ? buildPrimaryVariantPricePatch(
-            editPrimaryPrice,
-            editPrimaryCompareAtPrice,
-          )
-        : null;
-      if (pricePatch && !pricePatch.ok) {
-        const priceError = { price: pricePatch.message };
-        applyFieldErrors(priceError);
-        setError(formatAdminValidationSummary(priceError));
-        setSaving(false);
+      if (!productId || !product || !loadedFormRef.current) return;
+      // Only what was changed here, so a value someone else saved meanwhile is not undone.
+      // A field the admin emptied is sent as null, which clears it.
+      const form: ProductForm = {
+        name,
+        slug,
+        description,
+        shortDesc,
+        categoryId,
+        tagsText,
+        isFeatured,
+        isLocalDeliveryOnly,
+        status,
+        gstRate,
+        hsnCode,
+      };
+      const productBody = productChanges(loadedFormRef.current, form);
+      const variantBody =
+        primaryVariant && numbers.ok
+          ? variantChanges(primaryVariant, { ...numbers.values, keepUpright: editPrimaryKeepUpright })
+          : {};
+      const saveProduct = Object.keys(productBody).length > 0;
+      const saveVariantFields = Object.keys(variantBody).length > 0;
+      if (!saveProduct && !saveVariantFields && !(thresholdTouched && thresholdInput?.ok)) {
+        toast.info("No changes to save.");
         return;
       }
 
-      const productIsActive = status === "Active";
-      const updated = await api<AdminProductDetail>(
-        `/admin/products/${productId}`,
-        {
-          method: "PATCH",
-          idempotencyKey: createIdempotencyKey(),
-          body: JSON.stringify({
-            name: name.trim(),
-            slug: slug.trim(),
-            description: description.trim(),
-            categoryId,
-            tags,
-            isFeatured,
-            isLocalDeliveryOnly,
-            isActive: productIsActive,
-            metaDescription: shortDesc.trim() || null,
-            ...buildProductTaxAttributes({
-              gstInvoicingEnabled,
-              gstRate,
-              hsnCode,
-              existingAttributes: product?.attributes ?? null,
-            }),
+      let normalizedUpdated = product;
+      if (saveProduct) {
+        normalizedUpdated = normalizeProductDetail(
+          await api<AdminProductDetail>(`/admin/products/${productId}`, {
+            method: "PATCH",
+            idempotencyKey: createIdempotencyKey(),
+            body: JSON.stringify(productBody),
           }),
-        },
-      );
-      let normalizedUpdated = normalizeProductDetail(updated);
-
-      if (primaryVariant && pricePatch?.ok) {
-        const wgStr = editPrimaryWeight.trim();
-        const weightGrams =
-          wgStr !== "" && Number.isFinite(Number(wgStr)) && Number(wgStr) > 0
-            ? Math.floor(Number(wgStr))
-            : null;
-        const lengthStr = editPrimaryLength.trim();
-        const packageLengthCm =
-          lengthStr !== "" && Number.isFinite(Number(lengthStr)) && Number(lengthStr) > 0
-            ? Math.floor(Number(lengthStr))
-            : null;
-        const widthStr = editPrimaryWidth.trim();
-        const packageWidthCm =
-          widthStr !== "" && Number.isFinite(Number(widthStr)) && Number(widthStr) > 0
-            ? Math.floor(Number(widthStr))
-            : null;
-        const heightStr = editPrimaryHeight.trim();
-        const packageHeightCm =
-          heightStr !== "" && Number.isFinite(Number(heightStr)) && Number(heightStr) > 0
-            ? Math.floor(Number(heightStr))
-            : null;
-        await api(`/admin/products/${productId}/variants/${primaryVariant.id}`, {
-          method: "PATCH",
-          idempotencyKey: createIdempotencyKey(),
-          body: JSON.stringify({
-            price: pricePatch.price,
-            compareAtPrice: pricePatch.compareAtPrice,
-            ...(weightGrams !== null ? { weight: weightGrams } : {}),
-            packageLengthCm,
-            packageWidthCm,
-            packageHeightCm,
-            keepUpright: editPrimaryKeepUpright,
-          }),
-        });
-        normalizedUpdated = mergePrimaryVariantPrices(
-          normalizedUpdated,
-          primaryVariant.id,
-          pricePatch.price,
-          pricePatch.compareAtPrice,
         );
+        // `PATCH /admin/products/:id` may not echo the per-variant `inventory`
+        // (the DETAIL route does), so carry the figures we already hold
+        // forward — otherwise a save would make the editor claim "never stocked".
+        const inventoryByVariantId = new Map(
+          product.variants.map((variant) => [variant.id, variant.inventory]),
+        );
+        normalizedUpdated = {
+          ...normalizedUpdated,
+          variants: normalizedUpdated.variants.map((variant) =>
+            variant.inventory === undefined && inventoryByVariantId.has(variant.id)
+              ? { ...variant, inventory: inventoryByVariantId.get(variant.id) }
+              : variant,
+          ),
+        };
+        // Now, not at the end: this part is saved even if a variant write below fails.
+        setProduct(normalizedUpdated);
+        seedProductFields(normalizedUpdated, form);
       }
 
-      // `PATCH /admin/products/:id` does not echo the per-variant `inventory`
-      // (only the DETAIL route does), so carry the figures we already hold
-      // forward — otherwise a save would make the editor claim "never stocked".
-      const inventoryByVariantId = new Map(
-        (product?.variants ?? []).map((variant) => [variant.id, variant.inventory]),
-      );
-      normalizedUpdated = {
-        ...normalizedUpdated,
-        variants: normalizedUpdated.variants.map((variant) =>
-          variant.inventory === undefined && inventoryByVariantId.has(variant.id)
-            ? { ...variant, inventory: inventoryByVariantId.get(variant.id) }
-            : variant,
-        ),
-      };
+      if (primaryVariant && saveVariantFields) {
+        const savedVariant = await api<AdminProductVariant>(
+          `/admin/products/${productId}/variants/${primaryVariant.id}`,
+          {
+            method: "PATCH",
+            idempotencyKey: createIdempotencyKey(),
+            body: JSON.stringify(variantBody),
+          },
+        );
+        normalizedUpdated = mergeSavedVariant(normalizedUpdated, savedVariant);
+      }
 
       // Low-stock threshold: written only when the merchant edited the box, and
       // then to every variant (the single box represents all of them).
@@ -844,6 +847,8 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
       }
 
       setProduct(normalizedUpdated);
+      seededPrimaryRef.current = primaryInputs;
+      seedPrimary(normalizedUpdated.variants[0]);
       setSuccess("Product saved.");
       notifyAdminDataChanged(["products", "inventory", "dashboard"]);
     } catch (err) {
@@ -888,6 +893,9 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
         body: JSON.stringify({ isActive: true }),
       });
       setStatus("Active");
+      if (loadedFormRef.current) {
+        loadedFormRef.current = { ...loadedFormRef.current, status: "Active" };
+      }
       notifyAdminDataChanged(["products", "inventory", "dashboard"]);
     } catch (err) {
       setError(getApiErrorMessage(err));
@@ -929,54 +937,35 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
   async function saveVariant(
     variant: AdminProductVariant,
     draft: VariantDraft,
+    onSaved: () => void,
   ) {
     if (!canWrite || !productId) return;
-    const price = parseRupeesToPaise(draft.pricePaise);
-    if (price === undefined) {
-      setError("Variant price must be a non-negative number (rupees).");
+    const numbers = readVariantNumbers(draft);
+    if (!numbers.ok) {
+      setError(formatAdminValidationSummary(numbers.errors));
+      return;
+    }
+    const changes = variantChanges(variant, {
+      sku: draft.sku.trim(),
+      name: draft.name.trim(),
+      ...numbers.values,
+      keepUpright: draft.keepUpright,
+      isActive: draft.isActive,
+    });
+    if (Object.keys(changes).length === 0) {
+      toast.info("No changes to save.");
       return;
     }
     setSaving(true);
     setError(null);
     setSuccess(null);
     try {
-      const compareAtPrice = parseRupeesToPaise(draft.compareAtPricePaise);
-      const wgStr = draft.weightGrams.trim();
-      const weightGrams =
-        wgStr !== "" && Number.isFinite(Number(wgStr)) && Number(wgStr) > 0
-          ? Math.floor(Number(wgStr))
-          : null;
-      const lengthStr = draft.packageLengthCm.trim();
-      const packageLengthCm =
-        lengthStr !== "" && Number.isFinite(Number(lengthStr)) && Number(lengthStr) > 0
-          ? Math.floor(Number(lengthStr))
-          : null;
-      const widthStr = draft.packageWidthCm.trim();
-      const packageWidthCm =
-        widthStr !== "" && Number.isFinite(Number(widthStr)) && Number(widthStr) > 0
-          ? Math.floor(Number(widthStr))
-          : null;
-      const heightStr = draft.packageHeightCm.trim();
-      const packageHeightCm =
-        heightStr !== "" && Number.isFinite(Number(heightStr)) && Number(heightStr) > 0
-          ? Math.floor(Number(heightStr))
-          : null;
       await api(`/admin/products/${productId}/variants/${variant.id}`, {
         method: "PATCH",
         idempotencyKey: createIdempotencyKey(),
-        body: JSON.stringify({
-          sku: draft.sku.trim(),
-          name: draft.name.trim(),
-          price,
-          compareAtPrice: compareAtPrice ?? null,
-          weight: weightGrams,
-          packageLengthCm,
-          packageWidthCm,
-          packageHeightCm,
-          keepUpright: draft.keepUpright,
-          isActive: draft.isActive,
-        }),
+        body: JSON.stringify(changes),
       });
+      onSaved();
       await loadProduct({ seedFields: false });
       setSuccess("Variant updated.");
       notifyAdminDataChanged(["products", "inventory", "dashboard"]);
@@ -989,54 +978,25 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
 
   async function addVariant() {
     if (!canWrite || !productId) return;
-    const price = parseRupeesToPaise(newVariant.pricePaise);
     if (
       !newVariant.sku.trim() ||
       !newVariant.name.trim() ||
-      price === undefined
+      !newVariant.pricePaise.trim()
     ) {
       setError("New variant requires SKU, name, and price (rupees).");
+      return;
+    }
+    const numbers = readVariantNumbers(newVariant);
+    if (!numbers.ok) {
+      setError(formatAdminValidationSummary(numbers.errors));
       return;
     }
     setSaving(true);
     setError(null);
     setSuccess(null);
     try {
-      const compareAtPrice = parseRupeesToPaise(newVariant.compareAtPricePaise);
-      const wgStr = newVariant.weightGrams.trim();
-      const weightGrams =
-        wgStr !== "" && Number.isFinite(Number(wgStr)) && Number(wgStr) > 0
-          ? Math.floor(Number(wgStr))
-          : undefined;
-      const lengthStr = newVariant.packageLengthCm.trim();
-      const packageLengthCm =
-        lengthStr !== "" && Number.isFinite(Number(lengthStr)) && Number(lengthStr) > 0
-          ? Math.floor(Number(lengthStr))
-          : undefined;
-      const widthStr = newVariant.packageWidthCm.trim();
-      const packageWidthCm =
-        widthStr !== "" && Number.isFinite(Number(widthStr)) && Number(widthStr) > 0
-          ? Math.floor(Number(widthStr))
-          : undefined;
-      const heightStr = newVariant.packageHeightCm.trim();
-      const packageHeightCm =
-        heightStr !== "" && Number.isFinite(Number(heightStr)) && Number(heightStr) > 0
-          ? Math.floor(Number(heightStr))
-          : undefined;
-      // Same rule as product create: blank → key omitted → backend default (0).
-      let initialQuantity: number | undefined;
-      if (newVariant.initialQuantity.trim()) {
-        const parsed = parseStockInteger(newVariant.initialQuantity, {
-          label: "Opening stock",
-          min: 0,
-        });
-        if (!parsed.ok) {
-          setError(parsed.message);
-          setSaving(false);
-          return;
-        }
-        initialQuantity = parsed.value;
-      }
+      const { price, compareAtPrice, weight, packageLengthCm, packageWidthCm, packageHeightCm } =
+        numbers.values;
       await api(`/admin/products/${productId}/variants`, {
         method: "POST",
         idempotencyKey: createIdempotencyKey(),
@@ -1044,16 +1004,16 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
           sku: newVariant.sku.trim(),
           name: newVariant.name.trim(),
           price,
-          ...(compareAtPrice !== undefined ? { compareAtPrice } : {}),
-          ...(weightGrams !== undefined ? { weight: weightGrams } : {}),
-          ...(packageLengthCm !== undefined ? { packageLengthCm } : {}),
-          ...(packageWidthCm !== undefined ? { packageWidthCm } : {}),
-          ...(packageHeightCm !== undefined ? { packageHeightCm } : {}),
+          ...(compareAtPrice !== null ? { compareAtPrice } : {}),
+          ...(weight !== null ? { weight } : {}),
+          ...(packageLengthCm !== null ? { packageLengthCm } : {}),
+          ...(packageWidthCm !== null ? { packageWidthCm } : {}),
+          ...(packageHeightCm !== null ? { packageHeightCm } : {}),
           ...(newVariant.keepUpright ? { keepUpright: true } : {}),
           // Opening stock — the endpoint creates the Inventory row with this
           // quantity, so a new variant is immediately sellable. Omitted (not 0)
           // when left blank so the server default applies.
-          ...(initialQuantity !== undefined ? { quantity: initialQuantity } : {}),
+          ...(numbers.quantity !== null ? { quantity: numbers.quantity } : {}),
           isActive: newVariant.isActive,
         }),
       });
@@ -1091,14 +1051,14 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
       setSuccess("Variant deleted.");
       notifyAdminDataChanged(["products", "inventory", "dashboard"]);
     } catch (err) {
-      // 409 = the variant appears in existing orders and must be preserved for invoices/history.
+      // 409 = the variant is in existing orders, or a customer may be paying for it right now.
       // Offer the correct action instead of a dead end: deactivate — it disappears from the
       // storefront AND from live customer carts; already-placed orders keep flowing untouched.
       if (isApiErrorWithCode(err, "CONFLICT")) {
         const deactivate = await confirm({
           title: "Deactivate Variant Instead?",
           description:
-            "This variant appears in existing orders, so it can't be permanently deleted. Deactivating removes it from the storefront and customer carts — already-placed orders are unaffected.",
+            `${getApiErrorMessage(err)} Deactivating removes it from the storefront and customer carts — already-placed orders are unaffected.`,
           confirmLabel: "Deactivate Variant",
           tone: "primary",
         });
@@ -1154,7 +1114,10 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
           body: JSON.stringify({ variantIds: next.map((v) => v.id) }),
         },
       );
-      setProduct(normalizeProductDetail(updated));
+      const reordered = normalizeProductDetail(updated);
+      setProduct(reordered);
+      // Another variant may be first now; the Pricing fields must show and save that one.
+      if (reordered.variants[0]?.id !== loadedPrimaryRef.current?.id) seedPrimary(reordered.variants[0]);
       setSuccess("Variant order saved.");
       notifyAdminDataChanged(["products"]);
     } catch (err) {
@@ -1210,7 +1173,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
       setUploadTick(true);
       notifyAdminDataChanged(["products", "dashboard"]);
     } catch (err) {
-      setError(getApiErrorMessage(err));
+      setError(getImageUploadErrorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -1229,7 +1192,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
       setError("Image URL must be https:// or a hosted /api/v1/media/ path.");
       return;
     }
-    const sortOrder = Number(newImage.sortOrder);
+    const sortOrder = Math.max(-1, ...(product?.images ?? []).map((image) => image.sortOrder)) + 1;
     setSaving(true);
     setError(null);
     setSuccess(null);
@@ -1240,7 +1203,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
         body: JSON.stringify({
           url: newImage.url.trim(),
           altText: newImage.altText.trim() || name.trim(),
-          sortOrder: Number.isFinite(sortOrder) ? sortOrder : 0,
+          sortOrder,
         }),
       });
       setNewImage({ url: "", altText: "", sortOrder: "0" });
@@ -1368,6 +1331,31 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
     ? createImageFiles.length
     : (product?.images?.length ?? 0);
   const atImageLimit = currentImageCount >= MAX_PRODUCT_IMAGES;
+
+  // Without the loaded product there is nothing to edit, and an empty form must not look like one.
+  if (!isCreate && !loading && !product) {
+    return (
+      <EmptyState
+        headline={notFound ? "Product not found" : "Could not load this product"}
+        description={
+          notFound
+            ? "It may have been deleted, or the address is wrong."
+            : (error ?? "Please try again.")
+        }
+        action={
+          notFound ? (
+            <Link href="/admin/products" className="text-sm font-medium text-primary hover:underline">
+              Back to products
+            </Link>
+          ) : (
+            <Button variant="outline" onClick={() => void loadProduct()}>
+              Try again
+            </Button>
+          )
+        }
+      />
+    );
+  }
 
   return (
     <div className="flex flex-col gap-6">
@@ -1661,11 +1649,11 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                     <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground">
                       GST Rate (%)
                       <input
-                        type="number"
-                        min={0}
-                        max={100}
-                        step="any"
-                        className={inputClass}
+                        data-admin-field="gstRate"
+                        aria-invalid={Boolean(getFieldError("gstRate"))}
+                        type="text"
+                        inputMode="decimal"
+                        className={fieldClassName("gstRate", inputClass)}
                         value={gstRate}
                         onChange={(event) => setGstRate(event.target.value)}
                         disabled={!canWrite}
@@ -1701,7 +1689,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                     const priceRupees = Number.parseFloat(
                       (isCreate ? createVariants[0]?.pricePaise ?? "" : editPrimaryPrice).trim(),
                     );
-                    const rate = Number.parseFloat(gstRate.trim());
+                    const rate = Number(gstRate.trim());
                     if (!Number.isFinite(priceRupees) || priceRupees <= 0 || !Number.isFinite(rate) || rate <= 0) {
                       return null;
                     }
@@ -1836,100 +1824,6 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                       : "border-input"
                   }`}
                 >
-                  {/* Styled Editor Toolbar */}
-                  <div className="flex flex-wrap items-center gap-1.5 border-b border-border/40 bg-muted/20 px-2 py-1.5">
-                    <button
-                      type="button"
-                      className="p-1 rounded hover:bg-muted text-muted-foreground"
-                      title="Bold"
-                      aria-label="Bold"
-                    >
-                      <Bold className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      className="p-1 rounded hover:bg-muted text-muted-foreground"
-                      title="Italic"
-                      aria-label="Italic"
-                    >
-                      <Italic className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      className="p-1 rounded hover:bg-muted text-muted-foreground"
-                      title="Underline"
-                      aria-label="Underline"
-                    >
-                      <Underline className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      className="p-1 rounded hover:bg-muted text-muted-foreground"
-                      title="Strikethrough"
-                      aria-label="Strikethrough"
-                    >
-                      <Strikethrough className="h-3.5 w-3.5" />
-                    </button>
-                    <div className="h-4 w-px bg-border/50 mx-1" />
-                    <button
-                      type="button"
-                      className="p-1 rounded hover:bg-muted text-muted-foreground"
-                      title="Align Left"
-                      aria-label="Align Left"
-                    >
-                      <AlignLeft className="h-3.5 w-3.5" />
-                    </button>
-                    <div className="h-4 w-px bg-border/50 mx-1" />
-                    <button
-                      type="button"
-                      className="p-1 rounded hover:bg-muted text-muted-foreground"
-                      title="Bullet List"
-                      aria-label="Bullet List"
-                    >
-                      <List className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      className="p-1 rounded hover:bg-muted text-muted-foreground"
-                      title="Numbered List"
-                      aria-label="Numbered List"
-                    >
-                      <ListOrdered className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      className="p-1 rounded hover:bg-muted text-muted-foreground"
-                      title="Quote"
-                      aria-label="Quote"
-                    >
-                      <Quote className="h-3.5 w-3.5" />
-                    </button>
-                    <div className="h-4 w-px bg-border/50 mx-1" />
-                    <button
-                      type="button"
-                      className="p-1 rounded hover:bg-muted text-muted-foreground"
-                      title="Link"
-                      aria-label="Link"
-                    >
-                      <Link2 className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      className="p-1 rounded hover:bg-muted text-muted-foreground"
-                      title="Image"
-                      aria-label="Image"
-                    >
-                      <ImageIcon className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      className="p-1 rounded hover:bg-muted text-muted-foreground ml-auto"
-                      title="Expand"
-                      aria-label="Expand"
-                    >
-                      <Maximize2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
                   <div className="relative">
                     <textarea
                       data-admin-field="description"
@@ -2041,7 +1935,9 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                       ₹
                     </span>
                     <input
-                      className={`${inputClass} pl-7`}
+                      data-admin-field="compareAtPrice"
+                      aria-invalid={Boolean(getFieldError("compareAtPrice"))}
+                      className={fieldClassName("compareAtPrice", `${inputClass} pl-7`)}
                       placeholder="0.00"
                       value={
                         isCreate
@@ -2082,8 +1978,8 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                     data-admin-field="weightGrams"
                     aria-invalid={Boolean(getFieldError("weightGrams"))}
                     className={fieldClassName("weightGrams", inputClass)}
-                    type="number"
-                    min="1"
+                    type="text"
+                    inputMode="numeric"
                     placeholder="e.g. 500"
                     value={
                       isCreate
@@ -2105,9 +2001,11 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                 <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground">
                   Box Length (cm)
                   <input
-                    className={`${inputClass} `}
-                    type="number"
-                    min="1"
+                    data-admin-field="packageLengthCm"
+                    aria-invalid={Boolean(getFieldError("packageLengthCm"))}
+                    className={fieldClassName("packageLengthCm", `${inputClass} `)}
+                    type="text"
+                    inputMode="numeric"
                     placeholder="15"
                     value={
                       isCreate
@@ -2127,9 +2025,11 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                 <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground">
                   Box Width (cm)
                   <input
-                    className={`${inputClass} `}
-                    type="number"
-                    min="1"
+                    data-admin-field="packageWidthCm"
+                    aria-invalid={Boolean(getFieldError("packageWidthCm"))}
+                    className={fieldClassName("packageWidthCm", `${inputClass} `)}
+                    type="text"
+                    inputMode="numeric"
                     placeholder="15"
                     value={
                       isCreate
@@ -2149,9 +2049,11 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                 <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground">
                   Box Height (cm)
                   <input
-                    className={`${inputClass} `}
-                    type="number"
-                    min="1"
+                    data-admin-field="packageHeightCm"
+                    aria-invalid={Boolean(getFieldError("packageHeightCm"))}
+                    className={fieldClassName("packageHeightCm", `${inputClass} `)}
+                    type="text"
+                    inputMode="numeric"
                     placeholder="10"
                     value={
                       isCreate
@@ -2194,7 +2096,9 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                   <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-foreground">
                     Opening Stock
                     <input
-                      className={`${inputClass} `}
+                      data-admin-field="initialQuantity"
+                      aria-invalid={Boolean(getFieldError("initialQuantity"))}
+                      className={fieldClassName("initialQuantity", `${inputClass} `)}
                       type="text"
                       inputMode="numeric"
                       placeholder="Leave blank for 0"
@@ -2242,18 +2146,17 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                   Low Stock Threshold
                   <input
                     className={fieldClassName("lowStockThreshold", `${inputClass} `)}
-                    type="number"
-                    min="0"
-                    step="1"
+                    type="text"
                     inputMode="numeric"
                     data-admin-field="lowStockThreshold"
+                    aria-invalid={Boolean(getFieldError("lowStockThreshold"))}
                     aria-label="Low stock threshold"
                     placeholder={
                       thresholdDisplay?.kind === "mixed"
                         ? `Varies by variant (${thresholdDisplay.values.join(", ")})`
                         : thresholdDisplay?.kind === "unstocked"
                           ? "Store default (not stocked yet)"
-                          : "10"
+                          : "Store default"
                     }
                     value={lowStockThreshold}
                     onChange={(event) => {
@@ -2549,7 +2452,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                           variant={variant}
                           canWrite={canWrite}
                           saving={saving}
-                          onSave={(draft) => void saveVariant(variant, draft)}
+                          onSave={(draft, onSaved) => void saveVariant(variant, draft, onSaved)}
                           onDelete={() => void removeVariant(variant.id)}
                           canDelete={product.variants.length > 1}
                           onReorder={(draggedId) =>
@@ -2618,8 +2521,8 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                     </div>
                     <input
                       className={`${inputClass} `}
-                      type="number"
-                      min="1"
+                      type="text"
+                      inputMode="numeric"
                       placeholder="Weight (g)"
                       value={newVariant.weightGrams}
                       onChange={(event) =>
@@ -2633,8 +2536,8 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                     <>
                     <input
                       className={`${inputClass} `}
-                      type="number"
-                      min="1"
+                      type="text"
+                      inputMode="numeric"
                       placeholder="Box Length (cm)"
                       value={newVariant.packageLengthCm}
                       onChange={(event) =>
@@ -2646,8 +2549,8 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                     />
                     <input
                       className={`${inputClass} `}
-                      type="number"
-                      min="1"
+                      type="text"
+                      inputMode="numeric"
                       placeholder="Box Width (cm)"
                       value={newVariant.packageWidthCm}
                       onChange={(event) =>
@@ -2659,8 +2562,8 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                     />
                     <input
                       className={`${inputClass} `}
-                      type="number"
-                      min="1"
+                      type="text"
+                      inputMode="numeric"
                       placeholder="Box Height (cm)"
                       value={newVariant.packageHeightCm}
                       onChange={(event) =>
@@ -2678,9 +2581,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                         accepted `quantity`, the form just never sent it. */}
                     <input
                       className={`${inputClass} `}
-                      type="number"
-                      min="0"
-                      step="1"
+                      type="text"
                       inputMode="numeric"
                       aria-label="Opening stock quantity"
                       title="Whole number. Blank means 0 — stock it later in Inventory."
@@ -2974,61 +2875,34 @@ function VariantEditRow({
   showDeliveryFields: boolean;
   canWrite: boolean;
   saving: boolean;
-  onSave: (draft: VariantDraft) => void;
+  /** `onSaved` is called once the server has stored the draft. */
+  onSave: (draft: VariantDraft, onSaved: () => void) => void;
   onDelete: () => void;
   canDelete: boolean;
   onReorder: (draggedId: string) => void;
 }) {
   const [dragOver, setDragOver] = useState(false);
-  const [draft, setDraft] = useState<VariantDraft>({
-    sku: variant.sku,
-    name: variant.name,
-    pricePaise: String(variant.price / 100),
-    compareAtPricePaise:
-      variant.compareAtPrice != null && variant.compareAtPrice > 0
-        ? String(variant.compareAtPrice / 100)
-        : "",
-    weightGrams:
-      variant.weight !== null ? String(variant.weight) : "",
-    packageLengthCm:
-      variant.packageLengthCm !== null ? String(variant.packageLengthCm) : "",
-    packageWidthCm:
-      variant.packageWidthCm !== null ? String(variant.packageWidthCm) : "",
-    packageHeightCm:
-      variant.packageHeightCm !== null ? String(variant.packageHeightCm) : "",
-    keepUpright: variant.keepUpright === true,
-    initialQuantity: "",
-    isActive: variant.isActive,
-  });
+  const [draft, setDraft] = useState<VariantDraft>(() => variantDraftOf(variant));
 
   // Re-seed only when the variant's own values actually changed on the server.
   // Keying this on `variant` (object identity) meant every refetch — including
-  // ones caused by saving a *different* variant or an image — reset this row,
-  // discarding edits the merchant had typed but not yet saved.
+  // ones caused by saving a *different* variant or an image — reset this row.
   const signature = variantFieldSignature(variant);
   const seededSignatureRef = useRef(signature);
+  // What the inputs held when they were last filled or saved; anything else is unsaved typing,
+  // which stays.
+  const seededDraftRef = useRef(draft);
   useEffect(() => {
     if (seededSignatureRef.current === signature) return;
     seededSignatureRef.current = signature;
-    setDraft({
-      sku: variant.sku,
-      name: variant.name,
-      pricePaise: String(variant.price / 100),
-      compareAtPricePaise:
-        variant.compareAtPrice != null && variant.compareAtPrice > 0
-          ? String(variant.compareAtPrice / 100)
-          : "",
-      weightGrams:
-        variant.weight !== null ? String(variant.weight) : "",
-      packageLengthCm:
-        variant.packageLengthCm !== null ? String(variant.packageLengthCm) : "",
-      packageWidthCm:
-        variant.packageWidthCm !== null ? String(variant.packageWidthCm) : "",
-      packageHeightCm:
-        variant.packageHeightCm !== null ? String(variant.packageHeightCm) : "",
-      keepUpright: variant.keepUpright === true,
-      initialQuantity: "",
-      isActive: variant.isActive,
+    const seeded = seededDraftRef.current;
+    const next = variantDraftOf(variant);
+    seededDraftRef.current = next;
+    setDraft((current) => {
+      const typed = Object.entries(current).filter(
+        ([key, value]) => value !== seeded[key as keyof VariantDraft],
+      );
+      return { ...next, ...Object.fromEntries(typed) };
     });
   }, [variant, signature]);
 
@@ -3111,8 +2985,8 @@ function VariantEditRow({
       <td className="px-3 py-2">
         <input
           className={`${inputClass} h-8 min-w-[84px] text-right`}
-          type="number"
-          min="1"
+          type="text"
+          inputMode="numeric"
           placeholder="g"
           value={draft.weightGrams}
           onChange={(event) =>
@@ -3126,8 +3000,8 @@ function VariantEditRow({
       <td className="px-3 py-2">
         <input
           className={`${inputClass} h-8 min-w-[68px] text-right`}
-          type="number"
-          min="1"
+          type="text"
+          inputMode="numeric"
           placeholder="L"
           value={draft.packageLengthCm}
           onChange={(event) =>
@@ -3139,8 +3013,8 @@ function VariantEditRow({
       <td className="px-3 py-2">
         <input
           className={`${inputClass} h-8 min-w-[68px] text-right`}
-          type="number"
-          min="1"
+          type="text"
+          inputMode="numeric"
           placeholder="W"
           value={draft.packageWidthCm}
           onChange={(event) =>
@@ -3152,8 +3026,8 @@ function VariantEditRow({
       <td className="px-3 py-2">
         <input
           className={`${inputClass} h-8 min-w-[68px] text-right`}
-          type="number"
-          min="1"
+          type="text"
+          inputMode="numeric"
           placeholder="H"
           value={draft.packageHeightCm}
           onChange={(event) =>
@@ -3193,7 +3067,11 @@ function VariantEditRow({
               size="sm"
               className="text-primary hover:text-primary"
               disabled={saving}
-              onClick={() => onSave(draft)}
+              onClick={() =>
+                onSave(draft, () => {
+                  seededDraftRef.current = draft;
+                })
+              }
             >
               Save
             </Button>

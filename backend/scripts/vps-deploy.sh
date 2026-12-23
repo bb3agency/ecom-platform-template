@@ -463,7 +463,11 @@ if [ -f "$NGINX_TEMPLATE" ]; then
         else
           log "NGINX_AUTO_RELOAD=1 — syncing rendered template to live and reloading nginx"
           # Always keep a restorable copy: the rollback below depends on it.
-          NGINX_BACKUP="${NGINX_LIVE}.bak-$(date +%Y%m%d-%H%M%S)"
+          # Kept outside /etc/nginx: nginx loads every file in sites-enabled, backups included.
+          NGINX_BACKUP="/var/backups/$(basename "$NGINX_LIVE").nginx-$(date +%Y%m%d-%H%M%S)"
+          if ls /etc/nginx/sites-enabled/*.bak-* >/dev/null 2>&1; then
+            log "WARNING: old config backups are in /etc/nginx/sites-enabled and nginx loads them. Remove the *.bak-* files there."
+          fi
           sudo -n cp "$NGINX_LIVE" "$NGINX_BACKUP" && log "Backed up live config to $NGINX_BACKUP"
           sudo -n cp "$NGINX_RENDERED" "$NGINX_LIVE"
           if sudo -n nginx -t >/dev/null 2>&1; then
@@ -535,6 +539,9 @@ for cname in "${COMPOSE_PROJECT}-backend" "${COMPOSE_PROJECT}-workers" "${COMPOS
 done
 
 log "Bringing up fresh containers..."
+# Shown as `version` by /health. package.json is not used: client repos keep their own version there.
+BACKEND_CORE_VERSION="$(sed -n 's/^backend-core:[[:space:]]*//p' "$GIT_ROOT/PLATFORM_VERSION" 2>/dev/null | head -1 | tr -d '[:space:]' || true)"
+export BACKEND_CORE_VERSION
 docker compose -p "$COMPOSE_PROJECT" "${COMPOSE_FILES[@]}" up -d --remove-orphans redis
 docker compose -p "$COMPOSE_PROJECT" "${COMPOSE_FILES[@]}" up -d --remove-orphans backend workers
 

@@ -1,10 +1,14 @@
+import { Prisma } from '@prisma/client';
 import Fastify from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as metricsModule from '@common/observability/metrics';
 
+import { ResendAdapter } from '@modules/notifications/adapters/resend.adapter';
+import * as alerts from '@modules/notifications/notification-failure-alert';
 import { AppError } from './app-error';
 import { ERROR_CODES } from './error-codes';
 import { registerGlobalErrorHandler } from './error-handler';
+import { invalidateLoadShedProcessCache, loadShedGuard } from '@common/reliability/load-shed.guard';
 import { standardErrorResponses } from './error-response.schema';
 
 describe('global error handler', () => {
@@ -15,6 +19,22 @@ describe('global error handler', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+  });
+
+  it('sends the remaining tries of a wrong ops code to the client', async () => {
+    const app = Fastify();
+    await registerGlobalErrorHandler(app);
+    app.get('/ops', { schema: { response: standardErrorResponses } }, async () => {
+      throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid OTP code', 401, {
+        kind: 'auth',
+        hintKey: 'ops_otp_invalid',
+        attemptsRemaining: 2,
+        retryable: true
+      });
+    });
+    const response = await app.inject({ url: '/ops' });
+    expect(response.json().error.details).toMatchObject({ hintKey: 'ops_otp_invalid', attemptsRemaining: 2 });
+    await app.close();
   });
 
   it('keeps LOCAL_DELIVERY_ONLY_UNAVAILABLE details through response-schema serialization', async () => {
@@ -279,6 +299,143 @@ describe('global error handler', () => {
     expect(body.error.code).toBe(ERROR_CODES.INTERNAL_ERROR);
     expect(body.error.message).not.toContain('socket hang up');
 
+    await app.close();
+  });
+
+  it('alerts about a real 503, not about a request turned away by the traffic mode', async () => {
+    const alert = vi.spyOn(alerts, 'sendTechnicalFailureAlert').mockResolvedValue('sent');
+    vi.stubEnv('LOAD_SHED_MODE', 'reduced');
+    invalidateLoadShedProcessCache();
+    const app = Fastify();
+    await registerGlobalErrorHandler(app);
+    app.addHook('onRequest', loadShedGuard);
+    app.get('/api/v1/admin/dashboard/kpis', async () => ({}));
+    app.get('/api/v1/products', async () => {
+      throw new AppError(ERROR_CODES.INTERNAL_ERROR, 'Provider down', 503);
+    });
+
+    expect((await app.inject({ url: '/api/v1/admin/dashboard/kpis' })).statusCode).toBe(503);
+    expect(alert).not.toHaveBeenCalled();
+    expect((await app.inject({ url: '/api/v1/products' })).statusCode).toBe(503);
+    expect(alert).toHaveBeenCalledTimes(1);
+    await app.close();
+    vi.unstubAllEnvs();
+    invalidateLoadShedProcessCache();
+  });
+
+  it.each([
+    ['P2002', 'Unique constraint failed on the fields: (`slug`)'],
+    ['P2025', 'Record to delete does not exist.']
+  ])('answers 409 without a mail when another request has already saved or removed the row (%s, T6-3)', async (code, text) => {
+    const alert = vi.spyOn(alerts, 'sendTechnicalFailureAlert').mockResolvedValue('sent');
+    const app = Fastify();
+    const warn = vi.spyOn(app.log, 'warn');
+    await registerGlobalErrorHandler(app);
+    app.delete('/row', { schema: { response: standardErrorResponses } }, async () => {
+      throw new Prisma.PrismaClientKnownRequestError(text, { code, clientVersion: 'test' });
+    });
+    const response = await app.inject({ method: 'DELETE', url: '/row' });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toMatchObject({
+      code: 'CONFLICT',
+      message: 'This was changed or already saved at the same moment. Reload the page.',
+      details: { hintKey: 'state_conflict', retryable: false }
+    });
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ error: expect.objectContaining({ code, message: text }) }), expect.any(String));
+    expect(alert).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it.each([
+    ['P2028', new Prisma.PrismaClientKnownRequestError('Unable to start a transaction in the given time.', { code: 'P2028', clientVersion: 'test' })],
+    ['P2034', new Prisma.PrismaClientKnownRequestError('Transaction failed due to a write conflict or a deadlock.', { code: 'P2034', clientVersion: 'test' })],
+    ['a deadlock', new Prisma.PrismaClientUnknownRequestError('PostgresError { code: "40P01", message: "deadlock detected" }', { clientVersion: 'test' })]
+  ])('answers a retryable 503 when the database was too busy (%s, T6-3)', async (_name, error) => {
+    const alert = vi.spyOn(alerts, 'sendTechnicalFailureAlert').mockResolvedValue('sent');
+    const app = Fastify();
+    await registerGlobalErrorHandler(app);
+    app.post('/row', { schema: { response: standardErrorResponses } }, async () => {
+      throw error;
+    });
+    const response = await app.inject({ method: 'POST', url: '/row' });
+    expect(response.statusCode).toBe(503);
+    expect(response.json().error).toMatchObject({ code: 'INTERNAL_ERROR', details: { kind: 'transient', retryable: true } });
+    expect(response.body).not.toContain(error.message);
+    // Staff still hear about it: it can also mean that the database is away.
+    expect(alert).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ statusCode: 503, errorMessage: error.message }));
+    await app.close();
+  });
+
+  it('mails an unexpected error once per route, and a database outage once for all routes (QX-2)', async () => {
+    const send = vi.spyOn(ResendAdapter.prototype, 'sendEmail').mockResolvedValue({ providerPayload: {} });
+    vi.stubEnv('RESEND_API_KEY', 're_test');
+    vi.stubEnv('REDIS_URL', '');
+    alerts.resetTechnicalFailureAlertState();
+    let error = new Error('Cannot read properties of undefined');
+    let down = false;
+    const read = <T>(value: T) => async () => {
+      if (down) throw error;
+      return value;
+    };
+    const app = Fastify();
+    app.decorate('prisma', {
+      opsConfigSecret: { findMany: read([]) },
+      opsUser: { findMany: read([{ email: 'ops@store.test' }]) },
+      user: { findMany: read([{ email: 'admin@store.test' }]) },
+      storeSettings: { findUnique: read(null) }
+    } as never);
+    await registerGlobalErrorHandler(app);
+    const routes = ['/a', '/b', '/c', '/d', '/e'];
+    for (const route of routes) {
+      app.get(route, async () => {
+        throw error;
+      });
+    }
+    // The first alert of this process is the outage: the recipients were read when it started.
+    await app.ready();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const failAll = async () => {
+      for (let i = 0; i < 20; i += 1) await Promise.all(routes.map((url) => app.inject({ url })));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    };
+
+    down = true;
+    const unexpected = error;
+    error = new Error("Invalid `prisma.product.findMany()` invocation: Can't reach database server at `postgres:5432`");
+    await failAll();
+    expect(send).toHaveBeenCalledTimes(2);
+
+    send.mockClear();
+    down = false;
+    error = unexpected;
+    await failAll();
+    expect(send).toHaveBeenCalledTimes(routes.length * 2);
+    await app.close();
+    alerts.resetTechnicalFailureAlertState();
+  });
+
+  it('names a failure in an alert without any text of the request', async () => {
+    const alert = vi.spyOn(alerts, 'sendTechnicalFailureAlert').mockResolvedValue('sent');
+    const app = Fastify();
+    await registerGlobalErrorHandler(app);
+    app.addHook('onRequest', async (request) => {
+      if (request.is404) throw new Error('the counter is away');
+    });
+    app.get<{ Querystring: { status: string } }>('/list', async ({ query }) => {
+      throw new Prisma.PrismaClientValidationError(
+        `\nInvalid \`prisma.payment.findMany()\` invocation:\n\n{\n  where: {\n    status: "${query.status}"\n  }\n}\n\nInvalid value for argument \`status\`. Expected PaymentStatus.`,
+        { clientVersion: 'test' }
+      );
+    });
+
+    for (const url of ['/list?status=apple', '/list?status=berry', '/apple', '/berry?a=1']) {
+      expect((await app.inject({ url })).statusCode).toBe(500);
+    }
+    const told = alert.mock.calls.map(([input]) => [input.route, input.errorMessage]);
+    expect(told[0]).toEqual(['/list', 'Prisma refused the query: Invalid value for argument `status`. Expected PaymentStatus.']);
+    expect(told[1]).toEqual(told[0]);
+    expect(told[2]).toEqual(['unknown route', 'the counter is away']);
+    expect(told[3]).toEqual(told[2]);
     await app.close();
   });
 

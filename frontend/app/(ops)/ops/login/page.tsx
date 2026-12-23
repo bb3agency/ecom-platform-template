@@ -38,7 +38,9 @@ export default function OpsLoginPage() {
     misconfigured: turnstileMisconfigured,
     siteKey: turnstileSiteKey,
     turnstileField,
+    widgetKey: turnstileWidgetKey,
     onTurnstileTokenChange,
+    bumpTurnstileWidget,
     turnstileLoadError,
     setTurnstileLoadError,
   } = useAuthTurnstile();
@@ -79,6 +81,8 @@ export default function OpsLoginPage() {
       setStep("otp");
     } catch (err) {
       setError(getApiErrorMessage(err));
+    } finally {
+      bumpTurnstileWidget();
     }
   });
 
@@ -110,6 +114,20 @@ export default function OpsLoginPage() {
     setError(null);
   }
 
+  // On both steps: each request for a code needs its own check. Signing in with a code does not.
+  const securityCheck = (
+    <>
+      <TurnstileChallenge
+        key={turnstileWidgetKey}
+        siteKey={turnstileSiteKey}
+        onTokenChange={onTurnstileTokenChange}
+        onLoadError={setTurnstileLoadError}
+      />
+      {turnstileMisconfigured ? <Notice tone="danger">{TURNSTILE_MISCONFIGURED_MESSAGE}</Notice> : null}
+      {turnstileLoadError ? <Notice tone="danger">{turnstileLoadError}</Notice> : null}
+    </>
+  );
+
   return (
     <OpsPublicLayout
       title={step === "email" ? "Sign in to ops" : "Check your email"}
@@ -124,7 +142,7 @@ export default function OpsLoginPage() {
       }
     >
       {step === "email" ? (
-        <form onSubmit={handleRequestOtp} className="flex min-w-0 flex-col gap-4" noValidate>
+        <form method="post" onSubmit={handleRequestOtp} className="flex min-w-0 flex-col gap-4" noValidate>
           <OpsField label="Work email" htmlFor="ops-login-email" error={emailError}>
             <Input
               id="ops-login-email"
@@ -139,13 +157,7 @@ export default function OpsLoginPage() {
               {...form.register("email")}
             />
           </OpsField>
-          <TurnstileChallenge
-            siteKey={turnstileSiteKey}
-            onTokenChange={onTurnstileTokenChange}
-            onLoadError={setTurnstileLoadError}
-          />
-          {turnstileMisconfigured ? <Notice tone="danger">{TURNSTILE_MISCONFIGURED_MESSAGE}</Notice> : null}
-          {turnstileLoadError ? <Notice tone="danger">{turnstileLoadError}</Notice> : null}
+          {securityCheck}
           {error ? <Notice tone="danger">{error}</Notice> : null}
           <Button
             type="submit"
@@ -157,7 +169,7 @@ export default function OpsLoginPage() {
           </Button>
         </form>
       ) : (
-        <form onSubmit={handleVerify} className="flex min-w-0 flex-col gap-4" noValidate>
+        <form method="post" onSubmit={handleVerify} className="flex min-w-0 flex-col gap-4" noValidate>
           {devOtpHint ? (
             <Notice tone="info" title="Development sign-in">
               Code filled in automatically: <span className="font-mono font-medium text-foreground">{devOtpHint}</span>
@@ -193,6 +205,7 @@ export default function OpsLoginPage() {
           <Button type="submit" className="h-10 w-full" loading={verifying} disabled={expired || !isCompleteOtpCode(otp)}>
             Sign in
           </Button>
+          {securityCheck}
           <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
             <Button type="button" variant="link" className="h-auto px-0" onClick={backToEmail}>
               Use a different email
@@ -202,7 +215,7 @@ export default function OpsLoginPage() {
               variant="link"
               className="h-auto px-0"
               onClick={() => void handleRequestOtp()}
-              disabled={form.formState.isSubmitting}
+              disabled={form.formState.isSubmitting || (turnstileRequired && !turnstileReady)}
             >
               Send a new code
             </Button>

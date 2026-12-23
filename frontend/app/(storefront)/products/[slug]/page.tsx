@@ -1,9 +1,11 @@
 import Link from "next/link";
-import { Suspense } from "react";
+import { cache, Suspense } from "react";
 import { notFound } from "next/navigation";
 import { Leaf, ShieldCheck, Truck, RotateCcw, ChevronRight } from "lucide-react";
 import { apiClient } from "@/lib/api";
 import { mapProduct } from "@/lib/product-adapters";
+import { isMissingResourceError } from "@/lib/storefront-products";
+import { mainAddress, OPEN_GRAPH, photoPicture } from "@/components/storefront/page-metadata";
 import { ProductGallery } from "@/components/product/ProductGallery";
 import { Rating } from "@/components/shared/Rating";
 import { ProductVariantSelector } from "@/components/product/ProductVariantSelector";
@@ -31,21 +33,28 @@ interface ProductDetailPageProps {
   params: Promise<{ slug: string }>;
 }
 
+/** Read once per request, for the title and for the page. */
+const getProduct = cache(async (slug: string) => mapProduct(await apiClient<unknown>(`/products/${slug}`)));
+
+/** Real photos only: the shared mapping turns a missing one into "/next.svg". */
+function productPhotos(product: Product): Product["images"] {
+  return product.images.filter((image) => !image.url.endsWith("/next.svg"));
+}
+
 export async function generateMetadata({ params }: ProductDetailPageProps) {
   const { slug } = await params;
   try {
-    const payload = await apiClient<unknown>(`/products/${slug}`);
-    const product = mapProduct(payload);
-    const image = product?.images[0];
+    const product = await getProduct(slug);
+    const image = productPhotos(product)[0];
     return {
       title: product?.name ?? "Product",
       description: product?.description ?? "",
-      openGraph: image
-        ? { images: [{ url: image.url, alt: image.altText }] }
-        : undefined,
+      // Without ?variant=: every size is on the same page.
+      alternates: mainAddress(`/products/${product.slug}`),
+      openGraph: { ...OPEN_GRAPH, ...(image && { images: photoPicture(image) }) },
     };
-  } catch {
-    return { title: "Product not found" };
+  } catch (error) {
+    return isMissingResourceError(error) ? { title: "Product not found" } : { title: "Product" };
   }
 }
 
@@ -69,10 +78,11 @@ export default async function ProductDetailPage({ params }: ProductDetailPagePro
   let product: Product | null = null;
 
   try {
-    const payload = await apiClient<unknown>(`/products/${slug}`);
-    product = mapProduct(payload);
-  } catch {
-    notFound();
+    product = await getProduct(slug);
+  } catch (error) {
+    if (isMissingResourceError(error)) notFound();
+    // The product may well exist: let the error page offer a retry.
+    throw error;
   }
 
   if (!product) notFound();
@@ -86,14 +96,15 @@ export default async function ProductDetailPage({ params }: ProductDetailPagePro
   const storeConfig = await getPublicStoreConfig();
   const productUrl = `${STOREFRONT_URL}/products/${product.slug}`;
 
-  const firstImage = product.images[0];
+  const photos = productPhotos(product);
+  const firstImage = photos[0];
   const imageSrc = firstImage?.url ?? "/images/product-placeholder.svg";
   const productBuyable = isProductBuyable(product);
 
   const productJsonLd = buildProductJsonLd({
     product,
     productUrl,
-    imageUrls: product.images.map((image) => image.url),
+    imageUrls: photos.map((image) => image.url),
     buyable: productBuyable,
   });
   const breadcrumbJsonLd = buildBreadcrumbJsonLd(product, productUrl);
@@ -133,7 +144,7 @@ export default async function ProductDetailPage({ params }: ProductDetailPagePro
         </nav>
 
         {/* ── Main product grid ─────────────────────────────────────────────── */}
-        <div className="grid gap-6 rounded-[20px] bg-white p-4 shadow-sm sm:gap-10 sm:p-6 lg:grid-cols-[52%_48%] lg:p-12">
+        <div className="grid gap-6 rounded-[20px] bg-white p-4 shadow-sm sm:gap-10 sm:p-6 lg:grid-cols-[52fr_48fr] lg:p-12">
           {/* Gallery — min-w-0 lets the thumbnail strip's overflow-x-auto actually shrink and
               scroll: grid items default to min-width:auto, so without it the strip's intrinsic
               width inflates the column past the viewport on mobile (the overflow is then
@@ -213,7 +224,7 @@ export default async function ProductDetailPage({ params }: ProductDetailPagePro
                 ...(storeConfig.deliveryEnabled
                   ? [
                       { icon: Truck, text: "Free Delivery" },
-                      { icon: RotateCcw, text: "Easy Returns" },
+                      ...(storeConfig.returnsEnabled ? [{ icon: RotateCcw, text: "Easy Returns" }] : []),
                     ]
                   : []),
                 { icon: ShieldCheck, text: "Secure Pay" },

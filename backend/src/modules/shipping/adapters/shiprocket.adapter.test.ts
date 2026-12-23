@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ShiprocketAdapter from './shiprocket.adapter';
+import { CourierRefusalError } from '@common/shipping/courier-refusal';
 
 describe('ShiprocketAdapter', () => {
   beforeEach(() => {
@@ -102,6 +103,37 @@ describe('ShiprocketAdapter', () => {
     const createBody = JSON.parse((fetchMock.mock.calls[1] as [string, RequestInit])[1].body as string);
     expect(createBody.payment_method).toBe('Prepaid');
     expect(createBody.pickup_location).toBe('Primary');
+  });
+
+  it('sends the Indian order date for a booking just after midnight IST (MTH2-5)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-03-31T19:30:00.000Z') });
+    try {
+      const reply = (body: unknown) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(reply({ token: 'sr-token-123' }))
+        .mockResolvedValueOnce(reply({ order_id: 101, shipment_id: 202, status: 'NEW' }))
+        .mockResolvedValueOnce(
+          reply({ awb_assign_status: 1, response: { data: { awb_code: 'AWB778', courier_name: 'TestCourier' } } })
+        );
+      vi.stubGlobal('fetch', fetchMock);
+
+      await new ShiprocketAdapter({ email: 'test@example.com', password: 'secret' }).createShipment({
+        orderNumber: 'ORD-2026-00004',
+        amountRupees: 100,
+        destinationPincode: '560001',
+        originPincode: '110001',
+        totalWeightGrams: 500,
+        paymentMode: 'Prepaid',
+        sellerGstTin: '29ABCDE1234F1Z5',
+        hsnCode: '1001',
+        customer: { fullName: 'Test User', phone: '9999999999', line1: 'Street 1', city: 'Bengaluru', state: 'Karnataka' }
+      });
+
+      const createBody = JSON.parse((fetchMock.mock.calls[1] as [string, RequestInit])[1].body as string);
+      expect(createBody.order_date).toBe('2026-04-01');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('uses default numeric HSN when order payload omits product HSN', async () => {
@@ -396,6 +428,70 @@ describe('ShiprocketAdapter', () => {
     expect(result.events).toHaveLength(1);
     expect(result.events[0]?.status).toBe('Delivered');
     expect(result.events[0]?.location).toBe('Bengaluru');
+  });
+
+  it('names a scan with words, and with the courier code only when there are none', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, status: 200, text: async () => JSON.stringify({ token: 't' }) })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          tracking_data: {
+            current_status: 'In Transit',
+            shipment_track_activities: [
+              { date: '2026-04-25 10:00:00', status: 'X-DDD3FD', 'sr-status-label': 'IN TRANSIT', activity: 'Received at facility', location: 'Hub' },
+              { date: '2026-04-25 09:00:00', status: 'X-PPOM', 'sr-status-label': 'NA', activity: 'Shipment picked up', location: 'Hub' },
+              { date: '2026-04-25 08:00:00', status: 'X-UCI', location: 'Hub' }
+            ]
+          }
+        })
+      });
+    vi.stubGlobal('fetch', fetchMock);
+    const { events } = await new ShiprocketAdapter({ email: 'test@example.com', password: 'secret' }).trackShipment('AWB123');
+    expect(events.map((event) => [event.status, event.description])).toEqual([
+      ['IN TRANSIT', 'Received at facility'],
+      ['Shipment picked up', 'Shipment picked up'],
+      ['X-UCI', 'X-UCI']
+    ]);
+  });
+
+  describe('a booking that did not succeed', () => {
+    const ok = (body: unknown) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
+    const failed = (status: number, message: string) => ({ ok: false, status, text: async () => JSON.stringify({ message }) });
+    const created = ok({ order_id: 1, shipment_id: 2, status: 'NEW' });
+    const assignError = (text: string) => ok({ awb_assign_status: 0, response: { data: { awb_assign_error: text } } });
+
+    it.each<[string, unknown[], boolean]>([
+      ['the wallet is empty', [created, assignError('Insufficient wallet balance')], true],
+      ['the order was turned down', [failed(422, 'Pincode is not serviceable')], true],
+      ['the courier says to try again', [created, assignError('Courier is busy, please try again later')], false],
+      ['the server failed', [created, failed(500, 'Oops')], false],
+      ['too many requests were sent', [failed(429, 'Slow down')], false],
+      ['the answer cannot be read', [created, ok({ foo: 1 })], false],
+      ['no answer came', [created, new Error('socket hang up')], false]
+    ])('is a refusal only when the courier said no: %s', async (_label, answers, refused) => {
+      const fetchMock = vi.fn().mockResolvedValueOnce(ok({ token: 't' }));
+      for (const answer of answers) {
+        if (answer instanceof Error) fetchMock.mockRejectedValueOnce(answer);
+        else fetchMock.mockResolvedValueOnce(answer);
+      }
+      vi.stubGlobal('fetch', fetchMock);
+      const booking = new ShiprocketAdapter({ email: 'test@example.com', password: 'secret' }).createShipment({
+        orderNumber: 'ORD-1',
+        amountRupees: 500,
+        destinationPincode: '560001',
+        originPincode: '110001',
+        totalWeightGrams: 500,
+        paymentMode: 'Prepaid',
+        sellerGstTin: 'NA',
+        hsnCode: '1001',
+        customer: { fullName: 'Test User', phone: '9999999999', line1: 'Street 1', city: 'Bengaluru', state: 'Karnataka' }
+      });
+      const error = await booking.then(() => null, (reason: unknown) => reason);
+      expect(error).toMatchObject({ statusCode: 422 });
+      expect(error instanceof CourierRefusalError).toBe(refused);
+    });
   });
 
   it('maps the "AWB has been cancelled" track error to a CANCELLED status', async () => {

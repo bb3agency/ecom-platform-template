@@ -11,8 +11,16 @@ export const STORAGE_PREFIX = "acme";
 /** Canonical brand logo served from Next.js `public/` (do not store at repo root). */
 export const BRAND_LOGO_SRC = "/images/logo.png";
 
-export const STOREFRONT_URL =
-  process.env.NEXT_PUBLIC_STOREFRONT_URL ?? "http://localhost:3101";
+/**
+ * Picture of a shared link (WhatsApp, Facebook) on pages without a photo of their own. Only a file
+ * that is in `public/`: set it to BRAND_LOGO_SRC once the shop's logo is there.
+ */
+export const SHARE_PICTURE_SRC: string | null = null;
+
+/** Without the slash at the end that the setting may have: paths are added to it. */
+export const STOREFRONT_URL = (
+  process.env.NEXT_PUBLIC_STOREFRONT_URL ?? "http://localhost:3101"
+).replace(/\/$/, "");
 
 /** Endpoints that require idempotency-key on mutation */
 export const IDEMPOTENT_MUTATION_PREFIXES = [

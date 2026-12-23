@@ -177,7 +177,7 @@ function makeAdminVariantFastify(options: AdminVariantFakeOptions) {
         lowStockAlerted: false
       })
     },
-    inventoryAdjustment: { create: vi.fn().mockResolvedValue({}) },
+    inventoryAdjustment: { findUnique: async () => null, create: vi.fn().mockResolvedValue({}) },
     cartItem: { deleteMany: vi.fn() },
     cartReservation: { deleteMany: vi.fn() },
     $transaction: vi.fn(async (arg: unknown) => (arg as (tx: unknown) => Promise<unknown>)(prisma))
@@ -311,7 +311,8 @@ describe('CSV import stock writes', () => {
         updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         create: vi.fn()
       },
-      inventoryAdjustment: { create: vi.fn().mockResolvedValue({}) },
+      inventoryAdjustment: { findUnique: async () => null, create: vi.fn().mockResolvedValue({}) },
+      $queryRaw: vi.fn().mockResolvedValue([]),
       $transaction: vi.fn(async (arg: unknown) => (arg as (tx: unknown) => Promise<unknown>)(prisma))
     };
     const fastify = {

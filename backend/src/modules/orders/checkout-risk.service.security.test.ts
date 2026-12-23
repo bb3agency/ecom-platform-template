@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CheckoutRiskService } from './checkout-risk.service';
+import { fakeCounterMulti } from '@common/redis/window-counter.fake';
 
 describe('CheckoutRiskService', () => {
   beforeEach(() => {
@@ -10,6 +11,9 @@ describe('CheckoutRiskService', () => {
 
   it('allows when velocity is below threshold', async () => {
     const redis = {
+      multi() {
+        return fakeCounterMulti(this);
+      },
       incr: vi.fn().mockResolvedValue(1),
       expire: vi.fn().mockResolvedValue(1)
     };
@@ -27,6 +31,9 @@ describe('CheckoutRiskService', () => {
 
   it('blocks when velocity exceeds threshold', async () => {
     const redis = {
+      multi() {
+        return fakeCounterMulti(this);
+      },
       incr: vi.fn().mockResolvedValue(3),
       expire: vi.fn().mockResolvedValue(1)
     };

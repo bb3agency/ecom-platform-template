@@ -96,7 +96,9 @@ export const productListItemSchema = {
             anyOf: [{ type: 'string', pattern: '^[0-9]{1,15}$' }, { type: 'null' }]
           },
           gstRatePercent: { type: 'integer', minimum: 0, maximum: 100 },
-          isActive: { type: 'boolean' }
+          isActive: { type: 'boolean' },
+          // Shop answers only: whether this size can be bought now. Never the number of units.
+          inStock: { type: 'boolean' }
         }
       }
     }
@@ -210,11 +212,13 @@ const adminProductListItemSchema = {
     variants: {
       ...productListItemSchema.properties.variants,
       items: adminVariantItemSchema
-    }
+    },
+    // The editor sends these back whole when it changes one of them (GST rate, HSN code, ...).
+    attributes: { type: ['object', 'null'], additionalProperties: true }
   }
 } as const;
 
-// Product-detail variant: the public variant plus its own reservation-aware stock state.
+// Product-detail variant: the public variant plus its low-stock state.
 // `availableQuantity` is the exact figure ONLY while `lowStock` is true (so the PDP can say
 // "Only X left"), and null otherwise — full inventory levels are never exposed per SKU.
 // Raw `quantity` / `lowStockThreshold` / `lowStockAlerted` stay out of storefront responses.
@@ -228,7 +232,6 @@ const productDetailVariantSchema = {
   ],
   properties: {
     ...productListItemSchema.properties.variants.items.properties,
-    inStock: { type: 'boolean' },
     lowStock: { type: 'boolean' },
     availableQuantity: {
       anyOf: [{ type: 'integer', minimum: 0, maximum: 1000000000 }, { type: 'null' }]
@@ -269,6 +272,7 @@ export const listProductsSchema = {
         maxLength: 20
       },
       inStock: { type: 'boolean' },
+      featured: { type: 'boolean' },
       page: { type: 'integer', minimum: 1, maximum: 100000, default: 1 },
       limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 }
     }
@@ -347,6 +351,20 @@ export const listProductsByCategorySchema = {
   }
 } as const;
 
+const productAttributeProperties = {
+  // A number, not an integer: 0.25 and 1.5 are real GST rates.
+  gstRate: { type: 'number', minimum: 0, maximum: 100 },
+  hsnCode: { type: 'string', pattern: '^[0-9]{1,15}$' },
+  nutritionalInfo: { type: 'string', maxLength: 1000 },
+  allergens: { type: 'array', items: { type: 'string', maxLength: 100 }, maxItems: 25 },
+  shelfLifeDays: { type: 'integer', minimum: 0, maximum: 5000 },
+  fssaiNumber: { type: 'string', maxLength: 50 },
+  processor: { type: 'string', maxLength: 200 },
+  ram: { type: 'string', maxLength: 100 },
+  storage: { type: 'string', maxLength: 100 },
+  warrantyMonths: { type: 'integer', minimum: 0, maximum: 120 }
+} as const;
+
 const adminProductInputProperties = {
   name: { type: 'string', maxLength: 200 },
   slug: { type: 'string', maxLength: 200 },
@@ -356,18 +374,7 @@ const adminProductInputProperties = {
   attributes: {
     type: 'object',
     additionalProperties: false,
-    properties: {
-      gstRate: { type: 'integer', minimum: 0, maximum: 100 },
-      hsnCode: { type: 'string', pattern: '^[0-9]{1,15}$' },
-      nutritionalInfo: { type: 'string', maxLength: 1000 },
-      allergens: { type: 'array', items: { type: 'string', maxLength: 100 }, maxItems: 25 },
-      shelfLifeDays: { type: 'integer', minimum: 0, maximum: 5000 },
-      fssaiNumber: { type: 'string', maxLength: 50 },
-      processor: { type: 'string', maxLength: 200 },
-      ram: { type: 'string', maxLength: 100 },
-      storage: { type: 'string', maxLength: 100 },
-      warrantyMonths: { type: 'integer', minimum: 0, maximum: 120 }
-    }
+    properties: productAttributeProperties
   },
   metaTitle: { type: 'string', maxLength: 200 },
   metaDescription: { type: 'string', maxLength: 500 },
@@ -405,10 +412,12 @@ const adminProductInputProperties = {
         compareAtPrice: {
           anyOf: [{ type: 'integer', minimum: 0, maximum: 1000000000 }, { type: 'null' }]
         },
-        weight: { type: 'integer', minimum: 0, maximum: 10000000 },
-        packageLengthCm: { type: 'integer', minimum: 1, maximum: 10000 },
-        packageWidthCm: { type: 'integer', minimum: 1, maximum: 10000 },
-        packageHeightCm: { type: 'integer', minimum: 1, maximum: 10000 },
+        // Null clears the value. A type array, not anyOf: with type coercion an anyOf integer
+        // branch would turn null into 0.
+        weight: { type: ['integer', 'null'], minimum: 0, maximum: 10000000 },
+        packageLengthCm: { type: ['integer', 'null'], minimum: 1, maximum: 10000 },
+        packageWidthCm: { type: ['integer', 'null'], minimum: 1, maximum: 10000 },
+        packageHeightCm: { type: ['integer', 'null'], minimum: 1, maximum: 10000 },
         keepUpright: { type: 'boolean' },
         quantity: { type: 'integer', minimum: 0, maximum: 1000000000 },
         lowStockThreshold: { type: 'integer', minimum: 0, maximum: 1000000 },
@@ -537,15 +546,8 @@ export const adminCreateProductSchema = {
 export const adminImportProductsCsvSchema = {
   params: emptyParamsSchema,
   querystring: emptyQuerystringSchema,
+  // No body schema: the multipart body is read by the handler, after validation has run.
   consumes: ['multipart/form-data'],
-  body: {
-    type: 'object',
-    additionalProperties: false,
-    required: ['csvFile'],
-    properties: {
-      csvFile: { type: 'string', format: 'binary' }
-    }
-  },
   response: {
     200: {
       type: 'object',
@@ -703,7 +705,18 @@ export const adminUpdateProductSchema = {
     type: 'object',
     additionalProperties: false,
     minProperties: 1,
-    properties: adminProductInputProperties
+    properties: {
+      ...adminProductInputProperties,
+      // Merged into the stored object; null removes a key. The type must allow null itself, or it
+      // would be read as 0 or empty text.
+      attributes: {
+        type: 'object',
+        additionalProperties: false,
+        properties: Object.fromEntries(
+          Object.entries(productAttributeProperties).map(([key, rule]) => [key, { ...rule, type: [rule.type, 'null'] }])
+        )
+      }
+    }
   },
   response: {
     200: adminProductListItemSchema,

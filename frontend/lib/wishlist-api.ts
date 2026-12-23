@@ -1,5 +1,6 @@
 import type { Product } from "@/types/product";
 import { storefrontApiClient } from "@/lib/storefront-api-client";
+import { useWishlistStore } from "@/stores/wishlist";
 
 export interface WishlistItem {
   id: string;
@@ -7,6 +8,16 @@ export interface WishlistItem {
   // The list endpoint returns the full card-ready product (image, variants,
   // rating, stock) so the /wishlist page can render the standard ProductCard.
   product: Product;
+}
+
+/** Counts a change while it runs, including its repeat after a renewed sign-in. */
+async function countedSave<T>(save: () => Promise<T>): Promise<T> {
+  useWishlistStore.getState().startSave();
+  try {
+    return await save();
+  } finally {
+    useWishlistStore.getState().endSave();
+  }
 }
 
 /** add-to-wishlist returns only enough to confirm the toggle (id-driven client state). */
@@ -44,19 +55,23 @@ export async function addToWishlist(
   productId: string,
   accessToken: string,
 ): Promise<WishlistItemSummary> {
-  return storefrontApiClient<WishlistItemSummary>("/wishlist/items", {
-    method: "POST",
-    accessToken,
-    body: JSON.stringify({ productId }),
-  });
+  return countedSave(() =>
+    storefrontApiClient<WishlistItemSummary>("/wishlist/items", {
+      method: "POST",
+      accessToken,
+      body: JSON.stringify({ productId }),
+    }),
+  );
 }
 
 export async function removeFromWishlist(
   productId: string,
   accessToken: string,
 ): Promise<{ message: string }> {
-  return storefrontApiClient<{ message: string }>(`/wishlist/items/${productId}`, {
-    method: "DELETE",
-    accessToken,
-  });
+  return countedSave(() =>
+    storefrontApiClient<{ message: string }>(`/wishlist/items/${productId}`, {
+      method: "DELETE",
+      accessToken,
+    }),
+  );
 }

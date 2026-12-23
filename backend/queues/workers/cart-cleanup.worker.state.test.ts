@@ -36,6 +36,7 @@ describe('cart-cleanup worker: maintenance and restart state', () => {
   let store: ReturnType<typeof createFakeMaintenanceState>;
   let run: (job: Job) => Promise<void>;
   let paused: Set<string>;
+  let unresumable: Set<string>;
   const orderCount = vi.fn();
   const publish = vi.fn();
   const sleep = vi.fn();
@@ -57,11 +58,12 @@ describe('cart-cleanup worker: maintenance and restart state', () => {
     resetMaintenanceStateForTests();
     store = createFakeMaintenanceState(NORMAL);
     paused = new Set();
+    unresumable = new Set();
     orderCount.mockReset().mockResolvedValue(0);
     publish.mockReset().mockResolvedValue(1);
     sleep.mockReset().mockResolvedValue(undefined);
     vi.spyOn(alertModule, 'sendProcessRestartAlert').mockResolvedValue(undefined);
-    vi.spyOn(alertModule, 'sendTechnicalFailureAlert').mockResolvedValue(undefined);
+    vi.spyOn(alertModule, 'sendTechnicalFailureAlert').mockResolvedValue('sent');
     vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
 
     const registry = Object.fromEntries(
@@ -69,7 +71,10 @@ describe('cart-cleanup worker: maintenance and restart state', () => {
         key,
         {
           pause: async () => void paused.add(key),
-          resume: async () => void paused.delete(key),
+          resume: async () => {
+            if (unresumable.has(key)) throw new Error('Connection is closed.');
+            paused.delete(key);
+          },
           // The job under test is itself active on cart-cleanup, as in production.
           getActiveCount: async () => (key === 'cartCleanup' ? 1 : 0),
           close: async () => undefined
@@ -115,8 +120,10 @@ describe('cart-cleanup worker: maintenance and restart state', () => {
   });
 
   it('leaves a shed that expires by itself when the worker dies mid-restart', async () => {
-    orderCount.mockRejectedValue(new Error('worker killed'));
-    await expect(run(job('scheduled-process-restart'))).rejects.toThrow('worker killed');
+    // The job stops where the process died: in the middle of the drain.
+    orderCount.mockReturnValue(new Promise(() => undefined));
+    void run(job('scheduled-process-restart'));
+    await vi.waitFor(() => expect(orderCount).toHaveBeenCalled());
 
     const row = store.current();
     expect(parseRestartShed({ mode: 'emergency', reason: row?.reason ?? null })?.restoreMode).toBe('normal');
@@ -156,6 +163,36 @@ describe('cart-cleanup worker: maintenance and restart state', () => {
     await run(job('maintenance-activation', { pendingUntil: PENDING.pendingUntil }));
     expect(sleep).not.toHaveBeenCalled();
     expect(store.current()?.phase).toBe('active');
+  });
+
+  it('resumes the queues and restarts when the database fails during the drain', async () => {
+    orderCount.mockResolvedValueOnce(3).mockRejectedValueOnce(new Error("Can't reach database server"));
+    await run(job('scheduled-process-restart'));
+    // Refunds wait for the restarted worker, which resumes them.
+    expect([...paused]).toEqual(['refunds']);
+    expect(orderCount).toHaveBeenCalledTimes(3);
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(alertModule.sendTechnicalFailureAlert).not.toHaveBeenCalled();
+  });
+
+  it('goes on after the time limit when the database stays away', async () => {
+    orderCount.mockRejectedValue(new Error("Can't reach database server"));
+    await run(job('scheduled-process-restart'));
+    expect([...paused]).toEqual(['refunds']);
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(alertModule.sendTechnicalFailureAlert).toHaveBeenCalledWith(
+      expect.objectContaining({ template: 'ProcessRestartPaymentDrainTimeout' })
+    );
+  });
+
+  it('mails which queues the maintenance cutover could not resume', async () => {
+    store.replace(PENDING);
+    unresumable.add('shipping');
+    await run(job('maintenance-activation', { pendingUntil: PENDING.pendingUntil }));
+    expect([...paused]).toEqual(['shipping']);
+    const alerts = vi.mocked(alertModule.sendTechnicalFailureAlert).mock.calls.map(([alert]) => alert);
+    expect(alerts).toEqual([expect.objectContaining({ template: 'ProcessRestartQueueResumeFailed' })]);
+    expect(alerts[0]?.errorMessage).toContain('failed on shipping after');
   });
 
   it('ignores the cutover job of an earlier maintenance window', async () => {

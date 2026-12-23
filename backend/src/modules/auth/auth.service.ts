@@ -13,8 +13,10 @@ import { isTurnstileVerificationEnabled } from '@common/auth/auth-turnstile';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { recordAuthAbuseEscalation, recordAuthChallenge, recordAuthRiskSignal } from '@common/observability/metrics';
-import { normalizeOtpCode } from '@common/auth/otp-code.js';
+import { isMatchedOtpUsable, normalizeOtpCode } from '@common/auth/otp-code.js';
 import { resolveAdminPermissions } from '@common/auth/admin-permissions';
+import { lockUserRow } from '@common/auth/lock-user-row';
+import { deletePendingCodes, resetLinkPauseKey } from '@common/auth/pending-codes';
 import { resolveNotificationRuntimeConfig } from '@common/notifications/notification-runtime-config';
 import {
   assertOtpChannelDeliverable,
@@ -22,6 +24,8 @@ import {
   resolveOtpDeliveryChannels
 } from '@common/notifications/otp-deliverability';
 import { sendNotificationFailureAlert, sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
+import { normalisePhone, phoneSpellings } from '@common/rate-limit/phone-number';
+import { countInWindow, endFullCounter } from '@common/redis/window-counter';
 import { isSharedClientAddress } from '@common/security/shared-client-address';
 import { isProductionLikeEnv } from '@common/security/webhook-allowlist';
 import { OtpChannel } from './otp-channel';
@@ -104,8 +108,11 @@ const REFRESH_REUSE_GRACE_MS = 10_000;
 
 const OTP_TTL_SECONDS = 5 * 60;
 const OTP_RESEND_SECONDS = 60;
+const PASSWORD_RESET_RESEND_SECONDS = 60;
 const OTP_MAX_ATTEMPTS = 3;
 const OTP_ATTEMPT_WINDOW_SECONDS = 15 * 60;
+/** Stored with a sign-in code in place of the account id when the number had no account yet. */
+const OTP_FOR_SIGNUP = 'new';
 /** Only misses count: someone testing a list mostly misses, customers mostly hit. */
 const CHECK_IDENTIFIER_CAP = { maxMisses: 60, windowSeconds: 60 * 60 };
 /** For an address that stands for many visitors: resets quickly, so one script cannot use it up for long. */
@@ -228,13 +235,14 @@ export class AuthService {
           whatsappEnabled: settings.notifyWhatsappEnabled
         }
       : undefined;
-    const resolved = resolveOtpChannelForTemplate({
+    // The same rule sendOtp uses, so the screens name the channel the code really takes.
+    const { channels, primaryChannel } = resolveOtpDeliveryChannels({
       templateKey: 'CustomerOtpVerification',
       storeFlags,
       primaryChannels: settings?.primaryNotificationChannels,
       runtime
     });
-    return { channel: resolved.channel, availableChannels: resolved.availableChannels };
+    return { channel: primaryChannel, availableChannels: channels };
   }
 
   async getAdminOtpChannelConfig(): Promise<{ channel: OtpChannel; availableChannels: OtpChannel[] }> {
@@ -442,10 +450,7 @@ export class AuthService {
     const normalizedSubject = this.normalizeCredentialIdentifier(subject);
     const minuteBucket = Math.floor(Date.now() / 60000);
     const burstKey = `auth:risk:burst:${action}:${normalizedSubject}:${clientIp}:${minuteBucket}`;
-    const burstCount = await this.fastify.redis.incr(burstKey);
-    if (burstCount === 1) {
-      await this.fastify.redis.expire(burstKey, RISK_SIGNAL_WINDOW_SECONDS + 30);
-    }
+    const burstCount = await countInWindow(this.fastify.redis, burstKey, RISK_SIGNAL_WINDOW_SECONDS + 30);
 
     const signals: Array<{ name: 'session' | 'device' | 'tls_fingerprint' | 'user_agent'; value: string | undefined }> = [
       { name: 'session', value: risk?.sessionId },
@@ -510,10 +515,7 @@ export class AuthService {
     clientIp: string
   ): Promise<number | null> {
     const { attemptsKey, lockKey } = this.getChallengeAttemptKeys(action, subject, clientIp);
-    const failures = await this.fastify.redis.incr(attemptsKey);
-    if (failures === 1) {
-      await this.fastify.redis.expire(attemptsKey, CHALLENGE_ATTEMPT_WINDOW_SECONDS);
-    }
+    const failures = await countInWindow(this.fastify.redis, attemptsKey, CHALLENGE_ATTEMPT_WINDOW_SECONDS);
     recordAuthAbuseEscalation(action, 'challenge', 'observed');
     if (failures < CHALLENGE_LOCK_THRESHOLD) {
       return null;
@@ -572,10 +574,7 @@ export class AuthService {
     audience: AuthAudience
   ): Promise<number | null> {
     const { attemptsKey, lockKey } = this.getAuthAttemptKeys(identifier, clientIp, audience);
-    const failures = await this.fastify.redis.incr(attemptsKey);
-    if (failures === 1) {
-      await this.fastify.redis.expire(attemptsKey, LOGIN_ATTEMPT_WINDOW_SECONDS);
-    }
+    const failures = await countInWindow(this.fastify.redis, attemptsKey, LOGIN_ATTEMPT_WINDOW_SECONDS);
 
     if (failures < LOGIN_LOCK_THRESHOLD) {
       return null;
@@ -599,25 +598,50 @@ export class AuthService {
    * guesses. (The scoped counter is kept for the existing per-scope send-otp limit.)
    */
   private async registerOtpVerifyFailure(phone: string, otpKey: string, scopedAttemptsKey: string): Promise<void> {
-    const scopedCount = await this.fastify.redis.incr(scopedAttemptsKey);
-    if (scopedCount === 1) {
-      await this.fastify.redis.expire(scopedAttemptsKey, OTP_ATTEMPT_WINDOW_SECONDS);
-    }
+    // Counted first: a matching code sent at the same moment reads this counter next.
     const failKey = this.getOtpVerifyFailKey(phone);
-    const failures = await this.fastify.redis.incr(failKey);
-    if (failures === 1) {
-      await this.fastify.redis.expire(failKey, OTP_ATTEMPT_WINDOW_SECONDS);
-    }
+    const failures = await countInWindow(this.fastify.redis, failKey, OTP_ATTEMPT_WINDOW_SECONDS);
     if (failures >= OTP_MAX_ATTEMPTS) {
       await this.fastify.redis.del(otpKey);
     }
+    await countInWindow(this.fastify.redis, scopedAttemptsKey, OTP_ATTEMPT_WINDOW_SECONDS);
   }
 
-  private getOtpScope(input: { phone: string }, context?: LoginContext): string {
+  /** Checks a matching customer code against the attempt limit. */
+  private async assertCustomerOtpUsable(phone: string, otpKey: string, stored: string): Promise<void> {
+    const limits = [{ key: this.getOtpVerifyFailKey(phone), max: OTP_MAX_ATTEMPTS }];
+    if (!(await isMatchedOtpUsable(this.fastify.redis, otpKey, stored, limits))) {
+      throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired OTP', 401, {
+        kind: 'auth',
+        hintKey: 'otp_invalid'
+      });
+    }
+  }
+
+  /** Finds the account for a phone number: the spelling as typed first, then any other saved spelling. */
+  private async findUserByPhone(phone: string): Promise<User | null> {
+    return (
+      (await this.fastify.prisma.user.findFirst({ where: { phone: phone.trim() } })) ??
+      (await this.fastify.prisma.user.findFirst({
+        where: { phone: { in: phoneSpellings(phone) } },
+        orderBy: { createdAt: 'asc' }
+      }))
+    );
+  }
+
+  /** The stored code's hash and the account it was sent for (absent on codes stored without one). */
+  private parseStoredOtp(stored: string): { otpHash: string; issuedFor?: string } {
+    const separatorIndex = stored.indexOf('||');
+    return separatorIndex > 0
+      ? { otpHash: stored.slice(separatorIndex + 2), issuedFor: stored.slice(0, separatorIndex) }
+      : { otpHash: stored };
+  }
+
+  private getOtpScope(phone: string, context?: LoginContext): string {
     const clientIp = context?.clientIp?.trim() || 'unknown-ip';
     const device = context?.risk?.deviceFingerprint?.trim() || 'unknown-device';
     const session = context?.risk?.sessionId?.trim() || 'unknown-session';
-    return `${input.phone}:${clientIp}:${device}:${session}`;
+    return `${phone}:${clientIp}:${device}:${session}`;
   }
 
   async register(input: RegisterInput, context?: { clientIp?: string; risk?: AbuseRiskContext }): Promise<AuthResult> {
@@ -629,10 +653,10 @@ export class AuthService {
       subject: emailNorm,
       ...(context?.risk ? { risk: context.risk } : {})
     });
-    const phoneNorm = input.phone?.trim() || null;
-    const whereOrClauses: Array<{ email?: string; phone?: string }> = [{ email: emailNorm }];
-    if (phoneNorm) {
-      whereOrClauses.push({ phone: phoneNorm });
+    const phoneNorm = input.phone?.trim() ? normalisePhone(input.phone) : null;
+    const whereOrClauses: Prisma.UserWhereInput[] = [{ email: emailNorm }];
+    if (input.phone && phoneNorm) {
+      whereOrClauses.push({ phone: { in: phoneSpellings(input.phone) } });
     }
     const existingUser = await this.fastify.prisma.user.findFirst({
       where: { OR: whereOrClauses }
@@ -647,15 +671,13 @@ export class AuthService {
     }
 
     const passwordHash = await bcrypt.hash(input.password, 12);
-    const user = await this.fastify.prisma.user.create({
-      data: {
-        firstName: input.firstName,
-        lastName: input.lastName,
-        phone: phoneNorm,
-        email: emailNorm,
-        passwordHash,
-        isVerified: true
-      }
+    const user = await this.createCustomer({
+      firstName: input.firstName,
+      lastName: input.lastName,
+      phone: phoneNorm,
+      email: emailNorm,
+      passwordHash,
+      isVerified: true
     });
 
     return this.issueTokensForUser(
@@ -668,22 +690,51 @@ export class AuthService {
     );
   }
 
+  /** Creates the account; a second request for the same email or phone at the same moment gets the usual 409. */
+  private async createCustomer(data: Prisma.UserCreateInput): Promise<User> {
+    try {
+      return await this.fastify.prisma.user.create({ data });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new AppError(ERROR_CODES.CONFLICT, 'User already exists', 409);
+      }
+      throw error;
+    }
+  }
+
+  /** Removes keys after a send that failed. If Redis is away too, the pause ends by itself within a minute. */
+  private async releaseSendPause(...keys: string[]): Promise<void> {
+    try {
+      await this.fastify.redis.del(...keys);
+    } catch (err) {
+      this.fastify.log.error({ err }, 'Could not end the pause after a message that was not sent');
+    }
+  }
+
+  /** Of several requests for one number at the same moment, one starts the pause; the others are told to wait. */
+  private async startOtpPause(cooldownKey: string): Promise<void> {
+    if ((await this.fastify.redis.set(cooldownKey, '1', 'EX', OTP_RESEND_SECONDS, 'NX')) !== 'OK') {
+      throw new AppError(ERROR_CODES.RATE_LIMIT_EXCEEDED, 'OTP recently sent. Try again shortly.', 429);
+    }
+  }
+
   async sendOtp(
     input: OtpInput,
     context?: { clientIp?: string; risk?: AbuseRiskContext }
   ): Promise<{ message: string; devOtp?: string }> {
+    const phone = normalisePhone(input.phone);
     await this.validateAuthChallenge({
       action: 'send-otp',
       ...(input.turnstileToken ? { token: input.turnstileToken } : {}),
       ...(context?.clientIp ? { clientIp: context.clientIp } : {}),
-      subject: input.phone,
+      subject: phone,
       ...(context?.risk ? { risk: context.risk } : {})
     });
-    const otpScope = this.getOtpScope(input, context);
+    const otpScope = this.getOtpScope(phone, context);
     const cooldownKey = `otp:cooldown:${otpScope}`;
-    const globalCooldownKey = `otp:cooldown:${input.phone}`;
+    const globalCooldownKey = `otp:cooldown:${phone}`;
     const attemptsKey = `otp:attempts:${otpScope}`;
-    const otpKey = `otp:${input.phone}`;
+    const otpKey = `otp:${phone}`;
 
     const cooldownActive = await this.fastify.redis.get(cooldownKey) ?? await this.fastify.redis.get(globalCooldownKey);
     if (cooldownActive) {
@@ -692,25 +743,24 @@ export class AuthService {
 
     const attempts = Number((await this.fastify.redis.get(attemptsKey)) ?? '0');
     if (attempts >= OTP_MAX_ATTEMPTS) {
+      await endFullCounter(this.fastify.redis, attemptsKey, OTP_ATTEMPT_WINDOW_SECONDS);
       throw new AppError(ERROR_CODES.RATE_LIMIT_EXCEEDED, 'OTP attempt limit exceeded', 429);
     }
 
-    const phoneFailures = Number((await this.fastify.redis.get(this.getOtpVerifyFailKey(input.phone))) ?? '0');
+    const phoneFailures = Number((await this.fastify.redis.get(this.getOtpVerifyFailKey(phone))) ?? '0');
     if (phoneFailures >= OTP_MAX_ATTEMPTS) {
+      await endFullCounter(this.fastify.redis, this.getOtpVerifyFailKey(phone), OTP_ATTEMPT_WINDOW_SECONDS);
       throw new AppError(ERROR_CODES.RATE_LIMIT_EXCEEDED, 'OTP attempt limit exceeded', 429);
     }
 
-    const existingUser = await this.fastify.prisma.user.findFirst({
-      where: { phone: input.phone },
-      select: { id: true, role: true }
-    });
+    const existingUser = await this.findUserByPhone(input.phone);
     if (existingUser && existingUser.role !== Role.CUSTOMER) {
       // Phone OTP is a customer-only sign-in. Admins use password + email OTP
       // (verifyAdminLoginOtp); never deliver a code that could mint admin tokens.
       // Respond like a successful send (cooldown included) so the endpoint does not
       // reveal which phone numbers belong to staff accounts.
+      await this.startOtpPause(globalCooldownKey);
       await this.fastify.redis.set(cooldownKey, '1', 'EX', OTP_RESEND_SECONDS);
-      await this.fastify.redis.set(globalCooldownKey, '1', 'EX', OTP_RESEND_SECONDS);
       return { message: 'OTP sent successfully' };
     }
     if (!existingUser) {
@@ -723,12 +773,13 @@ export class AuthService {
       }
     }
 
+    const issuedFor = existingUser?.id ?? OTP_FOR_SIGNUP;
     if (isAuthDevBypassEnabled()) {
       const devOtp = getAuthDevOtp();
       const devOtpHash = hashOtp(devOtp);
-      await this.fastify.redis.set(otpKey, devOtpHash, 'EX', OTP_TTL_SECONDS);
+      await this.startOtpPause(globalCooldownKey);
+      await this.fastify.redis.set(otpKey, `${issuedFor}||${devOtpHash}`, 'EX', OTP_TTL_SECONDS);
       await this.fastify.redis.set(cooldownKey, '1', 'EX', OTP_RESEND_SECONDS);
-      await this.fastify.redis.set(globalCooldownKey, '1', 'EX', OTP_RESEND_SECONDS);
       return withDevOtpField(
         { message: `Development mode: use OTP ${devOtp} (no SMS/email sent).` },
         devOtp
@@ -764,32 +815,26 @@ export class AuthService {
     });
     assertOtpChannelDeliverable(primaryChannel, toggles, runtime);
 
-    let recipientEmail: string | undefined;
-    if (customerEmail) {
-      recipientEmail = customerEmail;
-    } else {
-      const existingUser = await this.fastify.prisma.user.findFirst({
-        where: { phone: input.phone },
-        select: { email: true }
-      });
-      recipientEmail = existingUser?.email ?? undefined;
-    }
+    // An existing account uses its saved contact details, a sign-up the ones from the form.
+    // The number is the same one in both cases (accounts are found by it), in its one spelling.
+    const recipientPhone = phone;
+    const recipientEmail = existingUser ? (existingUser.email ?? undefined) : customerEmail;
 
-    // Email is a hard requirement only when it is the primary channel; when email is merely an
-    // additional fan-out channel (e.g. WhatsApp is primary), a missing address just drops email.
-    if (primaryChannel === 'email' && !recipientEmail) {
+    // A missing address only drops email from the list. It is an error when email is the only channel.
+    const deliveryChannels = channels.filter((ch) => ch !== 'email' || Boolean(recipientEmail));
+    if (deliveryChannels.length === 0) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Email is required for email OTP delivery', 400);
     }
-    const deliveryChannels = channels.filter((ch) => ch !== 'email' || Boolean(recipientEmail));
-
-    await this.fastify.redis.set(otpKey, otpHash, 'EX', OTP_TTL_SECONDS);
-    await this.fastify.redis.set(cooldownKey, '1', 'EX', OTP_RESEND_SECONDS);
-    await this.fastify.redis.set(globalCooldownKey, '1', 'EX', OTP_RESEND_SECONDS);
 
     const storeName = (storeSettings?.storeName ?? '').trim() || 'Our Store';
 
+    // Before the code is stored, so a request that has to wait cannot replace the code of the one that sends.
+    await this.startOtpPause(globalCooldownKey);
     let currentChannel: OtpChannel = primaryChannel;
+    const expiresAt = new Date(Date.now() + OTP_TTL_SECONDS * 1000).toISOString();
     try {
+      await this.fastify.redis.set(cooldownKey, '1', 'EX', OTP_RESEND_SECONDS);
+      await this.fastify.redis.set(otpKey, `${issuedFor}||${otpHash}`, 'EX', OTP_TTL_SECONDS);
       for (const ch of deliveryChannels) {
         currentChannel = ch;
         if (ch === 'email') {
@@ -799,46 +844,50 @@ export class AuthService {
             {
               to: recipientEmail!,
               template: 'CustomerOtpVerification',
-              data: { otp, storeName }
+              data: { otp, storeName },
+              expiresAt
             },
-            `otp:email:${input.phone}:${Date.now()}`
+            `otp:email:${phone}:${Date.now()}`
           );
         } else if (ch === 'sms') {
           await this.enqueueOutboxMessage(
             'notifications',
             'send-sms',
             {
-              phone: input.phone,
+              phone: recipientPhone,
               template: 'CustomerOtpVerification',
-              data: { otp, storeName }
+              data: { otp, storeName },
+              expiresAt
             },
-            `otp:sms:${input.phone}:${Date.now()}`
+            `otp:sms:${phone}:${Date.now()}`
           );
         } else {
           await this.enqueueOutboxMessage(
             'notifications',
             'send-whatsapp',
             {
-              phone: input.phone,
+              phone: recipientPhone,
               template: 'CustomerOtpVerification',
-              data: { otp, storeName }
+              data: { otp, storeName },
+              expiresAt
             },
-            `otp:whatsapp:${input.phone}:${Date.now()}`
+            `otp:whatsapp:${phone}:${Date.now()}`
           );
         }
       }
     } catch (error) {
+      // No code is on its way, so the customer may ask again at once. Before the alert, which takes a while.
+      await this.releaseSendPause(otpKey, cooldownKey, globalCooldownKey);
       await sendNotificationFailureAlert({
         prisma: this.fastify.prisma,
         template: 'CustomerOtpVerification',
         channel: currentChannel.toUpperCase() as 'SMS' | 'WHATSAPP' | 'EMAIL',
-        recipient: currentChannel === 'email' ? (recipientEmail ?? input.phone) : input.phone,
+        recipient: currentChannel === 'email' ? (recipientEmail ?? recipientPhone) : recipientPhone,
         errorMessage: error instanceof Error ? error.message : 'Unable to enqueue OTP delivery',
         failureStage: 'QUEUE_ENQUEUE',
         queueName: 'notifications',
         jobName: currentChannel === 'email' ? 'send-email' : currentChannel === 'sms' ? 'send-sms' : 'send-whatsapp'
       });
-      await this.fastify.redis.del(otpKey, cooldownKey, globalCooldownKey);
       if (error instanceof AppError) {
         throw error;
       }
@@ -849,28 +898,35 @@ export class AuthService {
   }
 
   async verifyOtp(input: VerifyOtpInput, context?: LoginContext): Promise<AuthResult> {
-    const otpKey = `otp:${input.phone}`;
-    const otpScope = this.getOtpScope(input, context);
+    const phone = normalisePhone(input.phone);
+    const otpKey = `otp:${phone}`;
+    const otpScope = this.getOtpScope(phone, context);
     const attemptsKey = `otp:attempts:${otpScope}`;
 
-    const storedHash = await this.fastify.redis.get(otpKey);
-    if (!storedHash) {
+    const stored = await this.fastify.redis.get(otpKey);
+    if (!stored) {
       throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired OTP', 401);
     }
 
+    const { otpHash, issuedFor } = this.parseStoredOtp(stored);
     const incomingHash = hashOtp(resolveOtpForHash(input.otp));
-    if (incomingHash !== storedHash) {
-      await this.registerOtpVerifyFailure(input.phone, otpKey, attemptsKey);
+    if (incomingHash !== otpHash) {
+      await this.registerOtpVerifyFailure(phone, otpKey, attemptsKey);
       throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired OTP', 401, {
         kind: 'auth',
         hintKey: 'otp_invalid'
       });
     }
+    await this.assertCustomerOtpUsable(phone, otpKey, stored);
 
-    const user = await this.fastify.prisma.user.findFirst({
-      where: { phone: input.phone }
-    });
-    if (!user) {
+    // A code opens only the account it was sent for.
+    let user: User | null = null;
+    if (!issuedFor) {
+      user = await this.findUserByPhone(input.phone);
+    } else if (issuedFor !== OTP_FOR_SIGNUP) {
+      user = await this.fastify.prisma.user.findUnique({ where: { id: issuedFor } });
+    }
+    if (!user?.phone || normalisePhone(user.phone) !== phone) {
       // Same answer as a wrong code. The code is left alone so it can still complete a sign-up.
       throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired OTP', 401, {
         kind: 'auth',
@@ -878,12 +934,12 @@ export class AuthService {
       });
     }
 
-    await this.fastify.redis.del(otpKey, attemptsKey, this.getOtpVerifyFailKey(input.phone));
+    await this.fastify.redis.del(otpKey, attemptsKey, this.getOtpVerifyFailKey(phone));
     if (user.role !== Role.CUSTOMER) {
       // Same guard as password login on the customer audience: phone OTP must never mint
       // ADMIN tokens (that would skip the admin password + email OTP steps).
       const retryAfterSeconds = await this.registerFailedAuthAttempt(
-        input.phone,
+        phone,
         context?.clientIp?.trim() || 'unknown-ip',
         'customer'
       );
@@ -895,27 +951,30 @@ export class AuthService {
       throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired OTP', 401);
     }
 
-    return this.issueTokensForUser(user, this.deriveTokenIssueContext(context));
+    return this.issueTokensAfterSignIn(user, this.deriveTokenIssueContext(context));
   }
 
   async verifyOtpAndSignup(input: VerifyOtpSignupInput, context?: LoginContext): Promise<AuthResult> {
-    const otpKey = `otp:${input.phone}`;
-    const otpScope = this.getOtpScope(input, context);
+    const phone = normalisePhone(input.phone);
+    const otpKey = `otp:${phone}`;
+    const otpScope = this.getOtpScope(phone, context);
     const attemptsKey = `otp:attempts:${otpScope}`;
 
-    const storedHash = await this.fastify.redis.get(otpKey);
-    if (!storedHash) {
+    const stored = await this.fastify.redis.get(otpKey);
+    if (!stored) {
       throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired OTP', 401);
     }
 
+    const { otpHash, issuedFor } = this.parseStoredOtp(stored);
     const incomingHash = hashOtp(resolveOtpForHash(input.otp));
-    if (incomingHash !== storedHash) {
-      await this.registerOtpVerifyFailure(input.phone, otpKey, attemptsKey);
+    if (incomingHash !== otpHash) {
+      await this.registerOtpVerifyFailure(phone, otpKey, attemptsKey);
       throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired OTP', 401, {
         kind: 'auth',
         hintKey: 'otp_invalid'
       });
     }
+    await this.assertCustomerOtpUsable(phone, otpKey, stored);
 
     const signupSettings = await this.fastify.prisma.storeSettings.findUnique({
       where: { singletonKey: 'default' },
@@ -926,8 +985,8 @@ export class AuthService {
     }
 
     const trimmedEmail = input.email?.trim().toLowerCase();
-    const existingByPhone = await this.fastify.prisma.user.findFirst({ where: { phone: input.phone } });
-    if (existingByPhone) {
+    const existingByPhone = await this.findUserByPhone(input.phone);
+    if (existingByPhone || (issuedFor && issuedFor !== OTP_FOR_SIGNUP)) {
       throw new AppError(ERROR_CODES.CONFLICT, 'User already exists for the phone number', 409);
     }
 
@@ -946,19 +1005,17 @@ export class AuthService {
     const profileLastName = input.lastName?.trim();
     const passwordHash = await bcrypt.hash(crypto.randomBytes(24).toString('hex'), 12);
 
-    const user = await this.fastify.prisma.user.create({
-      data: {
-        phone: input.phone,
-        ...(trimmedEmail ? { email: trimmedEmail } : {}),
-        ...(profileFirstName ? { firstName: profileFirstName } : {}),
-        ...(profileLastName ? { lastName: profileLastName } : {}),
-        passwordHash,
-        role: Role.CUSTOMER,
-        isVerified: true
-      }
+    const user = await this.createCustomer({
+      phone,
+      ...(trimmedEmail ? { email: trimmedEmail } : {}),
+      ...(profileFirstName ? { firstName: profileFirstName } : {}),
+      ...(profileLastName ? { lastName: profileLastName } : {}),
+      passwordHash,
+      role: Role.CUSTOMER,
+      isVerified: true
     });
 
-    await this.fastify.redis.del(otpKey, attemptsKey, this.getOtpVerifyFailKey(input.phone));
+    await this.fastify.redis.del(otpKey, attemptsKey, this.getOtpVerifyFailKey(phone));
     return this.issueTokensForUser(user, this.deriveTokenIssueContext(context));
   }
 
@@ -967,29 +1024,35 @@ export class AuthService {
     context?: { clientIp?: string; risk?: AbuseRiskContext }
   ): Promise<{ message: string }> {
     const genericResponse = { message: 'If the account exists, a password reset email has been queued.' };
-    try {
-      await this.validateAuthChallenge({
-        action: 'forgot-password',
-        ...(input.turnstileToken ? { token: input.turnstileToken } : {}),
-        ...(context?.clientIp ? { clientIp: context.clientIp } : {}),
-        subject: input.email,
-        ...(context?.risk ? { risk: context.risk } : {})
-      });
-    } catch (error) {
-      if (error instanceof AppError && error.statusCode < 500) {
-        throw error;
-      }
-      return genericResponse;
-    }
+    // A failure up to the point where the account is known has nothing to do with the account, so it is shown.
+    await this.validateAuthChallenge({
+      action: 'forgot-password',
+      ...(input.turnstileToken ? { token: input.turnstileToken } : {}),
+      ...(context?.clientIp ? { clientIp: context.clientIp } : {}),
+      subject: input.email,
+      ...(context?.risk ? { risk: context.risk } : {})
+    });
 
     let user: User | null = null;
     const emailNorm = input.email.trim().toLowerCase();
+    // One link a minute per address, with the same answer: the link already sent stays valid.
+    const pauseKey = resetLinkPauseKey(emailNorm);
     try {
+      const started = await this.fastify.redis.set(pauseKey, '1', 'EX', PASSWORD_RESET_RESEND_SECONDS, 'NX');
+      if (started !== 'OK') {
+        return genericResponse;
+      }
       user = await this.fastify.prisma.user.findUnique({
         where: { email: emailNorm }
       });
-    } catch {
-      return genericResponse;
+    } catch (err) {
+      this.fastify.log.error({ err }, 'Password reset: the account could not be looked up');
+      await this.releaseSendPause(pauseKey);
+      throw new AppError(
+        ERROR_CODES.INTERNAL_ERROR,
+        'We could not send a reset link right now. Please try again in a few minutes.',
+        503
+      );
     }
 
     if (user) {
@@ -998,8 +1061,9 @@ export class AuthService {
       const expiresAt = new Date(Date.now() + PASSWORD_RESET_TOKEN_TTL_MS);
 
       try {
+        // Links that still work stay: using one of them ends all of them (see resetPassword).
         await this.fastify.prisma.passwordResetToken.deleteMany({
-          where: { userId: user.id }
+          where: { userId: user.id, expiresAt: { lt: new Date() } }
         });
         await this.fastify.prisma.passwordResetToken.create({
           data: {
@@ -1008,7 +1072,20 @@ export class AuthService {
             expiresAt
           }
         });
-      } catch {
+      } catch (err) {
+        // Same answer as for an unknown address; the staff are told instead.
+        this.fastify.log.error({ err, userId: user.id }, 'Password reset: the link could not be stored');
+        await this.releaseSendPause(pauseKey);
+        await sendTechnicalFailureAlert({
+          prisma: this.fastify.prisma,
+          template: 'PasswordReset',
+          channel: 'EMAIL',
+          recipient: user.email ?? input.email,
+          errorMessage: `The reset link could not be stored, so no mail was sent: ${err instanceof Error ? err.message : 'unknown error'}`,
+          failureStage: 'CORE_LOGIC',
+          domain: 'auth',
+          component: 'requestPasswordReset'
+        });
         return genericResponse;
       }
 
@@ -1047,9 +1124,11 @@ export class AuthService {
             // storing it twice doubled the exposure for nothing. The email template
             // only ever used resetUrl.
             resetUrl
-          }
+          },
+          expiresAt: expiresAt.toISOString()
         }, jobId);
       } catch (error) {
+        await this.releaseSendPause(pauseKey);
         try {
           await sendNotificationFailureAlert({
             prisma: this.fastify.prisma,
@@ -1124,8 +1203,15 @@ export class AuthService {
 
     const passwordHash = await bcrypt.hash(input.password, 10);
 
-    await this.fastify.prisma.$transaction(async (tx) => {
-      await tx.user.update({
+    const account = await this.fastify.prisma.$transaction(async (tx) => {
+      // The link was read before the hashing above. Under the lock it must still be there: another
+      // use of it, or a change of the email address, removes it.
+      await lockUserRow(tx, tokenRecord.userId);
+      const used = await tx.passwordResetToken.deleteMany({ where: { id: tokenRecord.id } });
+      if (used.count === 0) {
+        rejectToken();
+      }
+      const updated = await tx.user.update({
         where: { id: tokenRecord.userId },
         data: { passwordHash }
       });
@@ -1138,7 +1224,9 @@ export class AuthService {
         where: { userId: tokenRecord.userId, revokedAt: null },
         data: { revokedAt: new Date() }
       });
+      return updated;
     });
+    await deletePendingCodes(this.fastify, account);
 
     return { message: 'Password has been reset successfully' };
   }
@@ -1167,18 +1255,17 @@ export class AuthService {
     const missKey = `auth:check-identifier:misses:${stableHash(clientIp)}`;
     const misses = Number((await this.fastify.redis.get(missKey)) ?? '0');
     if (misses >= cap.maxMisses) {
+      await endFullCounter(this.fastify.redis, missKey, cap.windowSeconds);
       return { exists: true, identifierType };
     }
 
     const user =
       identifierType === 'email'
         ? await this.fastify.prisma.user.findUnique({ where: { email: raw.toLowerCase() }, select: { id: true } })
-        : await this.fastify.prisma.user.findFirst({ where: { phone: raw }, select: { id: true } });
+        : await this.findUserByPhone(raw);
 
     if (!user) {
-      // NX sets the window once, so repeated misses cannot extend it.
-      await this.fastify.redis.set(missKey, '0', 'EX', cap.windowSeconds, 'NX');
-      await this.fastify.redis.incr(missKey);
+      await countInWindow(this.fastify.redis, missKey, cap.windowSeconds);
     }
     return { exists: !!user, identifierType };
   }
@@ -1199,10 +1286,10 @@ export class AuthService {
     const clientIp = context?.clientIp ?? 'unknown';
     const audience = context?.audience ?? 'customer';
 
-    // Normalise identifier: lowercase for email, keep as-is for phone.
+    // One identifier per account for the limits: lowercase for email, one spelling for phone.
     const raw = input.identifier.trim();
     const isEmail = raw.includes('@');
-    const identifierNorm = isEmail ? raw.toLowerCase() : raw;
+    const identifierNorm = isEmail ? raw.toLowerCase() : normalisePhone(raw);
 
     if (audience === 'customer') {
       await this.validateAuthChallenge({
@@ -1218,7 +1305,7 @@ export class AuthService {
     // Look up user by email or phone depending on what was entered.
     const user = isEmail
       ? await this.fastify.prisma.user.findUnique({ where: { email: identifierNorm } })
-      : await this.fastify.prisma.user.findFirst({ where: { phone: identifierNorm } });
+      : await this.findUserByPhone(raw);
 
     if (!user) {
       const retryAfterSeconds = await this.registerFailedAuthAttempt(identifierNorm, clientIp, audience);
@@ -1264,11 +1351,18 @@ export class AuthService {
     if (!context?.skipClearOnSuccess) {
       await this.clearFailedAuthAttempts(identifierNorm, clientIp, audience);
     }
-    return this.issueTokensForUser(user, this.deriveTokenIssueContext(context));
+    return this.issueTokensAfterSignIn(user, this.deriveTokenIssueContext(context));
   }
 
   private static readonly ADMIN_LOGIN_OTP_TTL_SECONDS = 5 * 60;
   private static readonly ADMIN_LOGIN_OTP_MAX_ATTEMPTS = 5;
+  /** Wrong codes per account across codes: past this, no new code until the window ends. */
+  private static readonly ADMIN_LOGIN_OTP_MAX_FAILURES = 15;
+  private static readonly ADMIN_LOGIN_OTP_FAILURE_WINDOW_SECONDS = 60 * 60;
+
+  private getAdminLoginOtpFailKey(emailNorm: string): string {
+    return `auth:admin:login-otp-fails:${stableHash(emailNorm)}`;
+  }
 
   /**
    * Step 1 of admin login: verify email + password, then send a 6-digit OTP to the admin's email.
@@ -1302,14 +1396,12 @@ export class AuthService {
 
     if (!user || user.role !== Role.ADMIN) {
       await this.registerFailedAuthAttempt(input.email, clientIp, 'admin');
-      await this.fastify.redis.del(otpKey, attemptKey);
       return { message: genericMessage, expiresAt: fallbackExpiresAt };
     }
 
     const validPassword = await bcrypt.compare(input.password, user.passwordHash);
     if (!validPassword) {
       await this.registerFailedAuthAttempt(input.email, clientIp, 'admin');
-      await this.fastify.redis.del(otpKey, attemptKey);
       throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Incorrect password', 401);
     }
 
@@ -1335,6 +1427,15 @@ export class AuthService {
         },
         devOtp
       );
+    }
+
+    const failKey = this.getAdminLoginOtpFailKey(emailNorm);
+    if (Number((await this.fastify.redis.get(failKey)) ?? '0') >= AuthService.ADMIN_LOGIN_OTP_MAX_FAILURES) {
+      await endFullCounter(this.fastify.redis, failKey, AuthService.ADMIN_LOGIN_OTP_FAILURE_WINDOW_SECONDS);
+      const retryAfterSeconds = await this.fastify.redis.ttl(failKey);
+      throw new AppError(ERROR_CODES.RATE_LIMIT_EXCEEDED, 'Too many wrong codes. Try again later.', 429, {
+        ...(retryAfterSeconds > 0 ? { retryAfterSeconds } : {})
+      });
     }
 
     const runtime = await resolveNotificationRuntimeConfig(this.fastify.prisma);
@@ -1398,19 +1499,19 @@ export class AuthService {
         if (ch === 'email') {
           await this.fastify.queues.notifications.add(
             'send-email',
-            { to: user.email, template: 'OtpVerification', data: { otp } },
+            { to: user.email, template: 'OtpVerification', data: { otp }, expiresAt },
             { jobId }
           );
         } else if (ch === 'sms') {
           await this.fastify.queues.notifications.add(
             'send-sms',
-            { phone: user.phone!, template: 'OtpVerification', data: { otp } },
+            { phone: user.phone!, template: 'OtpVerification', data: { otp }, expiresAt },
             { jobId }
           );
         } else {
           await this.fastify.queues.notifications.add(
             'send-whatsapp',
-            { phone: user.phone!, template: 'OtpVerification', data: { otp } },
+            { phone: user.phone!, template: 'OtpVerification', data: { otp }, expiresAt },
             { jobId }
           );
         }
@@ -1453,7 +1554,7 @@ export class AuthService {
       }
       await this.fastify.redis.del(otpKey, attemptKey);
       await this.clearFailedAuthAttempts(input.email, input.clientIp, 'admin');
-      return this.issueTokensForUser(
+      return this.issueTokensAfterSignIn(
         user,
         this.deriveTokenIssueContext({
           clientIp: input.clientIp,
@@ -1476,14 +1577,24 @@ export class AuthService {
     }
 
     const incomingHash = hashOtp(resolveOtpForHash(input.otp));
+    // Kept apart from the count per code, which every new code starts again.
+    const failKey = this.getAdminLoginOtpFailKey(emailNorm);
     if (incomingHash !== storedOtpHash) {
-      const attempts = await this.fastify.redis.incr(attemptKey);
-      if (attempts === 1) {
-        await this.fastify.redis.expire(attemptKey, AuthService.ADMIN_LOGIN_OTP_TTL_SECONDS);
-      }
-      if (attempts >= AuthService.ADMIN_LOGIN_OTP_MAX_ATTEMPTS) {
+      const attempts = await countInWindow(this.fastify.redis, attemptKey, AuthService.ADMIN_LOGIN_OTP_TTL_SECONDS);
+      const failures = await countInWindow(this.fastify.redis, failKey, AuthService.ADMIN_LOGIN_OTP_FAILURE_WINDOW_SECONDS);
+      if (attempts >= AuthService.ADMIN_LOGIN_OTP_MAX_ATTEMPTS || failures >= AuthService.ADMIN_LOGIN_OTP_MAX_FAILURES) {
         await this.fastify.redis.del(otpKey, attemptKey);
       }
+      throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired login OTP', 401, {
+        kind: 'auth',
+        hintKey: 'admin_login_otp_invalid'
+      });
+    }
+    const limits = [
+      { key: attemptKey, max: AuthService.ADMIN_LOGIN_OTP_MAX_ATTEMPTS },
+      { key: failKey, max: AuthService.ADMIN_LOGIN_OTP_MAX_FAILURES }
+    ];
+    if (!(await isMatchedOtpUsable(this.fastify.redis, otpKey, stored, limits))) {
       throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired login OTP', 401, {
         kind: 'auth',
         hintKey: 'admin_login_otp_invalid'
@@ -1501,7 +1612,8 @@ export class AuthService {
     }
 
     await this.clearFailedAuthAttempts(input.email, input.clientIp, 'admin');
-    return this.issueTokensForUser(
+    await this.fastify.redis.del(failKey);
+    return this.issueTokensAfterSignIn(
       user,
       this.deriveTokenIssueContext({
         clientIp: input.clientIp,
@@ -1509,6 +1621,18 @@ export class AuthService {
         ...(input.risk ? { risk: input.risk } : {})
       })
     );
+  }
+
+  /** Ends a user's sessions (one, or all without `sessionId`), including one that is being refreshed right now. */
+  private async revokeSessions(target: { userId: string; sessionId?: string }): Promise<number> {
+    return this.fastify.prisma.$transaction(async (tx) => {
+      await lockUserRow(tx, target.userId);
+      const revoked = await tx.refreshToken.updateMany({
+        where: { ...target, revokedAt: null },
+        data: { revokedAt: new Date() }
+      });
+      return revoked.count;
+    });
   }
 
   /**
@@ -1523,12 +1647,9 @@ export class AuthService {
    */
   private async revokeSessionFamilyOnReuse(userId: string, sessionId: string, reason: string): Promise<void> {
     try {
-      const revoked = await this.fastify.prisma.refreshToken.updateMany({
-        where: { userId, sessionId, revokedAt: null },
-        data: { revokedAt: new Date() }
-      });
+      const revokedCount = await this.revokeSessions({ userId, sessionId });
       this.fastify.log?.warn(
-        { userId, sessionId, reason, revokedCount: revoked.count },
+        { userId, sessionId, reason, revokedCount },
         'Refresh token reuse detected — session family revoked'
       );
     } catch (error) {
@@ -1587,60 +1708,61 @@ export class AuthService {
     const deviceContext = this.deriveTokenIssueContext(context);
     const isMatch = await refreshTokenMatchesHash(refreshToken, tokenRecord.tokenHash);
     if (!isMatch || !this.isSameDevice(tokenRecord.deviceKeyHash, context)) {
-      await this.fastify.prisma.refreshToken.updateMany({
-        where: {
-          userId: payload.sub,
-          sessionId: payload.sid,
-          revokedAt: null
-        },
-        data: {
-          revokedAt: new Date()
-        }
-      });
+      await this.revokeSessions({ userId: payload.sub, sessionId: payload.sid });
       throw new AppError(ERROR_CODES.UNAUTHORISED, 'Invalid refresh token', 401);
     }
-    if (!withinReuseGrace) {
-      // Atomic CAS: only consume if not already consumed. A race that loses the CAS
-      // falls into the grace path (someone else consumed it milliseconds ago).
-      const consumeResult = await this.fastify.prisma.refreshToken.updateMany({
-        where: { id: tokenRecord.id, consumedAt: null },
-        data: { consumedAt: new Date() }
+    // Whatever ends sessions (sign-out, password reset, identifier change) takes the same lock on the
+    // user's row. So either it runs first and is seen here, or it also ends the token stored below.
+    const issued = await this.fastify.prisma.$transaction(async (tx) => {
+      await lockUserRow(tx, payload.sub);
+      const current = await tx.refreshToken.findUnique({
+        where: { id: tokenRecord.id },
+        select: { consumedAt: true, revokedAt: true }
       });
-      if (consumeResult.count === 0) {
-        const fresh = await this.fastify.prisma.refreshToken.findUnique({
-          where: { id: tokenRecord.id },
-          select: { consumedAt: true }
-        });
-        const lostRaceWithinGrace =
-          fresh?.consumedAt != null &&
-          Date.now() - fresh.consumedAt.getTime() <= REFRESH_REUSE_GRACE_MS;
-        if (!lostRaceWithinGrace) {
-          // Same reuse signal as above, reached via the CAS instead of the pre-check.
-          await this.revokeSessionFamilyOnReuse(payload.sub, payload.sid, 'consumed-token-replayed-race');
-          throw new AppError(ERROR_CODES.UNAUTHORISED, 'Refresh token already consumed', 401);
-        }
+      if (!current || current.revokedAt) {
+        throw new AppError(ERROR_CODES.UNAUTHORISED, 'Invalid refresh token', 401);
       }
-    }
+      if (!current.consumedAt) {
+        await tx.refreshToken.updateMany({
+          where: { id: tokenRecord.id, consumedAt: null },
+          data: { consumedAt: new Date() }
+        });
+      } else if (Date.now() - current.consumedAt.getTime() > REFRESH_REUSE_GRACE_MS) {
+        return null;
+      }
 
-    const user = await this.fastify.prisma.user.findUnique({
-      where: { id: payload.sub }
+      const user = await tx.user.findUnique({
+        where: { id: payload.sub }
+      });
+      if (!user) {
+        throw new AppError(ERROR_CODES.UNAUTHORISED, 'User not found', 401);
+      }
+      // Ban check handled inside issueTokensForUser for all roles
+      return this.issueTokensForUser(
+        user,
+        {
+          sessionId: payload.sid,
+          deviceKeyHash: deviceContext.deviceKeyHash
+        },
+        tx
+      );
     });
-    if (!user) {
-      throw new AppError(ERROR_CODES.UNAUTHORISED, 'User not found', 401);
+    if (!issued) {
+      // Same reuse signal as above, seen under the lock instead of in the pre-check.
+      await this.revokeSessionFamilyOnReuse(payload.sub, payload.sid, 'consumed-token-replayed-race');
+      throw new AppError(ERROR_CODES.UNAUTHORISED, 'Refresh token already consumed', 401);
     }
-    // Ban check handled inside issueTokensForUser for all roles
-
-    const issued = await this.issueTokensForUser(user, {
-      sessionId: payload.sid,
-      deviceKeyHash: deviceContext.deviceKeyHash
-    });
     return {
       accessToken: issued.accessToken,
       refreshToken: issued.refreshToken
     };
   }
 
-  async logout(userId: string, refreshToken?: string, sessionId?: string): Promise<{ message: string }> {
+  /**
+   * Signs out one session. `userId` is null when the request had no valid access token; then only
+   * the session named in the signed cookie is ended.
+   */
+  async logout(userId: string | null, refreshToken?: string, sessionId?: string): Promise<{ message: string }> {
     if (refreshToken) {
       // Identify the session from the signed cookie JWT itself. The previous bcrypt scan
       // matched EVERY row for the user (bcrypt truncates at 72 bytes) and so often revoked
@@ -1656,32 +1778,48 @@ export class AuthService {
       } catch {
         payload = null;
       }
-      if (payload && payload.sub === userId && typeof payload.sid === 'string' && payload.sid) {
-        await this.fastify.prisma.refreshToken.updateMany({
-          where: { userId, sessionId: payload.sid, revokedAt: null },
-          data: { revokedAt: new Date() }
-        });
+      const owner = typeof payload?.sub === 'string' ? payload.sub : '';
+      if (owner && (userId === null || owner === userId) && typeof payload?.sid === 'string' && payload.sid) {
+        await this.revokeSessions({ userId: owner, sessionId: payload.sid });
         return { message: 'Logged out successfully' };
       }
     }
 
-    if (sessionId) {
-      await this.fastify.prisma.refreshToken.updateMany({
-        where: { userId, sessionId, revokedAt: null },
-        data: { revokedAt: new Date() }
-      });
+    if (userId === null) {
       return { message: 'Logged out successfully' };
     }
 
-    await this.fastify.prisma.refreshToken.updateMany({
-      where: { userId, revokedAt: null },
-      data: { revokedAt: new Date() }
-    });
-
+    await this.revokeSessions({ userId, ...(sessionId ? { sessionId } : {}) });
     return { message: 'Logged out successfully' };
   }
 
-  private async issueTokensForUser(user: User, tokenContext: TokenIssueContext): Promise<AuthResult> {
+  /**
+   * Starts the session of a sign-in whose password or code was checked against `checked`. A password
+   * reset, identifier change or suspension takes the same lock on the user's row. So either it has
+   * committed and is seen here, or it also ends the session stored below.
+   */
+  private async issueTokensAfterSignIn(checked: User, tokenContext: TokenIssueContext): Promise<AuthResult> {
+    return this.fastify.prisma.$transaction(async (tx) => {
+      await lockUserRow(tx, checked.id);
+      const current = await tx.user.findUnique({ where: { id: checked.id } });
+      if (
+        !current ||
+        current.passwordHash !== checked.passwordHash ||
+        current.email !== checked.email ||
+        current.phone !== checked.phone ||
+        current.role !== checked.role
+      ) {
+        throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid credentials', 401);
+      }
+      return this.issueTokensForUser(current, tokenContext, tx);
+    });
+  }
+
+  private async issueTokensForUser(
+    user: User,
+    tokenContext: TokenIssueContext,
+    db: Prisma.TransactionClient = this.fastify.prisma
+  ): Promise<AuthResult> {
     if (user.isBanned) {
       const isAdmin = user.role === Role.ADMIN;
       throw new AppError(
@@ -1692,7 +1830,7 @@ export class AuthService {
     }
 
     if (user.role === Role.CUSTOMER && !user.isVerified) {
-      await this.fastify.prisma.user.updateMany({
+      await db.user.updateMany({
         where: { id: user.id, isVerified: false },
         data: { isVerified: true }
       });
@@ -1706,7 +1844,7 @@ export class AuthService {
     // logout() for the target session — this marks all RefreshTokens revoked so the next refresh
     // attempt fails, preventing a new access token from being issued with stale permissions.
     const adminPermissions = user.role === Role.ADMIN
-      ? await resolveAdminPermissions(this.fastify.prisma, user.id)
+      ? await resolveAdminPermissions(db, user.id)
       : undefined;
     const payload = {
       sub: user.id,
@@ -1727,7 +1865,7 @@ export class AuthService {
 
     const refreshTokenHash = hashRefreshToken(refreshToken);
 
-    await this.fastify.prisma.refreshToken.create({
+    await db.refreshToken.create({
       data: {
         userId: user.id,
         tokenHash: refreshTokenHash,

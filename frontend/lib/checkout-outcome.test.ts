@@ -4,6 +4,7 @@ import {
   CHECKOUT_OUTCOME_NOT_COMPLETED,
   getNotCompletedCopy,
   getOrderRefundNotice,
+  isOrderDetailLoading,
   isOrderNotCompleted,
   resolveCheckoutOutcome,
   shouldTrackPurchase,
@@ -176,5 +177,14 @@ describe("getNotCompletedCopy", () => {
   it("omits the amount when it is not known", () => {
     expect(getNotCompletedCopy(null).refund).toContain("full refund of your payment");
     expect(getNotCompletedCopy(0).refund).toContain("full refund of your payment");
+  });
+});
+
+describe("isOrderDetailLoading", () => {
+  it("ends when the order could not be loaded, not only when it was", () => {
+    expect(isOrderDetailLoading("o1", "loading")).toBe(true);
+    expect(isOrderDetailLoading("o1", "failed")).toBe(false);
+    expect(isOrderDetailLoading("o1", "loaded")).toBe(false);
+    expect(isOrderDetailLoading(null, "loading")).toBe(false);
   });
 });

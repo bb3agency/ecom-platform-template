@@ -42,6 +42,10 @@ describe('deliveryEnabled on order lists', () => {
     const response = await app.inject({ url: '/orders' });
     expect(response.statusCode).toBe(200);
     expect((response.json() as { items: unknown[] }).items[0]).toMatchObject({ deliveryEnabled: false });
+    // The customer's list needs the payment mode as well (JCON-9).
+    if (_name === 'customer list') {
+      expect((response.json() as { items: unknown[] }).items[0]).toMatchObject({ paymentMode: 'PREPAID' });
+    }
     await app.close();
   });
 });

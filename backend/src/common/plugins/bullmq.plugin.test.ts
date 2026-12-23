@@ -6,6 +6,8 @@ const state = vi.hoisted(() => ({
   upsertCartCleanupScheduler: vi.fn().mockResolvedValue(undefined),
   upsertReconciliationScheduler: vi.fn().mockResolvedValue(undefined),
   removeReconciliationScheduler: vi.fn().mockResolvedValue(true),
+  upsertOutboxScheduler: vi.fn().mockResolvedValue(undefined),
+  outboxSchedulerCount: vi.fn().mockResolvedValue(1),
   close: vi.fn().mockResolvedValue(undefined),
   quit: vi.fn().mockResolvedValue(undefined)
 }));
@@ -29,10 +31,17 @@ vi.mock('@queues/queue-registry', () => ({
       close: state.close,
       upsertJobScheduler: state.upsertReconciliationScheduler,
       removeJobScheduler: state.removeReconciliationScheduler
+    },
+    outboxDispatch: {
+      close: state.close,
+      upsertJobScheduler: state.upsertOutboxScheduler,
+      getJobSchedulersCount: state.outboxSchedulerCount,
+      isPaused: async () => false
     }
   })
 }));
 
+import * as alertModule from '@modules/notifications/notification-failure-alert';
 import { registerBullmqPlugin } from './bullmq.plugin';
 
 describe('registerBullmqPlugin', () => {
@@ -104,6 +113,16 @@ describe('registerBullmqPlugin', () => {
         { name: 'reclaim-stuck-webhook-inbox', data: {} }
       );
     });
+    // Often, because codes and order messages wait for it, and so with a limit on what is kept.
+    expect(state.upsertOutboxScheduler).toHaveBeenCalledWith(
+      'outbox-dispatch:publish-pending',
+      { every: 2 * 1000 },
+      {
+        name: 'publish-pending',
+        data: {},
+        opts: { removeOnComplete: { age: 86400, count: 500 }, removeOnFail: { age: 604800, count: 500 } }
+      }
+    );
     expect(hooks.length).toBe(1);
 
     immediateSpy.mockRestore();
@@ -174,5 +193,114 @@ describe('registerBullmqPlugin — Razorpay capture reconciliation scheduler', (
     await register();
 
     expect(state.removeReconciliationScheduler).toHaveBeenCalledWith('reconciliation:razorpay-capture-reconcile');
+  });
+});
+
+describe('registerBullmqPlugin — schedules lost by Redis', () => {
+  it('registers the rest when registration stopped after the outbox schedule (QX-4)', async () => {
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+    const fastify = {
+      redis: { duplicate: () => ({ quit: state.quit, on: vi.fn() }) },
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      decorate: vi.fn(),
+      addHook: vi.fn()
+    } as unknown as FastifyInstance;
+    const stored = new Set<string>();
+    state.outboxSchedulerCount.mockClear();
+    state.upsertReconciliationScheduler
+      .mockReset()
+      .mockImplementationOnce(async (id: string) => void stored.add(id))
+      .mockRejectedValueOnce(new Error('Connection is closed.'))
+      .mockImplementation(async (id: string) => void stored.add(id));
+    vi.stubEnv('PAYMENT_PROVIDER', 'razorpay');
+
+    await registerBullmqPlugin(fastify);
+    await vi.waitFor(() => expect(fastify.log.error).toHaveBeenCalled());
+    const tick = setIntervalSpy.mock.calls.find(([, everyMs]) => everyMs === 30_000)?.[0] as () => void;
+    setIntervalSpy.mockRestore();
+    expect([...stored]).toEqual(['reconciliation:run-order-lifecycle-check']);
+
+    tick();
+    await vi.waitFor(() => expect(stored).toContain('reconciliation:reclaim-stuck-webhook-inbox'));
+    expect(stored).toContain('reconciliation:razorpay-capture-reconcile');
+
+    // Complete now: the next check leaves them alone.
+    await vi.waitFor(() => expect(fastify.log.info).toHaveBeenCalledWith('BullMQ job schedulers registered'));
+    state.upsertReconciliationScheduler.mockClear();
+    tick();
+    await vi.waitFor(() => expect(state.outboxSchedulerCount).toHaveBeenCalledTimes(2));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(state.upsertReconciliationScheduler).not.toHaveBeenCalled();
+
+    state.outboxSchedulerCount.mockClear();
+    state.upsertReconciliationScheduler.mockReset().mockResolvedValue(undefined);
+    vi.unstubAllEnvs();
+  });
+
+  it('registers every schedule again when Redis has none, and leaves them alone otherwise', async () => {
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+    const fastify = {
+      redis: { duplicate: () => ({ quit: state.quit, on: vi.fn() }) },
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      decorate: vi.fn(),
+      addHook: vi.fn()
+    } as unknown as FastifyInstance;
+    const upserts = [
+      state.upsertJobScheduler,
+      state.upsertCartCleanupScheduler,
+      state.upsertReconciliationScheduler,
+      state.upsertOutboxScheduler
+    ];
+    const registered = () => upserts.map((upsert) => upsert.mock.calls.map((args) => (args as unknown[])[0] as string));
+    upserts.forEach((upsert) => upsert.mockClear());
+    await registerBullmqPlugin(fastify);
+    await vi.waitFor(() => expect(fastify.log.info).toHaveBeenCalledWith('BullMQ job schedulers registered'));
+    const atStart = registered();
+    const tick = setIntervalSpy.mock.calls.find(([, everyMs]) => everyMs === 30_000)?.[0] as () => void;
+    setIntervalSpy.mockRestore();
+    upserts.forEach((upsert) => upsert.mockClear());
+
+    tick();
+    await vi.waitFor(() => expect(state.outboxSchedulerCount).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(registered().flat()).toEqual([]);
+
+    state.outboxSchedulerCount.mockResolvedValueOnce(0);
+    tick();
+    await vi.waitFor(() => expect(registered()).toEqual(atStart));
+    expect(atStart.flat()).toContain('outbox-dispatch:publish-pending');
+  });
+});
+
+describe('registerBullmqPlugin — workers that do not run', () => {
+  it('mails about an outbox row that nobody has taken for 5 minutes', async () => {
+    const alert = vi.spyOn(alertModule, 'sendTechnicalFailureAlert').mockResolvedValue('sent');
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+    const row = { updatedAt: new Date(), lockedUntil: null };
+    const fastify = {
+      prisma: {
+        maintenanceState: { findUnique: async () => null },
+        outboxMessage: { findFirst: async () => row, count: async () => 1 }
+      },
+      redis: { duplicate: () => ({ quit: state.quit, on: vi.fn() }), get: async () => null, set: async () => 'OK' },
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      decorate: vi.fn(),
+      addHook: vi.fn()
+    } as unknown as FastifyInstance;
+    await registerBullmqPlugin(fastify);
+    const tick = setIntervalSpy.mock.calls.find(([, everyMs]) => everyMs === 30_000)?.[0] as () => void;
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 6 * 60 * 1000);
+      tick();
+      await vi.waitFor(() => expect(alert).toHaveBeenCalledTimes(1));
+      expect(alert).toHaveBeenCalledWith(
+        expect.objectContaining({ template: 'WorkersNotRunning', failureStage: 'CORE_LOGIC' })
+      );
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
   });
 });

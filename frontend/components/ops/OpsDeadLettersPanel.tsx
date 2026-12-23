@@ -18,10 +18,14 @@ import {
   type OpsDeadLetterPage,
 } from "@/lib/ops-client-api";
 import { formatOpsDateTime } from "@/lib/ops-format";
+import { toast } from "@/lib/toast";
 
 const PAGE_SIZE = 20;
 
 const jobLabel = (name: string) => humanizeEnum(name.split("-").join("_"));
+/** "Create shipment for order ORD-1001", or the job alone when it is about no order. */
+const entryLabel = (entry: OpsDeadLetterEntry) =>
+  entry.orderNumber ? `${jobLabel(entry.jobName)} for order ${entry.orderNumber}` : jobLabel(entry.jobName);
 
 interface OpsDeadLettersPanelProps {
   /** Called after a replay, so the counts above the list refresh too. */
@@ -67,11 +71,13 @@ export function OpsDeadLettersPanel({ onReplayed }: OpsDeadLettersPanelProps) {
 
   const total = data?.total ?? 0;
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  // A replay loads its own page again when it ends, so the page must not change before that.
+  const pagingLocked = loading || replayingId !== null;
 
   const replay = async (entry: OpsDeadLetterEntry) => {
     const ok = await confirm({
       title: "Run this job again?",
-      description: `${jobLabel(entry.jobName)} goes back to its queue and runs once more. If it fails again it returns to this list.`,
+      description: `${entryLabel(entry)} goes back to its queue and runs once more. If it fails again it returns to this list.`,
       confirmLabel: "Replay",
       tone: "primary",
       icon: RotateCcw,
@@ -79,11 +85,16 @@ export function OpsDeadLettersPanel({ onReplayed }: OpsDeadLettersPanelProps) {
     if (!ok) return;
     setMessage(null);
     const result = await gate.run(entry.id, () => replayOpsDeadLetterClient(entry.id));
+    // Also as a toast: from the lower rows the message above the list is out of view.
     if (result.ok) {
-      setMessage({ tone: "success", text: `${jobLabel(result.value.jobName)} is back in its queue.` });
+      const text = `${entryLabel(entry)} is back in its queue.`;
+      setMessage({ tone: "success", text });
+      toast.success(text);
       onReplayed();
     } else if (result.reason === "error") {
-      setMessage({ tone: "danger", text: getApiErrorMessageWithHint(result.error) });
+      const text = getApiErrorMessageWithHint(result.error);
+      setMessage({ tone: "danger", text });
+      toast.error(text, { title: `${entryLabel(entry)}: not replayed` });
     } else {
       return;
     }
@@ -97,6 +108,7 @@ export function OpsDeadLettersPanel({ onReplayed }: OpsDeadLettersPanelProps) {
       cell: (row) => (
         <div className="min-w-0">
           <p className="font-medium text-foreground">{jobLabel(row.jobName)}</p>
+          {row.orderNumber ? <p className="text-foreground">Order {row.orderNumber}</p> : null}
           <p className="max-w-60 truncate text-xs text-muted-foreground" title={row.jobId}>
             {row.jobId}
           </p>
@@ -132,7 +144,7 @@ export function OpsDeadLettersPanel({ onReplayed }: OpsDeadLettersPanelProps) {
             onClick={() => void replay(row)}
             disabled={replayingId !== null}
             loading={replayingId === row.id}
-            aria-label={`Replay ${jobLabel(row.jobName)} ${row.jobId}`}
+            aria-label={`Replay ${entryLabel(row)} ${row.jobId}`}
           >
             <RotateCcw aria-hidden />
             Replay
@@ -174,7 +186,7 @@ export function OpsDeadLettersPanel({ onReplayed }: OpsDeadLettersPanelProps) {
                   variant="outline"
                   size="icon"
                   onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  disabled={page <= 1 || loading}
+                  disabled={page <= 1 || pagingLocked}
                   aria-label="Previous page"
                 >
                   <ChevronLeft aria-hidden />
@@ -184,7 +196,7 @@ export function OpsDeadLettersPanel({ onReplayed }: OpsDeadLettersPanelProps) {
                   variant="outline"
                   size="icon"
                   onClick={() => setPage((p) => Math.min(pageCount, p + 1))}
-                  disabled={page >= pageCount || loading}
+                  disabled={page >= pageCount || pagingLocked}
                   aria-label="Next page"
                 >
                   <ChevronRight aria-hidden />

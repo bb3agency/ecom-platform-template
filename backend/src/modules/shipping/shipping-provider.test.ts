@@ -175,6 +175,38 @@ describe('dual shipping runtime', () => {
 
 });
 
+describe('Shiprocket sign-in', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+  const loginsFor = async (accounts: Array<Record<string, string>>) => {
+    const fetchMock = vi.fn(async (url: string) => {
+      const body = url.endsWith('/auth/login')
+        ? { token: 'tok' }
+        : { data: { available_courier_companies: [{ courier_company_id: 1, courier_name: 'X', rate: 50 }] } };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    for (const account of accounts) {
+      await createShippingAdapterForProvider('shiprocket', account as NodeJS.ProcessEnv)!.checkServiceability(
+        '500001',
+        '560001'
+      );
+    }
+    return fetchMock.mock.calls.filter(([url]) => url.endsWith('/auth/login')).length;
+  };
+  const account = { SHIPROCKET_EMAIL: 'once@example.com', SHIPROCKET_PASSWORD: 'pw' };
+
+  it('happens once for all calls that use the same account', async () => {
+    expect(await loginsFor([account, account, account])).toBe(1);
+  });
+
+  it('happens again when the saved account changes', async () => {
+    const changed = { ...account, SHIPROCKET_EMAIL: 'other@example.com' };
+    expect(await loginsFor([changed, { ...changed, SHIPROCKET_PASSWORD: 'new' }])).toBe(2);
+  });
+});
+
 describe('no-op provider on a live store', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -219,6 +251,19 @@ describe('circuit breaker', () => {
   it.each(['', 'abc', '0', '-1'])('falls back to 5 failures / 30 s for the setting "%s"', async (raw) => {
     const adapter = delhivery({ SHIPPING_CB_FAILURE_THRESHOLD: raw, SHIPPING_CB_COOLDOWN_MS: raw });
     expect(await failCalls(adapter, 8)).toBe(5);
+  });
+
+  it('keeps asking a courier that refuses single requests: it is not down', async () => {
+    const answers = [404, 404, 404, 404, 404, 404, 200].map((status) => ({
+      ok: status === 200,
+      status,
+      text: async () => (status === 200 ? '{"ShipmentData":[{"Shipment":{"Status":{"Status":"In Transit"}}}]}' : '{"error":"no such waybill"}')
+    }));
+    const fetchMock = vi.fn(async () => answers.shift());
+    vi.stubGlobal('fetch', fetchMock);
+    const adapter = delhivery({});
+    for (let i = 0; i < 6; i++) await expect(adapter.trackShipment(`X${i}`)).rejects.toThrow('404');
+    await expect(adapter.trackShipment('AWB-1')).resolves.toMatchObject({ status: expect.stringMatching(/transit/i) });
   });
 
   it('offers an optional action only when the courier adapter has it', async () => {

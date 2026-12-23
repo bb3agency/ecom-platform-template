@@ -1,6 +1,7 @@
-import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { type SendResult, type SendSmsInput, type SmsProviderAdapter } from '@common/interfaces/notification-provider.interface';
+import { normalisePhone } from '@common/rate-limit/phone-number';
+import { MessageRefusedError, providerHttpError } from '../delivery-errors';
 import { SmsTemplateRegistry } from '../sms-template-registry';
 
 type Fast2smsAdapterOptions = {
@@ -57,15 +58,14 @@ export class Fast2smsAdapter implements SmsProviderAdapter {
     const payloadData = await this.parsePayload(response);
 
     if (!response.ok) {
-      throw new AppError(
-        ERROR_CODES.INTERNAL_ERROR,
-        `Fast2SMS request failed: ${response.status} ${JSON.stringify(payloadData)}`,
-        502
+      throw providerHttpError(
+        response.status,
+        `Fast2SMS request failed: ${response.status} ${JSON.stringify(payloadData)}`
       );
     }
 
     if (payloadData.return === false) {
-      throw new AppError(
+      throw new MessageRefusedError(
         ERROR_CODES.INTERNAL_ERROR,
         `Fast2SMS delivery failed: ${JSON.stringify(payloadData.message ?? payloadData)}`,
         502
@@ -89,20 +89,11 @@ export class Fast2smsAdapter implements SmsProviderAdapter {
   }
 
   private normalizeIndianMobile(phone: string): string {
-    const digits = phone.replace(/\D/g, '');
-
-    if (digits.length === 10) {
-      return digits;
+    const number = normalisePhone(phone);
+    if (/^\d{10}$/.test(number)) {
+      return number;
     }
 
-    if (digits.length === 12 && digits.startsWith('91')) {
-      return digits.slice(2);
-    }
-
-    if (digits.length === 11 && digits.startsWith('0')) {
-      return digits.slice(1);
-    }
-
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Invalid phone format for Fast2SMS delivery', 400);
+    throw new MessageRefusedError(ERROR_CODES.VALIDATION_ERROR, 'Invalid phone format for Fast2SMS delivery', 400);
   }
 }

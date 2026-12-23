@@ -3,8 +3,9 @@ import type { FastifyInstance } from 'fastify';
 import { ProductsService } from './products.service';
 
 function makeFastify(overrides: Record<string, unknown> = {}): FastifyInstance {
-  return {
-    prisma: {
+  const prisma: Record<string, unknown> = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      cartReservation: { count: vi.fn().mockResolvedValue(0) },
       product: {
         findUnique: vi.fn().mockResolvedValue({ id: 'prod_1' }),
         ...((overrides.product as object) ?? {})
@@ -23,8 +24,10 @@ function makeFastify(overrides: Record<string, unknown> = {}): FastifyInstance {
         deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
         ...((overrides.cartItem as object) ?? {})
       },
-      $transaction: vi.fn().mockResolvedValue([])
-    },
+      $transaction: vi.fn(async (run: (tx: unknown) => Promise<unknown>) => run(prisma))
+  };
+  return {
+    prisma,
     redis: {
       scan: vi.fn().mockResolvedValue(['0', []]),
       del: vi.fn().mockResolvedValue(0),

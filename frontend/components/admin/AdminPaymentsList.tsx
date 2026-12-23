@@ -6,6 +6,7 @@ import { AdminDetailDrawer } from "@/components/admin/AdminDetailDrawer";
 import { AdminPagination } from "@/components/admin/AdminPagination";
 import { AdminTableScroll } from "@/components/admin/AdminTableScroll";
 import { AdminStatusBadge } from "@/components/admin/AdminStatusBadge";
+import { AdminLoadError } from "@/components/admin/ui/admin-ui";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -27,7 +28,6 @@ import { localDay } from "@/lib/local-day";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { useAdminList } from "@/hooks/use-admin-list";
 import {
-  AlertCircle,
   Eye,
   ExternalLink,
   Loader2,
@@ -39,62 +39,82 @@ import {
 
 const PAGE_SIZE = 50;
 
-type PaymentListFilters = { status: string; method: string; search: string; from: string; to: string };
+export type PaymentListFilters = { status: string; method: string; search: string; from: string; to: string };
 
 const PAYMENT_METHODS = ["upi", "card", "netbanking", "wallet"] as const;
 
-/** Dates stay out of the URL: they follow the page range picker, which owns them. */
-function paymentListFilters(from?: string, to?: string): AdminListFilterSpecs<PaymentListFilters> {
-  return {
-    status: { defaultValue: "", allowed: PAYMENT_FILTER_STATUSES },
-    method: { defaultValue: "", allowed: PAYMENT_METHODS },
-    search: { defaultValue: "", param: false },
-    from: { defaultValue: from ?? "", param: false },
-    to: { defaultValue: to ?? "", param: false },
-  };
-}
+type PaymentDates = Pick<PaymentListFilters, "from" | "to">;
+
+type PaymentQueryFilters = Omit<PaymentListFilters, keyof PaymentDates>;
+
+const PAYMENT_LIST_FILTERS: AdminListFilterSpecs<PaymentQueryFilters> = {
+  status: { defaultValue: "", allowed: PAYMENT_FILTER_STATUSES },
+  method: { defaultValue: "", allowed: PAYMENT_METHODS },
+  search: { defaultValue: "", param: false },
+};
 
 interface AdminPaymentsListProps {
   from?: string;
   to?: string;
+  /** Told which filters the list shows, so the page exports the same payments. */
+  onFiltersChange?: (filters: PaymentListFilters) => void;
 }
 
-export function AdminPaymentsList({ from, to }: AdminPaymentsListProps = {}) {
+/** Query of GET /admin/payments for these filters, shared by the list and the export. */
+export function paymentListQuery(filters: PaymentListFilters, page: number, limit: number): string {
+  return buildAdminQuery({
+    page,
+    limit,
+    status: filters.status || undefined,
+    method: filters.method.trim() || undefined,
+    search: filters.search.trim() || undefined,
+    from: filters.from ? toIsoDateRange(filters.from) : undefined,
+    to: filters.to ? toIsoDateRange(filters.to, true) : undefined,
+  });
+}
+
+export function AdminPaymentsList({ from, to, onFiltersChange }: AdminPaymentsListProps = {}) {
   const api = useAuthenticatedApi();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<AdminPaymentDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
 
+  // The page date range seeds the From/To inputs, which can then be edited for this list alone.
+  const pageDates: PaymentDates = { from: from ?? "", to: to ?? "" };
+  const [seeded, setSeeded] = useState(pageDates);
+  const [dates, setDates] = useState(pageDates);
+  if (seeded.from !== pageDates.from || seeded.to !== pageDates.to) {
+    setSeeded(pageDates);
+    setDates(pageDates);
+  }
+
   const fetchPage = useCallback(
-    ({ page, filters }: AdminListQuery<PaymentListFilters>) =>
+    ({ page, filters }: AdminListQuery<PaymentQueryFilters>) =>
       api<PaginatedResponse<AdminPaymentListItem>>(
-        `/admin/payments${buildAdminQuery({
-          page,
-          limit: PAGE_SIZE,
-          status: filters.status || undefined,
-          method: filters.method.trim() || undefined,
-          search: filters.search.trim() || undefined,
-          from: filters.from ? toIsoDateRange(filters.from) : undefined,
-          to: filters.to ? toIsoDateRange(filters.to, true) : undefined,
-        })}`,
+        `/admin/payments${paymentListQuery({ ...filters, ...dates }, page, PAGE_SIZE)}`,
       ),
-    [api],
+    [api, dates],
   );
-  const { filters, setFilter, setFilters, data, items, loading, error, setPage } = useAdminList<
+  const { filters, setFilter, setFilters, data, items, loading, error, setPage, reload } = useAdminList<
     AdminPaymentListItem,
-    PaymentListFilters
+    PaymentQueryFilters
   >({
-    filters: paymentListFilters(from, to),
+    filters: PAYMENT_LIST_FILTERS,
     fetchPage,
     refreshScopes: ["payments", "orders", "dashboard"],
   });
-  const { status, method, search, from: fromDate, to: toDate } = filters;
+  const { status, method, search } = filters;
+  const { from: fromDate, to: toDate } = dates;
 
-  // The page date range seeds the local From/To inputs (which can then be edited).
   useEffect(() => {
-    setFilters({ from: from ?? "", to: to ?? "" });
-  }, [from, to, setFilters]);
+    onFiltersChange?.({ ...filters, ...dates });
+  }, [filters, dates, onFiltersChange]);
+
+  function changeDates(patch: Partial<PaymentDates>) {
+    setDates((current) => ({ ...current, ...patch }));
+    setPage(1);
+  }
 
   async function openDetail(paymentId: string) {
     setSelectedId(paymentId);
@@ -112,7 +132,8 @@ export function AdminPaymentsList({ from, to }: AdminPaymentsListProps = {}) {
   }
 
   function clearFilters() {
-    setFilters({ status: "", method: "", search: "", from: "", to: "" });
+    setFilters({ status: "", method: "", search: "" });
+    changeDates({ from: "", to: "" });
   }
 
   const hasFilters = Boolean(status || method || search || fromDate || toDate);
@@ -167,7 +188,7 @@ export function AdminPaymentsList({ from, to }: AdminPaymentsListProps = {}) {
                   type="date"
                   className="h-9 rounded-md border border-border/50 bg-muted/20 px-3 text-sm text-foreground focus:border-primary focus:outline-none"
                   value={fromDate}
-                  onChange={(e) => setFilter("from", e.target.value)}
+                  onChange={(e) => changeDates({ from: e.target.value })}
                 />
               </label>
               <label className="flex flex-col gap-1 text-xs font-medium text-muted-foreground">
@@ -178,7 +199,7 @@ export function AdminPaymentsList({ from, to }: AdminPaymentsListProps = {}) {
                   value={toDate}
                   min={fromDate || undefined}
                   max={localDay()}
-                  onChange={(e) => setFilter("to", e.target.value)}
+                  onChange={(e) => changeDates({ to: e.target.value })}
                 />
               </label>
 
@@ -197,12 +218,7 @@ export function AdminPaymentsList({ from, to }: AdminPaymentsListProps = {}) {
         </div>
 
         {/* Error */}
-        {error && (
-          <div className="flex items-center gap-2 rounded-lg border border-destructive/20 bg-destructive/5 px-4 py-3 text-sm text-destructive">
-            <AlertCircle className="h-4 w-4 shrink-0" />
-            {error}
-          </div>
-        )}
+        {error ? <AdminLoadError message={error} onRetry={() => void reload()} /> : null}
 
         {/* Table card */}
         <div className="flex flex-col rounded-xl border border-border/40 bg-card shadow-sm min-w-0 overflow-hidden">
@@ -219,7 +235,7 @@ export function AdminPaymentsList({ from, to }: AdminPaymentsListProps = {}) {
                 </div>
               ))}
             </div>
-          ) : items.length === 0 ? (
+          ) : items.length === 0 && error ? null : items.length === 0 ? (
             <div className="p-4">
               <EmptyState
                 icon={CreditCard}

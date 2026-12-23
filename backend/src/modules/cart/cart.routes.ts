@@ -41,10 +41,17 @@ function resolveSessionToken(userId: string | undefined, sessionToken: string | 
   return sessionToken ?? randomUUID();
 }
 
+/**
+ * The signed-in customer, or undefined for a guest (no token sent). A token that is sent but does
+ * not verify is a 401, so the client refreshes it and repeats the request on the account's cart.
+ */
 async function getOptionalUserId(
   fastify: FastifyInstance,
   request: FastifyRequest
 ): Promise<string | undefined> {
+  if (request.user?.sub) {
+    return request.user.sub;
+  }
   const authHeader = request.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return undefined;
@@ -55,30 +62,30 @@ async function getOptionalUserId(
     return undefined;
   }
 
+  let decoded: { sub: string; role: Role };
   try {
-    const decoded = fastify.jwt.verify<{ sub: string; role: Role }>(token);
-    request.user = decoded;
-
-    const account = await fastify.prisma.user.findUnique({
-      where: { id: decoded.sub },
-      select: { id: true, role: true, isBanned: true }
-    });
-    assertAuthAccountActive(
-      { sub: decoded.sub, role: decoded.role as 'CUSTOMER' | 'ADMIN' },
-      account
-    );
-
-    return getCurrentUser(request).sub;
-  } catch (error) {
-    if (error instanceof AppError && error.statusCode === 401) {
-      throw error;
-    }
-    return undefined;
+    decoded = fastify.jwt.verify<{ sub: string; role: Role }>(token);
+  } catch {
+    throw new AppError(ERROR_CODES.UNAUTHORISED, 'Authentication required', 401);
   }
+
+  const account = await fastify.prisma.user.findUnique({
+    where: { id: decoded.sub },
+    select: { id: true, role: true, isBanned: true }
+  });
+  assertAuthAccountActive({ sub: decoded.sub, role: decoded.role }, account);
+
+  request.user = decoded;
+  return getCurrentUser(request).sub;
 }
 
 export async function registerCartRoutes(fastify: FastifyInstance): Promise<void> {
   const cartService = new CartService(fastify);
+  // Runs before the idempotency check: a 401 stored under the key would be replayed to the retry
+  // that carries the refreshed token. Also before the `courierOrStock` limit, which counts by it.
+  const identifyCustomer = async (request: FastifyRequest): Promise<void> => {
+    await getOptionalUserId(fastify, request);
+  };
   fastify.addHook('onSend', async (request, reply, payload) => {
     // Cart responses are per-session (guest cart_session cookie / per-user) and
     // carry Set-Cookie. They must never be cached by an edge/CDN (e.g. Cloudflare),
@@ -111,9 +118,10 @@ export async function registerCartRoutes(fastify: FastifyInstance): Promise<void
     '/api/v1/cart/items',
     {
       schema: addCartItemSchema,
-      preHandler: [idempotencyPreHandler],
+      preValidation: identifyCustomer,
+      preHandler: idempotencyPreHandler,
       config: {
-        rateLimit: routeRateLimitProfiles.cartOps
+        rateLimit: routeRateLimitProfiles.courierOrStock
       }
     },
     async (request, reply) => {
@@ -205,7 +213,7 @@ export async function registerCartRoutes(fastify: FastifyInstance): Promise<void
     '/api/v1/cart/coupon',
     {
       schema: applyCouponSchema,
-      preHandler: [idempotencyPreHandler],
+      preHandler: [identifyCustomer, idempotencyPreHandler],
       config: {
         rateLimit: routeRateLimitProfiles.cartOps
       }
@@ -243,7 +251,7 @@ export async function registerCartRoutes(fastify: FastifyInstance): Promise<void
     {
       schema: checkPincodeSchema,
       config: {
-        rateLimit: routeRateLimitProfiles.cartOps
+        rateLimit: routeRateLimitProfiles.courierOrStock
       }
     },
     async (request) => {
@@ -256,8 +264,9 @@ export async function registerCartRoutes(fastify: FastifyInstance): Promise<void
     '/api/v1/cart/delivery-rates',
     {
       schema: deliveryRatesSchema,
+      preValidation: identifyCustomer,
       config: {
-        rateLimit: routeRateLimitProfiles.cartOps
+        rateLimit: routeRateLimitProfiles.courierOrStock
       }
     },
     async (request) => {

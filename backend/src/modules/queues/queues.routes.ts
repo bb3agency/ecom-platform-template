@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { createBullBoard } from '@bull-board/api';
 import { BullMQAdapter } from '@bull-board/api/bullMQAdapter';
 import { FastifyAdapter } from '@bull-board/fastify';
@@ -11,6 +12,7 @@ import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { summarizeDeadLetters, type DeadLetterQueueLike } from '@common/queues/dead-letter';
 import { DeadLetterReplayService } from './dead-letter-replay.service';
+import { HIDDEN, hideOneTimeSecrets } from './hide-one-time-secrets';
 import {
   opsQueuesDlqEntriesSchema,
   opsQueuesDlqReplaySchema,
@@ -101,7 +103,7 @@ export async function registerQueuesRoutes(fastify: FastifyInstance): Promise<vo
         await new OpsService(request.server).recordQueueMutationAudit({
           opsUserId,
           actionStatus: 'EXECUTED',
-          requestId: `ops-queue-mutation:${request.id}`,
+          requestId: `ops-queue-mutation:${crypto.randomUUID()}`,
           requestIp: request.ip,
           requestPath: request.url,
           method: request.method,
@@ -115,6 +117,21 @@ export async function registerQueuesRoutes(fastify: FastifyInstance): Promise<vo
         // An audit failure must not silently let an unlogged mutation through.
         request.log.error({ err: error }, 'ops queue mutation audit append failed');
         throw error;
+      }
+    });
+
+    // Covers everything these routes answer with, the board's own included: job data, return
+    // values, logs and errors. The stored jobs are not changed.
+    secured.addHook('preSerialization', async (_request, _reply, payload) => hideOneTimeSecrets(payload));
+
+    // The board can send a job's data back to be saved or copied. What it shows is not the real data.
+    secured.addHook('preHandler', async (request) => {
+      if (isQueueMutationRequest(request) && JSON.stringify(request.body ?? null).includes(HIDDEN)) {
+        throw new AppError(
+          ERROR_CODES.VALIDATION_ERROR,
+          `This job contains a code or link that is hidden here. Replace ${HIDDEN} before saving.`,
+          400
+        );
       }
     });
 
@@ -134,7 +151,14 @@ export async function registerQueuesRoutes(fastify: FastifyInstance): Promise<vo
     });
 
     const deadLetterReplay = new DeadLetterReplayService(
-      fastify.queues as unknown as Readonly<Record<string, Queue | undefined>>
+      fastify.queues as unknown as Readonly<Record<string, Queue | undefined>>,
+      async (orderIds) => {
+        const orders = await fastify.prisma.order.findMany({
+          where: { id: { in: orderIds } },
+          select: { id: true, orderNumber: true }
+        });
+        return new Map(orders.map((order) => [order.id, order.orderNumber]));
+      }
     );
 
     secured.get<{ Querystring: { page?: number; limit?: number } }>('/api/v1/ops/queues/dlq/entries', {
@@ -166,7 +190,7 @@ export async function registerQueuesRoutes(fastify: FastifyInstance): Promise<vo
           await new OpsService(request.server).recordQueueMutationAudit({
             opsUserId,
             actionStatus: 'EXECUTED',
-            requestId: `ops-dlq-replay:${request.id}`,
+            requestId: `ops-dlq-replay:${crypto.randomUUID()}`,
             requestIp: request.ip,
             requestPath: request.url,
             method: request.method,

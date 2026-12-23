@@ -26,16 +26,30 @@ const inputClass =
   "h-9 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary";
 const inputErrorClass = "!border-destructive ring-2 ring-destructive/25";
 
+const VARIANT_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 interface BulkRow {
-  variantId: string;
+  /** What the merchant knows the variant by: its SKU, or its variant ID. */
+  item: string;
   quantity: string;
   lowStockThreshold: string;
 }
 
 type BulkRowErrors = Partial<Record<keyof BulkRow, string>>;
 
+interface BulkUpdate {
+  sku?: string;
+  variantId?: string;
+  quantity?: number;
+  lowStockThreshold?: number;
+}
+
 function emptyRow(): BulkRow {
-  return { variantId: "", quantity: "", lowStockThreshold: "" };
+  return { item: "", quantity: "", lowStockThreshold: "" };
+}
+
+function countLabel(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
 }
 
 export function AdminBulkInventoryForm() {
@@ -50,7 +64,7 @@ export function AdminBulkInventoryForm() {
   const [reasonNote, setReasonNote] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<AdminBulkInventoryResult | null>(null);
+  const [result, setResult] = useState<(AdminBulkInventoryResult & { failedRows: string[] }) | null>(null);
   const [gate] = useState(() => createMutationGate());
   /** Same idempotency key while the payload is unchanged (retry safety). */
   const pendingKeyRef = useRef<{ payload: string; key: string } | null>(null);
@@ -71,20 +85,28 @@ export function AdminBulkInventoryForm() {
     // Every non-blank row is validated and reported. A mistyped number is never
     // silently dropped (that used to report "Updated 0 variant(s)" and look fine).
     const nextRowErrors: Record<number, BulkRowErrors> = {};
-    const updates: Array<{ variantId: string; quantity?: number; lowStockThreshold?: number }> = [];
+    const updates: BulkUpdate[] = [];
+    /** The row each update came from; empty rows are not sent. */
+    const sentRows: number[] = [];
+    const rowByItem = new Map<string, number>();
 
     rows.forEach((row, index) => {
       const isBlank =
-        !row.variantId.trim() && !row.quantity.trim() && !row.lowStockThreshold.trim();
+        !row.item.trim() && !row.quantity.trim() && !row.lowStockThreshold.trim();
       if (isBlank) return;
 
       const errors: BulkRowErrors = {};
-      const update: { variantId: string; quantity?: number; lowStockThreshold?: number } = {
-        variantId: row.variantId.trim(),
-      };
+      const item = row.item.trim();
+      const update: BulkUpdate = VARIANT_ID.test(item) ? { variantId: item } : { sku: item };
 
-      if (!update.variantId) {
-        errors.variantId = "Variant ID is required.";
+      if (!item) {
+        errors.item = "Enter a SKU or a variant ID.";
+      } else {
+        // Capitals make another SKU, but not another ID.
+        const name = update.variantId?.toLowerCase() ?? item;
+        const earlier = rowByItem.get(name);
+        if (earlier !== undefined) errors.item = `Already entered in row ${earlier + 1}.`;
+        else rowByItem.set(name, index);
       }
       if (row.quantity.trim()) {
         const parsed = parseStockInteger(row.quantity, { label: "Quantity", min: 0 });
@@ -112,6 +134,7 @@ export function AdminBulkInventoryForm() {
         return;
       }
       updates.push(update);
+      sentRows.push(index);
     });
 
     const badRows = Object.keys(nextRowErrors).map((index) => Number(index) + 1);
@@ -126,7 +149,7 @@ export function AdminBulkInventoryForm() {
 
     setRowErrors({});
     if (updates.length === 0) {
-      setError("Add at least one row with a variant ID and a quantity or threshold.");
+      setError("Add at least one row with a SKU or variant ID and a quantity or threshold.");
       return;
     }
 
@@ -151,7 +174,23 @@ export function AdminBulkInventoryForm() {
 
     if (outcome.ok) {
       pendingKeyRef.current = null;
-      setResult(outcome.value);
+      const { failed } = outcome.value;
+      const failedRows = sentRows
+        .filter((_, i) => failed.includes(updates[i]!.sku ?? updates[i]!.variantId!))
+        .map((index) => rows[index]!);
+      // Saved rows go: sent again with the next batch, they would undo what was sold since.
+      const done = new Set(rows.filter((row) => !failedRows.includes(row)));
+      setRows((current) => {
+        const left = current.filter((row) => !done.has(row));
+        return left.length > 0 ? left : [emptyRow()];
+      });
+      setRowErrors(
+        Object.fromEntries(failedRows.map((_, index) => [index, { item: "No variant has this SKU or ID." }])),
+      );
+      setResult({
+        ...outcome.value,
+        failedRows: failedRows.map((row, index) => `row ${index + 1} (${row.item.trim()})`),
+      });
       notifyAdminDataChanged(["inventory", "products", "dashboard"]);
       return;
     }
@@ -169,10 +208,11 @@ export function AdminBulkInventoryForm() {
       // Field paths look like `updates/3/quantity` — map them back onto the row.
       const mapped: Record<number, BulkRowErrors> = {};
       for (const entry of fields) {
-        const match = entry.field.match(/^updates\/(\d+)\/(variantId|quantity|lowStockThreshold)$/);
+        const match = entry.field.match(/^updates\/(\d+)\/(variantId|sku|quantity|lowStockThreshold)$/);
         if (!match) continue;
-        const index = Number(match[1]);
-        mapped[index] = { ...mapped[index], [match[2]]: entry.message };
+        const index = sentRows[Number(match[1])] ?? Number(match[1]);
+        const key = match[2] === "variantId" || match[2] === "sku" ? "item" : match[2];
+        mapped[index] = { ...mapped[index], [key]: entry.message };
       }
       if (Object.keys(mapped).length > 0) {
         setRowErrors(mapped);
@@ -218,17 +258,18 @@ export function AdminBulkInventoryForm() {
                   className="grid min-w-0 grid-cols-2 items-start gap-2 rounded-xl border border-border bg-muted/30 p-3 md:grid-cols-[1fr_1fr_1fr_auto]"
                 >
                   <label className="col-span-2 grid min-w-0 gap-1 text-xs font-medium text-muted-foreground md:col-span-1">
-                    Variant ID
+                    SKU or variant ID
                     <input
-                      className={errors.variantId ? `${inputClass} ${inputErrorClass}` : inputClass}
-                      placeholder="Variant ID"
-                      aria-label={`Variant ID, row ${index + 1}`}
-                      aria-invalid={errors.variantId ? true : undefined}
-                      value={row.variantId}
-                      onChange={(event) => patchRow(index, { variantId: event.target.value })}
+                      className={errors.item ? `${inputClass} ${inputErrorClass}` : inputClass}
+                      placeholder="As in the stock table above"
+                      maxLength={100}
+                      aria-label={`SKU or variant ID, row ${index + 1}`}
+                      aria-invalid={errors.item ? true : undefined}
+                      value={row.item}
+                      onChange={(event) => patchRow(index, { item: event.target.value })}
                     />
-                    {errors.variantId ? (
-                      <span className="text-destructive">{errors.variantId}</span>
+                    {errors.item ? (
+                      <span className="text-destructive">{errors.item}</span>
                     ) : null}
                   </label>
                   <label className="grid min-w-0 gap-1 text-xs font-medium text-muted-foreground">
@@ -340,12 +381,25 @@ export function AdminBulkInventoryForm() {
         {error ? <Notice tone="danger">{error}</Notice> : null}
         {result ? (
           <div className="grid min-w-0 gap-1 text-sm text-foreground">
-            <p className="flex items-center gap-1.5">
-              <CheckCircle2 className="size-4 text-success" aria-hidden />
-              Updated {result.updated} variant(s).
-              {result.failed.length > 0 ? ` Failed: ${result.failed.join(", ")}` : ""}
-            </p>
-            {result.batchId ? (
+            {result.failed.length > 0 ? (
+              <Notice
+                tone={result.updated > 0 ? "warning" : "danger"}
+                title={
+                  result.updated > 0
+                    ? `${countLabel(result.updated, "variant")} updated, ${countLabel(result.failed.length, "row")} not updated`
+                    : "Nothing was updated"
+                }
+              >
+                No variant was found for{" "}
+                {(result.failedRows.length > 0 ? result.failedRows : result.failed).join(", ")}.
+              </Notice>
+            ) : (
+              <p className="flex items-center gap-1.5">
+                <CheckCircle2 className="size-4 text-success" aria-hidden />
+                {countLabel(result.updated, "variant")} updated.
+              </p>
+            )}
+            {result.batchId && result.updated > 0 ? (
               // Every movement of this run shares the batch ID, so an operator can
               // identify it later in a variant's adjustment history.
               <p className="text-xs text-muted-foreground">

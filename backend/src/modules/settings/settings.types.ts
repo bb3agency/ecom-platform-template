@@ -1,7 +1,7 @@
+/** An omitted key keeps its saved value. */
 export type UpdateShippingSettingsInput = {
-  pickupPincode: string;
-  minOrderValuePaise: number;
-  /** Omitted = keep the saved charge. */
+  pickupPincode?: string;
+  minOrderValuePaise?: number;
   selfDeliveryChargePaise?: number;
 };
 
@@ -37,16 +37,17 @@ export type StoreProfileResponse = {
   instagramUrl: string | null;
 };
 
+/** Undefined keeps a field; null or an empty string clears it. */
 export type UpdateStoreProfileInput = {
-  storeName?: string;
-  websiteUrl?: string;
+  storeName?: string | null;
+  websiteUrl?: string | null;
   logoUrl?: string | null;
-  contactEmail?: string;
-  contactPhone?: string;
-  gstin?: string;
-  fssaiNumber?: string;
-  sellerLegalName?: string;
-  sellerAddress?: string;
+  contactEmail?: string | null;
+  contactPhone?: string | null;
+  gstin?: string | null;
+  fssaiNumber?: string | null;
+  sellerLegalName?: string | null;
+  sellerAddress?: string | null;
   sellerState?: string | null;
   facebookUrl?: string | null;
   instagramUrl?: string | null;

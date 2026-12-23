@@ -195,7 +195,7 @@ export function ProductVariantSelector({
             <p className="text-xs font-semibold text-[#767676]">
               {lowStockCount !== null
                 ? "That is all we have of this size right now."
-                : `Maximum ${maxQuantity} per order.`}
+                : `Maximum ${maxQuantity} at a time.`}
             </p>
           ) : null}
         </div>
@@ -212,14 +212,14 @@ export function ProductVariantSelector({
           <AddToCartButton
             variantId={selectedVariant.id}
             quantity={effectiveQuantity}
-            className="flex h-12 flex-1 items-center justify-center gap-2 rounded-full bg-[#eff5ee] px-6 text-sm font-bold text-[#23403d] shadow-sm transition-colors hover:bg-[#c5dac2] disabled:opacity-60 sm:h-14"
+            className="flex h-12 items-center justify-center gap-2 rounded-full bg-[#eff5ee] px-6 text-sm font-bold text-[#23403d] shadow-sm transition-colors hover:bg-[#c5dac2] disabled:opacity-60 sm:h-14 sm:flex-1"
             label="Add to cart"
             icon={<ShoppingCart className="size-4 shrink-0" aria-hidden />}
           />
           <AddToCartButton
             variantId={selectedVariant.id}
             quantity={effectiveQuantity}
-            className="flex h-12 flex-1 items-center justify-center gap-2 rounded-full bg-[#23403d] px-6 text-sm font-bold text-white shadow-sm transition-colors hover:bg-[#ec6e55] disabled:opacity-60 sm:h-14"
+            className="flex h-12 items-center justify-center gap-2 rounded-full bg-[#23403d] px-6 text-sm font-bold text-white shadow-sm transition-colors hover:bg-[#ec6e55] disabled:opacity-60 sm:h-14 sm:flex-1"
             label="Buy now"
             icon={<Zap className="size-4 shrink-0" aria-hidden />}
             redirectTo="/checkout"

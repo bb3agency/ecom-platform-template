@@ -95,7 +95,7 @@ All settings panels are **mobile-optimized** for 375px viewports with 44px+ touc
 
 ## Storefront reviews
 
-When `FEATURE_REVIEWS_ENABLED=true` in backend `.env`:
+When reviews are switched on in Admin → Settings:
 
 | Surface | Source |
 | --- | --- |

@@ -5,11 +5,15 @@
  * Rules every admin list follows:
  * - Filters (and the page) are mirrored to the URL query string, replacing — not
  *   pushing — history entries, so a refresh, Back or a dashboard deep link
- *   (`/admin/orders?status=CONFIRMED`) lands on the same view.
+ *   (`/admin/orders?status=CONFIRMED`) lands on the same view. A link to the list
+ *   that is already open changes it too (`followListAddress`).
  * - Changing any filter returns to page 1 in the SAME state update, so there is
  *   never a fetch for "new filter, old page" (which used to flash wrong rows or
  *   an empty page 3).
  * - Only the latest request may write state (lib/request-sequence.ts).
+ * - A page that has become empty (its last row was approved, deleted, …) gives way
+ *   to the last page that still has rows (`pageToReturnTo`). The address keeps the page
+ *   it named until the next change.
  */
 import {
   coercePaginatedResponse,
@@ -27,7 +31,8 @@ export interface AdminListFilterSpec {
   allowed?: readonly string[];
   /**
    * Query-string key. Defaults to the filter's own name; `false` keeps the value
-   * local (free-text search, which would otherwise churn the URL per keystroke).
+   * local (a search box bound straight to the filter, which would otherwise churn the
+   * URL per keystroke).
    */
   param?: string | false;
 }
@@ -56,7 +61,7 @@ export function parsePageParam(value: string | null | undefined): number {
   return Number.isSafeInteger(page) && page >= 1 ? page : 1;
 }
 
-/** Initial query from `location.search` (or "" on the server). */
+/** The query an address stands for; local-only filters get their default. */
 export function readAdminListQuery<F extends AdminListFilters>(
   specs: AdminListFilterSpecs<F>,
   search: string,
@@ -123,6 +128,42 @@ export function writeAdminListQuery<F extends AdminListFilters>(
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
+// ── Following the address ───────────────────────────────────────────────────
+
+export interface AdminListAddressState<F extends AdminListFilters> {
+  query: AdminListQuery<F>;
+  /** The query string `query` was last matched with. */
+  search: string;
+  /** Query strings this list wrote itself and has not seen come back yet, oldest first. */
+  written: string[];
+}
+
+/**
+ * The state after the query string became `search`. The list's own write coming back
+ * changes nothing (the state may already be a step further). Any other address, from a
+ * link, Back or the date range, sets the filters and the page it names; filters that are
+ * not in the address stay. The query object is kept when it says the same, so nothing refetches.
+ */
+export function followListAddress<F extends AdminListFilters>(
+  state: AdminListAddressState<F>,
+  search: string,
+  specs: AdminListFilterSpecs<F>,
+  pageParam: string | false = ADMIN_LIST_PAGE_PARAM,
+): AdminListAddressState<F> {
+  if (search === state.search) return state;
+  const own = state.written.indexOf(search);
+  if (own >= 0) return { ...state, search, written: state.written.slice(own + 1) };
+
+  const query = readAdminListQuery(specs, search, pageParam);
+  for (const key of Object.keys(specs) as (keyof F & string)[]) {
+    if (paramFor(key, specs[key]) === null) query.filters[key] = state.query.filters[key];
+  }
+  const same =
+    query.page === state.query.page &&
+    Object.keys(specs).every((key) => query.filters[key] === state.query.filters[key]);
+  return { query: same ? state.query : query, search, written: [] };
+}
+
 // ── Loading / error / empty state ───────────────────────────────────────────
 
 export interface AdminListLoadState<T> {
@@ -152,24 +193,34 @@ export function adminListStatus<T>(state: AdminListLoadState<T>): AdminListStatu
   return "ready";
 }
 
+/** The page to show instead of `page` when it came back empty although the list has rows; else null. */
+export function pageToReturnTo(page: number, answer: PaginatedResponse<unknown>): number | null {
+  if (page <= 1 || answer.items.length > 0 || answer.meta.total <= 0) return null;
+  return Math.max(1, Math.min(page - 1, answer.meta.totalPages));
+}
+
 /**
  * Run one list request. Only the latest request (per `sequence`) may write
  * state: an older response — or an older failure — is dropped silently.
  * A failure clears `data` so the list never shows rows that don't match the
- * filters on screen.
+ * filters on screen. `leaves` is asked about each answer first: when it moves the list
+ * to another page it returns true, and the list goes on loading.
  */
 export async function runAdminListRequest<T>(
   sequence: RequestSequence,
   fetcher: () => Promise<unknown>,
   update: (patch: Partial<AdminListLoadState<T>>) => void,
   toErrorMessage: (err: unknown) => string,
+  leaves: (answer: PaginatedResponse<T>) => boolean = () => false,
 ): Promise<void> {
   const ticket = sequence.begin();
   update({ loading: true, error: null });
   try {
     const response = await fetcher();
     if (!sequence.isLatest(ticket)) return;
-    update({ data: coercePaginatedResponse<T>(response), loading: false });
+    const data = coercePaginatedResponse<T>(response);
+    if (leaves(data)) return;
+    update({ data, loading: false });
   } catch (err) {
     if (!sequence.isLatest(ticket)) return;
     update({ data: null, error: toErrorMessage(err), loading: false });

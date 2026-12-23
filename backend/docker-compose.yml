@@ -13,6 +13,8 @@ services:
       # Docker services are only used in production/VPS deployments.
       - NODE_ENV=production
       - OTEL_SERVICE_NAME=${CLIENT_ID:-ecom}-backend
+      # Set by scripts/vps-deploy.sh from PLATFORM_VERSION; reported by /health.
+      - BACKEND_CORE_VERSION=${BACKEND_CORE_VERSION:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -34,6 +36,8 @@ services:
     container_name: ${CLIENT_ID:-ecom}-workers
     restart: unless-stopped
     command: ["node", "bootstrap-workers.js"]
+    # A booking or refund that is running may finish; the workers end themselves after 30 s.
+    stop_grace_period: 40s
     extra_hosts:
       - "host.docker.internal:host-gateway"
     env_file: .env

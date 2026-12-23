@@ -7,6 +7,14 @@ import { resolveProductImageUrl } from "@/lib/media-url";
 import { cn } from "@/lib/utils";
 import { useCssVars } from "@/hooks/use-css-vars";
 
+const PLACEHOLDER_IMAGE = "/images/product-placeholder.svg";
+
+/** "/next.svg" is how the shared helpers say "no photo"; shoppers get the shop placeholder. */
+function galleryImageSrc(url: string | undefined): string {
+  const src = resolveProductImageUrl(url);
+  return src.endsWith("/next.svg") ? PLACEHOLDER_IMAGE : src;
+}
+
 interface ProductGalleryProps {
   images: Array<{ url: string; altText: string }>;
   productName: string;
@@ -28,7 +36,7 @@ export function ProductGallery({ images, productName }: ProductGalleryProps) {
   });
 
   const current = images[active] ?? images[0];
-  const currentSrc = resolveProductImageUrl(current?.url);
+  const currentSrc = galleryImageSrc(current?.url);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!zoomed) return;
@@ -95,7 +103,7 @@ export function ProductGallery({ images, productName }: ProductGalleryProps) {
               aria-pressed={idx === active}
             >
               <Image
-                src={resolveProductImageUrl(img.url)}
+                src={galleryImageSrc(img.url)}
                 alt={img.altText}
                 fill
                 className="object-contain p-2"

@@ -7,16 +7,21 @@ import {
   findMatchingSavedAddress,
   getCheckoutSubmitState,
   getPriceChangedItems,
+  getServiceUnavailableMessage,
   haveDeliveryTermsChanged,
   isOutcomeUnknownError,
   isPriceChangedError,
   isRetryableCheckoutError,
+  isValidCheckoutPhone,
+  normalizeCheckoutPhone,
+  pickAddressToPrefill,
   refreshAfterPriceChange,
   resolveCheckoutTotalPaise,
   resolveSubmitAttemptKeys,
   settleSubmitAttemptKeys,
   shouldRecheckDeliverySwitch,
   shouldRedirectPaymentToLogin,
+  shouldShowEmptyCart,
   type CheckoutSubmitStateInput,
 } from "@/lib/checkout-submit";
 import { getApiErrorMessage } from "@/lib/error-messages";
@@ -78,9 +83,50 @@ describe("submit idempotency keys", () => {
     expect(resolveSubmitAttemptKeys(first, otherFp, createKey).orderKey).not.toBe(first.orderKey);
   });
 
+  it("ages only the prepare key, counted from the first try", () => {
+    const createKey = counter();
+    const minute = 60_000;
+    let keys = resolveSubmitAttemptKeys(null, fp, createKey, 0);
+    const first = keys;
+    for (const at of [10, 20]) {
+      keys = resolveSubmitAttemptKeys(settleSubmitAttemptKeys(keys, timeout()), fp, createKey, at * minute);
+      expect(keys.prepareKey).toBe(first.prepareKey);
+    }
+    keys = resolveSubmitAttemptKeys(settleSubmitAttemptKeys(keys, timeout()), fp, createKey, 25 * minute);
+    expect(keys.prepareKey).not.toBe(first.prepareKey);
+    expect(keys.orderKey).toBe(first.orderKey);
+    const renewed = keys.prepareKey;
+    keys = resolveSubmitAttemptKeys(settleSubmitAttemptKeys(keys, timeout()), fp, createKey, 40 * minute);
+    expect(keys.prepareKey).toBe(renewed);
+  });
+
   it("fingerprints differ by payment mode", () => {
     const prepaid = buildCheckoutFingerprint({ paymentMode: "PREPAID", payload: { addressId: "addr_1" } });
     expect(prepaid).not.toBe(fp);
+  });
+
+  describe("after a coupon change on the same page", () => {
+    const payload = { addressId: "addr_1" };
+    const keysAfterTimeoutThen = (paymentMode: "PREPAID" | "COD", after: { couponId: string | null; totalPaise: number }) => {
+      const createKey = counter();
+      const before = buildCheckoutFingerprint({ paymentMode, payload, cart: { couponId: null, totalPaise: 100_000 } });
+      const first = resolveSubmitAttemptKeys(null, before, createKey);
+      const settled = settleSubmitAttemptKeys(first, timeout());
+      const next = buildCheckoutFingerprint({ paymentMode, payload, cart: after });
+      return { first, retry: resolveSubmitAttemptKeys(settled, next, createKey) };
+    };
+
+    it("starts a new prepaid attempt, so the amount charged is the one on screen", () => {
+      const changed = keysAfterTimeoutThen("PREPAID", { couponId: "c1", totalPaise: 90_000 });
+      expect(changed.retry.prepareKey).not.toBe(changed.first.prepareKey);
+      const same = keysAfterTimeoutThen("PREPAID", { couponId: null, totalPaise: 100_000 });
+      expect(same.retry.prepareKey).toBe(same.first.prepareKey);
+    });
+
+    it("keeps the COD key, whose first try may already have emptied the cart", () => {
+      const { first, retry } = keysAfterTimeoutThen("COD", { couponId: null, totalPaise: 0 });
+      expect(retry.orderKey).toBe(first.orderKey);
+    });
   });
 });
 
@@ -118,7 +164,6 @@ describe("getCheckoutSubmitState", () => {
     configAvailable: true,
     belowMinOrder: false,
     blockedLocalDelivery: false,
-    pendingConfirmation: false,
     pincodeComplete: true,
     shippingQuoteLoading: false,
     hasShippingQuote: true,
@@ -144,10 +189,6 @@ describe("getCheckoutSubmitState", () => {
     expect(
       getCheckoutSubmitState({ ...base, hasShippingQuote: false, paymentMode: "PREPAID" }).disabled,
     ).toBe(false);
-  });
-
-  it("blocks a new checkout while a captured payment awaits confirmation", () => {
-    expect(getCheckoutSubmitState({ ...base, pendingConfirmation: true }).disabled).toBe(true);
   });
 
   it("leaves an incomplete pincode to field validation", () => {
@@ -284,7 +325,6 @@ describe("delivery switched off", () => {
     configAvailable: true,
     belowMinOrder: false,
     blockedLocalDelivery: false,
-    pendingConfirmation: false,
     pincodeComplete: false,
     shippingQuoteLoading: false,
     hasShippingQuote: false,
@@ -305,7 +345,6 @@ describe("delivery switched off", () => {
     expect(getCheckoutSubmitState({ ...off, submitting: true }).disabled).toBe(true);
     expect(getCheckoutSubmitState({ ...off, configAvailable: false }).disabled).toBe(true);
     expect(getCheckoutSubmitState({ ...off, belowMinOrder: true }).disabled).toBe(true);
-    expect(getCheckoutSubmitState({ ...off, pendingConfirmation: true }).disabled).toBe(true);
   });
 
   it("waits for the quote again when the field is missing or true", () => {
@@ -392,5 +431,66 @@ describe("switch flipped while checkout is open", () => {
     await expect(refreshAfterPriceChange({ loadCart: async () => "cart", setCart, requote })).resolves.toBe(true);
     expect(setCart).toHaveBeenCalledWith("cart");
     expect(requote).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("empty cart", () => {
+  const empty = {
+    cartSynced: true,
+    itemCount: 0,
+    submitting: false,
+    pendingConfirmation: false,
+    outcomeUnknown: false,
+  };
+
+  it("replaces the form only for a cart the server confirmed as empty", () => {
+    expect(shouldShowEmptyCart(empty)).toBe(true);
+    expect(shouldShowEmptyCart({ ...empty, cartSynced: false })).toBe(false);
+    expect(shouldShowEmptyCart({ ...empty, itemCount: 1 })).toBe(false);
+  });
+
+  it("never hides a payment or an order the customer still has to follow up", () => {
+    expect(shouldShowEmptyCart({ ...empty, pendingConfirmation: true })).toBe(false);
+    expect(shouldShowEmptyCart({ ...empty, outcomeUnknown: true })).toBe(false);
+    expect(shouldShowEmptyCart({ ...empty, submitting: true })).toBe(false);
+  });
+});
+
+describe("payment service unavailable", () => {
+  it("suggests COD only when COD is offered", () => {
+    expect(getServiceUnavailableMessage({ deliveryEnabled: true, isCodEnabled: true })).toContain("COD");
+    expect(getServiceUnavailableMessage({ deliveryEnabled: true, isCodEnabled: false })).not.toContain("COD");
+    expect(getServiceUnavailableMessage({ deliveryEnabled: false, isCodEnabled: true })).not.toContain("COD");
+  });
+});
+
+describe("saved address prefill", () => {
+  const saved: { id: string; isDefault?: boolean }[] = [{ id: "a1" }, { id: "a2", isDefault: true }];
+
+  it("offers the default address, or the first one, on an untouched form", () => {
+    expect(pickAddressToPrefill(saved, false)?.id).toBe("a2");
+    expect(pickAddressToPrefill([saved[0]], false)?.id).toBe("a1");
+    expect(pickAddressToPrefill([], false)).toBeNull();
+  });
+
+  it("leaves the address alone once it was typed, picked or already filled in", () => {
+    expect(pickAddressToPrefill(saved, true)).toBeNull();
+  });
+});
+
+describe("checkout phone number", () => {
+  it("needs at least ten digits", () => {
+    for (const phone of ["98765 4321", "abcdefghij", "", "+91 98765"]) {
+      expect(isValidCheckoutPhone(phone)).toBe(false);
+    }
+    for (const phone of ["9876543210", "+91 98765 43210", "098765-43210"]) {
+      expect(isValidCheckoutPhone(phone)).toBe(true);
+    }
+    expect(isValidCheckoutPhone("9876543210987654")).toBe(false);
+  });
+
+  it("is sent in the spelling the address book accepts", () => {
+    expect(normalizeCheckoutPhone("+91 98765 43210")).toBe("+919876543210");
+    expect(normalizeCheckoutPhone(" 098765-43210 ")).toBe("09876543210");
   });
 });

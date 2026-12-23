@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { OrderStatus, PaymentProvider, PaymentStatus } from '@prisma/client';
+import { OrderStatus, PaymentStatus } from '@prisma/client';
 import type { FastifyInstance } from 'fastify';
 import { OrdersService } from './orders.service';
 
@@ -19,12 +19,7 @@ describe('OrdersService analytics producers', () => {
           })
         },
         payment: {
-          upsert: vi.fn().mockResolvedValue({
-            provider: PaymentProvider.RAZORPAY,
-            providerOrderId: 'rzp_order_1',
-            amount: 10000,
-            currency: 'INR'
-          })
+          create: vi.fn().mockResolvedValue({})
         }
       },
       queues: {

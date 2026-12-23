@@ -1,6 +1,7 @@
 import { OrderStatus, PaymentStatus, Prisma } from '@prisma/client';
 import type { FastifyInstance } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
+import { adminCancelOrderSchema } from './orders.schemas';
 import { buildRefundOwed } from './refund-owed';
 import { OrdersService } from './orders.service';
 
@@ -160,13 +161,12 @@ function build(
       updateMany: vi.fn(async () => ({ count: 1 })),
       findUnique: vi.fn(async () => ({ quantity: 5, lowStockThreshold: 0, lowStockAlerted: false }))
     },
-    inventoryAdjustment: { create: vi.fn(async () => ({ id: 'adj_1' })) },
+    inventoryAdjustment: { findUnique: async () => null, create: vi.fn(async () => ({ id: 'adj_1' })) },
     $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(db))
   };
-  const notify = vi.fn();
   const fastify = {
     prisma: db,
-    queues: { notifications: { add: notify } },
+    queues: {},
     log: { error: vi.fn(), warn: vi.fn(), info: vi.fn() },
     redis: null
   } as unknown as FastifyInstance;
@@ -179,7 +179,7 @@ function build(
   }) as never);
   vi.spyOn(service, 'adminGetOrderById').mockImplementation((async () => buildRefundOwed(view())) as never);
   const jobs = () => outbox.filter((row) => row.jobName === 'initiate-razorpay-refund');
-  return { service, db, payment, order, history, outbox, jobs, manual, notify };
+  return { service, db, payment, order, history, outbox, jobs, manual };
 }
 
 const upi = (amountPaise: number, reference = 'UTR1') => ({ amountPaise, method: 'UPI' as const, reference });
@@ -250,7 +250,7 @@ describe('a return on an order whose money is already accounted for', () => {
     // The customer is told what happens to the money.
     Object.assign(h.order, { user: { email: 'c@example.com', phone: null } });
     await h.service.adminUpdateReturnRequest('admin_1', 'rr_1', { status: 'REFUNDED' });
-    const sent = h.notify.mock.calls.at(-1)![1] as { data: { returnStatusLine: string } };
+    const sent = h.outbox.find((row) => row.jobName === 'send-primary')!.payload as { data: { returnStatusLine: string } };
     return { h, note: h.history.at(-1)!.note, line: sent.data.returnStatusLine };
   };
 
@@ -377,6 +377,29 @@ describe('adminUpdateOrderStatus refunds', () => {
     Object.assign(h.payment, { refundOwedPaise: 0, refundedAmountPaise: 500, status: 'PARTIALLY_REFUNDED' });
     await h.service.adminUpdateOrderStatus('order_1', refund(500));
     expect(new Set(h.jobs().map((job) => job.jobId)).size).toBe(2);
+  });
+
+  it('keeps what the admin typed with a refund or a cancellation in the history (JADM-7)', async () => {
+    const h = build();
+    await h.service.adminUpdateOrderStatus('order_1', { ...refund(500), note: 'One jar was broken [admin:admin_1]' });
+    expect(h.history.at(-1)!.note).toBe('Refund initiated (500 paise). One jar was broken [admin:admin_1]');
+
+    const cancelNote = async (reason?: string) => {
+      const c = build({ status: OrderStatus.CONFIRMED });
+      await c.service.adminCancelOrder('order_1', reason ? { reason } : undefined);
+      return c.history.find((row) => row.toStatus === 'CANCELLED')!.note;
+    };
+    expect(await cancelNote('Out of stock [admin:admin_1]')).toBe('Cancelled by admin: Out of stock [admin:admin_1]');
+    expect(await cancelNote('Cancelled by admin [admin:admin_1]')).toBe('Cancelled by admin [admin:admin_1]');
+    expect(await cancelNote()).toBe('Cancelled by admin');
+  });
+
+  it('an admin cancel always sends the whole remaining balance back (JREF-8)', async () => {
+    const h = build({ status: OrderStatus.CONFIRMED });
+    await h.service.adminCancelOrder('order_1', { reason: 'x', refundAmountPaise: 1 } as never);
+    expect(h.jobs()).toHaveLength(1);
+    expect(h.jobs()[0]!.payload).not.toHaveProperty('refundAmountPaise');
+    expect(adminCancelOrderSchema.body.properties).not.toHaveProperty('refundAmountPaise');
   });
 
   it('COD: records what is owed instead of pretending a gateway refund happened', async () => {

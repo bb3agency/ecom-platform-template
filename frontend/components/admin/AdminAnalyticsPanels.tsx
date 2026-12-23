@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { AdminPageHeader } from "@/components/admin/AdminPageHeader";
 import { AdminSection } from "@/components/admin/AdminSection";
+import { AdminPermissionGate } from "@/components/auth/AdminPermissionGate";
 import {
   AdminDashboardKpisPanel,
   AdminSalesChartPanel,
@@ -40,6 +41,7 @@ import { shippingProviderLabel } from "@/lib/shipping-provider-labels";
 import { saveFile } from "@/lib/authenticated-download";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { useAuthenticatedApi, useFileDownloader } from "@/hooks/use-authenticated-api";
+import { useRequestSequence } from "@/hooks/use-request-sequence";
 import { useAdminShell } from "@/contexts/admin-shell-context";
 import { CssVarBox } from "@/components/ui/CssVarBox";
 
@@ -57,6 +59,7 @@ export function AdminAnalyticsPageContent() {
   const handleExport = useCallback(async () => {
     if (exporting) return;
     setExporting(true);
+    setExportError(null);
     try {
       const { fromISO, toISO } = rangeToISO(range.from, range.to);
       const filename = `analytics-revenue-${range.from}-to-${range.to}.csv`;
@@ -84,6 +87,7 @@ export function AdminAnalyticsPageContent() {
         description="Revenue, funnel, category performance, inventory alerts, and notification delivery."
         range={range}
         onRangeChange={setRange}
+        canExport={canExport}
       />
       {exportError && (
         <div className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-2 text-sm text-destructive">
@@ -100,19 +104,23 @@ export function AdminAnalyticsPageContent() {
           </button>
         </div>
       )}
-      <AdminDashboardKpisPanel
-        from={range.from}
-        to={range.to}
-        trendLabel={trendLabel}
-      />
+      <AdminPermissionGate permission={ADMIN_PERMISSIONS.dashboardRead}>
+        <AdminDashboardKpisPanel
+          from={range.from}
+          to={range.to}
+          trendLabel={trendLabel}
+        />
+      </AdminPermissionGate>
       <AdminRevenueAnalyticsPanel from={range.from} to={range.to} />
       <AdminFunnelPanel from={range.from} to={range.to} />
       <AdminCategoryBreakdownPanel from={range.from} to={range.to} />
       <AdminInventoryAlertsPanel />
       {showShipments ? <AdminShippingProviderStatsPanel from={range.from} to={range.to} /> : null}
       <AdminNotificationStatsPanel from={range.from} to={range.to} />
-      <AdminSalesChartPanel from={range.from} to={range.to} />
-      <AdminTopProductsPanel from={range.from} to={range.to} />
+      <AdminPermissionGate permission={ADMIN_PERMISSIONS.dashboardRead}>
+        <AdminSalesChartPanel from={range.from} to={range.to} />
+        <AdminTopProductsPanel from={range.from} to={range.to} />
+      </AdminPermissionGate>
     </div>
   );
 }
@@ -129,7 +137,9 @@ function AdminRevenueAnalyticsPanel({
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<AdminAnalyticsRevenue | null>(null);
 
+  const requests = useRequestSequence();
   const load = useCallback(async () => {
+    const ticket = requests.begin();
     setLoading(true);
     setError(null);
     try {
@@ -140,13 +150,13 @@ function AdminRevenueAnalyticsPanel({
           to: toIsoDateRange(to, true),
         })}`,
       );
-      setData(response);
+      if (requests.isLatest(ticket)) setData(response);
     } catch (err) {
-      setError(getApiErrorMessage(err));
+      if (requests.isLatest(ticket)) setError(getApiErrorMessage(err));
     } finally {
-      setLoading(false);
+      if (requests.isLatest(ticket)) setLoading(false);
     }
-  }, [api, from, to]);
+  }, [api, from, to, requests]);
 
   useEffect(() => {
     void load();
@@ -193,7 +203,7 @@ function AdminRevenueAnalyticsPanel({
 }
 
 const FUNNEL_STEP_LABELS: Record<string, string> = {
-  PRODUCT_VIEW: "Product Views",
+  PRODUCT_VIEW: "Viewed a Product",
   ADD_TO_CART: "Added to Cart",
   CHECKOUT_STARTED: "Started Checkout",
   PAYMENT_INITIATED: "Began Payment",
@@ -224,7 +234,9 @@ function AdminFunnelPanel({ from, to }: { from: string; to: string }) {
       })}`,
     )
       .then((response) => {
-        if (!cancelled) setData(response);
+        if (cancelled) return;
+        setData(response);
+        setError(null);
       })
       .catch((err) => {
         if (!cancelled) setError(getApiErrorMessage(err));
@@ -335,7 +347,7 @@ function AdminFunnelPanel({ from, to }: { from: string; to: string }) {
           </div>
           <div className="h-10 w-px self-center bg-border" />
           <div className="text-center">
-            <p className="text-xs text-muted-foreground">Total purchases</p>
+            <p className="text-xs text-muted-foreground">Shoppers who bought</p>
             <p className="font-heading text-xl font-semibold tracking-tight text-success">
               {(steps.find((s) => s.eventType === "PURCHASE")?.count ?? 0).toLocaleString()}
             </p>
@@ -377,7 +389,9 @@ function AdminCategoryBreakdownPanel({
       })}`,
     )
       .then((response) => {
-        if (!cancelled) setData(response);
+        if (cancelled) return;
+        setData(response);
+        setError(null);
       })
       .catch((err) => {
         if (!cancelled) setError(getApiErrorMessage(err));
@@ -522,7 +536,9 @@ function AdminShippingProviderStatsPanel({
       })}`,
     )
       .then((response) => {
-        if (!cancelled) setData(response);
+        if (cancelled) return;
+        setData(response);
+        setError(null);
       })
       .catch((err) => {
         if (!cancelled) setError(getApiErrorMessage(err));
@@ -616,7 +632,9 @@ function AdminNotificationStatsPanel({
       })}`,
     )
       .then((response) => {
-        if (!cancelled) setData(response);
+        if (cancelled) return;
+        setData(response);
+        setError(null);
       })
       .catch((err) => {
         if (!cancelled) setError(getApiErrorMessage(err));

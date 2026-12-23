@@ -8,6 +8,7 @@ import {
   verifyAuditChain
 } from '@common/audit/audit-chain';
 import { createFakeAuditChainStore } from '@common/audit/audit-chain.fake';
+import { ResendAdapter } from '@modules/notifications/adapters/resend.adapter';
 import * as alertModule from '@modules/notifications/notification-failure-alert';
 import { SYSTEM_RESTART_CHANNEL } from '@common/restart/system-restart';
 
@@ -102,6 +103,34 @@ describe('cart-cleanup worker', () => {
     vi.unstubAllEnvs();
   });
 
+  it('the mail about a broken audit chain really goes out', async () => {
+    vi.stubEnv('JWT_SECRET', 'test-secret');
+    vi.stubEnv('RESEND_API_KEY', 're_key');
+    alertModule.resetTechnicalFailureAlertState();
+    const send = vi.spyOn(ResendAdapter.prototype, 'sendEmail').mockResolvedValue({ providerPayload: {} });
+    const prisma = {
+      auditChainHead: { findUnique: async () => null },
+      auditChainEntry: {
+        findFirst: async ({ where }: { where: { chain: string } }) => (where.chain === ADMIN_AUDIT_CHAIN ? { sequence: 4 } : null)
+      },
+      opsConfigSecret: { findMany: async () => [] },
+      opsUser: { findMany: async () => [{ email: 'ops@store.test' }] },
+      user: { findMany: async () => [] },
+      storeSettings: { findUnique: async () => null }
+    };
+    createCartCleanupWorker({}, { ...workerDeps, prisma: prisma as never });
+
+    await processor?.({ name: 'verify-audit-chains', data: {} });
+
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({ to: 'ops@store.test', data: expect.objectContaining({ template: 'AuditChainBroken' }) })
+    );
+    send.mockRestore();
+    alertModule.resetTechnicalFailureAlertState();
+    vi.unstubAllEnvs();
+  });
+
   describe('admin audit chain retention', () => {
     const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -142,7 +171,7 @@ describe('cart-cleanup worker', () => {
     });
 
     it('removes nothing from a chain that has been tampered with', async () => {
-      const alert = vi.spyOn(alertModule, 'sendTechnicalFailureAlert').mockResolvedValue(undefined);
+      const alert = vi.spyOn(alertModule, 'sendTechnicalFailureAlert').mockResolvedValue('sent');
       const store = await createAgedChain();
       store.entries[1]!.payload = '{"i":99}';
 
@@ -179,6 +208,7 @@ describe('cart-cleanup worker', () => {
     );
   });
 
+  // Which rows it keeps for longer is tested on Postgres: shipment-booking.integration.test.ts.
   it('purges published outbox messages older than 7 days', async () => {
     createCartCleanupWorker({}, workerDeps);
     outboxDeleteMany.mockResolvedValue({ count: 2 });
@@ -192,7 +222,10 @@ describe('cart-cleanup worker', () => {
       expect.objectContaining({
         where: expect.objectContaining({
           status: 'PUBLISHED',
-          createdAt: expect.objectContaining({ lt: expect.any(Date) })
+          OR: [
+            expect.objectContaining({ createdAt: { lt: expect.any(Date) } }),
+            { createdAt: { lt: expect.any(Date) } }
+          ]
         })
       })
     );
@@ -385,7 +418,7 @@ describe('cart-cleanup worker — scheduled-process-restart', () => {
     queueMocks = buildQueueMocks();
 
     sendProcessRestartAlertSpy = vi.spyOn(alertModule, 'sendProcessRestartAlert').mockResolvedValue(undefined);
-    sendTechnicalFailureAlertSpy = vi.spyOn(alertModule, 'sendTechnicalFailureAlert').mockResolvedValue(undefined);
+    sendTechnicalFailureAlertSpy = vi.spyOn(alertModule, 'sendTechnicalFailureAlert').mockResolvedValue('sent');
     exitSpy = vi.spyOn(process, 'exit').mockImplementation((_code?: string | number | null) => undefined as never);
   });
 
@@ -421,6 +454,21 @@ describe('cart-cleanup worker — scheduled-process-restart', () => {
     expect(sendTechnicalFailureAlertSpy).not.toHaveBeenCalledWith(
       expect.objectContaining({ template: 'ProcessRestartPaymentDrainTimeout' })
     );
+  });
+
+  // Each run ends the process, so a job that could not be marked as carried out would come back every time.
+  it.each([
+    [1, true],
+    [2, false]
+  ])('a restart that was cut off %i time(s) restarts again: %s (H8-1)', async (stalledCounter, restarts) => {
+    orderCount.mockResolvedValue(0);
+    createCartCleanupWorker({}, baseWorkerDeps());
+    const job = { name: 'scheduled-process-restart', id: 'job-1', stalledCounter, data: {}, updateData: vi.fn() };
+    const outcome = await processor?.(job).then(() => 'done', (error: Error) => error.name);
+
+    expect(outcome).toBe(restarts ? 'done' : 'UnrecoverableError');
+    expect(exitSpy).toHaveBeenCalledTimes(restarts ? 1 : 0);
+    expect(publishMock).toHaveBeenCalledTimes(restarts ? 1 : 0);
   });
 
   it('polls until PENDING_PAYMENT orders clear before proceeding', async () => {
@@ -645,12 +693,12 @@ describe('cart-cleanup worker — scheduled-process-restart', () => {
     expect(exitSpy).toHaveBeenCalledWith(0);
   });
 
-  it('resumes all queues BEFORE publishing the restart signal', async () => {
+  it('resumes all queues except refunds BEFORE publishing the restart signal', async () => {
     orderCount.mockResolvedValue(0);
     let publishCalledWithResumedQueues = false;
     publishMock.mockImplementation(async () => {
-      // At the moment publish is called, every drainable queue + outbox must
-      // already have been resumed. This guarantees the post-restart workers
+      // At the moment publish is called, every drainable queue + outbox except
+      // refunds must already have been resumed. This guarantees the post-restart workers
       // boot with queues in the resumed state and immediately start
       // processing the accumulated backlog.
       publishCalledWithResumedQueues =
@@ -659,7 +707,6 @@ describe('cart-cleanup worker — scheduled-process-restart', () => {
         resumeCallOrder.includes('orderProcessing') &&
         resumeCallOrder.includes('shipping') &&
         resumeCallOrder.includes('inventoryAlerts') &&
-        resumeCallOrder.includes('refunds') &&
         resumeCallOrder.includes('analytics') &&
         resumeCallOrder.includes('cartCleanup') &&
         resumeCallOrder.includes('reconciliation');
@@ -671,6 +718,9 @@ describe('cart-cleanup worker — scheduled-process-restart', () => {
     await processor?.({ name: 'scheduled-process-restart', id: 'job-resume', data: {} });
 
     expect(publishCalledWithResumedQueues).toBe(true);
+    // No refund may start just before the process exits; the worker resumes it at boot.
+    expect(queueMocks.refunds.pause).toHaveBeenCalled();
+    expect(queueMocks.refunds.resume).not.toHaveBeenCalled();
     // dead-letter is intentionally NOT touched.
     expect(queueMocks.deadLetter.pause).not.toHaveBeenCalled();
     expect(queueMocks.deadLetter.resume).not.toHaveBeenCalled();

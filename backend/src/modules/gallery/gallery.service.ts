@@ -224,10 +224,15 @@ export class GalleryService {
     if (!existing) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Gallery image not found', 404);
     }
-    if (existing.imageUrl && isHostedGalleryImageUrl(existing.imageUrl)) {
-      await deleteHostedProductImage(existing.imageUrl);
-    }
     await this.fastify.prisma.galleryImage.delete({ where: { id } });
+    // Only once the row is gone. A file that cannot be removed is a leftover, not a failed delete.
+    if (existing.imageUrl && isHostedGalleryImageUrl(existing.imageUrl)) {
+      try {
+        await deleteHostedProductImage(existing.imageUrl);
+      } catch (error) {
+        this.fastify.log.error({ err: error, galleryImageId: id, url: existing.imageUrl }, 'Failed to delete the file of a deleted gallery image');
+      }
+    }
     return { message: 'Gallery image deleted' };
   }
 
@@ -242,12 +247,11 @@ export class GalleryService {
     }
 
     await this.fastify.prisma.$transaction(
-      orderedIds.map((id, index) =>
-        this.fastify.prisma.galleryImage.update({
-          where: { id },
-          data: { sortOrder: index }
-        })
-      )
+      // Always in the same order, so that two requests at the same moment wait instead of deadlocking.
+      orderedIds
+        .map((id, sortOrder) => ({ id, sortOrder }))
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map(({ id, sortOrder }) => this.fastify.prisma.galleryImage.update({ where: { id }, data: { sortOrder } }))
     );
     return this.adminList();
   }

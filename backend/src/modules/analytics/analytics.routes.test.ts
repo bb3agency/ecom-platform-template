@@ -15,6 +15,7 @@ vi.mock('@common/reliability/load-shed.guard', () => ({
 }));
 
 const analyticsServiceState = vi.hoisted(() => ({
+  recordEvent: vi.fn(async () => ({ ok: true })),
   getRevenue: vi.fn(async () => ({ granularity: 'day', points: [] })),
   exportRevenueCsv: vi.fn(async () => '"bucket","ordersCount","revenuePaise"'),
   getFunnel: vi.fn(async () => ({ steps: [] })),
@@ -55,6 +56,7 @@ const analyticsServiceState = vi.hoisted(() => ({
 
 vi.mock('./analytics.service', () => {
   class MockAnalyticsService {
+    recordEvent = analyticsServiceState.recordEvent;
     getRevenue = analyticsServiceState.getRevenue;
     exportRevenueCsv = analyticsServiceState.exportRevenueCsv;
     getFunnel = analyticsServiceState.getFunnel;
@@ -172,5 +174,40 @@ describe('analytics routes', () => {
     expect((inboxFailuresList?.schema as { response?: Record<number, unknown> }).response?.[200]).toBeDefined();
 
     await app.close();
+  });
+
+  describe('POST /api/v1/analytics/event', () => {
+    async function send(payload: Record<string, unknown>, tokenSubject?: string) {
+      const app = Fastify();
+      app.decorateRequest('jwtVerify', async function (this: { user?: unknown }) {
+        if (!tokenSubject) throw new Error('No Authorization was found');
+        this.user = { sub: tokenSubject };
+      } as never);
+      await registerAnalyticsRoutes(app);
+      const response = await app.inject({ method: 'POST', url: '/api/v1/analytics/event', payload });
+      await app.close();
+      return response;
+    }
+
+    it('accepts the largest event the storefront sends: a product view with a 200-character name', async () => {
+      const payload = { productId: 'b7e6a1f0-3c52-4d0b-9f7e-2a1c5d8e9f00', productName: '\u{1F33F}'.repeat(200) };
+      const response = await send({ eventType: 'PRODUCT_VIEW', sessionId: 'c0a8f3de-1b77-4c55-8a53-6f2f0f6f1d11', payload });
+      expect(response.statusCode).toBe(201);
+      expect(analyticsServiceState.recordEvent).toHaveBeenCalledWith(expect.objectContaining({ payload }));
+    });
+
+    it('event size', async () => {
+      const response = await send({ eventType: 'SEARCH', sessionId: 's1', payload: { q: 'x'.repeat(20_000) } });
+      expect(response.statusCode).toBe(413);
+      expect(analyticsServiceState.recordEvent).not.toHaveBeenCalled();
+    });
+
+    it('event user', async () => {
+      const event = { eventType: 'PURCHASE', sessionId: 's1' };
+      expect((await send({ ...event, userId: 'user_body' })).statusCode).toBe(201);
+      expect(analyticsServiceState.recordEvent).toHaveBeenLastCalledWith(event);
+      await send({ ...event, userId: 'user_body' }, 'user_token');
+      expect(analyticsServiceState.recordEvent).toHaveBeenLastCalledWith({ ...event, userId: 'user_token' });
+    });
   });
 });

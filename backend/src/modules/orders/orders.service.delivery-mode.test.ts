@@ -85,9 +85,14 @@ function harness(options: {
       }
     },
     $executeRaw: async () => undefined,
+    $queryRaw: async () => [],
     address: { findFirst: async () => null },
     cart: { findFirst: async () => cart, update: async () => undefined },
-    cartItem: { update: async () => undefined, updateMany: async () => undefined, deleteMany: async () => undefined },
+    cartItem: { update: async () => undefined, updateMany: async () => undefined, deleteMany: async () => ({ count: cart.items.length }) },
+    inventory: {
+      findUnique: async () => ({ quantity: 10 }),
+      findMany: async () => [{ variantId: 'variant_1', quantity: 10 }]
+    },
     cartReservation: { aggregate: async () => ({ _sum: { quantity: 0 } }), updateMany: async () => undefined, upsert: async () => undefined },
     storeSettings: {
       findUnique: async () => ({
@@ -214,6 +219,35 @@ describe('new checkouts follow the live switch', () => {
     expect(localQuote).not.toHaveBeenCalled();
     // Inventory, email and invoice still run off the same confirmation job.
     expect(h.outbox.map((row) => row['jobName'])).toContain('process-order-update');
+  });
+
+  it.each([
+    [19901, 99],
+    [20000, 0]
+  ])('a coupon of %i paise leaves %i to pay online, which is refused before the gateway is called', async (value) => {
+    const h = harness({
+      deliveryEnabled: false,
+      coupon: {
+        id: 'coupon_flat',
+        code: 'FLAT',
+        type: CouponType.FLAT_AMOUNT_OFF,
+        value,
+        isActive: true,
+        validFrom: new Date(0),
+        validUntil: null,
+        minOrderPaise: 0,
+        maxUsesTotal: null,
+        maxUsesPerUser: null,
+        usesCount: 0
+      }
+    });
+    await expect(h.service.prepareCheckout('user_1', { shippingAddress: ADDRESS })).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+      statusCode: 400,
+      message: expect.stringContaining('₹1')
+    });
+    expect(h.razorpayCreateOrder).not.toHaveBeenCalled();
+    expect(h.redisStore.size).toBe(0);
   });
 
   it('off: COD is refused with a stable code and nothing is written', async () => {
