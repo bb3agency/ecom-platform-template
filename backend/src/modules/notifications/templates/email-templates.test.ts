@@ -65,6 +65,25 @@ describe('renderNotificationEmail', () => {
     expect(rendered.html).toContain('never ask you for it');
   });
 
+  it('says that a code is for changing the account, not for signing in (N6-3)', async () => {
+    const data = { otp: '654321', storeName: 'Acme Shop' };
+    const change = await renderNotificationEmail('CustomerOtpVerification', {
+      ...data,
+      purpose: 'identifier-change',
+      expiresInMinutes: 10
+    });
+    expect(change.subject).toBe('Your code to confirm a change to your Acme Shop account');
+    expect(change.html).toContain('654321');
+    expect(change.html).toContain('change the email address or phone number');
+    expect(change.html).toContain('10 minutes');
+    expect(change.html).toContain('If you did not ask for this change');
+    expect(change.html).not.toMatch(/sign-in|Welcome back|5 minutes/);
+
+    const signIn = await renderNotificationEmail('CustomerOtpVerification', data);
+    expect(signIn.subject).toBe('Your sign-in code for Acme Shop');
+    expect(signIn.html).toContain('complete your sign-in. The code expires in 5 minutes.');
+  });
+
   it('renders CustomerOtpVerification with Our Store fallback when storeName is missing', async () => {
     const rendered = await renderNotificationEmail('CustomerOtpVerification', {
       otp: '111222'
@@ -104,7 +123,84 @@ describe('renderNotificationEmail', () => {
     expect(rendered.subject).toContain('merchant admin setup invite');
     expect(rendered.html).toContain('merchant@example.com');
     expect(rendered.html).toContain('/admin/setup?token=abc');
-    expect(rendered.html).toContain('2026-05-13T00:00:00.000Z');
+    expect(rendered.html).toMatch(/13 May 2026, 5:30 am \(IST\)/);
+  });
+
+  it.each(['AdminInviteSetup', 'OpsInviteSetup', 'OpsActionOtp'])('shows the %s expiry in Indian time', async (template) => {
+    const { html } = await renderNotificationEmail(template, { expiresAt: '2026-12-22T19:00:00.000Z' });
+    expect(html).toMatch(/23 Dec 2026, 12:30 am \(IST\)/);
+    expect(html).not.toContain('2026-12-22T19:00');
+    expect((await renderNotificationEmail(template, {})).html).toContain('N/A');
+  });
+
+  it('states the 5 minutes an admin sign-in code is really valid', async () => {
+    const { html } = await renderNotificationEmail('OtpVerification', { otp: '123456' });
+    expect(html).toContain('valid for 5 minutes');
+    expect(html).not.toContain('10 minutes');
+  });
+
+  it('renders FailedDelivery with the order and the AWB', async () => {
+    const rendered = await renderNotificationEmail('FailedDelivery', { orderId: 'uuid', orderNumber: 'ORD-7', awb: 'AWB-7' });
+    expect(rendered.subject).toBe('We could not deliver your order ORD-7');
+    expect(rendered.html).toContain('ORD-7');
+    expect(rendered.html).toContain('AWB-7');
+  });
+
+  it('says in the REFUNDED return email what really happened to the money', async () => {
+    const line = 'return accepted — our team will contact you shortly to arrange your refund';
+    const byHand = await renderNotificationEmail('ReturnRequestUpdate', {
+      orderNumber: 'ORD-1',
+      returnStatus: 'REFUNDED',
+      returnStatusLine: line
+    });
+    expect(byHand.html).toContain('Return accepted — our team will contact you shortly to arrange your refund.');
+    const withoutLine = await renderNotificationEmail('ReturnRequestUpdate', { orderNumber: 'ORD-1', returnStatus: 'REFUNDED' });
+    for (const { html } of [byHand, withoutLine]) {
+      expect(html).toContain('Return completed');
+      expect(html).not.toMatch(/has been processed|refund processed|business days/i);
+    }
+  });
+
+  it.each([
+    ['ReturnRequestUpdate', { returnStatus: 'APPROVED', note: "O'Brien & Sons" }],
+    ['AdminNewOrder', { customerName: "O'Brien & Sons" }],
+    ['AdminLocalOrder', { customerName: 'A', deliveryAddress: "O'Brien & Sons" }],
+    ['CustomerOtpVerification', { storeName: "O'Brien & Sons" }],
+    ['LowStockAlert', { items: [{ sku: "O'Brien & Sons", quantity: 1, lowStockThreshold: 2 }] }],
+    ['NotificationDeliveryFailure', { errorMessage: "O'Brien & Sons" }],
+    ['OpsActionOtp', { action: "O'Brien & Sons" }],
+    ['ProcessRestartAlert', { clientName: "O'Brien & Sons" }]
+  ])('escapes a name or note in %s once, so it reads as it was typed', async (template, data) => {
+    const { html } = await renderNotificationEmail(template, data);
+    expect(html).toContain('O&#x27;Brien &amp; Sons');
+    expect(html).not.toMatch(/&amp;(#|amp;|lt;|gt;|quot;)/);
+  });
+
+  it.each([
+    ['initiate-razorpay-refund', 'Razorpay Dashboard', 'can be replayed'],
+    ['create-shipment', 'can be replayed', 'Retry refund']
+  ])('tells staff what they can really do about a lost %s job (H8-1)', async (jobName, says, saysNot) => {
+    const { html } = await renderNotificationEmail('NotificationDeliveryFailure', { jobName, terminalFailure: true });
+    expect(html).toContain(says);
+    expect(html).not.toContain(saysNot);
+  });
+
+  it('writes the restart time as a date in Indian time', async () => {
+    const { html } = await renderNotificationEmail('ProcessRestartAlert', { scheduledFor: '2026-12-22T09:15:00.000Z' });
+    expect(html).toContain('22 Dec 2026');
+    expect(html).toContain('2:45');
+    expect(html).not.toContain('2026-12-22T');
+  });
+
+  it('keeps markup in a customer value as plain text', async () => {
+    const { html } = await renderNotificationEmail('ReturnRequestUpdate', { returnStatus: 'REJECTED', note: '<b>x</b>' });
+    expect(html).toContain('&lt;b&gt;x&lt;/b&gt;');
+    expect(html).not.toContain('<b>x</b>');
+  });
+
+  it('writes the store name in the subject as it was typed', async () => {
+    const { subject } = await renderNotificationEmail('CustomerOtpVerification', { otp: '1', storeName: 'Fresh & Co' });
+    expect(subject).toBe('Your sign-in code for Fresh & Co');
   });
 
   it('renders LowStockAlert with sku rows in body', async () => {

@@ -26,6 +26,7 @@ import { formatOpsDateTime, formatOpsRelativeExpiry } from "@/lib/ops-format";
 import { getApiErrorMessageWithHint } from "@/lib/error-messages";
 import { runLatest } from "@/lib/request-sequence";
 import { useRequestSequence } from "@/hooks/use-request-sequence";
+import { getServerClockOffsetMs } from "@/lib/server-clock";
 import { INVITE_STATUS_LABELS, inviteStatusTone } from "@/lib/ops-status-maps";
 import {
   cleanupExpiredAdminInvitesClient,
@@ -44,17 +45,19 @@ type InviteRow = OpsInviteListItem | AdminInviteListItem;
 
 const REVOKABLE = new Set<InviteRow["status"]>(["CREATED", "EMAIL_SENT"]);
 
-function isOpen(row: InviteRow): boolean {
-  return REVOKABLE.has(row.status) && new Date(row.expiresAt).getTime() > Date.now();
+const serverNow = (offsetMs: number) => Date.now() + offsetMs;
+
+function isOpen(row: InviteRow, now: number): boolean {
+  return REVOKABLE.has(row.status) && new Date(row.expiresAt).getTime() > now;
 }
 
-function statusLabel(row: InviteRow): string {
-  if (REVOKABLE.has(row.status) && new Date(row.expiresAt).getTime() <= Date.now()) return "Expired";
+function statusLabel(row: InviteRow, now: number): string {
+  if (REVOKABLE.has(row.status) && !isOpen(row, now)) return "Expired";
   return INVITE_STATUS_LABELS[row.status];
 }
 
-function statusTone(row: InviteRow) {
-  return statusLabel(row) === "Expired" ? "neutral" : inviteStatusTone(row.status);
+function statusTone(row: InviteRow, now: number) {
+  return statusLabel(row, now) === "Expired" ? "neutral" : inviteStatusTone(row.status);
 }
 
 interface OpsInvitesPanelProps {
@@ -73,6 +76,19 @@ export function OpsInvitesPanel({ initialInvite = null }: OpsInvitesPanelProps) 
   const [formOpen, setFormOpen] = useState<InviteKind | null>(canWrite ? initialInvite : null);
   const [revoke, setRevoke] = useState<{ kind: InviteKind; row: InviteRow } | null>(null);
   const [cleaning, setCleaning] = useState(false);
+
+  // Expiry times are server times, so they are compared with the server clock.
+  const [clockOffsetMs, setClockOffsetMs] = useState(0);
+  const now = serverNow(clockOffsetMs);
+  useEffect(() => {
+    let active = true;
+    void getServerClockOffsetMs().then((offsetMs) => {
+      if (active) setClockOffsetMs(offsetMs);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const sequence = useRequestSequence();
   const load = useCallback(async () => {
@@ -129,17 +145,17 @@ export function OpsInvitesPanel({ initialInvite = null }: OpsInvitesPanelProps) 
       {
         key: "status",
         header: "Status",
-        cell: (row) => <StatusDot tone={statusTone(row)}>{statusLabel(row)}</StatusDot>,
+        cell: (row) => <StatusDot tone={statusTone(row, now)}>{statusLabel(row, now)}</StatusDot>,
       },
       {
         key: "expires",
         header: "When",
         cell: (row) =>
-          isOpen(row) ? (
-            <span title={formatOpsDateTime(row.expiresAt)}>{formatOpsRelativeExpiry(row.expiresAt)}</span>
+          isOpen(row, now) ? (
+            <span title={formatOpsDateTime(row.expiresAt)}>{formatOpsRelativeExpiry(row.expiresAt, now)}</span>
           ) : (
             <span className="text-muted-foreground" title={formatOpsDateTime(row.createdAt)}>
-              Sent {formatRelativeTime(row.createdAt)}
+              Sent {formatRelativeTime(row.createdAt, now)}
             </span>
           ),
       },
@@ -166,7 +182,7 @@ export function OpsInvitesPanel({ initialInvite = null }: OpsInvitesPanelProps) 
               align: "right" as const,
               hideOnMobile: true,
               cell: (row: InviteRow) =>
-                isOpen(row) ? (
+                isOpen(row, now) ? (
                   <Button type="button" variant="ghost" size="sm" className="text-destructive" onClick={() => setRevoke({ kind, row })}>
                     Revoke
                   </Button>
@@ -202,7 +218,7 @@ export function OpsInvitesPanel({ initialInvite = null }: OpsInvitesPanelProps) 
           mobileTitle={(row) => (
             <div className="flex min-w-0 items-center justify-between gap-3">
               <OpsPersonCell name={row.inviteName} email={row.inviteEmail} />
-              {canWrite && isOpen(row) ? (
+              {canWrite && isOpen(row, now) ? (
                 <Button
                   type="button"
                   variant="outline"
@@ -227,8 +243,8 @@ export function OpsInvitesPanel({ initialInvite = null }: OpsInvitesPanelProps) 
     );
   }
 
-  const openOps = opsItems.filter(isOpen).length;
-  const openAdmins = adminItems.filter(isOpen).length;
+  const openOps = opsItems.filter((row) => isOpen(row, now)).length;
+  const openAdmins = adminItems.filter((row) => isOpen(row, now)).length;
 
   return (
     <ConsolePage>
@@ -324,7 +340,7 @@ export function OpsInvitesPanel({ initialInvite = null }: OpsInvitesPanelProps) 
             items={[
               { label: "Invitee", value: `${revoke.row.inviteName} (${revoke.row.inviteEmail})`, wide: true },
               { label: "Type", value: revoke.kind === "operator" ? "Operator" : "Merchant admin" },
-              { label: "Expires", value: formatOpsRelativeExpiry(revoke.row.expiresAt) },
+              { label: "Expires", value: formatOpsRelativeExpiry(revoke.row.expiresAt, now) },
             ]}
           />
         ) : null}

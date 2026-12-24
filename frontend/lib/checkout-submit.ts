@@ -2,6 +2,7 @@ import { ApiError } from "@/lib/api";
 import { sameDeliveryTerms, type DeliveryTerms } from "@/lib/delivery-mode";
 import { createIdempotencyKey } from "@/lib/idempotency";
 import type { CheckoutPaymentMode } from "@/lib/orders-api";
+import type { Cart } from "@/types/cart";
 
 /**
  * Pure checkout-submit logic, kept out of CheckoutForm so it is unit-testable:
@@ -97,6 +98,17 @@ export function getPriceChangedItems(error: unknown): PriceChangedItem[] {
   });
 }
 
+/** Whether the cart on the server still has the lines, prices, coupon and total on screen. */
+export function isSameCart(shown: Cart | null, current: Cart): boolean {
+  const identity = (cart: Cart | null) =>
+    JSON.stringify([
+      (cart?.items ?? []).map((item) => `${item.variantId}:${item.quantity}:${item.priceSnapshot}`).sort(),
+      cart?.coupon?.id ?? null,
+      cart?.total ?? 0,
+    ]);
+  return identity(shown) === identity(current);
+}
+
 export interface RefreshAfterPriceChangeDeps<TCart> {
   /** Reloads the (already re-priced) cart from the backend. */
   loadCart: () => Promise<TCart>;
@@ -133,6 +145,8 @@ export interface SubmitAttemptKeys {
   fingerprint: string;
   orderKey: string;
   prepareKey: string;
+  /** When `prepareKey` was made. */
+  prepareKeyAtMs: number;
   /** Set after a retryable failure: the next identical submit replays these keys. */
   reusable: boolean;
   /** An earlier try with these keys may have gone through. */
@@ -140,20 +154,33 @@ export interface SubmitAttemptKeys {
 }
 
 /**
+ * A prepared online payment can be paid for 30 minutes, and repeating its key returns that same
+ * one. From this age on the next try prepares a new one, leaving time to pay it.
+ */
+const PREPARE_KEY_MAX_AGE_MS = 25 * 60_000;
+
+/**
  * Keys for this submit. Reuses the previous keys only when the previous attempt
  * failed retryably AND the payload is identical — so a retry after a timeout
  * replays the original order instead of creating a second one (or failing with
- * "Cart is empty" because the first one already consumed the cart).
+ * "Cart is empty" because the first one already consumed the cart). The order key never ages:
+ * its first try may have placed the order.
  */
 export function resolveSubmitAttemptKeys(
   previous: SubmitAttemptKeys | null,
   fingerprint: string,
   createKey: () => string = createIdempotencyKey,
+  nowMs: number = Date.now(),
 ): SubmitAttemptKeys {
   if (previous && previous.reusable && previous.fingerprint === fingerprint) {
-    return { ...previous, reusable: false };
+    const expired = nowMs - previous.prepareKeyAtMs >= PREPARE_KEY_MAX_AGE_MS;
+    return {
+      ...previous,
+      reusable: false,
+      ...(expired ? { prepareKey: createKey(), prepareKeyAtMs: nowMs } : {}),
+    };
   }
-  return { fingerprint, orderKey: createKey(), prepareKey: createKey(), reusable: false };
+  return { fingerprint, orderKey: createKey(), prepareKey: createKey(), prepareKeyAtMs: nowMs, reusable: false };
 }
 
 /** After a failure: keep the keys for an identical retry only if it was retryable. */
@@ -169,15 +196,18 @@ export interface CheckoutFingerprintInput {
   paymentMode: CheckoutPaymentMode;
   /** The exact request body — the backend rejects a reused key with a different body. */
   payload: unknown;
+  /** The coupon and total on screen. Not part of the body, but they decide what is charged. */
+  cart?: { couponId: string | null; totalPaise: number };
 }
 
 /**
- * Identity of a checkout attempt. Deliberately excludes the local cart: after a
+ * Identity of a checkout attempt. For PREPAID it includes the coupon and total: a replay would
+ * return the amount from before the change. For COD the cart is deliberately left out: after a
  * timed-out COD order the backend has already emptied the cart, and a cart
  * resync must not turn the customer's retry into a new key (→ "Cart is empty").
  */
-export function buildCheckoutFingerprint({ paymentMode, payload }: CheckoutFingerprintInput): string {
-  return JSON.stringify({ paymentMode, payload });
+export function buildCheckoutFingerprint({ paymentMode, payload, cart }: CheckoutFingerprintInput): string {
+  return JSON.stringify({ paymentMode, payload, ...(paymentMode === "PREPAID" ? { cart } : {}) });
 }
 
 // ── Prepaid confirmation retry ───────────────────────────────────────────────
@@ -228,8 +258,6 @@ export interface CheckoutSubmitStateInput {
   configAvailable: boolean;
   belowMinOrder: boolean;
   blockedLocalDelivery: boolean;
-  /** A captured Razorpay payment is waiting for order confirmation. */
-  pendingConfirmation: boolean;
   pincodeComplete: boolean;
   shippingQuoteLoading: boolean;
   /** A delivery quote exists for the CURRENT pincode + payment mode. */
@@ -260,7 +288,6 @@ export function getCheckoutSubmitState(input: CheckoutSubmitStateInput): Checkou
     shortLabel,
   });
 
-  if (input.pendingConfirmation) return blocked("Payment received. Confirm your order below", "Confirm below");
   if (input.submitting) return blocked("Processing…");
   if (!input.configAvailable) return blocked("Store settings unavailable", "Unavailable");
   if (input.belowMinOrder) return blocked("Minimum order not met");
@@ -279,6 +306,76 @@ export function getCheckoutSubmitState(input: CheckoutSubmitStateInput): Checkou
     label: input.paymentMode === "COD" ? "Place Order — Cash on Delivery" : "Place Order — Pay Online",
     shortLabel: "Place order",
   };
+}
+
+// ── Empty cart ───────────────────────────────────────────────────────────────
+
+export interface EmptyCartInput {
+  /** False while the lines are last session's snapshot and the server has not answered yet. */
+  cartSynced: boolean;
+  itemCount: number;
+  submitting: boolean;
+  pendingConfirmation: boolean;
+  /** An order may have gone through without an answer: its message and retry must stay. */
+  outcomeUnknown: boolean;
+}
+
+/** Whether checkout has nothing to sell and shows "Your cart is empty" instead of the form. */
+export function shouldShowEmptyCart(input: EmptyCartInput): boolean {
+  if (input.submitting || input.pendingConfirmation || input.outcomeUnknown) return false;
+  return input.cartSynced && input.itemCount === 0;
+}
+
+// ── Error copy ───────────────────────────────────────────────────────────────
+
+/** The cart was changed elsewhere (another tab or device) while checkout was open. */
+export const CART_CHANGED_MESSAGE =
+  "Your cart has changed since this page was opened. Please review the items and the total, then place your order.";
+/** The cart was changed or emptied by another order: 409 CONFLICT, or found just before ordering. */
+export const CART_CONFLICT_MESSAGE =
+  "Your cart was changed or already ordered, for example in another tab. Check your orders before trying again.";
+
+/** CONFIG_NOT_READY / INTERNAL_ERROR on submit. COD is suggested only where it is offered. */
+export function getServiceUnavailableMessage({
+  deliveryEnabled,
+  isCodEnabled,
+}: {
+  deliveryEnabled: boolean;
+  isCodEnabled: boolean;
+}): string {
+  if (deliveryEnabled && isCodEnabled) {
+    return "Our payment or delivery service is temporarily unavailable. Please try COD, or contact us to complete your order.";
+  }
+  const service = deliveryEnabled ? "payment or delivery service" : "payment service";
+  return `Our ${service} is temporarily unavailable. Please try again in a few minutes, or contact us to complete your order.`;
+}
+
+// ── Phone number ─────────────────────────────────────────────────────────────
+
+/** Spaces, dashes and brackets are fine to type; couriers need at least ten digits. */
+export function isValidCheckoutPhone(phone: string): boolean {
+  const digits = phone.replace(/\D/g, "").length;
+  return digits >= 10 && digits <= 15;
+}
+
+/** Digits with an optional leading "+", the only spelling the address book accepts. */
+export function normalizeCheckoutPhone(phone: string): string {
+  return (phone.trim().startsWith("+") ? "+" : "") + phone.replace(/\D/g, "");
+}
+
+// ── Saved addresses ──────────────────────────────────────────────────────────
+
+/**
+ * The saved address to fill the form with. `addressSettled` is true once the customer typed or
+ * picked an address, or one was already filled in: reloading the saved list later (the access
+ * token is renewed every few minutes) must not change where the order goes.
+ */
+export function pickAddressToPrefill<T extends { isDefault?: boolean }>(
+  saved: readonly T[],
+  addressSettled: boolean,
+): T | null {
+  if (addressSettled) return null;
+  return saved.find((address) => address.isDefault) ?? saved[0] ?? null;
 }
 
 // ── Saved-address de-duplication ─────────────────────────────────────────────
@@ -442,4 +539,28 @@ export function shouldRecheckDeliverySwitch(error: unknown): boolean {
     error.status !== 401 &&
     error.status !== 408
   );
+}
+
+// ── Sold-out line ────────────────────────────────────────────────────────────
+
+/** Names the cart line that is short, or null when the server did not say which one it is. */
+export function getSoldOutMessage(error: unknown): string | null {
+  if (!(error instanceof ApiError) || error.code !== "INSUFFICIENT_STOCK") return null;
+  const details = (error.details ?? {}) as {
+    productName?: unknown;
+    variantName?: unknown;
+    availableQuantity?: unknown;
+  };
+  if (typeof details.productName !== "string" || !details.productName) return null;
+  const item =
+    typeof details.variantName === "string" && details.variantName
+      ? `${details.productName} (${details.variantName})`
+      : details.productName;
+  const left = details.availableQuantity;
+  if (typeof left !== "number") {
+    return `There is not enough stock of ${item}. Change or remove it in your cart, then try again.`;
+  }
+  return left > 0
+    ? `Only ${left} of ${item} can be ordered right now. Change the quantity in your cart, then try again.`
+    : `${item} is sold out. Remove it from your cart, then try again.`;
 }

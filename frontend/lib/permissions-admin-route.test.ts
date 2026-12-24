@@ -19,8 +19,9 @@ describe("admin route permissions", () => {
     expect(canViewAdminPath(inventoryOnly, "/admin/inventory")).toBe(true);
   });
 
-  it("allows dashboard for inventory staff via prefix rule", () => {
-    expect(canViewAdminPath(inventoryOnly, "/admin")).toBe(true);
+  it("opens the dashboard with dashboard:read, which its API routes need", () => {
+    expect(canViewAdminPath(inventoryOnly, "/admin")).toBe(false);
+    expect(canViewAdminPath({ role: "STAFF", permissions: ["dashboard:read"] }, "/admin")).toBe(true);
   });
 
   const categoriesOnly = {
@@ -41,8 +42,8 @@ describe("admin route permissions", () => {
     expect(canViewAdminPath(categoriesOnly, "/admin/products")).toBe(false);
   });
 
-  it("allows dashboard for categories-only staff", () => {
-    expect(canViewAdminPath(categoriesOnly, "/admin")).toBe(true);
+  it("denies dashboard for categories-only staff", () => {
+    expect(canViewAdminPath(categoriesOnly, "/admin")).toBe(false);
   });
 
   it("treats categories-only staff as admin users", async () => {

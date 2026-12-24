@@ -79,7 +79,7 @@ function setup(options: {
           orderId: `local_${p.providerOrderId}`,
           amount: p.amount ?? 5000,
           currency: 'INR',
-          order: { status: p.orderStatus, total: p.orderTotal ?? p.amount ?? 5000 }
+          order: { orderNumber: `ORD-${p.providerOrderId}`, status: p.orderStatus, total: p.orderTotal ?? p.amount ?? 5000 }
         }));
     }
     const ids = (where['providerPaymentId'] as InFilter).in;
@@ -107,7 +107,7 @@ function setup(options: {
       findMany: vi.fn(async (args: { where: { issueType: string } }) =>
         issues
           .filter((i) => !i.isResolved && i.issueType === args.where.issueType)
-          .map(({ aggregateRef }) => ({ aggregateRef }))
+          .map(({ aggregateRef, details }) => ({ aggregateRef, details }))
       ),
       updateMany: vi.fn(async (args: { where: { issueType: string; aggregateRef: InFilter } }) => {
         let count = 0;
@@ -124,7 +124,7 @@ function setup(options: {
 
   const orderProcessingAdd = vi.fn(async () => undefined);
   const refundsAdd = vi.fn(async () => undefined);
-  const alert = vi.fn(async () => undefined);
+  const alert = vi.fn(async () => 'sent');
 
   const deps: RazorpayCaptureReconcileDeps = {
     prisma: prisma as unknown as PrismaClient,
@@ -341,6 +341,105 @@ describe('runRazorpayCaptureReconcile', () => {
     expect(issues.map((i) => (i.details as { healPolicy: string }).healPolicy)).toEqual(['manual_review', 'manual_review']);
   });
 
+  describe('findings that nothing repairs by itself', () => {
+    const waiting: LocalPayment = {
+      providerOrderId: 'order_x', providerPaymentId: null, status: 'CREATED', orderStatus: 'PENDING_PAYMENT'
+    };
+    const MINUTE = 60 * 1000;
+
+    it('mails once per payment when the repairs are switched off', async () => {
+      const { deps, alert } = setup({
+        pages: [[capture('pay_new', 'order_x', 2 * HOUR), capture('pay_orphan', 'order_o', 2 * HOUR)]],
+        payments: [waiting],
+        autoHeal: []
+      });
+      deps.provider.fetchOrderNotes = async () => ({ userId: 'user_1' });
+      await runRazorpayCaptureReconcile(deps);
+      await runRazorpayCaptureReconcile(deps);
+      const alerts = (alert as import('vitest').Mock).mock.calls.map(([sent]) => sent as Record<string, string>);
+      expect(alerts.map(({ template, recipient }) => [template, recipient])).toEqual([
+        ['RazorpayCaptureNotRecorded', 'ORD-order_x'],
+        ['RazorpayOrphanCapture', 'pay_orphan']
+      ]);
+    });
+
+    it('mails again in the next run what could not be mailed, and then once', async () => {
+      const paid: LocalPayment = {
+        providerOrderId: 'order_p', providerPaymentId: 'pay_kept', status: 'CAPTURED', orderStatus: 'CONFIRMED'
+      };
+      const short: LocalPayment = {
+        providerOrderId: 'order_s', providerPaymentId: 'pay_short', status: 'CAPTURED', orderStatus: 'CONFIRMED', amount: 9000
+      };
+      const { deps, alert, issues } = setup({
+        pages: [
+          [
+            capture('pay_new', 'order_x', 2 * HOUR),
+            capture('pay_orphan', 'order_o', 2 * HOUR),
+            capture('pay_second', 'order_p', 2 * HOUR),
+            capture('pay_short', 'order_s', 2 * HOUR)
+          ]
+        ],
+        payments: [waiting, paid, short],
+        autoHeal: []
+      });
+      alert.mockResolvedValue('failed');
+      await runRazorpayCaptureReconcile(deps);
+      expect(alert).toHaveBeenCalledTimes(4);
+      expect(issues).toEqual([]);
+      alert.mockResolvedValue('sent');
+      await runRazorpayCaptureReconcile(deps);
+      await runRazorpayCaptureReconcile(deps);
+      expect(alert).toHaveBeenCalledTimes(8);
+      expect(issues.map((issue) => issue.issueType).sort()).toEqual([
+        'CAPTURED_AMOUNT_MISMATCH',
+        'RAZORPAY_CAPTURE_WEBHOOK_MISSING',
+        'RAZORPAY_DUPLICATE_CAPTURE',
+        'RAZORPAY_ORPHAN_CAPTURE'
+      ]);
+    });
+
+    it('mails about a payment for a cancelled order although the repairs are on', async () => {
+      const { deps, alert } = setup({
+        pages: [[capture('pay_late', 'order_x', 3 * HOUR)]],
+        payments: [{ ...waiting, orderStatus: 'CANCELLED' }]
+      });
+      await runRazorpayCaptureReconcile(deps);
+      expect(alert).toHaveBeenCalledTimes(1);
+      expect(alert).toHaveBeenCalledWith(
+        expect.objectContaining({ errorMessage: expect.stringContaining('the order is CANCELLED') })
+      );
+    });
+
+    it('does not mail about what is repaired, a payment link, or an issue that is already open', async () => {
+      const page = [capture('pay_new', 'order_x', 2 * HOUR), capture('pay_orphan', 'order_o', 2 * HOUR)];
+      const repaired = setup({ pages: [page], payments: [waiting] });
+      await runRazorpayCaptureReconcile(repaired.deps);
+      expect(repaired.alert).not.toHaveBeenCalled();
+
+      const link = setup({ pages: [[capture('pay_link', 'order_l', 2 * HOUR)]], autoHeal: [] });
+      link.deps.provider.fetchOrderNotes = async () => ({});
+      await runRazorpayCaptureReconcile(link.deps);
+      expect(link.issues).toHaveLength(1);
+      expect(link.alert).not.toHaveBeenCalled();
+
+      const known = setup({ pages: [page], payments: [waiting], autoHeal: [], issues: repaired.issues });
+      await runRazorpayCaptureReconcile(known.deps);
+      expect(known.alert).not.toHaveBeenCalled();
+    });
+
+    it('leaves a payment made a moment ago to the checkout, the webhook and the refund that follows it', async () => {
+      const page = (ageMs: number) => [capture('pay_new', 'order_x', ageMs), capture('pay_orphan', 'order_o', ageMs)];
+      const young = setup({ pages: [page(70 * MINUTE)], payments: [waiting], autoHeal: [] });
+      await runRazorpayCaptureReconcile(young.deps);
+      expect(young.issues).toHaveLength(0);
+      expect(young.alert).not.toHaveBeenCalled();
+
+      const later = setup({ pages: [page(76 * MINUTE)], payments: [waiting], autoHeal: [] });
+      await runRazorpayCaptureReconcile(later.deps);
+      expect(later.alert).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it('flags (never refunds) a second capture on an already-paid Razorpay order and alerts once', async () => {
     const { deps, issues, alert, refundsAdd } = setup({
       pages: [[capture('pay_second', 'order_d', 2 * HOUR)]],
@@ -407,11 +506,15 @@ describe('runRazorpayCaptureReconcile', () => {
   });
 
   describe('issue resolution', () => {
-    const openIssue = (paymentId: string, issueType: string): Issue => ({
+    const openIssue = (paymentId: string, issueType: string, ageMs = 3 * HOUR): Issue => ({
       id: `${paymentId}-${issueType}`,
       issueType,
       aggregateRef: `${paymentId}:${issueType}`,
-      details: {},
+      details: {
+        providerPaymentId: paymentId,
+        providerOrderId: `order_${paymentId}`,
+        providerCreatedAt: new Date(NOW - ageMs).toISOString()
+      },
       isResolved: false
     });
 
@@ -447,6 +550,37 @@ describe('runRazorpayCaptureReconcile', () => {
       expect(issues.find((i) => i.aggregateRef.startsWith('pay_gone'))?.isResolved).toBe(true);
       expect(issues.find((i) => i.aggregateRef.startsWith('pay_dup_gone'))?.isResolved).toBe(true);
       expect(issues.find((i) => i.aggregateRef.startsWith('pay_still'))?.isResolved).toBe(false);
+    });
+
+    it('keeps an orphan or duplicate issue open once its payment is older than the scan can see', async () => {
+      const { deps, issues } = setup({
+        pages: [[]],
+        issues: [
+          openIssue('pay_old', RAZORPAY_RECONCILE_ISSUE.orphanCapture, 60 * HOUR),
+          openIssue('pay_unknown', RAZORPAY_RECONCILE_ISSUE.orphanCapture, 60 * HOUR),
+          openIssue('pay_dup_old', RAZORPAY_RECONCILE_ISSUE.duplicateCapture, 60 * HOUR)
+        ]
+      });
+      deps.provider.fetchOrderNotes = vi.fn(async (orderId: string) => {
+        if (orderId === 'order_pay_unknown') throw new Error('Razorpay 502');
+        return { userId: 'user_1' };
+      });
+
+      await runRazorpayCaptureReconcile(deps);
+
+      expect(issues.map((i) => i.isResolved)).toEqual([false, false, false]);
+    });
+
+    it('drops an old orphan issue whose Razorpay order did not come from this store', async () => {
+      const { deps, issues } = setup({
+        pages: [[]],
+        issues: [openIssue('pay_link', RAZORPAY_RECONCILE_ISSUE.orphanCapture, 60 * HOUR)]
+      });
+      deps.provider.fetchOrderNotes = vi.fn(async () => ({ source: 'payment_link' }));
+
+      await runRazorpayCaptureReconcile(deps);
+
+      expect(issues[0]?.isResolved).toBe(true);
     });
 
     it('never resolves orphan issues from a truncated scan', async () => {

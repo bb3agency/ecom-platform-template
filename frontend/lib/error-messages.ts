@@ -18,6 +18,9 @@ const ERROR_MESSAGES: Record<string, string> = {
   INVALID_STATUS_TRANSITION: "This status change is not allowed right now.",
   INSUFFICIENT_STOCK: "Not enough stock is available for this quantity.",
   PRICE_CHANGED: "Some prices in your cart changed. Please review the updated total.",
+  /** Fallback; the server's own text says what to do instead. */
+  ORDER_PAYMENT_CAPTURED:
+    "We already received a payment for this order. Refresh the page to see its current status.",
   COUPON_EXPIRED: "This coupon has expired.",
   COUPON_USAGE_EXCEEDED: "This coupon has reached its usage limit.",
   PINCODE_NOT_SERVICEABLE: "Delivery is not available for this pincode. Try another address.",
@@ -42,6 +45,9 @@ const RETRYABLE_CODES = new Set([
   "UNKNOWN_ERROR",
   "ops_audit_chain_lock_timeout",
 ]);
+
+/** Codes whose server message is written for the reader and shown as it is. */
+const SERVER_TEXT_CODES = new Set(["CONFLICT", "VALIDATION_ERROR", "ORDER_PAYMENT_CAPTURED"]);
 
 const CONFLICT_CODES = new Set(["CONFLICT", "IDEMPOTENCY_CONFLICT"]);
 
@@ -95,6 +101,34 @@ export function getCustomerOtpErrorMessage(error: unknown): string {
     return OTP_REJECTED;
   }
   return getApiErrorMessage(error);
+}
+
+/**
+ * For a customer cancelling their own order. A refusal carries the store's own rule (its
+ * cancellation window, or that the order has moved on), so show that and how to reach the store.
+ */
+export function getCancelOrderErrorMessage(
+  error: unknown,
+  contact: { contactPhone: string | null; contactEmail: string | null },
+): string {
+  if (!(error instanceof ApiError) || error.code !== "INVALID_STATUS_TRANSITION") {
+    return getApiErrorMessage(error);
+  }
+  const reason =
+    (error.message ?? "").trim().replace(/\.$/, "") || "This order can no longer be cancelled here";
+  const channels = [contact.contactPhone, contact.contactEmail].filter(Boolean).join(" or ");
+  return `${reason}. If you still need to cancel, contact us${channels ? `: ${channels}` : ""}.`;
+}
+
+/** For the admin and ops account set-up forms: these two codes there mean the invite link. */
+export function getInviteSetupErrorMessage(error: unknown): string {
+  if (error instanceof ApiError && error.code === "TOKEN_EXPIRED") {
+    return "This invite has expired. Ask for a new one.";
+  }
+  if (error instanceof ApiError && error.code === "NOT_FOUND") {
+    return "This invite link is not valid or was already used. If you already set up your account, sign in.";
+  }
+  return getApiErrorMessageWithHint(error);
 }
 
 /** For `POST /auth/reset-password`: INVALID_CREDENTIALS there means the emailed link. */
@@ -173,7 +207,7 @@ export function getApiErrorMessage(error: unknown): string {
     if (
       serverMessage &&
       !GENERIC_BACKEND_MESSAGES.has(serverMessage) &&
-      (error.code === "CONFLICT" || error.code === "VALIDATION_ERROR")
+      SERVER_TEXT_CODES.has(error.code)
     ) {
       return serverMessage;
     }
@@ -204,9 +238,6 @@ const GENERIC_BACKEND_MESSAGES = new Set([
   "Rate limit exceeded",
   "",
 ]);
-
-/** Default labels of the backend error handler; they add nothing to the message. */
-const UNINFORMATIVE_HINT_KEYS = new Set(["internal_error", "request_failed", "state_conflict"]);
 
 function readHintKey(error: ApiError): string | undefined {
   if (
@@ -289,7 +320,7 @@ export function getApiErrorMessageWithHint(error: unknown): string {
     if (
       serverMessage &&
       !GENERIC_BACKEND_MESSAGES.has(serverMessage) &&
-      (error.code === "CONFLICT" || error.code === "VALIDATION_ERROR")
+      SERVER_TEXT_CODES.has(error.code)
     ) {
       return serverMessage;
     }
@@ -336,27 +367,27 @@ export function getApiErrorMessageWithHint(error: unknown): string {
 }
 
 /**
- * Returns a secondary diagnostic line for ops/admin operators with the actual
- * backend `error.message` whenever it's specific enough to be useful. Returns
- * `null` for generic backend messages (e.g. "Internal server error") so the UI
- * doesn't render redundant noise. Operators are trusted, so it's safe to show
- * AppError messages (they're crafted by us, not raw stack traces).
+ * For admin screens only: the server's own text where it names what the courier, the image
+ * storage or the order's status refused. Null when there is none, or for a general server fault.
  */
-export function getOpsErrorDetail(error: unknown): string | null {
-  if (!(error instanceof ApiError)) {
-    return null;
-  }
-  const trimmed = (error.message ?? "").trim();
-  if (!trimmed || GENERIC_BACKEND_MESSAGES.has(trimmed)) {
-    return null;
-  }
-  const hintKey = readHintKey(error);
-  const parts: string[] = [`Server: ${trimmed}`];
-  if (hintKey && !UNINFORMATIVE_HINT_KEYS.has(hintKey)) {
-    parts.push(`hint=${hintKey}`);
-  }
-  parts.push(`code=${error.code}`);
-  return parts.join(" · ");
+export function getAdminServerReason(error: unknown): string | null {
+  if (!(error instanceof ApiError)) return null;
+  const written =
+    error.code === "CONFIG_NOT_READY" ||
+    error.code === "INVALID_STATUS_TRANSITION" ||
+    // A courier or image storage that refused (422), one that is not set up (501), or one that
+    // is not reachable for the moment (503, which a busy database answers too).
+    (error.code === "INTERNAL_ERROR" &&
+      (error.status === 422 ||
+        error.status === 501 ||
+        (error.status === 503 && readHintKey(error) !== "database_busy")));
+  const text = (error.message ?? "").trim();
+  return written && !GENERIC_BACKEND_MESSAGES.has(text) ? text : null;
+}
+
+/** For an image upload in the admin console. */
+export function getImageUploadErrorMessage(error: unknown): string {
+  return getAdminServerReason(error) ?? getApiErrorMessage(error);
 }
 
 export function isAuthFailureCode(code: string): boolean {

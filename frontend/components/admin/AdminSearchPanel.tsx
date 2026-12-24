@@ -27,6 +27,7 @@ import {
   ArrowUpRight,
 } from "lucide-react";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
+import { useModalFocus } from "@/hooks/use-modal-focus";
 import { useRequestSequence } from "@/hooks/use-request-sequence";
 import {
   coercePaginatedResponse,
@@ -37,7 +38,14 @@ import {
 } from "@/lib/admin-api";
 import { formatPaise } from "@/lib/admin-format";
 import { filterAdminNavForDelivery } from "@/lib/delivery-mode";
+import { useAdminAuth } from "@/contexts/admin-auth-context";
 import { useAdminDelivery } from "@/contexts/admin-delivery-context";
+import {
+  ADMIN_PERMISSIONS,
+  canViewAdminPath,
+  canViewAdminRoute,
+  hasAdminPermission,
+} from "@/lib/permissions";
 import { cn } from "@/lib/utils";
 import { resolveProductImageUrl } from "@/lib/media-url";
 
@@ -49,12 +57,16 @@ interface SearchResults {
   orders: AdminOrderListItem[];
   products: AdminProductListItem[];
   customers: AdminUserListItem[];
+  /** At least one of the searches failed, so what is missing here may still exist. */
+  failed: boolean;
 }
 
 interface QuickAction {
   label: string;
   description: string;
   href: string;
+  /** Needed on top of opening the page itself. */
+  permission?: string;
   icon: React.ElementType;
   keywords: string[];
 }
@@ -65,6 +77,7 @@ const QUICK_ACTIONS: QuickAction[] = [
     label: "Add Product",
     description: "Create a new product listing",
     href: "/admin/products/new",
+    permission: ADMIN_PERMISSIONS.productsWrite,
     icon: Plus,
     keywords: [
       "add product", "new product", "create product", "product",
@@ -75,6 +88,7 @@ const QUICK_ACTIONS: QuickAction[] = [
     label: "Add Category",
     description: "Create a new product category",
     href: "/admin/categories/new",
+    permission: ADMIN_PERMISSIONS.categoriesWrite,
     icon: Plus,
     keywords: [
       "add category", "new category", "create category", "category",
@@ -84,7 +98,8 @@ const QUICK_ACTIONS: QuickAction[] = [
   {
     label: "Create Coupon",
     description: "Set up a discount coupon",
-    href: "/admin/coupons/new",
+    href: "/admin/coupons",
+    permission: ADMIN_PERMISSIONS.couponsWrite,
     icon: Plus,
     keywords: [
       "add coupon", "new coupon", "create coupon", "coupon", "discount",
@@ -247,10 +262,15 @@ const QUICK_ACTIONS: QuickAction[] = [
   },
 ];
 
-function matchQuickActions(query: string, showShipments: boolean): QuickAction[] {
+type AdminUser = ReturnType<typeof useAdminAuth>["adminUser"];
+
+function matchQuickActions(query: string, showShipments: boolean, adminUser: AdminUser): QuickAction[] {
   const q = query.toLowerCase().trim();
   if (!q) return [];
   return filterAdminNavForDelivery(QUICK_ACTIONS, showShipments).filter((action) =>
+    canViewAdminPath(adminUser, action.href) &&
+    (!action.permission || hasAdminPermission(adminUser, action.permission)),
+  ).filter((action) =>
     action.keywords.some((kw) => kw.includes(q) || q.includes(kw)) ||
     action.label.toLowerCase().includes(q) ||
     action.description.toLowerCase().includes(q),
@@ -261,10 +281,12 @@ const DEBOUNCE_MS = 300;
 
 export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
   const { showShipments } = useAdminDelivery();
+  const { adminUser } = useAdminAuth();
   const router = useRouter();
   const api = useAuthenticatedApi();
   const inputRef = useRef<HTMLInputElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
+  // Before the effect that focuses the input: this one remembers what had focus until now.
+  const { panelRef, trapFocus } = useModalFocus<HTMLDivElement>(true);
   const searchRequests = useRequestSequence();
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchResults | null>(null);
@@ -272,39 +294,9 @@ export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
   const [activeIndex, setActiveIndex] = useState(-1);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Focus the input on open; hand focus back to whatever opened the overlay
-  // (search trigger, Ctrl K origin) when it closes instead of dropping to <body>.
   useEffect(() => {
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     inputRef.current?.focus();
-    return () => {
-      if (previous?.isConnected) previous.focus();
-    };
   }, []);
-
-  // aria-modal overlay: keep Tab / Shift+Tab inside the panel.
-  function trapFocus(e: React.KeyboardEvent<HTMLDivElement>) {
-    if (e.key !== "Tab" || !panelRef.current) return;
-    const focusable = Array.from(
-      panelRef.current.querySelectorAll<HTMLElement>(
-        'a[href], button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
-      ),
-    );
-    if (focusable.length === 0) return;
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
-    const active = document.activeElement;
-    if (!panelRef.current.contains(active)) {
-      e.preventDefault();
-      first.focus();
-    } else if (e.shiftKey && active === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && active === last) {
-      e.preventDefault();
-      first.focus();
-    }
-  }
 
   // Close on Escape
   useEffect(() => {
@@ -327,15 +319,21 @@ export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
       const encoded = encodeURIComponent(q.trim());
       try {
         const [ordersRes, productsRes, customersRes] = await Promise.allSettled([
-          api<PaginatedResponse<AdminOrderListItem>>(
-            `/admin/orders?search=${encoded}&limit=3`,
-          ),
-          api<PaginatedResponse<AdminProductListItem>>(
-            `/admin/products?search=${encoded}&limit=3`,
-          ),
-          api<PaginatedResponse<AdminUserListItem>>(
-            `/admin/users?search=${encoded}&limit=3`,
-          ),
+          canViewAdminRoute(adminUser, "orders")
+            ? api<PaginatedResponse<AdminOrderListItem>>(
+                `/admin/orders?search=${encoded}&limit=3`,
+              )
+            : null,
+          canViewAdminRoute(adminUser, "products")
+            ? api<PaginatedResponse<AdminProductListItem>>(
+                `/admin/products?search=${encoded}&limit=3`,
+              )
+            : null,
+          canViewAdminRoute(adminUser, "customers")
+            ? api<PaginatedResponse<AdminUserListItem>>(
+                `/admin/users?search=${encoded}&limit=3`,
+              )
+            : null,
         ]);
         // A slower response for an earlier query ("ab") must not overwrite "abc".
         if (!searchRequests.isLatest(ticket)) return;
@@ -352,6 +350,7 @@ export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
             customersRes.status === "fulfilled"
               ? coercePaginatedResponse(customersRes.value).items as AdminUserListItem[]
               : [],
+          failed: [ordersRes, productsRes, customersRes].some((res) => res.status === "rejected"),
         });
       } finally {
         if (searchRequests.isLatest(ticket)) {
@@ -360,7 +359,7 @@ export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
         }
       }
     },
-    [api, searchRequests],
+    [api, searchRequests, adminUser],
   );
 
   function handleChange(e: React.ChangeEvent<HTMLInputElement>) {
@@ -377,7 +376,7 @@ export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
     debounceRef.current = setTimeout(() => void search(val), DEBOUNCE_MS);
   }
 
-  const quickActions = query.trim() ? matchQuickActions(query, showShipments) : [];
+  const quickActions = query.trim() ? matchQuickActions(query, showShipments, adminUser) : [];
 
   // Build flat list of all result links for keyboard nav (quick actions first)
   const allItems: { href: string; label: string }[] = [];
@@ -419,7 +418,8 @@ export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
       results.customers.length > 0);
 
   const hasAnyResults = quickActions.length > 0 || hasDbResults;
-  const isEmpty = query.trim() && !loading && !hasAnyResults;
+  const searchFailed = Boolean(query.trim() && !loading && results?.failed);
+  const isEmpty = query.trim() && !loading && !hasAnyResults && !searchFailed;
 
   let flatIndex = 0;
 
@@ -488,6 +488,14 @@ export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
             </div>
           )}
 
+          {searchFailed && (
+            <div role="alert" className="px-4 py-3 text-center text-sm text-muted-foreground">
+              {hasDbResults
+                ? "Some results could not be loaded. Please try again."
+                : "Search is not available right now. Please try again."}
+            </div>
+          )}
+
           {isEmpty && (
             <div className="px-4 py-8 text-center text-sm text-muted-foreground">
               No results for <strong>&quot;{query}&quot;</strong>
@@ -511,7 +519,7 @@ export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
                     const isAdd = action.icon === Plus;
                     return (
                       <Link
-                        key={action.href}
+                        key={action.label}
                         href={action.href}
                         onClick={onClose}
                         className={cn(
@@ -550,7 +558,7 @@ export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
                       <ShoppingCart className="h-3 w-3" aria-hidden /> Orders
                     </span>
                     <Link
-                      href={`/admin/orders?search=${encodeURIComponent(query)}`}
+                      href={`/admin/orders?search=${encodeURIComponent(query.trim())}&range=all`}
                       onClick={onClose}
                       className="text-xs font-medium text-primary hover:underline flex items-center gap-0.5"
                     >
@@ -604,7 +612,7 @@ export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
                       <Box className="h-3 w-3" aria-hidden /> Products
                     </span>
                     <Link
-                      href={`/admin/products?search=${encodeURIComponent(query)}`}
+                      href={`/admin/products?search=${encodeURIComponent(query.trim())}&status=all`}
                       onClick={onClose}
                       className="text-xs font-medium text-primary hover:underline flex items-center gap-0.5"
                     >
@@ -665,7 +673,7 @@ export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
                       <Users className="h-3 w-3" aria-hidden /> Customers
                     </span>
                     <Link
-                      href={`/admin/customers?search=${encodeURIComponent(query)}`}
+                      href={`/admin/customers?search=${encodeURIComponent(query.trim())}`}
                       onClick={onClose}
                       className="text-xs font-medium text-primary hover:underline flex items-center gap-0.5"
                     >

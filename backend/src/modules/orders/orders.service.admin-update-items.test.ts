@@ -71,7 +71,7 @@ function makeFastify(
         updateMany: inventoryUpdateMany,
         findUnique: inventoryFindUnique
       },
-      inventoryAdjustment: { create: inventoryAdjustmentCreate },
+      inventoryAdjustment: { findUnique: async ({ where }: { where: { idempotencyKey: string } }) => (ledgerKeys.has(where.idempotencyKey) ? { id: 'adj' } : null), create: inventoryAdjustmentCreate },
       user: { findUnique: vi.fn().mockResolvedValue({ email: 'ops@example.com' }) },
       orderStatusHistory: {
         create: historyCreate
@@ -79,7 +79,7 @@ function makeFastify(
       $transaction: vi.fn().mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
         fn({
           inventory: { updateMany: inventoryUpdateMany, findUnique: inventoryFindUnique },
-          inventoryAdjustment: { create: inventoryAdjustmentCreate },
+          inventoryAdjustment: { findUnique: async ({ where }: { where: { idempotencyKey: string } }) => (ledgerKeys.has(where.idempotencyKey) ? { id: 'adj' } : null), create: inventoryAdjustmentCreate },
           $queryRaw: lock,
           orderItem: { update: orderItemUpdate },
           order: { findUnique: lockedFindUnique, update: orderUpdate },
@@ -183,6 +183,29 @@ describe('OrdersService adminUpdateOrderItems', () => {
         actorLabel: 'ops@example.com',
         orderId: 'order_1',
         idempotencyKey: 'order-item:order_1:key_edit_1:variant_1'
+      })
+    });
+  });
+
+  it('writes the edit as made by ADMIN, with the admin id only in the internal part of the note', async () => {
+    const fastify = makeFastify({
+      id: 'order_1',
+      status: 'CONFIRMED',
+      subtotal: 10000,
+      shippingCharge: 0,
+      discountAmount: 0,
+      total: 10000,
+      items: [{ id: 'item_1', variantId: 'variant_1', quantity: 1, unitPrice: 10000, totalPrice: 10000 }]
+    });
+    await new OrdersService(fastify).adminUpdateOrderItems('admin_1', 'order_1', [
+      { orderItemId: 'item_1', quantity: 2 }
+    ]);
+    const { create } = (fastify.prisma as unknown as { orderStatusHistory: { create: ReturnType<typeof vi.fn> } })
+      .orderStatusHistory;
+    expect(create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        triggeredBy: 'ADMIN',
+        note: 'Items updated by admin — order total ₹100 → ₹200 [admin:admin_1]'
       })
     });
   });
@@ -342,7 +365,7 @@ describe('OrdersService adminUpdateOrderItems', () => {
 
     expect(fastify.outboxCreate.mock.calls).toEqual(
       queued
-        ? [[{ data: { queueName: 'orderProcessing', jobName: 'generate-invoice', payload: { orderId: 'order_1', orderEdited: true } } }]]
+        ? [[{ data: { queueName: 'orderProcessing', jobName: 'generate-invoice', payload: { orderId: 'order_1', orderEdited: true, editedAt: expect.any(String) } } }]]
         : []
     );
   });

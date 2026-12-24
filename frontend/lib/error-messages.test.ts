@@ -4,6 +4,7 @@ import {
   getAdminLoginErrorMessage,
   getApiErrorMessage,
   getApiErrorMessageWithHint,
+  getCancelOrderErrorMessage,
   getCustomerOtpErrorMessage,
   getOpsLoginErrorMessage,
   getResetPasswordErrorMessage,
@@ -33,6 +34,14 @@ describe("error-messages", () => {
     });
     expect(getApiErrorMessageWithHint(err)).toContain("Missing keys");
     expect(getApiErrorMessageWithHint(err)).toContain("PAYMENT_PROVIDER");
+  });
+
+  it("shows the server's explanation when a paid order refuses a change (JCON-2)", () => {
+    const text = "This order has already been paid, so its items can no longer be changed. Cancel the order and issue a refund.";
+    const err = new ApiError("ORDER_PAYMENT_CAPTURED", text, 409);
+    expect(getApiErrorMessage(err)).toBe(text);
+    expect(getApiErrorMessageWithHint(err)).toBe(text);
+    expect(getApiErrorMessage(new ApiError("ORDER_PAYMENT_CAPTURED", "", 409))).toContain("already received a payment");
   });
 
   it("identifies auth failure codes", () => {
@@ -216,5 +225,33 @@ describe("ops one-time codes and IP allowlist", () => {
     expect(isOpsSessionAuthFailure(err)).toBe(false);
     expect(getApiErrorMessage(err)).toContain("IP allowlist");
     expect(getOpsLoginErrorMessage(err)).toContain("IP allowlist");
+  });
+});
+
+describe("getCancelOrderErrorMessage", () => {
+  const contact = { contactPhone: "+91 98765 43210", contactEmail: "help@example.com" };
+  const windowOver = new ApiError(
+    "INVALID_STATUS_TRANSITION",
+    "Orders can only be cancelled within 24 hours of placement",
+    409,
+  );
+
+  it("gives the store's cancellation rule and how to reach the store", () => {
+    expect(getCancelOrderErrorMessage(windowOver, contact)).toBe(
+      "Orders can only be cancelled within 24 hours of placement. If you still need to cancel, contact us: +91 98765 43210 or help@example.com.",
+    );
+    expect(getCancelOrderErrorMessage(windowOver, { contactPhone: null, contactEmail: null })).toBe(
+      "Orders can only be cancelled within 24 hours of placement. If you still need to cancel, contact us.",
+    );
+  });
+
+  it("explains the refusal even without a server message", () => {
+    expect(getCancelOrderErrorMessage(new ApiError("INVALID_STATUS_TRANSITION", "", 409), contact)).toContain(
+      "This order can no longer be cancelled here.",
+    );
+  });
+
+  it("leaves other errors to the usual copy", () => {
+    expect(getCancelOrderErrorMessage(new TypeError("Failed to fetch"), contact)).toContain("could not reach");
   });
 });

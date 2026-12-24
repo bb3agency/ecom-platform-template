@@ -16,17 +16,28 @@ function idempotencyTable() {
     findUnique: async ({ where }: { where: { scopeKey_route_method_idempotencyKey: { idempotencyKey: string } } }) =>
       rows.find((row) => row.idempotencyKey === where.scopeKey_route_method_idempotencyKey.idempotencyKey) ?? null,
     create: async ({ data }: { data: Omit<Row, 'id'> & { idempotencyKey: string; status: string } }) => {
-      const row: Row = { ...data, id: `idem_${rows.length + 1}` };
+      const row: Row = { ...data, id: `idem_${rows.length + 1}`, updatedAt: new Date() };
       rows.push(row);
       return { id: row.id };
     },
     update: async ({ where, data }: { where: { id: string }; data: Partial<Row> }) => {
-      Object.assign(rows.find((row) => row.id === where.id) ?? {}, data);
+      Object.assign(rows.find((row) => row.id === where.id) ?? {}, data, { updatedAt: new Date() });
     },
-    updateMany: async ({ where, data }: { where: { id: string; status: string }; data: Partial<Row> }) => {
-      const row = rows.find((candidate) => candidate.id === where.id && candidate.status === where.status);
+    updateMany: async ({
+      where,
+      data
+    }: {
+      where: { id: string; status: string; updatedAt?: { lte: Date } };
+      data: Partial<Row>;
+    }) => {
+      const row = rows.find(
+        (candidate) =>
+          candidate.id === where.id &&
+          candidate.status === where.status &&
+          (!where.updatedAt || (candidate.updatedAt as Date) <= where.updatedAt.lte)
+      );
       if (!row) return { count: 0 };
-      Object.assign(row, data);
+      Object.assign(row, data, { updatedAt: new Date() });
       return { count: 1 };
     }
   };
@@ -36,7 +47,7 @@ describe('what a repeated Idempotency-Key gets back', () => {
   let server: FastifyInstance;
   afterEach(() => server.close());
 
-  async function start(handler: (call: number) => Promise<unknown>) {
+  async function start(handler: (call: number) => Promise<unknown>, url = '/action') {
     let calls = 0;
     const table = idempotencyTable();
     server = Fastify();
@@ -47,13 +58,13 @@ describe('what a repeated Idempotency-Key gets back', () => {
       return payload;
     });
     server.post(
-      '/action',
+      url,
       { preHandler: idempotencyPreHandler, schema: { response: { 409: standardErrorResponseSchema } } },
       () => handler((calls += 1))
     );
     await server.ready();
     const send = (key = 'k1', payload: object = { a: 1 }) =>
-      server.inject({ method: 'POST', url: '/action', headers: { 'idempotency-key': key }, payload });
+      server.inject({ method: 'POST', url, headers: { 'idempotency-key': key }, payload });
     return { send, table, calls: () => calls };
   }
 
@@ -122,5 +133,45 @@ describe('what a repeated Idempotency-Key gets back', () => {
     });
     expect((await send()).json().error.details.hintKey).toBe('state_conflict');
     expect((await send('k1', { a: 2 })).json().error.details.hintKey).toBe('state_conflict');
+  });
+
+  describe('a record left at "processing" by a request that never finished', () => {
+    /** The first try dies with the process: its row stays PROCESSING and nothing answers. */
+    const abandon = async (url: string, ageMinutes: number) => {
+      const ctx = await start(async () => ({ ok: true }), url);
+      await ctx.send();
+      Object.assign(ctx.table.rows[0]!, {
+        status: 'PROCESSING',
+        responsePayload: null,
+        updatedAt: new Date(Date.now() - ageMinutes * 60_000)
+      });
+      return ctx;
+    };
+
+    it.each(['/api/v1/payments/confirm-prepaid', '/api/v1/payments/prepare-checkout'])(
+      '%s runs again with the same key once the record is old, for one caller only',
+      async (url) => {
+        const { send, calls, table } = await abandon(url, 6);
+        const taken = await Promise.all([send(), send()]);
+        expect(taken.map((response) => response.statusCode)).toContain(200);
+        expect(calls()).toBe(2);
+        expect(table.rows[0]?.status).toBe('COMPLETED');
+      }
+    );
+
+    it('a recent record still means "in progress"', async () => {
+      const { send, calls } = await abandon('/api/v1/payments/confirm-prepaid', 2);
+      expect((await send()).statusCode).toBe(409);
+      expect(calls()).toBe(1);
+    });
+
+    it.each(['/api/v1/orders', '/api/v1/admin/orders/:id/refund/retry'])(
+      '%s is never run again on its own, however old the record is',
+      async (url) => {
+        const { send, calls } = await abandon(url, 600);
+        expect((await send()).statusCode).toBe(409);
+        expect(calls()).toBe(1);
+      }
+    );
   });
 });

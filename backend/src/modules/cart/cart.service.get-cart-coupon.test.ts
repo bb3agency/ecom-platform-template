@@ -63,7 +63,8 @@ describe('CartService getCart stale coupon cleanup', () => {
       prisma: {
         storeSettings: mockStoreSettings(false),
         cart: {
-          upsert: vi.fn().mockResolvedValue(cartRecord),
+          upsert: vi.fn().mockResolvedValue({ id: cartRecord.id }),
+          findUniqueOrThrow: vi.fn().mockResolvedValue(cartRecord),
           update
         },
         cartReservation: {
@@ -126,7 +127,8 @@ describe('CartService getCart stale coupon cleanup', () => {
       prisma: {
         storeSettings: mockStoreSettings(true),
         cart: {
-          upsert: vi.fn().mockResolvedValue(cartRecord),
+          upsert: vi.fn().mockResolvedValue({ id: cartRecord.id }),
+          findUniqueOrThrow: vi.fn().mockResolvedValue(cartRecord),
           update
         },
         order: {
@@ -193,7 +195,8 @@ describe('CartService getCart stale coupon cleanup', () => {
       prisma: {
         storeSettings: mockStoreSettings(true),
         cart: {
-          upsert: vi.fn().mockResolvedValue(cartRecord),
+          upsert: vi.fn().mockResolvedValue({ id: cartRecord.id }),
+          findUniqueOrThrow: vi.fn().mockResolvedValue(cartRecord),
           update
         },
         order: {
@@ -215,5 +218,47 @@ describe('CartService getCart stale coupon cleanup', () => {
     });
     expect(result.coupon).toBeNull();
     expect(result.discountAmount).toBe(0);
+  });
+
+  it('keeps the coupon when its use cannot be counted, instead of taking it for refused (R7-2)', async () => {
+    const update = vi.fn();
+    const cartRecord = {
+      id: 'cart_1',
+      userId: 'user_1',
+      sessionToken: null,
+      coupon: {
+        id: 'coupon_1',
+        code: 'SAVE10',
+        type: 'PERCENTAGE_OFF',
+        value: 10,
+        minOrderPaise: 0,
+        maxUsesTotal: 5,
+        maxUsesPerUser: 1,
+        usesCount: 0,
+        isActive: true,
+        validFrom: new Date('2026-01-01T00:00:00.000Z'),
+        validUntil: null,
+        applicableTo: null
+      },
+      reservations: [],
+      items: [{ id: 'item_1', variantId: 'variant_1', quantity: 1, priceSnapshot: 1000, variant: { product: {} } }]
+    };
+    const away = vi.fn().mockRejectedValue(new Error("Can't reach database server"));
+    const service = new CartService({
+      prisma: {
+        storeSettings: mockStoreSettings(true),
+        cart: {
+          upsert: vi.fn().mockResolvedValue({ id: 'cart_1' }),
+          findUniqueOrThrow: vi.fn().mockResolvedValue(cartRecord),
+          update
+        },
+        order: { count: away },
+        couponUsage: { count: away },
+        cartReservation: { findMany: vi.fn().mockResolvedValue([]), updateMany: vi.fn() }
+      }
+    } as unknown as FastifyInstance);
+
+    await expect(service.getCart('user_1', undefined)).rejects.toThrow("Can't reach");
+    expect(update).not.toHaveBeenCalled();
   });
 });

@@ -107,4 +107,4 @@ When a record needs the merchant to act, put a `Notice` directly under the `Page
 - The title says what is wrong in the merchant's terms ("Refund of ₹834 hasn't reached the customer"). The body says why (the provider's reason) and what happens next.
 - One action, behind the matching permission, confirmed with `useConfirm()`.
 
-A matching count on the dashboard's *Needs attention* must link to a list filtered with the **same backend predicate**, so the number and the list always agree.
+A matching count on the dashboard's *Needs attention* must link to a list filtered with the **same backend predicate**, so the number and the list always agree. When the count is for all time, the link carries `range=all`; without it a list opens on its own default dates.

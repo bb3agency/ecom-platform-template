@@ -34,7 +34,7 @@ type PrismaMock = {
 };
 
 function buildFastify(prisma: PrismaMock): FastifyInstance {
-  return { prisma } as unknown as FastifyInstance;
+  return { prisma, log: { error: vi.fn() } } as unknown as FastifyInstance;
 }
 
 afterEach(() => vi.clearAllMocks());
@@ -158,6 +158,27 @@ describe('GalleryService', () => {
     await expect(service.adminDelete('x')).resolves.toEqual({ message: 'Gallery image deleted' });
     expect(deleteHostedProductImage).toHaveBeenCalledWith('https://cdn/x.png');
     expect(prisma.galleryImage.delete).toHaveBeenCalledWith({ where: { id: 'x' } });
+  });
+
+  it('adminDelete removes the row first, and a file that cannot be deleted does not stop it (A5-4)', async () => {
+    const steps: string[] = [];
+    vi.mocked(deleteHostedProductImage).mockImplementationOnce(async () => {
+      steps.push('file');
+      throw new Error('storage down');
+    });
+    const prisma = {
+      galleryImage: {
+        findUnique: vi.fn().mockResolvedValue({ id: 'x', imageUrl: 'https://cdn/x.png' }),
+        delete: vi.fn(async () => {
+          steps.push('row');
+        })
+      }
+    } as unknown as PrismaMock;
+    const fastify = buildFastify(prisma);
+
+    await expect(new GalleryService(fastify).adminDelete('x')).resolves.toEqual({ message: 'Gallery image deleted' });
+    expect(steps).toEqual(['row', 'file']);
+    expect(fastify.log.error).toHaveBeenCalledTimes(1);
   });
 
   it('adminReorder rejects unknown ids', async () => {

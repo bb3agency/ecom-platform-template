@@ -7,7 +7,6 @@ import { SettingsService } from './settings.service';
 
 describe('SettingsService getPublicStoreConfig', () => {
   const originalFlags = {
-    reviews: featureFlags.reviews,
     wishlist: featureFlags.wishlist,
     gstInvoicing: featureFlags.gstInvoicing
   };
@@ -17,16 +16,12 @@ describe('SettingsService getPublicStoreConfig', () => {
   });
 
   afterEach(() => {
-    featureFlags.reviews = originalFlags.reviews;
     featureFlags.wishlist = originalFlags.wishlist;
     featureFlags.gstInvoicing = originalFlags.gstInvoicing;
     invalidateStorefrontCouponsCache();
   });
 
   it('returns store settings and runtime feature flags for the storefront', async () => {
-    // reviewsEnabled is now DB-driven (StoreSettings.reviewsEnabled); the env flag
-    // is intentionally OFF here to prove the DB merchant toggle is what drives it.
-    featureFlags.reviews = false;
     featureFlags.wishlist = true;
     featureFlags.gstInvoicing = false;
 

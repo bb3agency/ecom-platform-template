@@ -1,6 +1,7 @@
 import type { LucideIcon } from "lucide-react";
 import {
   BarChart3,
+  BellRing,
   Box,
   ClipboardList,
   Images,
@@ -15,7 +16,8 @@ import {
   Wallet,
   Layers
 } from "lucide-react";
-import type { AdminRouteKey } from "@/lib/permissions";
+import { filterAdminNavForDelivery } from "@/lib/delivery-mode";
+import { ADMIN_ORDER_ALERTS_PATH, canViewAdminRoute, type AdminRouteKey } from "@/lib/permissions";
 
 export type AdminNavGroup = "overview" | "sell" | "catalog" | "customers" | "store";
 
@@ -137,7 +139,7 @@ export const ADMIN_NAV_ITEMS: AdminNavItem[] = [
     label: "Analytics",
     description: "Deep dive reporting",
     icon: BarChart3,
-    routeKey: "dashboard",
+    routeKey: "analytics",
     group: "overview",
   },
   {
@@ -182,6 +184,27 @@ export function getAdminNavItems(): AdminNavItem[] {
     return [...ADMIN_NAV_ITEMS, ...DEV_NAV_ITEMS];
   }
   return ADMIN_NAV_ITEMS;
+}
+
+/** Stands in for Settings when the admin may not open it: their own alerts need no permission. */
+const ORDER_ALERTS_NAV_ITEM: AdminNavItem = {
+  href: ADMIN_ORDER_ALERTS_PATH,
+  label: "My order alerts",
+  description: "Your own new-order notifications",
+  icon: BellRing,
+  routeKey: "settings",
+  group: "store",
+};
+
+/** The screens this admin may open. Never empty; the first one is where they land. */
+export function getPermittedAdminNavItems(
+  user: { role?: string; permissions?: string[] } | null,
+  showShipments = true,
+): AdminNavItem[] {
+  const items = filterAdminNavForDelivery(getAdminNavItems(), showShipments).filter((item) =>
+    canViewAdminRoute(user, item.routeKey),
+  );
+  return canViewAdminRoute(user, "settings") ? items : [...items, ORDER_ALERTS_NAV_ITEM];
 }
 
 export function isAdminNavActive(pathname: string, href: string): boolean {

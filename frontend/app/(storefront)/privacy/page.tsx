@@ -1,10 +1,11 @@
 import Link from "next/link";
 import { ChevronRight, Eye, Database, Share2, Cookie, Lock, UserCheck, Mail, type LucideIcon } from "lucide-react";
-import { APP_NAME } from "@/lib/constants";
+import { mainAddress } from "@/components/storefront/page-metadata";
 import { getPublicStoreConfig } from "@/lib/storefront-settings";
 
 export const metadata = {
-  title: `Privacy Policy — ${APP_NAME}`,
+  title: "Privacy Policy",
+  alternates: mainAddress("/privacy"),
   description:
     "How Raghava Organics collects, uses, stores, and protects your personal information when you shop for chemical-free produce.",
 };

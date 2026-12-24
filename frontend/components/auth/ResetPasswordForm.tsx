@@ -43,7 +43,7 @@ export function ResetPasswordForm({ token }: ResetPasswordFormProps) {
   });
 
   return (
-    <form onSubmit={submit} className="grid gap-4">
+    <form method="post" onSubmit={submit} className="grid gap-4">
       <input type="hidden" {...form.register("token")} />
 
       <div className="grid gap-1">
@@ -55,9 +55,11 @@ export function ResetPasswordForm({ token }: ResetPasswordFormProps) {
           type="password"
           autoComplete="new-password"
           className="h-11 rounded-md border border-border bg-background px-3 text-sm"
+          aria-invalid={form.formState.errors.password ? true : undefined}
+          aria-describedby={form.formState.errors.password ? "password-error" : undefined}
           {...form.register("password")}
         />
-        <p className="text-xs text-destructive">
+        <p id="password-error" className="text-xs text-destructive">
           {form.formState.errors.password?.message}
         </p>
       </div>
@@ -71,9 +73,11 @@ export function ResetPasswordForm({ token }: ResetPasswordFormProps) {
           type="password"
           autoComplete="new-password"
           className="h-11 rounded-md border border-border bg-background px-3 text-sm"
+          aria-invalid={form.formState.errors.confirmPassword ? true : undefined}
+          aria-describedby={form.formState.errors.confirmPassword ? "confirmPassword-error" : undefined}
           {...form.register("confirmPassword")}
         />
-        <p className="text-xs text-destructive">
+        <p id="confirmPassword-error" className="text-xs text-destructive">
           {form.formState.errors.confirmPassword?.message}
         </p>
       </div>
@@ -81,7 +85,10 @@ export function ResetPasswordForm({ token }: ResetPasswordFormProps) {
       <AuthErrorBanner message={error} />
 
       {successMessage ? (
-        <p className="rounded-md border border-success/30 bg-success/10 px-3 py-2 text-sm text-success ">
+        <p
+          className="rounded-md border border-success/30 bg-success/10 px-3 py-2 text-sm text-success"
+          role="status"
+        >
           {successMessage}
         </p>
       ) : null}

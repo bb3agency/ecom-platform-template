@@ -104,9 +104,12 @@ describe('resolveLocalDeliverySettings', () => {
     });
   });
 
-  it('fails safe to disabled on read errors or missing row', async () => {
+  it('passes a failed read on instead of answering "off, no pincodes" (E6-9)', async () => {
     const throwing = { storeSettings: { findUnique: async () => { throw new Error('db down'); } } };
-    expect((await resolveLocalDeliverySettings(throwing as never)).enabled).toBe(false);
+    await expect(resolveLocalDeliverySettings(throwing as never)).rejects.toThrow('db down');
+  });
+
+  it('is disabled when the settings row does not exist yet', async () => {
     const empty = { storeSettings: { findUnique: async () => null } };
     expect((await resolveLocalDeliverySettings(empty as never)).enabled).toBe(false);
   });

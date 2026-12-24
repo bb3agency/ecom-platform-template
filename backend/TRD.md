@@ -146,7 +146,7 @@ src/modules/orders/orders.service.ts
 | PostgreSQL 16 | Simplifies `pg_dump` backup; reachable from all containers via `host.docker.internal` |
 | Nginx | One instance handles all domain routing and SSL |
 | Certbot | Manages certificates for all client domains |
-| PM2 (Next.js frontend) | Frontend is NOT containerised — runs as a host PM2 process per client on port `3100 + N`. PM2 provides zero-downtime reloads on deploy. One process per client: `<client-id>-frontend`. |
+| PM2 (Next.js frontend) | Frontend is NOT containerised — runs as a host PM2 process per client on port `3100 + N`. PM2 restarts it in a few seconds on deploy. One process per client: `<client-id>-frontend`. |
 | GitHub Actions self-hosted runner | One runner per client registered with a unique `VPS_RUNNER_LABEL`. Triggers `deploy-backend` (Docker rebuild) and `deploy-frontend` (`vps-frontend-deploy.sh` → PM2 reload) jobs on push to `main`. See `.github/workflows/deploy.yml`. |
 
 **`[MUST]`** Docker Compose `[MUST]` include:
@@ -211,13 +211,13 @@ CMD ["node", "bootstrap-backend.js"]
 - `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto` proxy headers
 - Route-class `limit_req_zone` controls at edge:
   - auth: 20 req/min (burst 8)
-  - checkout/payment: 35 req/min (burst 12)
-  - admin: 60 req/min (burst 15)
-  - catalog read: 240 req/min (burst 40)
-  - cart/session: 90 req/min (burst 20)
+  - checkout/payment: 120 req/min (burst 30)
+  - admin: 180 req/min (burst 40)
+  - catalog read: 600 req/min (burst 100)
+  - cart/session: 600 req/min (burst 60)
   - webhook ingress: 300 req/min (burst 30)
   - health: 60 req/min (burst 5)
-  - default API: 90 req/min (burst 20)
+  - default API: 1200 req/min (burst 100)
 
 **`[MUST]`** Admin experience `[MUST]` be served from the same frontend host using route-based mounting (for example `client1.com/admin`):
 
@@ -934,7 +934,7 @@ Most admin routes require ADMIN JWT plus the listed merchant permission. The inv
 | GET | `/dashboard/sales-chart` | `?granularity=hour\|day\|week` |
 | GET | `/dashboard/top-products` | `?limit=10` |
 | GET | `/products` | List paginated |
-| POST | `/products/import-csv` | Bulk create/update products from CSV via `multipart/form-data` file upload (supports optional variant columns: `sku,variantName,price,compareAtPrice,weight,quantity,lowStockThreshold`) |
+| POST | `/products/import-csv` | Bulk create/update products from CSV via `multipart/form-data` file upload (supports optional variant columns: `sku,variantName,price,compareAtPrice,weight,quantity,lowStockThreshold`). For an existing product or variant, a missing column or blank cell leaves the stored value unchanged |
 | POST | `/products` | Create product |
 | GET | `/products/:id` | Detail |
 | POST | `/products/:id/variants` | Create variant for existing product |
@@ -1001,7 +1001,7 @@ Most admin routes require ADMIN JWT plus the listed merchant permission. The inv
 | GET | `/return-requests/:id` | Full detail for a single return request. Requires `orders:read`. |
 | PATCH | `/orders/:id/items` | Update order line-item quantities/notes. Requires `orders:write`. |
 | GET | `/inventory/history/:variantId` | Paginated `InventoryAdjustment` history for a variant. Query: `page`, `limit`. Requires `inventory:read`. |
-| POST | `/inventory/bulk-update` | Bulk stock adjustment for up to 100 variants in a single `$transaction`. Body: `{ items: [{ variantId, quantity, note? }] }`. Requires `inventory:write`. |
+| POST | `/inventory/bulk-update` | Bulk stock adjustment for up to 100 variants in a single `$transaction`. Body: `{ updates: [{ variantId or sku (exactly one), quantity?, lowStockThreshold? }], reason? }`. Requires `inventory:write`. |
 | DELETE | `/products/:id/variants/:variantId` | Delete a product variant. Returns 400 if it is the last variant on the product. Requires `products:write`. |
 | DELETE | `/reviews/:id` | Hard-delete a review record. Requires `reviews:moderate`. |
 | GET | `/analytics/revenue` | `?from, to, granularity` |
@@ -1061,11 +1061,11 @@ fastify.addContentTypeParser(
 
 ### 7.12 Optional webhook defense-in-depth (env)
 
-**`[MAY]`** When `RAZORPAY_WEBHOOK_ALLOWLIST_CIDR` / `SHIPPING_WEBHOOK_ALLOWLIST_CIDR` (falls back to `DELHIVERY_WEBHOOK_ALLOWLIST_CIDR`) are non-empty, ingress IPs `[MAY]` be restricted to comma-separated IPs/CIDRs for both IPv4 and IPv6. Signature/token verification remains mandatory.
+**`[MAY]`** When `RAZORPAY_WEBHOOK_ALLOWLIST_CIDR` / `SHIPPING_WEBHOOK_ALLOWLIST_CIDR` are non-empty, ingress IPs `[MAY]` be restricted to comma-separated IPs/CIDRs for both IPv4 and IPv6. Signature/token verification remains mandatory.
 
-**`[MAY]`** When Razorpay sends a numeric top-level `created_at` (Unix seconds), events outside `RAZORPAY_WEBHOOK_MAX_SKEW_SECONDS` (default 300) are rejected with `401`. Events without `created_at` remain accepted for backward compatibility.
+**`[MAY]`** When Razorpay sends a numeric top-level `created_at` (Unix seconds), events dated more than `RAZORPAY_WEBHOOK_MAX_SKEW_SECONDS` (default 300) in the future are rejected with `401`. Older events are accepted, because Razorpay repeats a failed delivery for up to 24 hours with the original `created_at`; the permanent webhook inbox processes each event once. Events without `created_at` remain accepted for backward compatibility.
 
-**`[MAY]`** For shipping provider webhooks with required fields (`awb`, `status`, `description`), when `occurredAt` is present it `[MUST]` be parseable ISO-8601; malformed values return `400` (`VALIDATION_ERROR`). When parseable, events outside the provider's max-skew window (default 300s via `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS` or `SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS`) return `401` (`UNAUTHORISED`). Empty/absent `occurredAt` skips skew checks (backward compatibility).
+**`[MAY]`** For shipping provider webhooks with required fields (`awb`, `status`, `description`), when `occurredAt` is present it `[MUST]` be parseable ISO-8601; malformed values return `400` (`VALIDATION_ERROR`). When parseable, events dated more than the provider's max-skew window (Delhivery only: default 300s via `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS`) in the future return `401` (`UNAUTHORISED`); older events are accepted. Empty/absent `occurredAt` skips skew checks (backward compatibility).
 
 ### 7.13 Checkout risk hook
 
@@ -1244,7 +1244,7 @@ Deletes `Cart` records where `userId IS NULL AND expiresAt < NOW()`.
 
 Releases expired `CartReservation` records (`expiresAt < NOW()`), making stock available again.
 
-#### `outbox-dispatch` (Repeatable — every 10 sec)
+#### `outbox-dispatch` (Repeatable — every 2 sec)
 
 Publishes pending `OutboxMessage` records to target queues and marks status (`PUBLISHED` / `FAILED`) with attempt/error metadata.
 
@@ -1310,7 +1310,8 @@ fastify.register(cors, {
 
 | Tier / Route Group | Application Limit |
 |---|---|
-| Auth sensitive (`/auth/send-otp`, `/auth/verify-otp`, `/auth/forgot-password`, `/auth/register`, `/auth/refresh`) | 6 per minute |
+| Auth sensitive (`/auth/send-otp`, `/auth/verify-otp`, `/auth/forgot-password`, `/auth/register`) | 6 per minute |
+| Auth session (`/auth/refresh`, `/auth/logout`) | 12 per minute per session; 120 per minute per address without a refresh cookie |
 | Auth login (`/auth/login`, `/auth/admin/login/request-otp`, `/auth/admin/login/verify-otp`) | 12 per minute + progressive lockout on failed credentials |
 | Catalogue reads (`/products*`, `/reviews/product/*`, `/reviews/recent`) | 300 per minute (route profile) |
 | Cart/user-session flows (`/cart*`, `/wishlist*`, `/users/me*`) | 90 per minute (route profile) |
@@ -1319,6 +1320,8 @@ fastify.register(cors, {
 | Admin read routes (`/api/v1/admin/*` reads) | 180 per minute (route profile) |
 | Admin write routes (`/api/v1/admin/*` mutations) | 120 per minute (route profile) |
 | Health | 30 per minute |
+
+The catalogue limit counts each visitor. The shop's own server is not limited on `/products*`, because it builds the pages for all visitors (`ROUTE_SURFACE_COMPLETE_REFERENCE.md` §1).
 
 ### 11.4 Environment Variable Validation
 

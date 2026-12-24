@@ -66,7 +66,7 @@ export async function registerProductsRoutes(fastify: FastifyInstance): Promise<
     {
       schema: listProductsSchema,
       config: {
-        rateLimit: routeRateLimitProfiles.catalogRead
+        rateLimit: routeRateLimitProfiles.productRead
       }
     },
     async (request) => productsService.listProducts(request.query as never)
@@ -77,7 +77,7 @@ export async function registerProductsRoutes(fastify: FastifyInstance): Promise<
     {
       schema: listCategoriesSchema,
       config: {
-        rateLimit: routeRateLimitProfiles.catalogRead
+        rateLimit: routeRateLimitProfiles.productRead
       }
     },
     async (request) => productsService.listCategories(request.query as never)
@@ -88,7 +88,7 @@ export async function registerProductsRoutes(fastify: FastifyInstance): Promise<
     {
       schema: listProductsByCategorySchema,
       config: {
-        rateLimit: routeRateLimitProfiles.catalogRead
+        rateLimit: routeRateLimitProfiles.productRead
       }
     },
     async (request) => {
@@ -102,7 +102,7 @@ export async function registerProductsRoutes(fastify: FastifyInstance): Promise<
     {
       schema: getProductBySlugSchema,
       config: {
-        rateLimit: routeRateLimitProfiles.catalogRead
+        rateLimit: routeRateLimitProfiles.productRead
       }
     },
     async (request) => {

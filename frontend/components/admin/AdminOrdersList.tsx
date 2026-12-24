@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { FileDown, Loader2, ShoppingCart } from "lucide-react";
 
 import { AdminPagination } from "@/components/admin/AdminPagination";
-import { rangeToISO } from "@/components/admin/AdminDateRangePicker";
+import { isAllTimeRange, rangeLabel, rangeToISO } from "@/components/admin/AdminDateRangePicker";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 import {
@@ -19,6 +19,7 @@ import {
 import { useAuthenticatedApi, useFileDownloader } from "@/hooks/use-authenticated-api";
 import { useAdminDataRefreshEffect } from "@/hooks/use-admin-data-refresh-effect";
 import { useAdminList } from "@/hooks/use-admin-list";
+import { useListSearchBox } from "@/hooks/use-list-search-box";
 import {
   buildAdminQuery,
   buildOrdersExportQuery,
@@ -39,7 +40,7 @@ import type { AdminListFilterSpecs, AdminListQuery } from "@/lib/admin-list";
 import { saveFile } from "@/lib/authenticated-download";
 import { DELIVERY_OFF_ORDER_SHORT, isDeliveryOrder } from "@/lib/delivery-mode";
 import { getApiErrorMessage } from "@/lib/error-messages";
-import { localDaysBack } from "@/lib/local-day";
+import { localDay, localDaysBack } from "@/lib/local-day";
 import { isInvoiceEligibleOrderStatus } from "@/lib/order-status-ui";
 import { createRequestSequence, runLatest } from "@/lib/request-sequence";
 import { toast } from "@/lib/toast";
@@ -87,7 +88,7 @@ const ORDER_LIST_FILTERS: AdminListFilterSpecs<OrderListFilters> = {
   refund: { defaultValue: "", allowed: REFUND_FILTERS },
   delivery: { defaultValue: "", allowed: DELIVERY_FILTERS, param: "deliveryEnabled" },
   sort: { defaultValue: "newest", allowed: SORTS },
-  search: { defaultValue: "", param: false },
+  search: { defaultValue: "" },
 };
 
 function defaultExportDates() {
@@ -137,9 +138,11 @@ function deliveryDisplay(order: AdminOrderListItem): { label: string; tone: Admi
 interface AdminOrdersListProps {
   from?: string;
   to?: string;
+  /** Widens the page's date range, which this list and its export both use. */
+  onShowAllTime?: () => void;
 }
 
-export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
+export function AdminOrdersList({ from, to, onShowAllTime }: AdminOrdersListProps = {}) {
   const api = useAuthenticatedApi();
   const { registerExportHandler } = useAdminShell();
   const { deliveryEnabled } = useAdminDelivery();
@@ -179,21 +182,14 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
     filters: ORDER_LIST_FILTERS,
     fetchPage,
     refreshScopes: ["orders", "dashboard"],
-    resetKey: `${fromDate}|${toDate}`,
   });
   const { status, search, payment: paymentFilter, refund: refundFilter, delivery: deliveryFilter } = filters;
   // Only useful once the store has orders of both kinds.
   const showDeliveryFilter = !deliveryEnabled || deliveryFilter !== "";
 
-  // `searchInput` is the live field; `search` is what the fetch uses. It is committed
-  // after a 400ms pause so typing doesn't refetch (and dim the table) on every keystroke.
-  const [searchInput, setSearchInput] = useState("");
-  useEffect(() => {
-    const next = searchInput.trim();
-    if (next === search) return;
-    const id = window.setTimeout(() => setFilter("search", next), 400);
-    return () => window.clearTimeout(id);
-  }, [searchInput, search, setFilter]);
+  // Sent after a 400ms pause so typing doesn't refetch (and dim the table) on every keystroke.
+  const onSearch = useCallback((next: string) => setFilter("search", next), [setFilter]);
+  const { input: searchInput, setInput: setSearchInput } = useListSearchBox(search, onSearch, 400);
 
   const [counts, setCounts] = useState<AdminOrderStatusCounts | null>(null);
   const [countsSequence] = useState(createRequestSequence);
@@ -248,8 +244,7 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
         search: search.trim() || undefined,
         paymentMode: paymentFilter || undefined,
         refund: refundFilter || undefined,
-        deliveryEnabled:
-          deliveryFilter === "ours" ? "true" : deliveryFilter === "outside" ? "false" : undefined,
+        deliveryEnabled: deliveryFilter || undefined,
       });
       const filename = `orders-${exportFrom}-to-${exportTo}.csv`;
       const response = await files.fetch(`/admin/orders/export${query}`, "Export failed.");
@@ -265,6 +260,11 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
     return registerExportHandler(() => void exportCsv());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [registerExportHandler, exportFrom, exportTo, status, search, paymentFilter, refundFilter, deliveryFilter, files, canExport]);
+
+  const otherFilters = Boolean(search || paymentFilter || deliveryFilter || status);
+  // Refunds are often owed on orders older than the chosen dates.
+  const coversAllTime = !isoRange || (isAllTimeRange(fromDate) && toDate >= localDay());
+  const owedInRangeOnly = refundFilter === "owed" && !otherFilters && !coversAllTime;
 
   const filtersActive = Boolean(search || paymentFilter || refundFilter || deliveryFilter || filters.sort !== "newest");
 
@@ -515,18 +515,29 @@ export function AdminOrdersList({ from, to }: AdminOrdersListProps = {}) {
               <EmptyState
                 icon={ShoppingCart}
                 headline={
-                  refundFilter === "owed"
-                    ? "No refunds owed"
-                    : search || paymentFilter || deliveryFilter || status
-                      ? "No orders match these filters"
-                      : "No orders in this period"
+                  otherFilters
+                    ? "No orders match these filters"
+                    : owedInRangeOnly
+                      ? `No refunds owed on orders placed ${rangeLabel(fromDate, toDate)}`
+                      : refundFilter === "owed"
+                        ? "No refunds owed"
+                        : "No orders in this period"
                 }
                 description={
-                  refundFilter === "owed"
-                    ? "Every refund has reached the customer or is with Razorpay."
-                    : search || paymentFilter || deliveryFilter || status
+                  otherFilters
                     ? "Try another status tab, clear the search, or widen the date range."
-                    : "Orders appear here as soon as customers check out."
+                    : owedInRangeOnly
+                      ? "Older orders may still have one."
+                      : refundFilter === "owed"
+                        ? "Every refund has reached the customer or is with Razorpay."
+                        : "Orders appear here as soon as customers check out."
+                }
+                action={
+                  owedInRangeOnly && onShowAllTime ? (
+                    <Button type="button" variant="outline" size="lg" onClick={onShowAllTime}>
+                      Show all time
+                    </Button>
+                  ) : undefined
                 }
               />
             }

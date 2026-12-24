@@ -1,12 +1,14 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRefetchKey } from "@/hooks/use-refetch-key";
+import { SettingsLoadError } from "@/components/admin/SettingsLoadError";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
 import { useAdminDelivery } from "@/contexts/admin-delivery-context";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { createIdempotencyKey } from "@/lib/idempotency";
+import { changedFields } from "@/lib/admin-changed-fields";
 import type { AdminShippingSettings } from "@/lib/admin-api";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { toast } from "@/lib/toast";
@@ -17,6 +19,11 @@ import { BoxPresetsPanel } from "@/components/admin/BoxPresetsPanel";
 function paiseToRupeesInput(paise: number): string {
   if (!paise) return "";
   return paise % 100 === 0 ? String(paise / 100) : (paise / 100).toFixed(2);
+}
+
+/** Rupees typed in the form → paise. Empty is 0. Rounded to avoid floating-point drift. */
+function rupeesInputToPaise(rupees: string): number {
+  return Math.round(parseFloat(rupees || "0") * 100);
 }
 
 export function ShippingSettingsPanel() {
@@ -44,17 +51,27 @@ export function ShippingSettingsPanel() {
     if (success) toast.success(success);
   }, [success]);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  /** Set by typing, cleared by saving: a reload must not replace unsaved input. */
+  const edited = useRef(false);
+
+  const showSaved = useCallback((result: AdminShippingSettings) => {
+    setSettings(result);
+    setPickupPincode(result.pickupPincode);
+    setMinOrderValueRupees(paiseToRupeesInput(result.minOrderValuePaise));
+    setDeliveryChargeRupees(paiseToRupeesInput(result.selfDeliveryChargePaise));
+  }, []);
+
+  function retryLoad() {
+    setError(null);
+    setLoadAttempt((attempt) => attempt + 1);
+  }
 
   useEffect(() => {
     let cancelled = false;
     void api<AdminShippingSettings>("/admin/settings/shipping")
       .then((result) => {
-        if (!cancelled) {
-          setSettings(result);
-          setPickupPincode(result.pickupPincode);
-          setMinOrderValueRupees(paiseToRupeesInput(result.minOrderValuePaise));
-          setDeliveryChargeRupees(paiseToRupeesInput(result.selfDeliveryChargePaise));
-        }
+        if (!cancelled && !edited.current) showSaved(result);
       })
       .catch((err) => {
         if (!cancelled) setError(getApiErrorMessage(err));
@@ -62,33 +79,36 @@ export function ShippingSettingsPanel() {
     return () => {
       cancelled = true;
     };
-  }, [api, refetchKey]);
+  }, [api, refetchKey, loadAttempt, showSaved]);
 
   async function onSave() {
-    if (!canWrite) return;
+    if (!canWrite || !settings) return;
+    let changes: Partial<Pick<AdminShippingSettings, "pickupPincode" | "minOrderValuePaise" | "selfDeliveryChargePaise">> =
+      changedFields(settings, {
+        ...settings,
+        pickupPincode,
+        minOrderValuePaise: rupeesInputToPaise(minOrderValueRupees),
+        // Editable only on the screen that shows it, so saving with delivery on never touches it.
+        ...(deliveryEnabled ? {} : { selfDeliveryChargePaise: rupeesInputToPaise(deliveryChargeRupees) }),
+      });
+    // A pincode that is not stored yet is confirmed by pressing Save, as the note above it says.
+    if (Object.keys(changes).length === 0 && settings.source !== "database") changes = { pickupPincode };
+    if (Object.keys(changes).length === 0) {
+      edited.current = false;
+      toast.info("No changes to save.");
+      return;
+    }
     setIsSubmitting(true);
     setError(null);
     setSuccess(null);
     try {
-      // Convert rupees → paise. Round to avoid floating-point drift.
-      const rupeesNum = parseFloat(minOrderValueRupees || "0");
-      const minOrderValuePaise = Math.round(rupeesNum * 100);
       const updated = await api<AdminShippingSettings>("/admin/settings/shipping", {
         method: "PATCH",
         idempotencyKey: createIdempotencyKey(),
-        body: JSON.stringify({
-          pickupPincode,
-          minOrderValuePaise,
-          // Sent only from the screen that shows it, so saving with delivery on never touches it.
-          ...(deliveryEnabled
-            ? {}
-            : { selfDeliveryChargePaise: Math.round(parseFloat(deliveryChargeRupees || "0") * 100) }),
-        }),
+        body: JSON.stringify(changes),
       });
-      setSettings(updated);
-      // Reflect any server-normalised value back
-      setMinOrderValueRupees(paiseToRupeesInput(updated.minOrderValuePaise));
-      setDeliveryChargeRupees(paiseToRupeesInput(updated.selfDeliveryChargePaise));
+      edited.current = false;
+      showSaved(updated);
       setSuccess(deliveryEnabled ? "Shipping settings updated successfully." : "Settings updated successfully.");
       setTimeout(() => setSuccess(null), 4000);
     } catch (err) {
@@ -113,13 +133,19 @@ export function ShippingSettingsPanel() {
         </p>
       </div>
 
-      {!settings && !error ? (
+      {!settings && error ? (
+        <SettingsLoadError message={error} onRetry={retryLoad} />
+      ) : !settings ? (
         <div className="space-y-4">
           <div className="h-20 animate-pulse rounded-lg bg-muted/60" />
           <div className="h-20 animate-pulse rounded-lg bg-muted/60" />
         </div>
       ) : (
-        <form onSubmit={(e) => { e.preventDefault(); void onSave(); }} className="space-y-6">
+        <form
+          onChange={() => { edited.current = true; }}
+          onSubmit={(e) => { e.preventDefault(); void onSave(); }}
+          className="space-y-6"
+        >
           {settings?.source === "default" && (
             <div className="flex min-w-0 items-start gap-2.5 rounded-lg border border-warning-soft bg-warning-soft p-3.5 text-xs text-warning overflow-hidden">
               <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden />

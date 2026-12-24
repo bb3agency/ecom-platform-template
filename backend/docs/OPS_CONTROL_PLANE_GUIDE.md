@@ -129,8 +129,8 @@ Requests with any other `action` string return `400 VALIDATION_ERROR`. On commit
 
 **Permission Inheritance:**
 - `ops:write` implicitly includes `ops:read`
-- Ops invite/setup now enforces both permissions on every ops account (`OPS_READ` + `OPS_WRITE`)
-- Invite payload `permissions[]` is optional and ignored for downgrades; backend always persists both
+- The ops console invites every operator with both permissions (`OPS_READ` + `OPS_WRITE`)
+- A direct API call may send `permissions[]`; an invite without it gets `OPS_READ` only
 
 ### 2.4 Dual Approval System Removal (June 2026)
 
@@ -189,7 +189,7 @@ It ships off because earlier releases stored these lists without enforcing them,
 
 **Turning it on safely**
 
-1. Make sure the API sees real client addresses. It uses `X-Forwarded-For` only from proxies listed in `TRUSTED_PROXY_ALLOWLIST_CIDR`. If that is empty, every visitor appears as Nginx or the Docker gateway. Behind Cloudflare, either add Cloudflare's published ranges to it or have Nginx restore the visitor address; otherwise every visitor appears as a Cloudflare edge server.
+1. Make sure the API sees real client addresses. It uses `X-Forwarded-For` only from proxies listed in `TRUSTED_PROXY_ALLOWLIST_CIDR`. If that is empty, every visitor appears as Nginx or the Docker gateway. Behind Cloudflare, either add Cloudflare's published ranges to it or have Nginx restore the visitor address (`CLIENT_VPS_SETUP_GUIDE.md` §11.2); otherwise every visitor appears as a Cloudflare edge server.
 2. Sign in and open the account menu, or call `GET /api/v1/ops/session`. `clientIp` must equal your own public address. If it does not, go back to step 1.
 3. Check that `ipAllowlistStatus` is `allowed` or `unrestricted` for every operator, including the one you would use in an emergency.
 4. Leave it off for a few working days, then filter the audit log for `IP_ALLOWLIST_VIOLATION`. Each entry is a request that would have been refused.
@@ -217,7 +217,7 @@ These keys are required at process startup before DB connection is available:
 - `OPS_DB_ENCRYPTION_KEY` — encrypts/decrypts all `OpsConfigSecret` rows; no fallback; server refuses to start if missing
 - `DATABASE_URL`, `REDIS_URL`, `REDIS_PASSWORD` — infra connectivity
 - `JWT_SECRET`, `JWT_REFRESH_SECRET` — token signing
-- `AUDIT_ANCHOR_SECRET`, `IDEMPOTENCY_SCOPE_SECRET`, `REDIS_KEY_PEPPER` — per-client security salts
+- `AUDIT_ANCHOR_SECRET`, `IDEMPOTENCY_SCOPE_SECRET` — per-client security salts
 
 ### DB-overlay keys — set via Ops UI after invite bootstrap
 
@@ -418,7 +418,7 @@ Response fields:
 - Request: `{ domain?, values }`
 - Response: `{ valid, checkedKeys, errors, warnings, requiresRestart }`
 - Does **not** mutate runtime config and does **not** return plaintext secrets.
-- **Batch-scoped validation (since May 2026):** only the keys present in `values` are validated. The validator checks allowlist, bootstrap rejection, provider enum (when `PAYMENT_PROVIDER`/`SHIPPING_PROVIDER`/`SMS_PROVIDER` are in the batch), and placeholder usage in production. It no longer fails the entire request if other go-live keys (e.g. `RAZORPAY_WEBHOOK_SECRET`, `SHIPROCKET_PASSWORD`) are missing from `process.env`. The full required-key set is still enforced at `GET /api/v1/health/ready` via `findMissingStrictOpsConfigKeys`, so go-live coverage remains strict at the readiness gate, not the save gate.
+- **Batch-scoped validation (since May 2026):** only the keys present in `values` are validated. The validator checks allowlist, bootstrap rejection, provider enum (when `PAYMENT_PROVIDER`/`SHIPPING_PROVIDER`/`SMS_PROVIDER` are in the batch), that `R2_PUBLIC_BASE_URL`/`MEDIA_CDN_BASE_URL` are empty or start with `https://`, and placeholder usage in production. It no longer fails the entire request if other go-live keys (e.g. `RAZORPAY_WEBHOOK_SECRET`, `SHIPROCKET_PASSWORD`) are missing from `process.env`. The full required-key set is still enforced at `GET /api/v1/health/ready` via `findMissingStrictOpsConfigKeys`, so go-live coverage remains strict at the readiness gate, not the save gate.
 
 `GET /api/v1/ops/config/stored` (`ops:read`)
 
@@ -458,8 +458,7 @@ Response fields:
 `POST /api/v1/ops/invites` (`ops:write`)
 
 - Creates and emails invite links for new ops users.
-- Required body: `{ email, name, setupBaseUrl }`. Optional: `permissions[]` (backward-compatible input), `ipAllowlist[]` (defaults to `[]`, no restriction; IP addresses or CIDR ranges, anything else is `400`; enforcement: see 2.5.1).
-- Effective permission set is always both `OPS_READ` + `OPS_WRITE`.
+- Required body: `{ email, name, setupBaseUrl }`. Optional: `permissions[]` (without it the operator can only view; the ops console sends both), `ipAllowlist[]` (defaults to `[]`, no restriction; IP addresses or CIDR ranges, anything else is `400`; enforcement: see 2.5.1).
 - `setupBaseUrl` input must be base origin only; backend composes `${setupBaseUrl}/ops/setup?token=...`.
 
 `POST /api/v1/ops/invites/:inviteId/revoke` (`ops:write`)
@@ -473,7 +472,8 @@ Response fields:
 
 `POST /api/v1/ops/invites/consume` (public setup endpoint)
 
-- Consumes setup token and creates the `OpsUser` record.
+- Consumes setup token and creates the `OpsUser` record, or reactivates the same record if that operator was deactivated (name, phone, IP allowlist and permissions come from the new invite and setup form; earlier sessions stay signed out).
+- A second accept of the same invite returns `409 CONFLICT`. If the account cannot be created, the invite stays usable.
 - Returns `{ opsUserId, email, name, permissions }`. No API credentials issued — login uses email OTP only.
 - This endpoint is intentionally public for `/ops/setup`, but it must remain token-bound, rate-limited, one-time use, and listed as a narrow route-discipline exemption only.
 
@@ -502,7 +502,7 @@ Response fields:
 
 `GET /api/v1/ops/users` (`ops:read`)
 
-- Paginated list of all ops users.
+- Paginated list of all ops users. The audit placeholder `ops-system@local.internal` (entries without a signed-in operator point to it) is not an operator: it is left out here and in the overview counts, and receives no alerts.
 - Query params: `isActive` (true/false), `page`, `limit`.
 - Returns per user: id, email, name, permissions, isActive, ipAllowlist, lastLoginAt, createdAt. **No credential data returned.**
 - Use in UI for an operator roster table.
@@ -517,7 +517,7 @@ Response fields:
 - Deactivates an ops user account.
 - **Body:** `{ reason, challengeId, otpCode }` — reason min 10 chars, challengeId/otpCode from verified `user-deactivate` OTP challenge.
 - Self-deactivation is blocked (`403 FORBIDDEN`).
-- Already-deactivated user returns `409 CONFLICT`.
+- Already-deactivated user returns `409 CONFLICT`. So does any action with a code when the requesting operator was deactivated in the meantime: two operators cannot deactivate each other.
 - Sets `isActive = false`; appends `USER_DEACTIVATED` audit log entry with target user, email, and reason.
 - Response: `{ opsUserId, deactivated: true }`.
 - **Incident response pattern:** deactivate compromised user immediately, then issue a replacement invite.
@@ -539,7 +539,7 @@ Load shedding drops non-essential traffic during system stress. Three modes: `no
 
 | Category | Prefixes | Behavior |
 |----------|----------|----------|
-| Always allowed | `/health`, `/auth`, `/payments/webhook`, `/shipping/webhook` | Never shed |
+| Always allowed | `/health`, `/auth`, `/payments/webhook`, `/payments/confirm-prepaid`, `/shipping/webhook` | Never shed |
 | Non-critical admin | `/admin/analytics`, `/admin/dashboard`, `/admin/orders/export`, `/admin/coupons`, `/admin/settings`, `/admin/inventory`, `/admin/reviews`, `/admin/users`, `/admin/products`, `/admin/categories` | Shed in `reduced` + `emergency` |
 | Checkout mutations | `/orders` (POST/PATCH/PUT/DELETE), `/payments/initiate`, `/payments/prepare-checkout`, `/cart` | Shed in `emergency` only. `/payments/confirm-prepaid` stays open: the money is already captured |
 
@@ -626,7 +626,7 @@ normal/reduced/emergency  ──(POST /ops/load-shed mode=maintenance)──>  m
 
 **Phase 3 — `active`:**
 
-- Nginx subrequests `/_maintenance_gate → /api/v1/maintenance/gate`. For routes outside `ALWAYS_ALLOWED_PREFIXES` the backend returns **`401 Unauthorized`** with `{ allowed: false }` (and the legacy `X-Maintenance-Active: 1` header for backward compat). The gated Nginx `location` catches this via `error_page 401 = @maintenance_block;`, the named location returns `503`, and `error_page 502 503 /maintenance.html` serves the friendly downtime page with `Retry-After: 15`. For paths inside `ALWAYS_ALLOWED_PREFIXES` (ops, health, auth, provider webhooks, the maintenance routes themselves) the gate returns `200 { allowed: true }` and the request proceeds to upstream unchanged.
+- Nginx subrequests `/_maintenance_gate → /api/v1/maintenance/gate`. For routes outside `ALWAYS_ALLOWED_PREFIXES` the backend returns **`401 Unauthorized`** with `{ allowed: false }` (and the legacy `X-Maintenance-Active: 1` header for backward compat). The gated Nginx `location` catches this via `error_page 401 = @maintenance_block;`, the named location returns `503`, and `error_page 502 503 /maintenance.html` serves the friendly downtime page with `Retry-After: 15`. For paths inside `ALWAYS_ALLOWED_PREFIXES` (ops, health, auth, provider webhooks, `/payments/confirm-prepaid` for a payment already captured, the maintenance routes themselves) the gate returns `200 { allowed: true }` and the request proceeds to upstream unchanged.
 - The older "always-200 + `X-Maintenance-Active: 0|1` header + `auth_request_set` + `if ($maintenance_active = "1") { return 503; }`" design (2026-05-25) was structurally broken — `if` inside a `location` runs in Nginx's REWRITE phase, **before** `auth_request` populates the variable in the ACCESS phase, so the `if` never fired and the storefront was never blocked. See `docs/HARDENING_HISTORY.md` "May 2026 — Maintenance gate bypass (auth_request phase ordering)" and `docs/DECISIONS.md` "[2026-05-26] Maintenance gate switches to 401 + error_page" for the full incident write-up.
 - Durable state survives Redis flushes, backend container restarts, worker restarts, and database failovers. The gate reads `MaintenanceState` from Postgres, so it is correct from the first request after a cold start.
 
@@ -766,13 +766,13 @@ Response: `{ jobId, scheduledFor }` — ISO-8601 timestamp of when the restart w
    - Disable the protocol entirely (emergency rollback) by setting `RESTART_PAUSE_AND_DRAIN_QUEUES_ENABLED=false` in the workers `.env`. The legacy `PENDING_PAYMENT`-only behaviour resumes.
    - **No storefront impact:** `Queue.pause()` only stops *workers* from picking new jobs. `Queue.add()` calls from API request handlers still succeed and land jobs in waiting state, which get processed by the post-restart workers. Storefront browsing, cart operations, product reads, login, and outbox writes are completely unaffected. The only HTTP traffic blocked during the window is what load-shed `emergency` already blocks (non-critical admin + checkout mutations).
 3. **Payment-safe drain:** Worker polls `prisma.order.count({ where: { status: 'PENDING_PAYMENT' } })` every 5 s until the count reaches 0 or the drain timeout elapses (default 5 min; override via `RESTART_PAYMENT_DRAIN_TIMEOUT_MS`). If orders are still pending when the timeout fires, a `ProcessRestartPaymentDrainTimeout` alert is sent to all ops/admin recipients and the restart proceeds — the system is never blocked indefinitely.
-4. **Resume all paused queues** before publishing the restart signal. This ensures the new worker containers boot with queues in resumed state and immediately start processing the backlog accumulated during the pause window. Resume failure on any queue emits `ProcessRestartQueueResumeFailed` (`terminalFailure: true`). **Belt-and-suspenders safety net (added May 26, 2026):** if a resume fails silently — for example because the alert it would emit also enqueues to the now-paused notifications queue and joins the orphaned jobs — the new worker process self-heals on boot. Immediately after constructing the Redis connection and before any `Worker` starts polling, `bootstrapWorkers()` in `queues/workers/index.ts` opens a temporary `Queue` handle for every drainable queue, calls `isPaused()`, and if true calls `resume()` and re-verifies. Any queue that auto-resumed emits a structured `Detected queues paused at boot — likely incomplete drain from a prior restart. Auto-resumed.` warn log. Any queue that stays paused after auto-resume fires a terminal `WorkerBootQueueResumeFailed` technical alert. Operators can also run the manual recovery tool `node scripts/resume-paused-queues.js` inside the workers container at any time (supports `--dry-run` to inspect state without modifying it).
+4. **Resume all paused queues except `refunds`** before publishing the restart signal. `refunds` stays paused so that no refund starts just before the process exits; the new worker resumes it at boot. This ensures the new worker containers immediately start processing the backlog accumulated during the pause window. Resume failure on any queue emits `ProcessRestartQueueResumeFailed` (`terminalFailure: true`). **Belt-and-suspenders safety net (added May 26, 2026):** if a resume fails silently — for example because the alert it would emit also enqueues to the now-paused notifications queue and joins the orphaned jobs — the new worker process self-heals on boot. Immediately after constructing the Redis connection and before any `Worker` starts polling, `bootstrapWorkers()` in `queues/workers/index.ts` opens a temporary `Queue` handle for every drainable queue, calls `isPaused()`, and if true calls `resume()` and re-verifies. Any queue that auto-resumed emits a structured `Detected queues paused at boot — likely incomplete drain from a prior restart. Auto-resumed.` warn log; after a planned restart this line is normal for `refunds`. Any queue that stays paused after auto-resume fires a terminal `WorkerBootQueueResumeFailed` technical alert. Operators can also run the manual recovery tool `node scripts/resume-paused-queues.js` inside the workers container at any time (supports `--dry-run` to inspect state without modifying it).
 5. Worker calls `sendProcessRestartAlert()` — best-effort pre-exit email to all active ops users and verified admin users. Wrapped in its own `try/catch` so a failed send never blocks step 6.
 6. **Checkout pause lifted** (after step 4) — the durable mode goes back to what it was, unless an operator changed it meanwhile. If the worker dies before this, the pause ends by itself at its expiry. The job is then marked as carried out (`restartIssuedAt`): BullMQ hands a job whose worker exited to the restarted worker, and the mark makes that second run a no-op instead of a second restart.
 7. Worker creates a short-lived Redis publisher connection and calls `publishRestartSignal()` on the `system:restart` pub/sub channel. If the publish call throws (e.g. Redis unreachable), a `ProcessRestartPublishFailed` alert is sent (`terminalFailure: true`) warning that the API container will **not** restart automatically.
 8. `process.exit(0)` is called unconditionally — all failure paths above are guarded and never prevent this step.
-9. **API process** (`src/main.ts`) receives the pub/sub message → calls `gracefulShutdown()` (Fastify drain + tracing shutdown + subscriber connection close) → `process.exit(0)`. Docker restarts the `backend` container.
-10. **Worker process** (`queues/workers/index.ts`) receives the same pub/sub message → calls `shutdown()` (closes all BullMQ workers, queues, and the subscriber connection) → `process.exit(0)`. Docker restarts the `workers` container.
+9. **API process** (`src/main.ts`) receives the pub/sub message → calls `gracefulShutdown()` (Fastify drain + tracing shutdown + subscriber connection close; at most 30 seconds) → `process.exit(0)`. Docker restarts the `backend` container.
+10. **Worker process** (`queues/workers/index.ts`) receives the same pub/sub message → calls `shutdown()` (closes all BullMQ workers, queues, and the subscriber connection; at most 30 seconds) → `process.exit(0)`. Docker restarts the `workers` container.
 11. Both processes boot fresh, re-apply the DB config overlay, and resume serving.
 
 **Environment variables (workers process `.env`):**
@@ -919,7 +919,7 @@ Each ops slice is complete only when:
 The system emits structured technical failure alerts via email to active ops identities and verified admin users whenever a critical error occurs. Ops users are primary recipients of these alerts.
 
 - **Alert trigger:** Every `catch` block and `log.error`/`log.warn`/`log.fatal` site across the entire codebase calls `sendTechnicalFailureAlert()`.
-- **Recipients:** All active ops identities (`opsUser.isActive = true`) and verified admin users (`User.role = ADMIN`, `User.isVerified = true`, email present). Ensure at least one active ops identity exists post-bootstrap.
+- **Recipients:** All active ops identities (`opsUser.isActive = true`, without the audit placeholder `ops-system@local.internal`) and verified admin users (`User.role = ADMIN`, `User.isVerified = true`, email present). Ensure at least one active ops identity exists post-bootstrap.
 - **Delivery:** Email via Resend (`RESEND_API_KEY` + `RESEND_FROM`). Alert transport failures are silently swallowed.
 - **Metadata:** Alerts include client identity (`StoreSettings.storeName` / `websiteUrl`), failure stage, domain, component, error message, and optional queue/job context.
 - **Failure stages and severity tiers:**
@@ -930,16 +930,18 @@ The system emits structured technical failure alerts via email to active ops ide
   | `WORKER_TERMINAL` | `critical` | BullMQ job exhausted all retries |
   | `WEBHOOK_PROCESSING` | `critical` | Inbound webhook verification or processing failure |
   | `PROVIDER_RUNTIME` | `critical` | Third-party provider (Razorpay, Resend, etc.) runtime error |
-  | `WORKER_STALL` | `high` | BullMQ job stalled — lock expired or worker silently crashed mid-job; signals silent job loss |
+  | `WORKER_STALL` | `high` | BullMQ job stalled — lock expired or worker silently crashed mid-job. The job is run again, up to 20 times over its life (messages 3), then it goes to the dead-letter queue |
   | `ROUTE_HANDLER` | `high` | HTTP handler caught exception |
   | `QUEUE_ENQUEUE` | `high` | BullMQ enqueue failure |
   | `OUTBOX_DISPATCH` | `high` | Outbox publish or dispatch failure |
   | `CORE_LOGIC` | `high` | Infrastructure or business-logic errors (Redis, BullMQ scheduler, audit chain) |
   | `WORKER_DELIVERY` | `suppressed` | Individual non-terminal job failure — recorded in `NotificationLog`, not emailed |
 
-  `suppressed` alerts are never emailed. The others are capped per distinct failure and 15-minute window. A failure is distinct by stage, domain, component, template, queue, job name, route, terminal or not, and its error text with ids, numbers and addresses removed. The first alert of a distinct failure is always sent. Non-terminal: 1 email per window. Terminal (`terminalFailure: true`): 5 per window. Everything held back is listed in one digest email at the end of the window. `PROCESS_RESTART` is never capped.
+  `suppressed` alerts are never emailed. The others are capped per distinct failure and 15-minute window. A failure is distinct by stage, domain, component, template, queue, job name, route, terminal or not, and its error text with ids, numbers and addresses removed. The first alert of a distinct failure is always sent. Non-terminal: 1 email per window. Terminal (`terminalFailure: true`): 5 per window. Everything held back is listed in one digest email at the end of the window. `PROCESS_RESTART` is never capped, except a crash (`ApiUnhandledRejection`, `WorkerUncaughtException` and so on): 1 email per 15 minutes for the API and 1 for the workers, however often Docker starts them again; every crash is in the log with its cause. A crashing process waits up to 5 seconds for this email before it closes, and up to 30 seconds for its running work; then it ends in any case. An error during a stop that is already under way is only logged. A database that cannot be reached is one failure for all routes, jobs and processes together: 1 email per window, no digest. A job that fails for good because of it is still alerted as lost work, except a scheduled run, which repeats by itself.
 
-- **Delivery:** an alert nobody received does not count against the cap. `RESEND_API_KEY` / `RESEND_FROM` come from the environment with Ops config on top. When an alert cannot be sent, the logger `technical-alerts` writes `ALERT NOT SENT` with the reason (no key, no recipient, provider error). The cap is per process and resets on restart; a digest still waiting at that moment is lost, but every failure is in the logs.
+- **Delivery:** an alert nobody received does not count against the cap. An alert that is sent only once (a reconciliation issue, workers that do not run, a refused courier login) is tried again at the next check when the mail service did not take it. `RESEND_API_KEY` / `RESEND_FROM` come from the environment with Ops config on top. When an alert cannot be sent, the logger `technical-alerts` writes `ALERT NOT SENT` with the reason (no key, no recipient, provider error). The cap is per process (for a database outage it is shared through Redis) and resets on restart; a digest still waiting at that moment is lost, but every failure is in the logs.
+- **Workers that do not run:** the API checks every 30 seconds whether the workers still empty the outbox. When a row has waited more than 5 minutes it sends `WorkersNotRunning`, and again at most once an hour while it lasts; `GET /api/v1/health/ready` then reports `queue_stale`. Waiting counts from the start of the API at the earliest, and not during maintenance, a scheduled restart or the first 30 minutes of a paused `outbox-dispatch` queue.
+- **An address the mail service refuses** (Resend answers 400 or 422) is not tried again and does not count as an outage of the service.
 - **Low stock** uses its own `LowStockAlert` email. Items are marked as alerted only after somebody was reached; otherwise the next hourly run tries again.
 - **Verification:** Confirm alert emails are received by checking Resend dashboard for sent emails with template names matching failure alert patterns (e.g., `orders:send-primary`, `RedisClientError`, `WorkerUnhandledRejection`).
 
@@ -970,8 +972,8 @@ New `ReconciliationIssue` types (rows keyed `aggregateRef = <pay_id>:<type>`):
 
 | Issue type | Default action | Notes |
 |---|---|---|
-| `RAZORPAY_CAPTURE_WEBHOOK_MISSING` | auto-heal (synthetic `payment.captured` → `process-order-update`) | `manual_review` when the order is no longer awaiting payment |
-| `RAZORPAY_ORPHAN_CAPTURE` | auto-refund via `refund-orphan-capture` | Alert `OrphanPaymentCapture` after refunding |
+| `RAZORPAY_CAPTURE_WEBHOOK_MISSING` | auto-heal (synthetic `payment.captured` → `process-order-update`) | `manual_review` when the order is no longer awaiting payment or the repair is switched off; then alert `RazorpayCaptureNotRecorded`, 75 min after the payment at the earliest |
+| `RAZORPAY_ORPHAN_CAPTURE` | auto-refund via `refund-orphan-capture` | Alert `OrphanPaymentCapture` after refunding. With the refund switched off: alert `RazorpayOrphanCapture`, 75 min after the payment at the earliest, and not for payment links or POS sales |
 | `RAZORPAY_DUPLICATE_CAPTURE` | none — manual review | Alert `RazorpayDuplicateCapture`; never auto-refunded |
 | `CAPTURED_AMOUNT_MISMATCH` | none — manual review | The gateway captured a different amount than the order was sold for. The order is kept; alert `CapturedAmountMismatch`. Clears when the payment is fully refunded |
 
@@ -983,8 +985,9 @@ Order lifecycle check (hourly, rows keyed `<orderId>:<type>`). Every type now cl
 | `SOLD_STOCK_NOT_DEDUCTED` | none — correct the stock count | The order already left the store (`SHIPPED` or later) but the stock count is too low to record its sale. Raised once per order with alert `SoldStockNotDeducted`. After the count is corrected the hourly check finishes the order (up to 7 days after it was placed) and closes the issue |
 | `REFUNDED_STATUS_MISMATCH` | auto-heal only where the order state machine allows `REFUNDED`; writes a history row | `SHIPPED` / `OUT_FOR_DELIVERY` stay listed for manual review |
 | `ORDER_CONFIRMED_WITHOUT_CAPTURED_PAYMENT` | none — manual review | Prepaid orders only; COD is collected on delivery |
+| `REFUND_PENDING_TOO_LONG` | none — look at the payment in the Razorpay Dashboard | A refund has been with Razorpay for more than 5 days without an answer. Raised once with alert `RefundPendingTooLong`; closes by itself when the refund settles. See `REFUND_LIFECYCLE.md` §8 |
 
-**Where they show:** `GET /api/v1/admin/analytics/reconciliation-issues` (`analytics:read`) and the technical-failure alert emails (§8.1). The template has no admin console page for reconciliation issues yet. A run that hits the 20-page bound alerts `RazorpayCaptureReconcileTruncated`. The two auto actions follow `RECONCILIATION_AUTO_HEAL_ISSUES` (both in the default set; remove them to keep detection without the action).
+**Where they show:** `GET /api/v1/admin/analytics/reconciliation-issues` (`analytics:read`) and the technical-failure alert emails (§8.1). A new critical issue that nothing repairs by itself (`manual_review`, or its repair is not in `RECONCILIATION_AUTO_HEAL_ISSUES`) is emailed once. One that was already open is not emailed again. If the email cannot be sent, the issue is not recorded yet either: the next run finds it again and sends it. The template has no admin console page for reconciliation issues yet. A run that hits the 20-page bound alerts `RazorpayCaptureReconcileTruncated`. The two auto actions follow `RECONCILIATION_AUTO_HEAL_ISSUES` (both in the default set; remove them to keep detection without the action).
 
 Full detail: `REFUND_LIFECYCLE.md` §9, `SHIPMENT_BOOKING_LIFECYCLE.md`, `ENV_VS_DB_CONFIG_REFERENCE.md`.
 
@@ -1069,7 +1072,7 @@ The script calls BullMQ's `Queue.resume()` (which atomically clears `meta.paused
 Detected queues paused at boot — likely incomplete drain from a prior restart. Auto-resumed.
 ```
 
-If you see that line at boot, the previous restart left at least one queue paused and the worker has already recovered it — no operator action required. If auto-resume itself fails on any queue, the worker emits a terminal `WorkerBootQueueResumeFailed` technical alert (which, because the email path no longer depends on the broken queue at that moment in the boot sequence, will reach all active ops + verified admin users).
+If you see that line at boot, at least one queue was paused and the worker has already recovered it — no operator action required. After a planned restart this is expected for `refunds`. If auto-resume itself fails on any queue, the worker emits a terminal `WorkerBootQueueResumeFailed` technical alert (which, because the email path no longer depends on the broken queue at that moment in the boot sequence, will reach all active ops + verified admin users).
 
 **Why this matters:** without the self-heal, a single silent resume failure during one drain cycle causes an indefinite silent outage of every notification channel (email, SMS, WhatsApp) — no alerts fire because the alert path itself goes through the paused notifications queue. The combination of (a) the boot-time self-heal in `queues/workers/index.ts`, (b) the manual recovery script `scripts/resume-paused-queues.js`, and (c) the documented `HGET bull:<q>:meta paused` triage above is the defence-in-depth pattern for this class of failure.
 

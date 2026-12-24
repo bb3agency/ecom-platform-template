@@ -24,7 +24,9 @@ describe('CartService price snapshot behavior', () => {
             items: []
           })
         },
+        $queryRaw: vi.fn().mockResolvedValue([]),
         cartItem: {
+          findMany: vi.fn().mockResolvedValue([]),
           findFirst: vi.fn().mockResolvedValue({
             id: 'item_1',
             cartId: 'cart_1',
@@ -82,7 +84,9 @@ describe('CartService price snapshot behavior', () => {
             items: []
           })
         },
+        $queryRaw: vi.fn().mockResolvedValue([]),
         cartItem: {
+          findMany: vi.fn().mockResolvedValue([]),
           findFirst: vi.fn().mockResolvedValue({
             id: 'item_1',
             cartId: 'cart_1',

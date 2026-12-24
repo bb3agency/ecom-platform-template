@@ -47,6 +47,17 @@ describe('dead-letter worker', () => {
     );
   });
 
+  it('does not alert again for a run of a schedule', async () => {
+    createDeadLetterWorker({} as never, workerDeps);
+    const entry = (jobId: string) =>
+      processor?.({ name: 'dead-letter-entry', id: '1', data: { sourceQueue: 'reconciliation', jobName: 'check', jobId } });
+
+    await entry('repeat:check:1700000000000');
+    expect(sendTechnicalFailureAlert).not.toHaveBeenCalled();
+    await entry('check-1');
+    expect(sendTechnicalFailureAlert).toHaveBeenCalledTimes(1);
+  });
+
   it('uses "unknown" as jobId when job has no id', async () => {
     createDeadLetterWorker({} as never, workerDeps);
 

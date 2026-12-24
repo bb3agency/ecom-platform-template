@@ -73,6 +73,7 @@ describe('OrdersService createOrder minimum order value', () => {
       orderStatusHistory: {
         create: vi.fn()
       },
+      inventory: { findMany: vi.fn().mockResolvedValue([{ variantId: 'variant_1', quantity: 10 }]) },
       cartItem: {
         deleteMany: vi.fn()
       },
@@ -88,6 +89,7 @@ describe('OrdersService createOrder minimum order value', () => {
 
     const fastify = {
       prisma: {
+        cart: { findUnique: vi.fn().mockResolvedValue(null) },
         storeSettings: {
           findUnique: vi.fn().mockResolvedValue({
             minOrderValuePaise: 10000
@@ -122,7 +124,7 @@ describe('OrdersService createOrder minimum order value', () => {
     await expect(service.createOrder('user_1', { addressId: 'address_1' })).rejects.toMatchObject({
       code: 'VALIDATION_ERROR',
       statusCode: 400,
-      message: 'Cart subtotal is below the minimum order value of 10000 paise'
+      message: 'Your cart is below the minimum order value of ₹100. Please add more items.'
     });
     expect(tx.order.create).not.toHaveBeenCalled();
   });

@@ -18,6 +18,8 @@ describe('reconciliation worker', () => {
   const issueFindMany = vi.fn(async (): Promise<Array<{ id: string; aggregateRef: string }>> => []);
   const orderFindMany = vi.fn(async (): Promise<Array<Record<string, unknown>>> => orders);
   const inboxFindMany = vi.fn(async (): Promise<Array<Record<string, unknown>>> => []);
+  const paymentFindMany = vi.fn(async (): Promise<Array<Record<string, unknown>>> => []);
+  const outboxFindFirst = vi.fn(async (_args: unknown): Promise<{ id: string } | null> => null);
   let queueCtorArgs: Array<[string, Record<string, unknown>]> = [];
   const orderUpdate = vi.fn(async () => undefined);
   const orderUpdateMany = vi.fn(async () => ({ count: 1 }));
@@ -49,7 +51,7 @@ describe('reconciliation worker', () => {
         updateMany: inventoryUpdateMany,
         findUnique: inventoryFindUnique
       },
-      inventoryAdjustment: { create: inventoryAdjustmentCreate },
+      inventoryAdjustment: { findUnique: async () => null, create: inventoryAdjustmentCreate },
       orderStatusHistory: { create: orderStatusHistoryCreate, findFirst: vi.fn(async () => null) },
       cart: { findFirst: vi.fn(async () => ({ id: 'cart_1' })) },
       cartReservation: { deleteMany: vi.fn(async () => ({ count: 0 })) },
@@ -82,6 +84,8 @@ describe('reconciliation worker', () => {
         create: issueCreate,
         updateMany: issueUpdateMany
       },
+      payment: { findMany: paymentFindMany },
+      outboxMessage: { findFirst: outboxFindFirst },
       webhookInboxEvent: {
         findMany: inboxFindMany,
         updateMany: vi.fn(async () => ({ count: 0 }))
@@ -109,6 +113,7 @@ describe('reconciliation worker', () => {
     sendTechnicalFailureAlert.mockReset();
     process.env.RECONCILIATION_AUTO_HEAL_ISSUES = 'ORDER_SHIPPED_WITHOUT_SHIPMENT,PAYMENT_CAPTURED_ORDER_NOT_CONFIRMED,REFUNDED_STATUS_MISMATCH,STALE_PENDING_PAYMENT,STALE_PAYMENT_FAILED,CONFIRMED_ORDER_NOT_PROCESSED';
     orders = [];
+    outboxFindFirst.mockReset().mockResolvedValue(null);
     issueCreate.mockReset();
     issueFindFirst.mockReset();
     issueUpdateMany.mockReset();
@@ -145,6 +150,26 @@ describe('reconciliation worker', () => {
       return;
     }
     process.env.RECONCILIATION_AUTO_HEAL_ISSUES = originalAutoHealEnv;
+  });
+
+  it('the hourly check reports a refund that has been waiting for days', async () => {
+    createReconciliationWorker({} as never, workerDeps);
+    paymentFindMany.mockResolvedValueOnce([
+      {
+        id: 'payment_1',
+        orderId: 'order_1',
+        providerPaymentId: 'pay_1',
+        refundPendingAmountPaise: 5000,
+        updatedAt: new Date(0),
+        order: { orderNumber: 'ORD-1' }
+      }
+    ]);
+
+    await processor?.({ name: 'run-order-lifecycle-check' });
+
+    expect(issueCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({ issueType: 'REFUND_PENDING_TOO_LONG' })
+    });
   });
 
   it('runs the stuck webhook inbox sweep (only) for reclaim-stuck-webhook-inbox jobs', async () => {
@@ -213,19 +238,24 @@ describe('reconciliation worker', () => {
     expect(issueCreate).toHaveBeenCalledTimes(status === 'SHIPPED' ? 1 : 0);
   });
 
-  it('auto-heals captured payment orders stuck in pending payment by enqueuing process-order-update', async () => {
+  it.each(['CAPTURED', 'PARTIALLY_REFUNDED'])('auto-heals orders stuck in pending payment whose payment is %s by enqueuing process-order-update', async (paymentStatus) => {
     createReconciliationWorker({} as never, workerDeps);
     orders = [
       {
         id: 'order_auto',
         status: 'PENDING_PAYMENT',
         createdAt: new Date(),
-        payment: { status: 'CAPTURED' },
+        updatedAt: new Date(),
+        payment: { status: paymentStatus },
         shipment: null
       }
     ];
 
     await processor?.({ name: 'run-order-lifecycle-check' });
+
+    expect(issueCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({ issueType: 'PAYMENT_CAPTURED_ORDER_NOT_CONFIRMED' })
+    });
 
     expect(queueAdd).toHaveBeenCalledWith(
       'process-order-update',
@@ -250,6 +280,7 @@ describe('reconciliation worker', () => {
         id: 'order_failed_captured',
         status: 'PAYMENT_FAILED',
         createdAt: new Date(),
+        updatedAt: new Date(),
         payment: { status: 'CAPTURED' },
         shipment: null
       }
@@ -270,30 +301,9 @@ describe('reconciliation worker', () => {
     );
   });
 
-  it('sends terminal failure alert when reconciliation job exhausts all attempts', () => {
+  it('leaves the mail about a lost job to the handler that covers every queue', () => {
     createReconciliationWorker({} as never, workerDeps);
-
-    const terminalJob = { name: 'run-order-lifecycle-check', id: 'job_rec1', opts: { attempts: 2 }, attemptsMade: 2 };
-    failedHandler?.(terminalJob, new Error('db scan failed'));
-
-    expect(sendTechnicalFailureAlert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        queueName: 'reconciliation',
-        jobName: 'run-order-lifecycle-check',
-        jobId: 'job_rec1',
-        terminalFailure: true,
-        errorMessage: 'db scan failed'
-      })
-    );
-  });
-
-  it('does NOT send alert when reconciliation job still has remaining attempts', () => {
-    createReconciliationWorker({} as never, workerDeps);
-
-    const retryJob = { name: 'run-order-lifecycle-check', id: 'job_rec2', opts: { attempts: 3 }, attemptsMade: 1 };
-    failedHandler?.(retryJob, new Error('transient error'));
-
-    expect(sendTechnicalFailureAlert).not.toHaveBeenCalled();
+    expect(failedHandler).toBeUndefined();
   });
 
   it('does not auto-heal partially refunded payments to refunded order status', async () => {
@@ -325,6 +335,7 @@ describe('reconciliation worker', () => {
         id: 'order_stale_captured',
         status: 'PENDING_PAYMENT',
         createdAt: new Date(Date.now() - 45 * 60 * 1000),
+        updatedAt: new Date(Date.now() - 45 * 60 * 1000),
         payment: { status: 'CAPTURED' },
         shipment: null
       }
@@ -352,6 +363,7 @@ describe('reconciliation worker', () => {
         id: 'order_stale_failed',
         status: 'PAYMENT_FAILED',
         createdAt: new Date(Date.now() - 45 * 60 * 1000),
+        updatedAt: new Date(Date.now() - 45 * 60 * 1000),
         payment: { status: 'FAILED' },
         shipment: null
       }
@@ -360,7 +372,7 @@ describe('reconciliation worker', () => {
     await processor?.({ name: 'run-order-lifecycle-check' });
 
     expect(orderUpdateMany).toHaveBeenCalledWith({
-      where: { id: 'order_stale_failed', status: 'PAYMENT_FAILED' },
+      where: { id: 'order_stale_failed', status: 'PAYMENT_FAILED', updatedAt: expect.any(Date) },
       data: { status: 'CANCELLED' }
     });
     expect(orderUpdate).toHaveBeenCalledWith({
@@ -462,6 +474,7 @@ describe('reconciliation worker', () => {
       id: `order_${status}`,
       status,
       createdAt: new Date(Date.now() - 45 * 60 * 1000),
+      updatedAt: new Date(Date.now() - 45 * 60 * 1000),
       payment: null,
       shipment: null
     });
@@ -478,7 +491,7 @@ describe('reconciliation worker', () => {
 
       expect(orderUpdateMany).toHaveBeenCalledTimes(1);
       expect(orderUpdateMany).toHaveBeenCalledWith({
-        where: { id: `order_${status}`, status },
+        where: { id: `order_${status}`, status, updatedAt: expect.any(Date) },
         data: { status: 'CANCELLED' }
       });
     });
@@ -489,6 +502,40 @@ describe('reconciliation worker', () => {
       orders = [stale('PENDING_PAYMENT'), stale('PAYMENT_FAILED')];
       await processor?.({ name: 'run-order-lifecycle-check' });
       expect(orderUpdateMany).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('an unpaid order is abandoned 30 minutes after its last change', () => {
+    const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60 * 1000);
+
+    it.each([
+      ['PENDING_PAYMENT', 'placed 5 minutes ago', 5, 5, false],
+      ['PAYMENT_FAILED', 'placed 5 minutes ago', 5, 5, false],
+      ['PENDING_PAYMENT', 'placed 2 hours ago, being paid again since a minute', 120, 1, false],
+      ['PENDING_PAYMENT', 'placed 2 hours ago, last tried 31 minutes ago', 120, 31, true],
+      ['PAYMENT_FAILED', 'placed 2 hours ago, last tried 31 minutes ago', 120, 31, true]
+    ])('%s, %s', async (status, _label, placed, changed, abandoned) => {
+      createReconciliationWorker({} as never, workerDeps);
+      const updatedAt = minutesAgo(changed);
+      orders = [
+        {
+          id: 'order_unpaid',
+          status,
+          paymentMode: 'PREPAID',
+          createdAt: minutesAgo(placed),
+          updatedAt,
+          payment: { status: 'CREATED', updatedAt: minutesAgo(changed) },
+          shipment: null
+        }
+      ];
+
+      await processor?.({ name: 'run-order-lifecycle-check' });
+
+      expect(issueCreate).toHaveBeenCalledTimes(abandoned ? 1 : 0);
+      expect(orderUpdateMany.mock.calls).toEqual(
+        // Only while the order is still as it was read (V8-2).
+        abandoned ? [[{ where: { id: 'order_unpaid', status, updatedAt }, data: { status: 'CANCELLED' } }]] : []
+      );
     });
   });
 
@@ -536,6 +583,15 @@ describe('reconciliation worker', () => {
       expect(queueAdd).not.toHaveBeenCalled();
     });
 
+    it('is reported but not repaired while its repair is switched off', async () => {
+      process.env.RECONCILIATION_AUTO_HEAL_ISSUES = 'STALE_PENDING_PAYMENT';
+      createReconciliationWorker({} as never, workerDeps);
+      orders = [unprocessed()];
+      await processor?.({ name: 'run-order-lifecycle-check' });
+      expect(issueTypes()).toEqual(['CONFIRMED_ORDER_NOT_PROCESSED']);
+      expect(queueAdd).not.toHaveBeenCalled();
+    });
+
     it.each(['PROCESSING', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED'])(
       'also heals an order that was already moved on to %s',
       async (status) => {
@@ -569,6 +625,124 @@ describe('reconciliation worker', () => {
     });
   });
 
+  describe('an order that needs a person', () => {
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    const born = { fromStatus: null, toStatus: 'CONFIRMED', triggeredBy: 'SYSTEM' };
+    const order = (over: Record<string, unknown> = {}) => ({
+      id: 'order_p',
+      orderNumber: 'ORD-7KQ2',
+      status: 'CONFIRMED',
+      paymentMode: 'PREPAID',
+      createdAt: old,
+      updatedAt: old,
+      payment: { status: 'CAPTURED', updatedAt: old },
+      shipment: null,
+      statusHistory: [born],
+      ...over
+    });
+    const processed = [born, { fromStatus: 'CONFIRMED', toStatus: 'CONFIRMED', triggeredBy: 'PREPAID_CONFIRMED' }];
+    const unpaid = order({ payment: { status: 'FAILED', updatedAt: old }, statusHistory: processed });
+    const paidButWaiting = order({ status: 'PENDING_PAYMENT', statusHistory: [] });
+    const run = async (...list: Array<Record<string, unknown>>) => {
+      orders = list;
+      createReconciliationWorker({} as never, workerDeps);
+      await processor?.({ name: 'run-order-lifecycle-check' });
+      return sendTechnicalFailureAlert.mock.calls.map(([alert]) => alert as { template: string; errorMessage: string });
+    };
+
+    it('is mailed once, by its order number', async () => {
+      const issues: unknown[] = [];
+      issueCreate.mockImplementation(async (args: unknown) => void issues.push(args));
+      issueFindFirst.mockImplementation(async () => issues[0] ?? null);
+      expect(await run(unpaid)).toEqual([
+        expect.objectContaining({
+          template: 'ORDER_CONFIRMED_WITHOUT_CAPTURED_PAYMENT',
+          recipient: 'ORD-7KQ2',
+          failureStage: 'CORE_LOGIC',
+          errorMessage: expect.stringContaining('ORD-7KQ2')
+        })
+      ]);
+      expect(await run(unpaid)).toHaveLength(1);
+      expect(issues).toHaveLength(1);
+    });
+
+    it('is mailed again in the next run when the mail could not be sent', async () => {
+      const issues: unknown[] = [];
+      issueCreate.mockImplementation(async (args: unknown) => void issues.push(args));
+      issueFindFirst.mockImplementation(async () => issues[0] ?? null);
+      sendTechnicalFailureAlert.mockResolvedValueOnce('failed');
+      expect(await run(unpaid)).toHaveLength(1);
+      expect(issues).toHaveLength(0);
+      expect(await run(unpaid)).toHaveLength(2);
+      expect(issues).toHaveLength(1);
+      expect(await run(unpaid)).toHaveLength(2);
+    });
+
+    it.each([
+      ['PAYMENT_CAPTURED_ORDER_NOT_CONFIRMED', paidButWaiting],
+      ['CONFIRMED_ORDER_NOT_PROCESSED', order()]
+    ])('%s is mailed when its repair is switched off, and says so', async (issueType, broken) => {
+      process.env.RECONCILIATION_AUTO_HEAL_ISSUES = '';
+      const alerts = await run(broken);
+      expect(alerts.map((alert) => alert.template)).toEqual([issueType]);
+      expect(alerts[0]?.errorMessage).toContain('repair is switched off');
+      expect(issueCreate).toHaveBeenCalledWith({
+        data: expect.objectContaining({ issueType, details: expect.objectContaining({ healPolicy: 'manual_review' }) })
+      });
+    });
+
+    it.each([
+      ['its repair is on', true, paidButWaiting],
+      ['its repair is on (never processed)', true, order()],
+      ['a full refund closes it in the same run', true, order({ payment: { status: 'REFUNDED', updatedAt: old } })],
+      ['it is not critical', false, order({ status: 'PENDING_PAYMENT', payment: null, statusHistory: [] })],
+      ['the order is fine', false, order({ statusHistory: processed })]
+    ])('no mail when %s', async (_label, repairs, quiet) => {
+      if (!repairs) process.env.RECONCILIATION_AUTO_HEAL_ISSUES = '';
+      expect(await run(quiet)).toEqual([]);
+    });
+
+    it('no issue and no mail while the payment was recorded a moment ago or the job is still on its way', async () => {
+      process.env.RECONCILIATION_AUTO_HEAL_ISSUES = '';
+      outboxFindFirst.mockResolvedValue({ id: 'outbox_1' });
+      const placed = new Date(Date.now() - 20 * 60 * 1000);
+      const justPaid = { ...paidButWaiting, createdAt: placed, updatedAt: placed, payment: { status: 'CAPTURED', updatedAt: new Date() } };
+      expect(await run(justPaid, order())).toEqual([]);
+      expect(issueCreate).not.toHaveBeenCalled();
+      expect(outboxFindFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            jobId: { in: ['process-order-update-cod-created-order_p', 'process-order-update-prepaid-confirmed-order_p'] }
+          })
+        })
+      );
+    });
+  });
+
+  it('checks the other orders and closes fixed issues although one order fails, and names that order', async () => {
+    issueFindFirst.mockImplementation(async (args: { where: { aggregateRef: string } }) => {
+      if (args.where.aggregateRef.startsWith('order_bad')) throw new Error('bad row');
+      return null;
+    });
+    const shipped = (id: string) => ({
+      id,
+      orderNumber: `ORD-${id}`,
+      status: 'SHIPPED',
+      paymentMode: 'COD',
+      createdAt: new Date(),
+      payment: { status: 'CREATED' },
+      shipment: null,
+      statusHistory: []
+    });
+    orders = [shipped('order_bad'), shipped('order_good')];
+    createReconciliationWorker({} as never, workerDeps);
+
+    await expect(processor?.({ name: 'run-order-lifecycle-check' })).rejects.toThrow('ORD-order_bad: bad row');
+
+    expect(issueCreate).toHaveBeenCalledTimes(1);
+    expect(issueFindMany).toHaveBeenCalled();
+  });
+
   describe('open issues clear once the order is fixed (finding 16)', () => {
     const openFor = (issueType: string) =>
       issueFindMany.mockImplementation(async (args?: unknown) =>
@@ -583,6 +757,7 @@ describe('reconciliation worker', () => {
     const row = (id: string, over: Record<string, unknown>) => ({
       id,
       createdAt: old,
+      updatedAt: old,
       paymentMode: 'PREPAID',
       payment: { status: 'CAPTURED' },
       shipment: null,
@@ -642,7 +817,7 @@ describe('reconciliation worker', () => {
     it('uses the registry defaultJobOptions and an hour-bucketed jobId, and does NOT resolve the issue at enqueue time', async () => {
       createReconciliationWorker({} as never, workerDeps);
       orders = [
-        { id: 'order_auto', status: 'PENDING_PAYMENT', createdAt: new Date(), payment: { status: 'CAPTURED' }, shipment: null }
+        { id: 'order_auto', status: 'PENDING_PAYMENT', createdAt: new Date(), updatedAt: new Date(), payment: { status: 'CAPTURED' }, shipment: null }
       ];
       // The heal has not landed yet: the order is still PENDING_PAYMENT when the
       // resolution pass checks the open issue.
@@ -658,7 +833,7 @@ describe('reconciliation worker', () => {
       expect(queueCtorArgs).toHaveLength(1);
       expect(queueCtorArgs[0]?.[1]).toEqual(
         expect.objectContaining({
-          defaultJobOptions: expect.objectContaining({ attempts: 3, removeOnFail: expect.anything() })
+          defaultJobOptions: expect.objectContaining({ attempts: 8, removeOnFail: expect.anything() })
         })
       );
       expect(queueClose).toHaveBeenCalledTimes(1);

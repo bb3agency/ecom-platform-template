@@ -31,6 +31,11 @@ export type BookingIntentMeta = {
   sweepRequeues: number;
   /** What was sent to the courier (`bookingContentKey`). Absent on intents written before core 0.7. */
   contentKey?: string;
+  /**
+   * Set once the courier refused this booking and no attempt is left: "Ship order" may start a new
+   * round. Every other write of the intent drops it, because from then on an attempt may be running.
+   */
+  refusedAt?: string;
 };
 
 /**
@@ -79,7 +84,8 @@ export function readBookingIntentMeta(webhookPayload: unknown): BookingIntentMet
     startedAt: typeof raw.startedAt === 'string' ? raw.startedAt : new Date(0).toISOString(),
     sweepRequeues:
       typeof raw.sweepRequeues === 'number' && Number.isFinite(raw.sweepRequeues) ? raw.sweepRequeues : 0,
-    ...(typeof raw.contentKey === 'string' ? { contentKey: raw.contentKey } : {})
+    ...(typeof raw.contentKey === 'string' ? { contentKey: raw.contentKey } : {}),
+    ...(typeof raw.refusedAt === 'string' ? { refusedAt: raw.refusedAt } : {})
   };
 }
 
@@ -103,4 +109,11 @@ export function buildBookingIntentPayload(
       ...(contentKey ? { contentKey } : {})
     }
   };
+}
+
+/** True for an intent the courier refused with no attempt left: nothing is working on it any more. */
+export function isBookingRefused(
+  shipment: (ShipmentLike & { webhookPayload?: unknown }) | null | undefined
+): boolean {
+  return isBookingIntent(shipment) && Boolean(readBookingIntentMeta(shipment?.webhookPayload)?.refusedAt);
 }

@@ -21,6 +21,7 @@ import {
 } from "@/components/ops/ops-invite-form-utils";
 
 const DEFAULT_PERMISSIONS = [
+  ADMIN_PERMISSIONS.dashboardRead,
   ADMIN_PERMISSIONS.productsRead,
   ADMIN_PERMISSIONS.ordersRead,
   ADMIN_PERMISSIONS.inventoryRead,

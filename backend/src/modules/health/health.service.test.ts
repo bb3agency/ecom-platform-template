@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { HealthService } from './health.service';
+import { HealthService, resolveRunningVersion } from './health.service';
 
 function buildFastify(oldestWaitingAgeSeconds: number) {
   const now = Date.now();
@@ -127,5 +127,31 @@ describe('HealthService probe timeouts (be-rel-07)', () => {
 
     expect(result.redis).toBe('connected');
     expect(result.queues.workerFreshness).toBe('unknown');
+  });
+});
+
+describe('resolveRunningVersion', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('prefers the version the deploy script passes in', () => {
+    vi.stubEnv('BACKEND_CORE_VERSION', '1.2.3');
+    vi.stubEnv('npm_package_version', '0.1.1');
+    expect(resolveRunningVersion()).toBe('1.2.3');
+  });
+
+  it('is the version of every health answer, liveness included (QX-3)', async () => {
+    vi.stubEnv('BACKEND_CORE_VERSION', '1.2.3');
+    vi.stubEnv('npm_package_version', '0.1.1');
+    const service = new HealthService(buildFastify(10) as never, 20);
+    expect((await service.checkLiveness()).version).toBe('1.2.3');
+    expect((await service.check()).version).toBe('1.2.3');
+  });
+
+  it('does not invent a version when none is known', () => {
+    vi.stubEnv('BACKEND_CORE_VERSION', '');
+    vi.stubEnv('npm_package_version', '');
+    expect(resolveRunningVersion()).toBe('unknown');
   });
 });

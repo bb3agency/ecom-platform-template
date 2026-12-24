@@ -7,7 +7,9 @@ import {
   REISSUED_DOCUMENT_NOTICE,
   amountPaiseToIndianWords,
   ensureInvoiceSnapshot,
+  formatPlaceOfSupply,
   generateInvoiceForOrder,
+  indianCalendarYear,
   isInvoiceEligibleOrderStatus,
   isUniqueConstraintViolation,
   resolveDocumentLogo,
@@ -154,6 +156,8 @@ function buildCreditNoteDocument(input: {
   /** Notes already issued against the same invoice, oldest first. */
   priorNotes: Array<{ amountPaise: number; documentSnapshot: unknown }>;
   returnedValues?: number[] | undefined;
+  /** Paise per invoice line that all completed returns of the order were priced at. */
+  allReturnsValues?: number[] | undefined;
   reissued?: boolean;
 }): CreditNoteDocument {
   const original = input.invoice.document;
@@ -175,6 +179,17 @@ function buildCreditNoteDocument(input: {
       creditAgainstInvoice(balance, original, prior.amountPaise);
     }
   }
+  // One refund can pay for several returns at once. When it brings the credits to exactly what all
+  // returns were priced at, it credits what is not credited yet of the returned lines.
+  const creditedWithThis = input.amountPaise + sum(input.priorNotes.map((note) => note.amountPaise));
+  const paysAllReturns =
+    !input.returnedValues && input.allReturnsValues && sum(input.allReturnsValues) === creditedWithThis;
+  const returnedValues = paysAllReturns
+    ? input.allReturnsValues?.map((value, index) => {
+        const credited = (original.lineItems[index]?.lineTotalPaise ?? 0) - (balance.lines[index]?.totalPaise ?? 0);
+        return Math.max(value - credited, 0);
+      })
+    : input.returnedValues;
   const buyerState = resolveSupplySideState({
     pincode: original.buyer.pincode,
     stateName: original.buyer.state
@@ -185,21 +200,23 @@ function buildCreditNoteDocument(input: {
     originalInvoiceIssuedAtIso: original.issuedAtIso,
     orderNumber: original.orderNumber,
     issuedAtIso: input.issuedAt.toISOString(),
-    reason: input.reason,
+    reason: paysAllReturns ? GOODS_RETURNED : input.reason,
     refundAmountPaise: input.amountPaise,
     amountInWords: amountPaiseToIndianWords(input.amountPaise),
     seller: original.seller,
     buyer: original.buyer,
-    placeOfSupply: buyerState ? `${buyerState.name} (${buyerState.code})` : original.buyer.state,
+    placeOfSupply: original.placeOfSupply ?? formatPlaceOfSupply(buyerState, original.buyer.state),
     ...(original.storeDisplayName ? { storeDisplayName: original.storeDisplayName } : {}),
     gstBilling: original.gstBilling !== false,
     isInterState: original.isInterState === true,
-    ...creditAgainstInvoice(balance, original, input.amountPaise, input.returnedValues),
+    ...creditAgainstInvoice(balance, original, input.amountPaise, returnedValues),
     ...(input.reissued || input.invoice.reconstructedAt
       ? { notice: input.reissued ? REISSUED_DOCUMENT_NOTICE : RECONSTRUCTED_INVOICE_NOTICE }
       : {})
   };
 }
+
+const GOODS_RETURNED = 'Goods returned';
 
 const RECONSTRUCTED_INVOICE_NOTICE =
   'The tax rates and HSN codes of the original invoice were not kept in the system. The split above uses current records.';
@@ -207,16 +224,21 @@ const RECONSTRUCTED_INVOICE_NOTICE =
 /**
  * Next number in the store's own consecutive credit note series, `CRN-<year>-<seq>` (14
  * characters). The highest existing number plus one; the UNIQUE constraint settles a race and
- * the caller retries. Older notes used `CN-<invoice serial>`, which was not consecutive.
+ * the caller retries. Read by number and by date, because numbers sort as text: past 99999 the
+ * longer ones are no longer on top. Older notes used `CN-<invoice serial>`, which was not consecutive.
  */
 async function computeNextCreditNoteNumber(tx: Prisma.TransactionClient, now: Date): Promise<string> {
-  const prefix = `CRN-${now.getFullYear()}-`;
-  const latest = await tx.creditNote.findFirst({
-    where: { creditNoteNumber: { startsWith: prefix } },
-    select: { creditNoteNumber: true },
-    orderBy: { creditNoteNumber: 'desc' }
-  });
-  const sequence = latest ? Number(latest.creditNoteNumber.slice(prefix.length)) : 0;
+  const prefix = `CRN-${indianCalendarYear(now)}-`;
+  let sequence = 0;
+  for (const orderBy of [{ creditNoteNumber: 'desc' }, { issuedAt: 'desc' }] as const) {
+    const notes = await tx.creditNote.findMany({
+      where: { creditNoteNumber: { startsWith: prefix } },
+      select: { creditNoteNumber: true },
+      orderBy,
+      take: 25
+    });
+    sequence = Math.max(sequence, ...notes.map((note) => Number(note.creditNoteNumber.slice(prefix.length))));
+  }
   return `${prefix}${String(sequence + 1).padStart(5, '0')}`;
 }
 
@@ -246,6 +268,23 @@ async function resolveReturnedValues(
     const share = Math.min(1, (returned.get(orderItemId) ?? 0) / Math.max(line.quantity, 1));
     return Math.round(line.lineTotalPaise * share);
   });
+  return values.some((value) => value > 0) ? values : undefined;
+}
+
+/** Paise per invoice line that the completed returns of the order were priced at together. */
+async function resolveAllReturnsValues(
+  prisma: PrismaClient,
+  orderId: string,
+  invoice: InvoiceDocumentSnapshot
+): Promise<number[] | undefined> {
+  const settled = await prisma.returnRequest.findMany({
+    where: { orderId, status: 'REFUNDED' },
+    select: { items: true }
+  });
+  const refunds = settled.map(({ items }) => readReturnRefunds(items));
+  const values = invoice.document.lineItems.map((_line, index) =>
+    sum(refunds.map((refund) => refund.get(invoice.lineOrderItemIds[index] ?? '') ?? 0))
+  );
   return values.some((value) => value > 0) ? values : undefined;
 }
 
@@ -362,7 +401,8 @@ async function issueCreditNote(
   const { invoiceId, snapshot } = invoice;
   const amountPaise = refund.refundAmountPaise ?? order.payment?.amount ?? order.total;
   const returnedValues = await resolveReturnedValues(prisma, refund, snapshot);
-  const reason = returnedValues ? 'Goods returned' : refund.reason.replace(/\s*\(\d+ paise\)$/, '');
+  const allReturnsValues = returnedValues ? undefined : await resolveAllReturnsValues(prisma, refund.orderId, snapshot);
+  const reason = returnedValues ? GOODS_RETURNED : refund.reason.replace(/\s*\(\d+ paise\)$/, '');
 
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -383,7 +423,8 @@ async function issueCreditNote(
           amountPaise,
           invoice: snapshot,
           priorNotes,
-          returnedValues
+          returnedValues,
+          allReturnsValues
         });
         const created = await tx.creditNote.create({
           data: {
@@ -391,7 +432,7 @@ async function issueCreditNote(
             orderId: refund.orderId,
             creditNoteNumber,
             amountPaise,
-            reason,
+            reason: document.reason,
             issuedAt,
             refundKey,
             documentSnapshot: document as unknown as Prisma.InputJsonValue

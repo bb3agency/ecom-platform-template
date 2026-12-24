@@ -2,6 +2,7 @@ import { FastifyInstance } from 'fastify';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import type { CheckoutRiskAssessmentPort, InitiatePaymentRiskContext } from '@common/interfaces/checkout-risk.interface';
+import { countInWindow } from '@common/redis/window-counter';
 
 /**
  * Default checkout risk controls: optional Redis velocity per user for payment initiation.
@@ -22,10 +23,7 @@ export class CheckoutRiskService implements CheckoutRiskAssessmentPort {
 
     const hourBucket = Math.floor(Date.now() / 3_600_000);
     const key = `risk:velocity:payment-init:user:${ctx.userId}:hour:${hourBucket}`;
-    const count = await this.fastify.redis.incr(key);
-    if (count === 1) {
-      await this.fastify.redis.expire(key, 7_200);
-    }
+    const count = await countInWindow(this.fastify.redis, key, 7_200);
     if (count > maxPerHour) {
       throw new AppError(ERROR_CODES.RATE_LIMIT_EXCEEDED, 'Too many payment initiation attempts; try again later', 429);
     }

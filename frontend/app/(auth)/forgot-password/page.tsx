@@ -1,6 +1,8 @@
 import Link from "next/link";
 import { ForgotPasswordForm } from "@/components/auth/ForgotPasswordForm";
 
+export const metadata = { title: "Forgot password" };
+
 export default function ForgotPasswordPage() {
   return (
     <div className="flex flex-col gap-6 rounded-lg border border-border p-5 sm:p-8">

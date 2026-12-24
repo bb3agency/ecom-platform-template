@@ -42,6 +42,8 @@ export interface OrderLineItem {
   imageUrl?: string | null;
   /** True when both variant and product are still active (safe to link to the PDP). */
   isPurchasable?: boolean;
+  /** Units that can still be returned (customer order detail). Missing from an older server. */
+  returnableQuantity?: number;
 }
 
 /** Customer-visible payment fields (provider references are stripped by the backend). */
@@ -114,6 +116,8 @@ export interface InitiatePaymentResponse {
   providerOrderId: string;
   amount: number;
   currency: string;
+  /** Public key id the server uses. Missing from an older backend. */
+  razorpayKeyId?: string;
 }
 
 export interface VerifyPaymentInput {
@@ -177,6 +181,8 @@ export interface PrepareCheckoutResponse {
   razorpayOrderId: string;
   amount: number;
   currency: string;
+  /** Public key id the server uses. Missing from an older backend. */
+  razorpayKeyId?: string;
 }
 
 export interface ConfirmPrepaidInput {

@@ -15,6 +15,8 @@ export const errorDetailsSchema = {
     retryable: { type: 'boolean' },
     retryAfterSeconds: { anyOf: [{ type: 'number', minimum: 0, maximum: 86400 }, { type: 'null' }] },
     remediation: { type: 'string', maxLength: 300 },
+    // Wrong ops code: how many tries are left. The code dialog shows it.
+    attemptsRemaining: { type: 'integer', minimum: 0 },
     traceId: { type: 'string', maxLength: 64 },
     requestId: { type: 'string', maxLength: 64 },
     timestamp: { type: 'string', maxLength: 30 },
@@ -50,6 +52,10 @@ export const errorDetailsSchema = {
         }
       }
     },
+    // INSUFFICIENT_STOCK at checkout: the cart line that is short, and how many can be ordered.
+    productName: { type: 'string', maxLength: 300 },
+    variantName: { type: 'string', maxLength: 300 },
+    availableQuantity: { type: 'integer', minimum: 0 },
     // PRICE_CHANGED: the cart lines whose unit price moved. Empty when the total moved for
     // another reason (the coupon was removed, or the delivery charge changed).
     items: {

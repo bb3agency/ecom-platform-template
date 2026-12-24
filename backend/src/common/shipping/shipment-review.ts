@@ -13,7 +13,10 @@ export type ShipmentReviewKind =
   | 'PICKUP_PROBLEM'
   | 'CANCELLATION_REQUESTED'
   | 'CANCELLED_WHILE_OUT'
-  | 'DELIVERED_AFTER_CANCEL';
+  | 'DELIVERED_AFTER_CANCEL'
+  | 'CANCEL_REFUSED'
+  | 'SHARED_PARCEL_KEPT'
+  | 'SECOND_BOOKING';
 
 export type ShipmentReview = {
   kind: ShipmentReviewKind;
@@ -86,6 +89,26 @@ const REVIEW_TEXT: Record<ShipmentReviewKind, { headline: string; detail: string
       'The courier reports this parcel as delivered although the order is cancelled or refunded here. ' +
       'No cash was recorded as collected. Check with the customer and the courier.',
     email: true
+  },
+  CANCEL_REFUSED: {
+    headline: 'The courier did not cancel the parcel',
+    detail:
+      'We asked the courier several times to cancel this parcel and it did not confirm it, so the parcel may still reach the customer. ' +
+      'Ask the courier to stop it or send it back, or cancel it in the courier dashboard.',
+    email: true
+  },
+  SHARED_PARCEL_KEPT: {
+    headline: 'The parcel was not cancelled, because another order is in it',
+    detail:
+      'Take the goods of this order out if the parcel has not left yet. Otherwise they arrive with the other order. ' +
+      'The parcel is cancelled at the courier when the last order in it is cancelled.',
+    email: true
+  },
+  SECOND_BOOKING: {
+    headline: 'The courier holds a second booking for this order',
+    detail:
+      'Nothing was cancelled at the courier. Check which parcel you are sending, and cancel the other one in the courier dashboard.',
+    email: true
   }
 };
 
@@ -110,6 +133,13 @@ function classify(
   return null;
 }
 
+/** `lead`: a sentence with the numbers of this case, put before the fixed text. */
+function buildReview(kind: ShipmentReviewKind, awb: string, lead = ''): ShipmentReview {
+  const text = REVIEW_TEXT[kind];
+  const detail = `${lead}${text.detail}`;
+  return { ...text, kind, detail, note: `${NOTE_PREFIX} (AWB ${awb}): ${text.headline}. ${detail}` };
+}
+
 /** The review a courier status calls for, or null when it is an ordinary status. */
 export function resolveShipmentReview(input: {
   statusText: string;
@@ -121,8 +151,27 @@ export function resolveShipmentReview(input: {
   if (!kind) {
     return null;
   }
-  const text = REVIEW_TEXT[kind];
-  return { kind, ...text, note: `${NOTE_PREFIX} (AWB ${input.awb}): ${text.headline}. ${text.detail}` };
+  return buildReview(kind, input.awb);
+}
+
+/** Our own cancellation request was refused, or not answered, on every attempt. */
+export function cancelRefusedReview(awb: string): ShipmentReview {
+  return buildReview('CANCEL_REFUSED', awb);
+}
+
+/** The order will not ship, but its parcel also carries other orders that do. */
+export function sharedParcelKeptReview(awb: string, otherOrderNumbers: readonly string[]): ShipmentReview {
+  const others = otherOrderNumbers.join(', ');
+  return buildReview(
+    'SHARED_PARCEL_KEPT',
+    awb,
+    `AWB ${awb} is also on order${otherOrderNumbers.length === 1 ? '' : 's'} ${others}. `
+  );
+}
+
+/** A courier booking arrived for an order that already has another live AWB, which it keeps. */
+export function secondBookingReview(secondAwb: string, keptAwb: string): ShipmentReview {
+  return buildReview('SECOND_BOOKING', secondAwb, `This order keeps AWB ${keptAwb}. The courier also booked AWB ${secondAwb} for it. `);
 }
 
 /**
@@ -147,4 +196,17 @@ export function isMerchantOnlyShipmentNote(note: string | null): boolean {
 /** Queue id of the merchant email: one per parcel and kind. */
 export function shipmentReviewJobId(orderId: string, awb: string, kind: ShipmentReviewKind): string {
   return `shipping:merchant-review:${orderId}:${awb}:${kind}`;
+}
+
+/**
+ * True once this parcel was reported as cancelled by the courier while it was out for delivery.
+ * The merchant was then told to ship the order again or cancel it, so the same "Cancelled" status
+ * coming in again must not cancel (and refund) the order for them.
+ */
+export function isCourierCancellationLeftToMerchant(
+  statusHistory: ReadonlyArray<{ note: string | null }>,
+  awb: string
+): boolean {
+  const note = `${NOTE_PREFIX} (AWB ${awb}): ${REVIEW_TEXT.CANCELLED_WHILE_OUT.headline}. ${REVIEW_TEXT.CANCELLED_WHILE_OUT.detail}`;
+  return statusHistory.some((entry) => entry.note === note);
 }

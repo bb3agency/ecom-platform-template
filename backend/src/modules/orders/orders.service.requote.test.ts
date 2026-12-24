@@ -2,6 +2,7 @@ import Fastify from 'fastify';
 import { CouponType, OrderStatus, PaymentStatus } from '@prisma/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invalidateStorefrontCouponsCache } from '@common/coupons/coupons-feature';
+import { registerGlobalErrorHandler } from '@common/errors/error-handler';
 import { standardErrorResponses } from '@common/errors/error-response.schema';
 import { CartService } from '@modules/cart/cart.service';
 import { OrdersService } from './orders.service';
@@ -20,7 +21,7 @@ const shippingAddress = {
 const expiredCoupon = {
   id: 'coupon_1',
   code: 'DIWALI',
-  type: CouponType.PERCENTAGE_OFF,
+  type: CouponType.PERCENTAGE_OFF as CouponType,
   value: 10,
   minOrderPaise: 0,
   maxUsesTotal: null,
@@ -64,6 +65,7 @@ function buildCheckout(opts: { coupon?: typeof expiredCoupon | null; reservation
     ]
   };
   const cache = new Map<string, string>();
+  let inTransaction = false;
   const createProviderOrder = vi
     .fn()
     .mockImplementation(async ({ amount }: { amount: number }) => ({ providerOrderId: 'order_rzp', amount, currency: 'INR' }));
@@ -71,6 +73,7 @@ function buildCheckout(opts: { coupon?: typeof expiredCoupon | null; reservation
   const prisma = {
     cart: {
       findFirst: vi.fn(async () => cart),
+      findUnique: vi.fn(async () => cart),
       updateMany: vi.fn(async ({ where }: { where: { couponId: string } }) => {
         const matched = cart.couponId === where.couponId;
         if (matched) Object.assign(cart, { couponId: null, coupon: null });
@@ -79,6 +82,11 @@ function buildCheckout(opts: { coupon?: typeof expiredCoupon | null; reservation
     },
     order: { count: vi.fn().mockResolvedValue(0), findUnique: vi.fn().mockResolvedValue(null), create: orderCreate },
     couponUsage: { count: vi.fn().mockResolvedValue(0) },
+    $queryRaw: vi.fn().mockResolvedValue([]),
+    inventory: {
+      findUnique: vi.fn().mockResolvedValue({ quantity: 5 }),
+      findMany: vi.fn(async () => cart.items.map(({ variantId, variant }) => ({ variantId, quantity: variant.inventory.quantity })))
+    },
     cartReservation: {
       aggregate: vi.fn().mockResolvedValue({ _sum: { quantity: null } }),
       upsert: vi.fn().mockResolvedValue(undefined)
@@ -88,7 +96,13 @@ function buildCheckout(opts: { coupon?: typeof expiredCoupon | null; reservation
   };
   const service = new OrdersService({
     log: { error: vi.fn(), warn: vi.fn(), info: vi.fn() },
-    prisma: { ...prisma, $transaction: async (fn: (tx: typeof prisma) => Promise<unknown>) => fn(prisma) },
+    prisma: {
+      ...prisma,
+      $transaction: async (fn: (tx: typeof prisma) => Promise<unknown>) => {
+        inTransaction = true;
+        return fn(prisma).finally(() => (inTransaction = false));
+      }
+    },
     redis: {
       get: async (key: string) => cache.get(key) ?? null,
       set: async (key: string, value: string) => void cache.set(key, value),
@@ -98,7 +112,7 @@ function buildCheckout(opts: { coupon?: typeof expiredCoupon | null; reservation
     checkoutRisk: { assertInitiatePaymentAllowed: vi.fn() }
   } as unknown as ServiceDeps);
   Object.assign(service, { razorpayAdapter: { createOrder: createProviderOrder } });
-  return { service, cart, cache, prisma, createProviderOrder, orderCreate };
+  return { service, cart, cache, prisma, createProviderOrder, orderCreate, inTransaction: () => inTransaction };
 }
 
 describe('checkout refuses a total the customer has not seen', () => {
@@ -179,6 +193,176 @@ describe('checkout refuses a total the customer has not seen', () => {
     }
   });
 
+  it.each(['PREPAID', 'COD'] as const)('%s: names a minimum order value raised meanwhile in rupees', async (mode) => {
+    const h = buildCheckout();
+    h.prisma.storeSettings.findUnique.mockResolvedValue({ minOrderValuePaise: 70000, couponsEnabled: true, isCodEnabled: true });
+    const submit =
+      mode === 'COD'
+        ? h.service.createOrder('user_1', { shippingAddress, paymentMode: 'COD' })
+        : h.service.prepareCheckout('user_1', { shippingAddress });
+    await expect(submit).rejects.toThrow('Your cart is below the minimum order value of ₹700.');
+  });
+
+  it.each(['PREPAID', 'COD'] as const)('%s: accepts the charge that was sent although an older quote says otherwise', async (mode) => {
+    const h = buildCheckout();
+    h.cache.set(
+      `shipping:quote:user_1:560001:${mode}`,
+      JSON.stringify({ cartId: 'cart_1', provider: 'DELHIVERY', shippingChargePaise: 9000 })
+    );
+    const reached = new Error('order written');
+    h.orderCreate.mockRejectedValue(reached);
+    h.prisma.storeSettings.findUnique.mockResolvedValue({ minOrderValuePaise: 0, couponsEnabled: true, isCodEnabled: true });
+    if (mode === 'COD') {
+      await expect(
+        h.service.createOrder('user_1', { shippingAddress, paymentMode: 'COD', shippingChargePaise: 4000 })
+      ).rejects.toBe(reached);
+    } else {
+      await expect(
+        h.service.prepareCheckout('user_1', { shippingAddress, shippingChargePaise: 4000 })
+      ).resolves.toMatchObject({ amount: 24000 });
+    }
+  });
+
+  describe('takes only the delivery charge that was on screen', () => {
+    const quoted = (shippingChargePaise: number) => ({ provider: 'DELHIVERY' as const, shippingChargePaise, estimatedDays: 3 });
+    const setUp = (coupon: typeof expiredCoupon | null = null) => {
+      vi.spyOn(CartService.prototype, 'usesNoopShipping').mockReturnValue(false);
+      vi.spyOn(CartService.prototype, 'getLocalDeliveryQuoteForCheckout').mockResolvedValue(null);
+      const h = buildCheckout({ coupon });
+      h.prisma.storeSettings.findUnique.mockResolvedValue({
+        minOrderValuePaise: 0,
+        couponsEnabled: true,
+        isCodEnabled: true,
+        pickupPincode: '500001'
+      });
+      const reached = new Error('order written');
+      h.orderCreate.mockRejectedValue(reached);
+      const courier = vi.spyOn(CartService.prototype, 'getCheapestProviderQuoteForCart').mockResolvedValue(quoted(10000));
+      return { ...h, courier, reached };
+    };
+
+    it('COD: another charge is refused with no stored quote, and the reviewed one is accepted', async () => {
+      const h = setUp();
+      const submit = (shippingChargePaise?: number) =>
+        h.service.createOrder('user_1', {
+          shippingAddress,
+          paymentMode: 'COD',
+          ...(shippingChargePaise === undefined ? {} : { shippingChargePaise })
+        });
+
+      await expect(submit(5500)).rejects.toMatchObject({ code: 'PRICE_CHANGED', statusCode: 409 });
+      expect(h.orderCreate).not.toHaveBeenCalled();
+
+      await expect(submit(10000)).rejects.toBe(h.reached);
+      expect(h.orderCreate).toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ shippingCharge: 10000, total: 30000 }) })
+      );
+      // The refused try stored the new charge, so the courier cannot answer a third one meanwhile.
+      expect(h.courier).toHaveBeenCalledTimes(1);
+      // A client that does not send the field is not asked.
+      await expect(submit()).rejects.toBe(h.reached);
+    });
+
+    it('prepaid: another charge is refused with no stored quote, and the reviewed one is accepted', async () => {
+      const h = setUp();
+      const submit = (shippingChargePaise?: number) =>
+        h.service.prepareCheckout('user_1', {
+          shippingAddress,
+          ...(shippingChargePaise === undefined ? {} : { shippingChargePaise })
+        });
+
+      await expect(submit(5500)).rejects.toMatchObject({ code: 'PRICE_CHANGED', statusCode: 409 });
+      expect(h.createProviderOrder).not.toHaveBeenCalled();
+
+      await expect(submit(10000)).resolves.toMatchObject({ amount: 30000 });
+      await expect(submit()).resolves.toMatchObject({ amount: 30000 });
+    });
+
+    it('also when the charge went down', async () => {
+      const h = setUp();
+      await expect(
+        h.service.prepareCheckout('user_1', { shippingAddress, shippingChargePaise: 12000 })
+      ).rejects.toMatchObject({ code: 'PRICE_CHANGED' });
+    });
+
+    it('a merchant delivery fee that was edited is refused once, then accepted', async () => {
+      const h = setUp();
+      vi.mocked(CartService.prototype.getLocalDeliveryQuoteForCheckout).mockResolvedValue({
+        provider: 'LOCAL',
+        shippingChargePaise: 4000,
+        estimatedDays: 1
+      });
+      const submit = (shippingChargePaise: number) =>
+        h.service.prepareCheckout('user_1', { shippingAddress, shippingChargePaise });
+
+      await expect(submit(3000)).rejects.toMatchObject({ code: 'PRICE_CHANGED' });
+      await expect(submit(4000)).resolves.toMatchObject({ amount: 24000 });
+    });
+
+    it.each(['COD', 'PREPAID'] as const)('%s: a free-shipping coupon shows 0 and 0 is accepted', async (paymentMode) => {
+      const h = setUp({ ...liveCoupon, type: CouponType.FREE_SHIPPING });
+      h.courier.mockResolvedValue(quoted(0));
+      if (paymentMode === 'COD') {
+        await expect(
+          h.service.createOrder('user_1', { shippingAddress, paymentMode, shippingChargePaise: 0 })
+        ).rejects.toBe(h.reached);
+      } else {
+        await expect(
+          h.service.prepareCheckout('user_1', { shippingAddress, shippingChargePaise: 0 })
+        ).resolves.toMatchObject({ amount: 20000 });
+      }
+    });
+  });
+
+  describe('asks the couriers before the order transaction opens', () => {
+    const quoteOf = (shippingChargePaise: number) => ({
+      provider: 'DELHIVERY' as const,
+      shippingChargePaise,
+      estimatedDays: 3
+    });
+    const setUp = (shownPaise: number | null) => {
+      vi.spyOn(CartService.prototype, 'usesNoopShipping').mockReturnValue(false);
+      vi.spyOn(CartService.prototype, 'getLocalDeliveryQuoteForCheckout').mockResolvedValue(null);
+      const h = buildCheckout();
+      h.prisma.storeSettings.findUnique.mockResolvedValue({
+        minOrderValuePaise: 0,
+        couponsEnabled: true,
+        isCodEnabled: true,
+        pickupPincode: '500001'
+      });
+      const reached = new Error('order written');
+      h.orderCreate.mockRejectedValue(reached);
+      if (shownPaise !== null) {
+        // No fingerprint of the cart: shown before the cart last changed.
+        h.cache.set('shipping:quote:user_1:560001:COD', JSON.stringify({ cartId: 'cart_1', ...quoteOf(shownPaise) }));
+      }
+      const asked: string[] = [];
+      const courier = vi.spyOn(CartService.prototype, 'getCheapestProviderQuoteForCart').mockImplementation(async () => {
+        asked.push(h.inTransaction() ? 'inside' : 'outside');
+        return quoteOf(6000);
+      });
+      const submit = () => h.service.createOrder('user_1', { shippingAddress, paymentMode: 'COD' });
+      return { ...h, asked, courier, reached, submit };
+    };
+
+    it('and uses that answer inside it', async () => {
+      const h = setUp(null);
+      await expect(h.submit()).rejects.toBe(h.reached);
+      expect(h.asked).toEqual(['outside']);
+      expect(h.orderCreate).toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ shippingCharge: 6000 }) })
+      );
+    });
+
+    it('and still reports a charge that differs from the one shown', async () => {
+      const h = setUp(9000);
+      await expect(h.submit()).rejects.toMatchObject({ code: 'PRICE_CHANGED', statusCode: 409 });
+      expect(h.orderCreate).not.toHaveBeenCalled();
+      await expect(h.submit()).rejects.toBe(h.reached);
+      expect(h.asked).toEqual(['outside', 'outside']);
+    });
+  });
+
   it('does not interrupt a customer who was shown the charge being applied', async () => {
     const h = buildCheckout();
     h.cache.set(
@@ -201,6 +385,31 @@ describe('checkout refuses a total the customer has not seen', () => {
     expect(call![0].create).toMatchObject({ cartId: 'cart_1', variantId: 'variant_1', quantity: 2 });
     expect(call![0].create.expiresAt.getTime()).toBeGreaterThanOrEqual(before + 30 * 60 * 1000);
   });
+
+  it.each(['createOrder', 'prepareCheckout'] as const)(
+    '%s names the sold-out product, and the client receives it (JSTO-4)',
+    async (method) => {
+      const h = buildCheckout();
+      h.cart.items[0]!.variant.inventory.quantity = 1;
+      const app = Fastify();
+      await registerGlobalErrorHandler(app);
+      app.post('/checkout', { schema: { response: standardErrorResponses } }, () =>
+        method === 'createOrder'
+          ? h.service.createOrder('user_1', { shippingAddress, paymentMode: 'COD' })
+          : h.service.prepareCheckout('user_1', { shippingAddress })
+      );
+
+      const response = await app.inject({ method: 'POST', url: '/checkout' });
+
+      expect(response.statusCode).toBe(422);
+      expect(response.json().error).toMatchObject({
+        code: 'INSUFFICIENT_STOCK',
+        message: 'Only 1 of "Rice" (1kg) can be ordered',
+        details: { productName: 'Rice', variantName: '1kg', availableQuantity: 1 }
+      });
+      await app.close();
+    }
+  );
 
   it('sends details.items through the declared 409 response schema', async () => {
     const app = Fastify();
@@ -231,6 +440,8 @@ describe('retryPayment holds stock without giving the cart units away', () => {
     heldElsewhere?: number;
     coupon?: { id: string; usesCount: number; maxUsesTotal: number | null; maxUsesPerUser: number | null };
     couponUses?: number;
+    paymentStatus?: PaymentStatus;
+    status?: OrderStatus;
   }) {
     const reservation = { quantity: opts.inCart };
     const statusWrite = vi.fn().mockResolvedValue({ count: 1 });
@@ -238,9 +449,9 @@ describe('retryPayment holds stock without giving the cart units away', () => {
       order: {
         findFirst: vi.fn().mockResolvedValue({
           id: 'order_1',
-          status: OrderStatus.PAYMENT_FAILED,
+          status: opts.status ?? OrderStatus.PAYMENT_FAILED,
           paymentMode: 'PREPAID',
-          payment: { status: PaymentStatus.FAILED },
+          payment: { status: opts.paymentStatus ?? PaymentStatus.FAILED },
           coupons: opts.coupon ? [opts.coupon] : [],
           items: [{ variantId: 'variant_1', quantity: 2 }]
         }),
@@ -255,6 +466,7 @@ describe('retryPayment holds stock without giving the cart units away', () => {
           items: opts.inCart > 0 ? [{ variantId: 'variant_1', quantity: opts.inCart }] : []
         })
       },
+      $queryRaw: vi.fn().mockResolvedValue([]),
       inventory: { findUnique: vi.fn().mockResolvedValue({ quantity: opts.stock }) },
       cartReservation: {
         aggregate: vi.fn().mockResolvedValue({ _sum: { quantity: opts.heldElsewhere ?? null } }),
@@ -273,6 +485,27 @@ describe('retryPayment holds stock without giving the cart units away', () => {
     const initiate = vi.spyOn(service, 'initiatePayment').mockResolvedValue({} as never);
     return { service, reservation, statusWrite, initiate };
   }
+
+  it('refuses a retry when the money was already captured, and changes nothing', async () => {
+    const h = buildRetry({ inCart: 1, stock: 10, paymentStatus: PaymentStatus.CAPTURED });
+    await expect(h.service.retryPayment('user_1', 'order_1')).rejects.toMatchObject({
+      code: 'ORDER_PAYMENT_CAPTURED',
+      statusCode: 409
+    });
+    expect(h.reservation.quantity).toBe(1);
+    expect(h.statusWrite).not.toHaveBeenCalled();
+    expect(h.initiate).not.toHaveBeenCalled();
+  });
+
+  it('marks an order that still waits for its payment as changed, so the hourly check leaves it alone (M7-1)', async () => {
+    const h = buildRetry({ inCart: 1, stock: 10, paymentStatus: PaymentStatus.CREATED, status: OrderStatus.PENDING_PAYMENT });
+    await h.service.retryPayment('user_1', 'order_1');
+    expect(h.statusWrite).toHaveBeenCalledExactlyOnceWith({
+      where: { id: 'order_1', userId: 'user_1', status: OrderStatus.PENDING_PAYMENT },
+      data: { updatedAt: expect.any(Date) }
+    });
+    expect(h.initiate).toHaveBeenCalledTimes(1);
+  });
 
   it('adds the order quantity to the cart hold instead of replacing it', async () => {
     const h = buildRetry({ inCart: 5, stock: 10 });

@@ -35,6 +35,8 @@ const inputClass =
 export default function AccountAddressesPage() {
   const accessToken = useAuthStore((s) => s.accessToken);
   const [addresses, setAddresses] = useState<UserAddress[]>([]);
+  // False while the list is unknown: an empty list alone does not mean there are no addresses.
+  const [listLoaded, setListLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -54,7 +56,10 @@ export default function AccountAddressesPage() {
       setLoading(true);
       try {
         const data = await getMyAddresses(accessToken);
-        if (!cancelled) setAddresses(data);
+        if (!cancelled) {
+          setAddresses(data);
+          setListLoaded(true);
+        }
       } catch (err) {
         if (!cancelled) setError(getApiErrorMessage(err));
       } finally {
@@ -92,7 +97,7 @@ export default function AccountAddressesPage() {
           city: values.city,
           state: values.state,
           pincode: values.pincode,
-          isDefault: addresses.length === 0,
+          isDefault: listLoaded && addresses.length === 0,
         });
         setAddresses((prev) => [...prev, created]);
         toast.success("Address added");
@@ -165,12 +170,14 @@ export default function AccountAddressesPage() {
       </label>
       <input
         id={`addr-${name}`}
+        aria-invalid={errors[name] ? true : undefined}
+        aria-describedby={errors[name] ? `addr-${name}-error` : undefined}
         {...form.register(name)}
         maxLength={options?.maxLength}
         inputMode={options?.inputMode}
         className={inputClass}
       />
-      {errors[name] && <p className="text-xs text-destructive">{errors[name]?.message}</p>}
+      {errors[name] && <p id={`addr-${name}-error`} className="text-xs text-destructive">{errors[name]?.message}</p>}
     </div>
   );
 
@@ -208,6 +215,7 @@ export default function AccountAddressesPage() {
       {/* Add / edit form */}
       {showForm && (
         <form
+          method="post"
           onSubmit={form.handleSubmit(onSubmit)}
           className="grid gap-4 rounded-2xl border border-[#efe8e4] bg-[#faf3ef]/60 p-4 sm:p-5"
         >

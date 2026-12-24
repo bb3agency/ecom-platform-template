@@ -1,4 +1,4 @@
-import { AnalyticsEventType, NotificationStatus, OrderStatus, Prisma, ShipmentStatus } from '@prisma/client';
+import { AnalyticsEventType, NotificationStatus, OrderStatus, Prisma, ShipmentStatus, type ShippingProvider } from '@prisma/client';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -56,7 +56,7 @@ export class AnalyticsService {
   constructor(private readonly fastify: FastifyInstance) {}
 
   private replayAuditPath = path.join(process.cwd(), 'artifacts', 'replay-audit', 'replay-decisions.ndjson');
-  private replayAuditRetentionDays = Number(process.env.REPLAY_AUDIT_RETENTION_DAYS ?? '90');
+  private replayAuditRetentionDays = Number(process.env.REPLAY_AUDIT_RETENTION_DAYS) || 90;
 
   private async assertReplayRateLimit(actor: string): Promise<void> {
     const currentMinute = Math.floor(Date.now() / 60000);
@@ -87,7 +87,8 @@ export class AnalyticsService {
       select: {
         createdAt: true,
         total: true
-      }
+      },
+      orderBy: { createdAt: 'asc' }
     });
 
     const grouped = new Map<string, { revenuePaise: number; ordersCount: number }>();
@@ -139,16 +140,25 @@ export class AnalyticsService {
       AnalyticsEventType.PURCHASE
     ];
 
-    // Count distinct sessions per event type so repeated actions by the same
-    // session (e.g. multiple product views, payment retries) don't inflate a
-    // funnel stage beyond the stage above it.
+    // Every stage counts shoppers: of those who viewed a product in this period, how many went on.
+    // The browser and the server record the same steps under different session ids (browser id, cart
+    // token, order id), so a shopper is the signed-in user, or the browser until it signs in.
+    // Old `product:<slug>` views (no longer written) name a product, not a shopper. Starting from the viewers also leaves
+    // out a guest's cart token, which repeats what the browser recorded.
     const rows = await this.fastify.prisma.$queryRaw<Array<{ event_type: string; unique_sessions: bigint }>>`
-      SELECT "eventType"::text AS event_type, COUNT(DISTINCT "sessionId") AS unique_sessions
-      FROM "AnalyticsEvent"
-      WHERE "eventType"::text = ANY(${eventTypes}::text[])
-        AND "occurredAt" >= ${from}
-        AND "occurredAt" <= ${to}
-      GROUP BY "eventType"
+      WITH events AS (
+        SELECT "eventType"::text AS event_type,
+               COALESCE("userId", MIN("userId") OVER (PARTITION BY "sessionId"), "sessionId") AS shopper
+        FROM "AnalyticsEvent"
+        WHERE "eventType"::text = ANY(${eventTypes}::text[])
+          AND "occurredAt" >= ${from.toISOString()}::timestamp
+          AND "occurredAt" <= ${to.toISOString()}::timestamp
+          AND "sessionId" NOT LIKE 'product:%'
+      )
+      SELECT event_type, COUNT(DISTINCT shopper) AS unique_sessions
+      FROM events
+      WHERE shopper IN (SELECT shopper FROM events WHERE event_type = ${AnalyticsEventType.PRODUCT_VIEW})
+      GROUP BY event_type
     `;
 
     const countMap = new Map<AnalyticsEventType, number>();
@@ -280,45 +290,30 @@ export class AnalyticsService {
 
   async getCategoryBreakdown(query: AnalyticsCategoryBreakdownQuery) {
     const { from, to } = this.resolveRange(query.from, query.to);
-    const orders = await this.fastify.prisma.order.findMany({
-      where: {
-        createdAt: { gte: from, lte: to },
-        status: { in: includedOrderStatuses }
-      },
-      select: {
-        items: {
-          select: {
-            totalPrice: true,
-            variant: {
-              select: {
-                product: {
-                  select: {
-                    categoryId: true,
-                    category: {
-                      select: {
-                        name: true
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
+    // Added up per size by the database: loading every order line of a long range takes gigabytes.
+    const sold = await this.fastify.prisma.orderItem.groupBy({
+      by: ['variantId'],
+      where: { order: { createdAt: { gte: from, lte: to }, status: { in: includedOrderStatuses } } },
+      _sum: { totalPrice: true },
+      orderBy: { variantId: 'asc' }
     });
+    const variants = await this.fastify.prisma.productVariant.findMany({
+      where: { id: { in: sold.map((row) => row.variantId) } },
+      select: { id: true, product: { select: { categoryId: true, category: { select: { name: true } } } } }
+    });
+    const productByVariant = new Map(variants.map((variant) => [variant.id, variant.product]));
 
     const categoryRevenue = new Map<string, { categoryName: string; revenuePaise: number }>();
-    for (const order of orders) {
-      for (const item of order.items) {
-        const categoryId = item.variant.product.categoryId;
-        const categoryName = item.variant.product.category?.name ?? 'Uncategorized';
-        const existing = categoryRevenue.get(categoryId);
-        if (existing) {
-          existing.revenuePaise += item.totalPrice;
-        } else {
-          categoryRevenue.set(categoryId, { categoryName, revenuePaise: item.totalPrice });
-        }
+    for (const row of sold) {
+      const product = productByVariant.get(row.variantId);
+      // Cannot happen: a size with order lines cannot be deleted.
+      if (!product) continue;
+      const revenuePaise = row._sum.totalPrice ?? 0;
+      const existing = categoryRevenue.get(product.categoryId);
+      if (existing) {
+        existing.revenuePaise += revenuePaise;
+      } else {
+        categoryRevenue.set(product.categoryId, { categoryName: product.category.name, revenuePaise });
       }
     }
 
@@ -338,31 +333,34 @@ export class AnalyticsService {
   async getShippingProviderStats(query: AnalyticsShippingProviderQuery) {
     const { from, to } = this.resolveRange(query.from, query.to);
 
-    const shipments = await this.fastify.prisma.shipment.findMany({
-      where: {
-        createdAt: { gte: from, lte: to },
-        order: { status: { in: includedOrderStatuses } }
-      },
-      select: {
-        provider: true,
-        status: true,
-        order: { select: { total: true } }
-      }
+    const createdAt = { gte: from, lte: to };
+    const status = { in: includedOrderStatuses };
+    const grouped = await this.fastify.prisma.shipment.groupBy({
+      by: ['provider', 'status'],
+      where: { createdAt, order: { status } },
+      _count: { _all: true },
+      orderBy: { provider: 'asc' }
     });
 
-    const providerMap = new Map<string, { shipmentsCount: number; revenuePaise: number; deliveredCount: number }>();
-    for (const shipment of shipments) {
-      const key = shipment.provider as string;
-      const current = providerMap.get(key) ?? { shipmentsCount: 0, revenuePaise: 0, deliveredCount: 0 };
-      current.shipmentsCount += 1;
-      current.revenuePaise += shipment.order?.total ?? 0;
-      if (shipment.status === ShipmentStatus.DELIVERED) {
-        current.deliveredCount += 1;
+    const providerMap = new Map<ShippingProvider, { shipmentsCount: number; revenuePaise: number; deliveredCount: number }>();
+    for (const row of grouped) {
+      const current = providerMap.get(row.provider) ?? { shipmentsCount: 0, revenuePaise: 0, deliveredCount: 0 };
+      current.shipmentsCount += row._count._all;
+      if (row.status === ShipmentStatus.DELIVERED) {
+        current.deliveredCount += row._count._all;
       }
-      providerMap.set(key, current);
+      providerMap.set(row.provider, current);
+    }
+    // An order has at most one shipment, so its total counts once.
+    for (const [provider, stats] of providerMap) {
+      const orders = await this.fastify.prisma.order.aggregate({
+        where: { status, shipment: { is: { provider, createdAt } } },
+        _sum: { total: true }
+      });
+      stats.revenuePaise = orders._sum.total ?? 0;
     }
 
-    const totalShipments = shipments.length;
+    const totalShipments = grouped.reduce((sum, row) => sum + row._count._all, 0);
     return {
       providers: Array.from(providerMap.entries())
         .map(([provider, stats]) => ({

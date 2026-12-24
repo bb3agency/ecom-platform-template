@@ -40,6 +40,7 @@ export function useStorefrontSearch(query: string, enabled = true) {
               products: [],
               categories: [],
               productTotal: 0,
+              failed: true,
             });
           }
         })

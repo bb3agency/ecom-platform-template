@@ -1,18 +1,24 @@
+import { createHash } from 'crypto';
 import { Worker, UnrecoverableError, type ConnectionOptions, type Job } from 'bullmq';
+import type { Redis } from 'ioredis';
 import pino from 'pino';
-import { NotificationChannel, NotificationStatus, type Prisma, PrismaClient as RealPrismaClient } from '@prisma/client';
+import { NotificationChannel, NotificationStatus, type OrderStatus, type Prisma, PrismaClient as RealPrismaClient } from '@prisma/client';
 import { type SmsProviderAdapter } from '@common/interfaces/notification-provider.interface';
+import { isOneTimeCodeMessage, messageExpiresAt } from '@common/notifications/message-expiry';
+import { isSignInEmail } from '@common/notifications/sign-in-emails';
 import { decryptOpsConfigValue } from '@common/security/ops-config-crypto';
 import { resolveNotifyFlags } from '@config/feature-flags';
 import { Fast2smsAdapter } from '@modules/notifications/adapters/fast2sms.adapter';
 import { MetaWhatsAppAdapter } from '@modules/notifications/adapters/meta-whatsapp.adapter';
 import { Msg91Adapter } from '@modules/notifications/adapters/msg91.adapter';
-import { ResendAdapter } from '@modules/notifications/adapters/resend.adapter';
+import { EmailRejectedError, ResendAdapter } from '@modules/notifications/adapters/resend.adapter';
+import { MessageRefusedError, wasNotTaken } from '@modules/notifications/delivery-errors';
 import { sendNotificationFailureAlert, sendTechnicalFailureAlert, type TechnicalFailureChannel } from '@modules/notifications/notification-failure-alert';
 import type { createNotificationProviders } from '@modules/notifications/notification-provider';
 import { SmsTemplateRegistry } from '@modules/notifications/sms-template-registry';
 import { WhatsappTemplateRegistry } from '@modules/notifications/whatsapp-template-registry';
 import { supportedEmailTemplates } from '@modules/notifications/templates/email-templates';
+import { MAX_STALLED_COUNT_MESSAGES } from '../queue-registry';
 
 const logger = pino({ name: 'notifications-worker' });
 
@@ -39,6 +45,8 @@ type SendPrimaryNotificationJobData = {
   data: Record<string, unknown>;
   email?: string | null;
   phone?: string | null;
+  /** Written by the worker: channels that ended for good while another one is still tried, with the reason. */
+  givenUp?: Partial<Record<PrimaryChannel, string>>;
 };
 
 type PrimaryChannel = 'EMAIL' | 'SMS' | 'WHATSAPP';
@@ -106,7 +114,9 @@ function normalizePrimaryChannels(value: unknown): Record<string, PrimaryChannel
 }
 
 function resolvePrimaryChannels(template: string, primaryChannels: Record<string, PrimaryChannel[]>): PrimaryChannel[] {
-  return primaryChannels[template] ?? [];
+  // The store chooses once for "Out for delivery". An order it delivers itself has its own
+  // wording, not its own choice in the settings screen.
+  return primaryChannels[template === 'LocalOrderOutForDelivery' ? 'OutForDelivery' : template] ?? [];
 }
 
 /**
@@ -115,6 +125,9 @@ function resolvePrimaryChannels(template: string, primaryChannels: Record<string
  * a PROVIDER_RUNTIME alert fires (subject to the existing 15-min cooldown dedup
  * in notification-failure-alert.ts). Counter resets on any successful delivery,
  * meaning a single success after a run of failures clears the slate.
+ *
+ * A message the provider refuses because of its own content or address says nothing about the
+ * provider and is not counted.
  *
  * Keeps admins informed about systematic provider outages (e.g. Resend down,
  * SMS credentials expired) without sending one email per failed delivery job.
@@ -153,11 +166,59 @@ function onProviderFailure(
   }
 }
 
+/**
+ * Attempts for an SMS or WhatsApp message while it is unclear whether the provider took it (no
+ * answer, server error). They have no key against repeats, unlike the mail service, so each further
+ * attempt can reach the customer as one more copy.
+ */
+const MAX_UNCLEAR_SENDS = 3;
+
+/** What the job of an SMS or WhatsApp message ends with after a failed attempt. */
+function textMessageFailure(job: Pick<Job, 'attemptsMade'>, error: unknown, errorMessage: string): unknown {
+  const isLastUnclearSend = !wasNotTaken(error) && (job.attemptsMade ?? 0) + 1 >= MAX_UNCLEAR_SENDS;
+  return error instanceof MessageRefusedError || isLastUnclearSend ? new UnrecoverableError(errorMessage) : error;
+}
+
+const CHANNEL_BY_JOB_NAME: Readonly<Record<string, NotificationChannel>> = {
+  'send-email': NotificationChannel.EMAIL,
+  'send-sms': NotificationChannel.SMS,
+  'send-whatsapp': NotificationChannel.WHATSAPP
+};
+
+/**
+ * Messages at the same time, so that codes do not wait behind mails the mail service does not
+ * answer. The limit is for the whole queue: Resend takes 10 requests a second from one account
+ * (resend.com/docs/api-reference/rate-limit), and two stores can share one.
+ */
+const CONCURRENT_MESSAGES = 5;
+const MESSAGES_PER_SECOND = 5;
+
+const ORDER_CLOSED: ReadonlySet<OrderStatus> = new Set<OrderStatus>(['CANCELLED', 'REFUNDED']);
+const ORDER_CLOSED_OR_DELIVERED: ReadonlySet<OrderStatus> = new Set<OrderStatus>([...ORDER_CLOSED, 'DELIVERED']);
+
+/** Order statuses that make a message untrue. It can come late, after the message about that status. */
+const OVERTAKEN_BY: Readonly<Record<string, ReadonlySet<OrderStatus>>> = {
+  OrderConfirmed: ORDER_CLOSED,
+  OrderShipped: ORDER_CLOSED_OR_DELIVERED,
+  OutForDelivery: ORDER_CLOSED_OR_DELIVERED,
+  LocalOrderOutForDelivery: ORDER_CLOSED_OR_DELIVERED,
+  FailedDelivery: ORDER_CLOSED_OR_DELIVERED
+};
+
+/** Remembers the newest code. In one step, because codes are sent at the same time. Returns 1 when a newer one is known. */
+const REMEMBER_NEWEST_CODE_SCRIPT =
+  "if tonumber(redis.call('GET', KEYS[1]) or '0') > tonumber(ARGV[1]) then return 1 end redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2]) return 0";
+
+/** Longer than any code works. For codes that do not say until when they do. */
+const NEWEST_CODE_FALLBACK_MS = 15 * 60 * 1000;
+
 type NotificationsWorkerDeps = {
   PrismaClient?: typeof RealPrismaClient;
   /** Shared process-wide client (workers/index.ts) — avoids one connection pool per worker. */
   prisma?: RealPrismaClient;
   Worker?: typeof Worker;
+  /** Remembers the newest code per person, so that an older one is not sent after it. */
+  redis?: Pick<Redis, 'eval'>;
   // Backward-compatible test seam. Kept to avoid breaking existing worker tests.
   createNotificationProviders?: typeof createNotificationProviders;
 };
@@ -181,7 +242,8 @@ export function createNotificationsWorker(
    * process died before the job completed, or an operator replayed it). MSG91, Fast2SMS and
    * the Meta Cloud API document no idempotency key for sends, and Resend forgets its keys
    * after 24 hours, so we keep our own record. What stays unknown is a send whose answer
-   * never arrived: that is still retried, because a lost OTP is worse than a second one.
+   * never arrived: that is still retried a few times (MAX_UNCLEAR_SENDS), because a lost OTP is
+   * worse than a second one.
    */
   async function wasAlreadyAccepted(job: SentJob, channel: NotificationChannel): Promise<boolean> {
     const dedupeKey = acceptanceKey(job, channel);
@@ -223,6 +285,70 @@ export function createNotificationsWorker(
     } catch (err) {
       logger.error({ err, ...context }, 'Message delivered but the SENT log row was not written');
     }
+  }
+
+  /** True when a newer code went to the same person for the same purpose. Otherwise this one is now the newest. */
+  async function hasNewerCode(job: Job, recipient: string, expiresAt: number | null): Promise<boolean> {
+    const { template, data } = job.data as SendEmailJobData;
+    if (!deps?.redis || !isOneTimeCodeMessage(template)) return false;
+    const purpose = JSON.stringify([job.name, template, recipient, data?.action ?? data?.purpose ?? null]);
+    const key = `notifications:newest-code:${createHash('sha256').update(purpose).digest('hex')}`;
+    const keepMs = expiresAt === null ? NEWEST_CODE_FALLBACK_MS : Math.max(expiresAt - Date.now(), 1000);
+    return (await deps.redis.eval(REMEMBER_NEWEST_CODE_SCRIPT, 1, key, job.timestamp, keepMs)) === 1;
+  }
+
+  /**
+   * A code or link that no longer works is not sent, and neither is a code that a newer one has
+   * replaced: arriving last, it would be the one the person types in.
+   */
+  async function dropUselessMessage(job: Job): Promise<boolean> {
+    const channel = CHANNEL_BY_JOB_NAME[job.name];
+    if (!channel) return false;
+    const { to, phone, template } = job.data as { to?: string; phone?: string; template: string };
+    const recipient = to ?? phone ?? 'unknown-recipient';
+    const expiresAt = messageExpiresAt(job.data);
+    const isExpired = expiresAt !== null && expiresAt <= Date.now();
+    if (!isExpired && !(await hasNewerCode(job, recipient, expiresAt))) return false;
+    if (await wasAlreadyAccepted(job, channel)) return true;
+
+    const errorMessage = isExpired
+      ? 'Not sent: the code or link in it had expired'
+      : 'Not sent: a newer code was asked for in the meantime';
+    await prisma.notificationLog.create({
+      data: { channel, recipient, template, status: NotificationStatus.FAILED, provider: 'config', errorMessage }
+    });
+    // It was tried in time and never got out: that is a lost message, and staff hear of it.
+    if (isExpired && (job.attemptsMade ?? 0) > 0) throw new UnrecoverableError(errorMessage);
+    logger.warn({ jobId: job.id, channel, template }, errorMessage);
+    return true;
+  }
+
+  /** Why the order has made this message untrue, or null. */
+  async function whyOvertaken(job: Job): Promise<string | null> {
+    const { template, data } = job.data as SendPrimaryNotificationJobData;
+    const overtakenBy = OVERTAKEN_BY[template];
+    if (!overtakenBy || typeof data?.orderId !== 'string') return null;
+    const order = await prisma.order.findUnique({ where: { id: data.orderId }, select: { status: true } });
+    return order && overtakenBy.has(order.status)
+      ? `Not sent: the order was ${order.status.toLowerCase()} in the meantime`
+      : null;
+  }
+
+  /** True when there is nothing to send on this channel: a provider has the message, or the order has overtaken it. */
+  async function isSettled(
+    job: Job,
+    channel: NotificationChannel,
+    recipient: string,
+    overtaken: string | null
+  ): Promise<boolean> {
+    if (await wasAlreadyAccepted(job, channel)) return true;
+    if (!overtaken) return false;
+    const { template } = job.data as { template: string };
+    await prisma.notificationLog.create({
+      data: { channel, recipient, template, status: NotificationStatus.FAILED, provider: 'config', errorMessage: overtaken }
+    });
+    logger.info({ jobId: job.id, channel, template }, overtaken);
+    return true;
   }
 
   const OPS_RUNTIME_NOTIFICATION_KEYS = [
@@ -317,11 +443,14 @@ export function createNotificationsWorker(
   const worker = new WorkerCtor(
     'notifications',
     async (job) => {
+      if (await dropUselessMessage(job)) return;
+      const overtaken = await whyOvertaken(job);
       if (job.name === 'send-email') {
         const data = job.data as SendEmailJobData;
         const runtimeConfig = await resolveRuntimeConfig();
         const flags = await resolveEffectiveNotificationFlags(runtimeConfig);
-        if (!flags.emailEnabled || !runtimeConfig.RESEND_API_KEY?.trim() || !runtimeConfig.RESEND_FROM?.trim()) {
+        const emailEnabled = flags.emailEnabled || isSignInEmail(data.template);
+        if (!emailEnabled || !runtimeConfig.RESEND_API_KEY?.trim() || !runtimeConfig.RESEND_FROM?.trim()) {
           const errorMessage = 'Email notifications disabled or Resend credentials missing';
           await prisma.notificationLog.create({
             data: {
@@ -347,7 +476,7 @@ export function createNotificationsWorker(
           throw new UnrecoverableError(errorMessage);
         }
 
-        if (await wasAlreadyAccepted(job, NotificationChannel.EMAIL)) return;
+        if (await isSettled(job, NotificationChannel.EMAIL, data.to, overtaken)) return;
         try {
           const emailAdapter = new ResendAdapter({
             apiKey: runtimeConfig.RESEND_API_KEY ?? '',
@@ -368,7 +497,7 @@ export function createNotificationsWorker(
           });
         } catch (error) {
           const errorMessage = error instanceof Error ? error.message : 'Unknown email provider error';
-          onProviderFailure('EMAIL', 'resend', prisma, errorMessage, String(job.id ?? 'unknown'));
+          if (!(error instanceof EmailRejectedError)) onProviderFailure('EMAIL', 'resend', prisma, errorMessage, String(job.id ?? 'unknown'));
           await prisma.notificationLog.create({
             data: {
               channel: NotificationChannel.EMAIL,
@@ -390,7 +519,7 @@ export function createNotificationsWorker(
             jobName: job.name,
             jobId: String(job.id ?? 'unknown')
           });
-          throw error;
+          throw error instanceof EmailRejectedError ? new UnrecoverableError(errorMessage) : error;
         }
         return;
       }
@@ -426,7 +555,7 @@ export function createNotificationsWorker(
           throw new UnrecoverableError(errorMessage);
         }
 
-        if (await wasAlreadyAccepted(job, NotificationChannel.SMS)) return;
+        if (await isSettled(job, NotificationChannel.SMS, data.phone, overtaken)) return;
         try {
           const smsAdapter = resolveSmsAdapter(runtimeConfig, flags.smsTemplates);
           const smsData: SendSmsJobData = {
@@ -467,7 +596,7 @@ export function createNotificationsWorker(
             jobName: job.name,
             jobId: String(job.id ?? 'unknown')
           });
-          throw error;
+          throw textMessageFailure(job, error, errorMessage);
         }
         return;
       }
@@ -502,7 +631,7 @@ export function createNotificationsWorker(
           throw new UnrecoverableError(errorMessage);
         }
 
-        if (await wasAlreadyAccepted(job, NotificationChannel.WHATSAPP)) return;
+        if (await isSettled(job, NotificationChannel.WHATSAPP, data.phone, overtaken)) return;
         try {
           const whatsappAdapter = new MetaWhatsAppAdapter({
             accessToken: runtimeConfig.META_WHATSAPP_ACCESS_TOKEN ?? '',
@@ -546,7 +675,7 @@ export function createNotificationsWorker(
             jobName: job.name,
             jobId: String(job.id ?? 'unknown')
           });
-          throw error;
+          throw textMessageFailure(job, error, errorMessage);
         }
         return;
       }
@@ -636,7 +765,7 @@ export function createNotificationsWorker(
             throw new UnrecoverableError(configErrorMessage);
           }
 
-          if (await wasAlreadyAccepted(job, NotificationChannel.EMAIL)) return;
+          if (await isSettled(job, NotificationChannel.EMAIL, recipient, overtaken)) return;
           try {
             const emailAdapter = new ResendAdapter({
               apiKey: runtimeConfig.RESEND_API_KEY ?? '',
@@ -659,7 +788,7 @@ export function createNotificationsWorker(
             });
           } catch (error) {
             const errorMessage = error instanceof Error ? error.message : 'Unknown email provider error';
-            onProviderFailure('EMAIL', 'resend', prisma, errorMessage, String(job.id ?? 'unknown'));
+            if (!(error instanceof EmailRejectedError)) onProviderFailure('EMAIL', 'resend', prisma, errorMessage, String(job.id ?? 'unknown'));
             await prisma.notificationLog.create({
               data: {
                 channel: NotificationChannel.EMAIL,
@@ -681,7 +810,7 @@ export function createNotificationsWorker(
               jobName: job.name,
               jobId: String(job.id ?? 'unknown')
             });
-            throw error;
+            throw error instanceof EmailRejectedError ? new UnrecoverableError(errorMessage) : error;
           }
           return;
         }
@@ -734,7 +863,7 @@ export function createNotificationsWorker(
             throw new UnrecoverableError(smsConfigError);
           }
 
-          if (await wasAlreadyAccepted(job, NotificationChannel.SMS)) return;
+          if (await isSettled(job, NotificationChannel.SMS, recipient, overtaken)) return;
           try {
             const smsAdapter = resolveSmsAdapter(runtimeConfig, flags.smsTemplates);
             const sent = await smsAdapter.sendSms({
@@ -775,7 +904,7 @@ export function createNotificationsWorker(
               jobName: job.name,
               jobId: String(job.id ?? 'unknown')
             });
-            throw error;
+            throw textMessageFailure(job, error, errorMessage);
           }
           return;
         }
@@ -826,7 +955,7 @@ export function createNotificationsWorker(
           throw new UnrecoverableError(waConfigError);
         }
 
-        if (await wasAlreadyAccepted(job, NotificationChannel.WHATSAPP)) return;
+        if (await isSettled(job, NotificationChannel.WHATSAPP, recipient, overtaken)) return;
         try {
           const whatsappAdapter = new MetaWhatsAppAdapter({
             accessToken: runtimeConfig.META_WHATSAPP_ACCESS_TOKEN ?? '',
@@ -871,13 +1000,15 @@ export function createNotificationsWorker(
             jobName: job.name,
             jobId: String(job.id ?? 'unknown')
           });
-          throw error;
+          throw textMessageFailure(job, error, errorMessage);
         }
         };
 
         // If NONE of the configured channels can currently deliver (e.g. the merchant selected
         // WhatsApp but it's turned off / not provisioned), fall back to EMAIL so the notification
-        // still goes out — "if WhatsApp isn't set up or is off, send to email anyway".
+        // still goes out — "if WhatsApp isn't set up or is off, send to email anyway". With email
+        // switched off too, what is left is a switched-on channel without a login, which fails and
+        // is reported, or nothing: then the store wants no message, and the job is done.
         const isChannelDeliverable = (ch: PrimaryChannel): boolean => {
           if (ch === 'EMAIL') {
             return flags.emailEnabled && Boolean(runtimeConfig.RESEND_API_KEY?.trim()) && Boolean(runtimeConfig.RESEND_FROM?.trim());
@@ -892,45 +1023,65 @@ export function createNotificationsWorker(
           );
         };
         const deliverableConfigured = channels.filter(isChannelDeliverable);
-        const effectiveChannels: PrimaryChannel[] = deliverableConfigured.length > 0 ? deliverableConfigured : ['EMAIL'];
+        const switchedOn = { EMAIL: flags.emailEnabled, SMS: flags.smsEnabled, WHATSAPP: flags.whatsappEnabled };
+        const fallbackChannels = channels.filter((channel) => switchedOn[channel]);
+        const effectiveChannels: PrimaryChannel[] =
+          deliverableConfigured.length > 0 ? deliverableConfigured : flags.emailEnabled ? ['EMAIL'] : fallbackChannels;
+        const [firstChoice] = channels;
+        if (effectiveChannels.length === 0 && firstChoice) {
+          await prisma.notificationLog.create({
+            data: {
+              channel: NotificationChannel[firstChoice],
+              recipient: data.email?.trim() || data.phone?.trim() || 'unknown-recipient',
+              template: data.template,
+              status: NotificationStatus.FAILED,
+              provider: 'config',
+              errorMessage: 'Switched off in the store settings — notification skipped'
+            }
+          });
+          return;
+        }
 
-        // Fan out to every effective channel. Single channel keeps the original retry/unrecoverable
-        // semantics; multi-channel is best-effort per channel (each already logged + alerted inside
-        // deliverOne) so one failing channel neither blocks the others nor triggers a whole-job retry
-        // that would duplicate the channels that already succeeded. (WhatsApp/SMS still skip per
-        // recipient inside deliverOne when there is no phone number on file.)
-        const isMulti = effectiveChannels.length > 1;
+        // Fan out to every effective channel; one failing channel does not stop the others. The job
+        // then fails, so BullMQ retries it or an operator can replay it, and `isSettled` skips the
+        // channels whose message a provider already took. An error worth retrying wins over one that
+        // is not; the channel of the latter is noted at once, and left out of the retries.
+        // (Channels without a recipient on file are skipped in deliverOne.)
+        const { givenUp: givenUpBefore, ...message } = data;
+        const givenUp = { ...givenUpBefore };
+        const failures: Error[] = [];
         for (const channel of effectiveChannels) {
+          if (givenUp[channel] !== undefined) continue;
           try {
             await deliverOne(channel);
           } catch (deliveryError) {
-            if (!isMulti) throw deliveryError;
+            failures.push(deliveryError instanceof Error ? deliveryError : new Error(String(deliveryError)));
+            if (deliveryError instanceof UnrecoverableError && effectiveChannels.length > 1) {
+              givenUp[channel] = deliveryError.message;
+              await job.updateData({ ...message, givenUp });
+            }
           }
         }
+        const lost = Object.entries(givenUp).map(([channel, reason]) => `${channel}: ${reason}`);
+        const worthRetrying = failures.find((failure) => !(failure instanceof UnrecoverableError));
+        const isLastAttempt = (job.attemptsMade ?? 0) + 1 >= (job.opts?.attempts ?? 1);
+        if (worthRetrying && !(isLastAttempt && lost.length > 0)) throw worthRetrying;
+        if (lost.length > 0) {
+          // The job ends here. An operator who replays it wants every missing channel tried once more.
+          await job.updateData(message);
+          if (worthRetrying) lost.push(worthRetrying.message);
+          if (!overtaken) throw new UnrecoverableError(lost.join('; '));
+        }
+        if (failures[0]) throw failures[0];
       }
     },
-    { connection }
+    {
+      connection,
+      maxStalledCount: MAX_STALLED_COUNT_MESSAGES,
+      concurrency: CONCURRENT_MESSAGES,
+      limiter: { max: MESSAGES_PER_SECOND, duration: 1000 }
+    }
   );
-
-  worker.on('failed', (job, error: unknown) => {
-    if (!job) return;
-    const attempts = job.opts.attempts ?? 1;
-    if (job.attemptsMade < attempts) return;
-    void sendTechnicalFailureAlert({
-      prisma,
-      template: 'NotificationsWorkerTerminalFailure',
-      channel: 'UNKNOWN',
-      recipient: 'notifications-worker',
-      errorMessage: error instanceof Error ? error.message : String(error),
-      failureStage: 'WORKER_TERMINAL',
-      queueName: 'notifications',
-      jobName: job.name,
-      jobId: job.id ?? 'unknown',
-      domain: 'notifications',
-      component: 'notifications-worker',
-      terminalFailure: true
-    });
-  });
 
   return worker;
 }

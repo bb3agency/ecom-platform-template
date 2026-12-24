@@ -82,11 +82,14 @@ export function attachWorkerLogging(
   onDlqFailure?: (context: { queue: string; jobName: string; jobId: string; errorMessage: string }) => void,
   onStall?: (context: { queue: string; jobId: string }) => void
 ): void {
+  // The outbox is swept every 2 seconds, also when there is nothing in it: not worth two lines each time.
+  const runLevel = worker.name === 'outbox-dispatch' ? 'debug' : 'info';
+
   worker.on('active', (job) => {
     const jobId = resolveJobId(job);
     startedAtByJobId.set(jobId, Date.now());
 
-    logger.info(
+    logger[runLevel](
       {
         queue: worker.name,
         jobName: job.name,
@@ -102,7 +105,7 @@ export function attachWorkerLogging(
   worker.on('completed', (job) => {
     const jobId = resolveJobId(job);
     const durationMs = resolveDurationMs(jobId);
-    logger.info(
+    logger[runLevel](
       {
         queue: worker.name,
         jobName: job.name,
@@ -157,15 +160,24 @@ export function attachWorkerLogging(
     }
 
     if (terminalFailure && deadLetterQueue) {
-      deadLetterQueue
-        .add('dead-letter-entry', {
-          sourceQueue: worker.name,
-          jobName: job.name,
-          jobId: jobId,
-          errorMessage: redactSensitiveData(error?.message ?? 'Unknown worker error'),
-          failedAt: new Date().toISOString(),
-          originalData: job.data ?? null
-        })
+      const entry = {
+        sourceQueue: worker.name,
+        jobName: job.name,
+        jobId: jobId,
+        errorMessage: redactSensitiveData(error?.message ?? 'Unknown worker error'),
+        failedAt: new Date().toISOString(),
+        originalData: job.data ?? null
+      };
+      // BullMQ names the runs of a schedule `repeat:…`. The next run does the same work, so there is
+      // nothing to replay: staff see one entry per schedule, with its latest failure. One entry per
+      // run would push the lost jobs out of the list, which holds 2,000.
+      const scheduleEntryId = jobId.startsWith('repeat:') ? `schedule-${worker.name}-${job.name}` : undefined;
+      const added = scheduleEntryId
+        ? deadLetterQueue
+            .remove(scheduleEntryId)
+            .then(() => deadLetterQueue.add('dead-letter-entry', entry, { jobId: scheduleEntryId }))
+        : deadLetterQueue.add('dead-letter-entry', entry);
+      added
         .then(() => {
           recordQueueDeadLetterGrowth('dead-letter', job.name);
           logger.warn(
@@ -175,7 +187,7 @@ export function attachWorkerLogging(
         })
         .catch((dlqError: unknown) => {
           logger.error(
-            { sourceQueue: worker.name, jobName: job.name, jobId, dlqError },
+            { sourceQueue: worker.name, jobName: job.name, jobId, err: dlqError },
             'Failed to enqueue terminal failure into dead-letter queue'
           );
           if (onDlqFailure) {

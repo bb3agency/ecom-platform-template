@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { BellRing, Loader2 } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { createIdempotencyKey } from "@/lib/idempotency";
 import { getApiErrorMessage } from "@/lib/error-messages";
@@ -95,7 +96,11 @@ export function AdminMyOrderAlertsPanel() {
         </h4>
         {loading || saving ? (
           <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" aria-hidden />
-        ) : null}
+        ) : prefs ? null : (
+          <Button type="button" variant="outline" size="sm" onClick={() => void load()}>
+            Couldn&apos;t load this. Try again
+          </Button>
+        )}
       </div>
 
       <p className="text-xs text-muted-foreground">
@@ -108,7 +113,7 @@ export function AdminMyOrderAlertsPanel() {
           type="checkbox"
           className="h-4 w-4 rounded border-border accent-primary text-primary focus:ring-primary disabled:opacity-60"
           checked={enabled}
-          disabled={loading || saving}
+          disabled={loading || saving || !prefs}
           onChange={(e) => {
             const next = e.target.checked;
             // Enabling with no channels defaults to EMAIL (backend rejects empty).

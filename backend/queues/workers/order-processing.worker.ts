@@ -6,6 +6,14 @@ import { sendTechnicalFailureAlert } from '../../src/modules/notifications/notif
 import { canTransitionOrder } from '@common/orders/order-state-machine';
 import { mapPaymentEventToStatuses } from '@common/orders/webhook-status-mappers';
 import { REFUND_NOTE } from '@common/payments/refund-retry-policy';
+import {
+  closeRefundReservation,
+  closeUnknownReservationOf,
+  findRefundReservation,
+  lockPaymentRow,
+  recordFailedRefund,
+  sumHeldReservations
+} from '@common/payments/refund-reservation';
 import { orderHasDelivery } from '@common/reliability/delivery-mode';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
@@ -15,6 +23,7 @@ import { generateCreditNoteForOrder, type CreditNoteRefund } from '@modules/invo
 import { generateInvoiceForOrder } from '@modules/invoices/generate-invoice';
 import { finalizeCouponUsageForOrder, releaseCouponUsageForOrder } from '@common/coupons/coupon-usage';
 import { lockOrderRow } from '@common/orders/lock-order-row';
+import { buildReturnRefundReason } from '@common/orders/return-refund-reason';
 import { restockOnFullRefund } from '@common/orders/restock-on-full-refund';
 import { releaseReservationsForOrder } from '@common/orders/release-reservations';
 import {
@@ -26,7 +35,8 @@ import {
 } from '@common/inventory/apply-stock-movement';
 import { invalidateProductsListCache } from '@common/cache/products-list-cache';
 import { checkCapturedAmount } from './captured-amount-check';
-import { resolveRefundedCaptureIssues } from './razorpay-capture-reconcile';
+import { reopenCaptureIssueAfterFailedRefund, resolveRefundedCaptureIssues } from './razorpay-capture-reconcile';
+import { defaultJobOptions, MAX_STALLED_COUNT, notificationJobOptions, orderProcessingJobOptions } from '../queue-registry';
 import { reportSoldStockShortage } from './sold-stock-shortage';
 
 type OrderStatus =
@@ -62,6 +72,13 @@ const PAYMENT_STATUS = {
   PARTIALLY_REFUNDED: 'PARTIALLY_REFUNDED'
 } as const satisfies Record<PaymentStatus, PaymentStatus>;
 
+/** Captured, whatever was refunded since: recording the capture again would hide the refund. */
+const MONEY_RECEIVED_STATUSES: ReadonlySet<string> = new Set([
+  PAYMENT_STATUS.CAPTURED,
+  PAYMENT_STATUS.PARTIALLY_REFUNDED,
+  PAYMENT_STATUS.REFUNDED
+]);
+
 /**
  * Triggers of the job that runs the side effects of an order BORN confirmed (COD, or
  * confirm-prepaid). The history row written under the same trigger is the "done" marker.
@@ -88,6 +105,7 @@ type AnalyticsQueue = Pick<Queue, 'add'>;
 type RefundsQueue = Pick<Queue, 'add'>;
 
 type OrderProcessingWorkerDeps = {
+  Queue?: typeof Queue;
   PrismaClient?: typeof RealPrismaClient;
   /** Shared process-wide client (workers/index.ts) — avoids one connection pool per worker. */
   prisma?: RealPrismaClient;
@@ -106,6 +124,8 @@ type CapturedAmountJobData = {
   capturedAmountPaise?: number;
   capturedCurrency?: string;
   capturedFeePaise?: number;
+  /** How the customer paid ("upi", "card", ...), when the gateway said so. */
+  method?: string;
 };
 
 type PaymentWebhookJobData = CapturedAmountJobData & {
@@ -115,6 +135,8 @@ type PaymentWebhookJobData = CapturedAmountJobData & {
   /** refund.* events only: the refund entity's id and amount (paise). */
   providerRefundId?: string;
   refundAmountPaise?: number;
+  /** refund.* events only: the receipt of the refund job, when this platform sent the refund. */
+  refundAttemptId?: string;
   /** refund.* events only: the return request this refund pays for, when it was one. */
   returnRequestId?: string;
   /** refund.processed only: nothing of this provider payment is left to refund. */
@@ -127,6 +149,8 @@ type GenerateInvoiceJobData = {
   orderId: string;
   /** Set by an admin edit of the order's items: the issued invoice has to follow. */
   orderEdited?: boolean;
+  /** ISO time of that edit. Missing in jobs queued by core 0.10.0. */
+  editedAt?: string;
 };
 
 type ProcessOrderUpdateJobData = {
@@ -138,6 +162,8 @@ type ProcessOrderUpdateJobData = {
   providerOrderId?: string;
   webhookPayload?: Prisma.InputJsonValue;
 };
+
+type FailedRefundAlert = { template: string; recipient: string; message: string };
 
 type CaptureRecoveryData = {
   orderId?: string;
@@ -179,7 +205,8 @@ async function scheduleOrphanCaptureCheck(
           ...(data.capturedCurrency !== undefined ? { capturedCurrency: data.capturedCurrency } : {}),
           ...(data.capturedFeePaise !== undefined ? { capturedFeePaise: data.capturedFeePaise } : {})
         }
-      : {})
+      : {}),
+    ...(data.method !== undefined ? { method: data.method } : {})
   };
   await queue.add(ORPHAN_CAPTURE_CHECK_JOB, orphanCheck, {
     jobId: `orphan-capture-check-${data.providerPaymentId}`,
@@ -278,7 +305,7 @@ async function buildAdminNewOrderJobs(
 
   const shippingName =
     order.shippingAddress && typeof order.shippingAddress === 'object' && !Array.isArray(order.shippingAddress)
-      ? String((order.shippingAddress as Record<string, unknown>).fullName ?? '').trim()
+      ? String((order.shippingAddress as { fullName?: string | null }).fullName ?? '').trim()
       : '';
   const customerName =
     [order.user?.firstName, order.user?.lastName].filter(Boolean).join(' ').trim() ||
@@ -387,13 +414,14 @@ export function createOrderProcessingWorker(
 ): Worker {
   const PrismaClientCtor = deps?.PrismaClient ?? RealPrismaClient;
   const WorkerCtor = deps?.Worker ?? Worker;
+  const QueueCtor = deps?.Queue ?? Queue;
   const alertFn = deps?.sendTechnicalFailureAlert ?? sendTechnicalFailureAlert;
   const cacheRedis = deps?.redis ?? null;
   const prisma = deps?.prisma ?? new PrismaClientCtor();
-  const notificationsQueue = notificationsQueueArg ?? new Queue('notifications', { connection });
-  const orderProcessingQueue = orderProcessingQueueArg ?? new Queue('order-processing', { connection });
-  const analyticsQueue = analyticsQueueArg ?? new Queue('analytics', { connection });
-  const refundsQueue = refundsQueueArg ?? new Queue('refunds', { connection });
+  const notificationsQueue = notificationsQueueArg ?? new QueueCtor('notifications', { connection, defaultJobOptions: notificationJobOptions });
+  const orderProcessingQueue = orderProcessingQueueArg ?? new QueueCtor('order-processing', { connection, defaultJobOptions: orderProcessingJobOptions });
+  const analyticsQueue = analyticsQueueArg ?? new QueueCtor('analytics', { connection, defaultJobOptions });
+  const refundsQueue = refundsQueueArg ?? new QueueCtor('refunds', { connection, defaultJobOptions });
   const invoiceStorageAdapter = invoiceStorageAdapterArg ?? createInvoiceStorageProvider();
 
   const worker = new WorkerCtor(
@@ -417,7 +445,8 @@ export function createOrderProcessingWorker(
       if (job.name === 'generate-invoice') {
         const invoiceData = job.data as GenerateInvoiceJobData;
         const outcome = await generateInvoiceForOrder(prisma, invoiceData.orderId, invoiceStorageAdapter, {
-          orderEdited: invoiceData.orderEdited === true
+          orderEdited: invoiceData.orderEdited === true,
+          ...(invoiceData.editedAt ? { editedAt: invoiceData.editedAt } : {})
         });
         if (outcome === 'OUT_OF_DATE') {
           await alertFn({
@@ -467,6 +496,7 @@ export function createOrderProcessingWorker(
           await scheduleOrphanCaptureCheck(orderProcessingQueue, data);
           return;
         }
+        await storePaymentMethod(prisma, data);
         await enqueueOutboxOrQueue(
           prisma,
           'orderProcessing',
@@ -506,6 +536,7 @@ export function createOrderProcessingWorker(
           await scheduleOrphanCaptureCheck(orderProcessingQueue, data);
           return;
         }
+        await storePaymentMethod(prisma, data);
         await enqueueOutboxOrQueue(
           prisma,
           'orderProcessing',
@@ -529,8 +560,10 @@ export function createOrderProcessingWorker(
       // Non-capture payment events (payment.failed, refund.processed) are handled
       // directly inside the transaction because they do not require the heavy
       // side-effect orchestration that process-order-update provides.
+      // Sent once the transaction is committed.
+      const failedRefunds: FailedRefundAlert[] = [];
       await prisma.$transaction(async (tx) => {
-        const payment = await tx.payment.findFirst({
+        let payment = await tx.payment.findFirst({
           where: { providerOrderId: data.providerOrderId }
         });
         const isRefundEvent = normalizedEvent.startsWith('refund.');
@@ -538,9 +571,21 @@ export function createOrderProcessingWorker(
         // payment was refunded. A refund of the extra one must not refund the good order.
         const isOtherPayment = payment?.providerPaymentId && payment.providerPaymentId !== data.providerPaymentId;
         if (isRefundEvent && (!payment || isOtherPayment)) {
-          await recordRefundOfOtherPayment(tx, payment, data, normalizedEvent);
+          failedRefunds.push(...(await recordRefundOfOtherPayment(tx, payment, data, normalizedEvent)));
           return;
         }
+        if (!payment) {
+          return;
+        }
+
+        // Before any write: every other path takes the order first and its payment second.
+        await lockOrderRow(tx, payment.orderId);
+        if (isRefundEvent) {
+          // The refunds worker changes the payment without the order lock.
+          await lockPaymentRow(tx, payment.id);
+        }
+        // What was read before the lock may be out of date by now.
+        payment = await tx.payment.findFirst({ where: { id: payment.id } });
         if (!payment) {
           return;
         }
@@ -561,8 +606,6 @@ export function createOrderProcessingWorker(
           return;
         }
 
-        // Before any write: every other path takes the order first and its payment second.
-        await lockOrderRow(tx, payment.orderId);
         const order = await tx.order.findUnique({
           where: { id: payment.orderId },
           include: {
@@ -578,12 +621,63 @@ export function createOrderProcessingWorker(
           return;
         }
 
+        const outboxDelegate = (tx as unknown as { outboxMessage?: Prisma.TransactionClient['outboxMessage'] }).outboxMessage;
+        // One webhook job can run twice (the worker stopped before it was marked done). Each
+        // refund event writes one outbox row, so that row says the event was applied.
+        const isApplied = async (jobId: string): Promise<boolean> =>
+          Boolean(
+            data.providerRefundId && (await outboxDelegate?.findFirst({ where: { jobId }, select: { id: true } }))
+          );
+
         if (normalizedEvent === 'refund.failed') {
+          const retryJobId = `initiate-razorpay-refund-${order.id}-provider-failed-${data.providerRefundId ?? Date.now()}`;
+          if (await isApplied(retryJobId)) {
+            return;
+          }
           // The provider accepted the refund earlier, then could not complete
           // it. Release the reservation (the money is owed again) and hand it
           // back to the refunds worker, which retries on its slow schedule.
           const pendingRefundAmount = payment.refundPendingAmountPaise;
-          const releasedAmount = Math.min(pendingRefundAmount, data.refundAmountPaise ?? pendingRefundAmount);
+          const reservation = data.refundAttemptId
+            ? await findRefundReservation(tx, order.id, data.refundAttemptId)
+            : null;
+          if (reservation && reservation.state !== 'HELD') {
+            // Already handed on, or its own job gave the amount back and is retrying it.
+            return;
+          }
+          if (reservation && data.refundAttemptId && data.providerRefundId) {
+            if (reservation.providerRefundId && reservation.providerRefundId !== data.providerRefundId) {
+              // An earlier try of the same job. The amount belongs to the refund sent after it.
+              return;
+            }
+            if (!reservation.providerRefundId && reservation.isResend) {
+              await recordFailedRefund(tx, order.id, data.refundAttemptId, data.providerRefundId);
+              return;
+            }
+          }
+          // Without a reservation of its own, a refund can only use what no other refund job
+          // holds: that part was sent before reservations were recorded.
+          const unclaimedAmount = Math.max(pendingRefundAmount - (await sumHeldReservations(tx, order.id)), 0);
+          if (!reservation && !data.refundAttemptId && pendingRefundAmount > 0 && unclaimedAmount === 0) {
+            await tx.orderStatusHistory.create({
+              data: {
+                orderId: order.id,
+                fromStatus: order.status,
+                toStatus: order.status,
+                triggeredBy: 'PAYMENT_WEBHOOK',
+                note: `${REFUND_NOTE.dashboardFailed}${data.refundAmountPaise !== undefined ? ` (${data.refundAmountPaise} paise)` : ''}${data.providerRefundId ? ` — ref ${data.providerRefundId}` : ''}. The store did not send this refund and will not retry it. The refund the store sent itself is still under way.`
+              }
+            });
+            return;
+          }
+          const releasedAmount = reservation
+            ? Math.min(pendingRefundAmount, reservation.amountPaise)
+            : Math.min(unclaimedAmount, data.refundAmountPaise ?? unclaimedAmount);
+          // Without a record and with nothing to release, the job of an earlier version has given
+          // the amount back and is still retrying it: closing would end that job.
+          if (data.refundAttemptId && (reservation || releasedAmount > 0)) {
+            await closeRefundReservation(tx, order.id, data.refundAttemptId);
+          }
           if (releasedAmount <= 0) {
             return;
           }
@@ -610,7 +704,10 @@ export function createOrderProcessingWorker(
           });
           const retryPayload = {
             orderId: order.id,
-            reason: 'Retry after the provider failed a refund',
+            // A return keeps its own reason: the credit note finds the returned goods by it.
+            reason: data.returnRequestId
+              ? buildReturnRefundReason(data.returnRequestId)
+              : 'Retry after the provider failed a refund',
             refundAmountPaise: releasedAmount,
             initiatedBy: 'PAYMENT_WEBHOOK',
             // A cancelled order owes its whole balance; any other order only what was recorded.
@@ -618,8 +715,6 @@ export function createOrderProcessingWorker(
               ? { recordedOwed: true }
               : {})
           };
-          const retryJobId = `initiate-razorpay-refund-${order.id}-provider-failed-${data.providerRefundId ?? Date.now()}`;
-          const outboxDelegate = (tx as unknown as { outboxMessage?: Prisma.TransactionClient['outboxMessage'] }).outboxMessage;
           if (outboxDelegate) {
             await outboxDelegate.create({
               data: {
@@ -632,6 +727,11 @@ export function createOrderProcessingWorker(
           } else {
             await refundsQueue.add('initiate-razorpay-refund', retryPayload, { jobId: retryJobId });
           }
+          failedRefunds.push({
+            template: 'RefundFailedAtProvider',
+            recipient: order.id,
+            message: `Razorpay accepted a refund of ${releasedAmount} paise for order ${order.orderNumber} but could not complete it${data.providerRefundId ? ` (${data.providerRefundId})` : ''}. It is being sent again automatically. If this keeps happening, the customer's bank may be refusing it: look at the refund in the Razorpay Dashboard and ask the customer for another way to pay them back.`
+          });
           return;
         }
 
@@ -646,7 +746,18 @@ export function createOrderProcessingWorker(
         }
 
         if (normalizedEvent === 'refund.processed') {
+          if (await isApplied(`generate-credit-note-${order.id}-${data.providerRefundId}`)) {
+            return;
+          }
           const pendingRefundAmount = payment.refundPendingAmountPaise;
+          const reservation = data.refundAttemptId
+            ? await findRefundReservation(tx, order.id, data.refundAttemptId)
+            : null;
+          if (data.refundAttemptId) {
+            await closeRefundReservation(tx, order.id, data.refundAttemptId);
+          } else if (data.refundAmountPaise !== undefined) {
+            await closeUnknownReservationOf(tx, order.id, data.refundAmountPaise);
+          }
           const remainingRefundable = Math.max(payment.amount - payment.refundedAmountPaise, 0);
           // Prefer the refund entity's own amount; fall back to the reservation.
           const processedRefundAmount =
@@ -664,7 +775,14 @@ export function createOrderProcessingWorker(
           // refund.processed events for distinct provider refund ids can run
           // concurrently, and absolute writes made each of them overwrite the
           // other (two 500-paise refunds left refundedAmountPaise at 500).
-          const releasedPending = Math.min(processedRefundAmount, Math.max(pendingRefundAmount, 0));
+          // A refund with its own reservation releases that one, or nothing if it no longer
+          // holds it. Any other one releases what it paid: that amount is not owed any more.
+          const reservedAmount = !reservation
+            ? processedRefundAmount
+            : reservation.state === 'HELD'
+              ? reservation.amountPaise
+              : 0;
+          const releasedPending = Math.min(reservedAmount, Math.max(pendingRefundAmount, 0));
           // The money has moved, so a recorded debt shrinks by it, whoever started the refund
           // (this platform or the Razorpay Dashboard).
           const settledOwed = payment.refundOwedPaise > 0 ? Math.min(processedRefundAmount, payment.refundOwedPaise) : 0;
@@ -694,7 +812,8 @@ export function createOrderProcessingWorker(
           // concurrent release can legitimately drive it below zero, and a
           // negative value makes refundOwedWhere over-report money as owed —
           // which is exactly what triggers a second payout. Floor it at zero.
-          const clampedPending = Math.max(updatedPayment.refundPendingAmountPaise, 0);
+          // Once everything went back, nothing can be in flight any more.
+          const clampedPending = isFullyRefunded ? 0 : Math.max(updatedPayment.refundPendingAmountPaise, 0);
           if (
             updatedPayment.status !== nextRefundStatus ||
             clampedPending !== updatedPayment.refundPendingAmountPaise
@@ -742,7 +861,7 @@ export function createOrderProcessingWorker(
                 fromStatus: order.status,
                 toStatus: order.status,
                 triggeredBy: 'PAYMENT_WEBHOOK',
-                note: `Partial refund processed (${processedRefundAmount} paise)`
+                note: `${isFullyRefunded ? 'Refund' : 'Partial refund'} processed (${processedRefundAmount} paise)`
               }
             });
           }
@@ -758,7 +877,6 @@ export function createOrderProcessingWorker(
             ...(data.returnRequestId ? { returnRequestId: data.returnRequestId } : {})
           };
           const creditNoteJobId = `generate-credit-note-${order.id}-${data.providerRefundId ?? `${processedRefundAmount}-${nextRefundedAmount}`}`;
-          const outboxDelegate = (tx as unknown as { outboxMessage?: Prisma.TransactionClient['outboxMessage'] }).outboxMessage;
           if (outboxDelegate) {
             await outboxDelegate.create({
               data: {
@@ -806,7 +924,6 @@ export function createOrderProcessingWorker(
         if (nextPaymentStatus === PAYMENT_STATUS.FAILED) {
           await releaseReservationsForOrder(tx, order.id);
           if (order.user.email || order.user.phone) {
-            const outboxDelegate = (tx as unknown as { outboxMessage?: Prisma.TransactionClient['outboxMessage'] }).outboxMessage;
             if (outboxDelegate) {
               await outboxDelegate.create({
                 data: {
@@ -818,6 +935,7 @@ export function createOrderProcessingWorker(
                     template: 'PaymentFailed',
                     data: {
                       orderId: order.id,
+                      orderNumber: order.orderNumber,
                       providerOrderId: data.providerOrderId
                     }
                   } as Prisma.InputJsonValue,
@@ -831,6 +949,7 @@ export function createOrderProcessingWorker(
                 template: 'PaymentFailed',
                 data: {
                   orderId: order.id,
+                  orderNumber: order.orderNumber,
                   providerOrderId: data.providerOrderId
                 }
               });
@@ -838,29 +957,24 @@ export function createOrderProcessingWorker(
           }
         }
       });
+      for (const { template, recipient, message } of failedRefunds) {
+        void alertFn({
+          prisma,
+          template,
+          channel: 'UNKNOWN',
+          recipient,
+          errorMessage: message,
+          failureStage: 'CORE_LOGIC',
+          domain: 'payments',
+          component: 'refund-failed-webhook',
+          queueName: 'order-processing',
+          jobName: job.name,
+          terminalFailure: false
+        });
+      }
     },
-    { connection }
+    { connection, maxStalledCount: MAX_STALLED_COUNT }
   );
-
-  worker.on('failed', (job, error) => {
-    if (!job) return;
-    const attempts = job.opts.attempts ?? 1;
-    if (job.attemptsMade < attempts) return;
-    void alertFn({
-      prisma,
-      template: 'OrderProcessingWorkerTerminalFailure',
-      channel: 'UNKNOWN',
-      recipient: 'order-processing-worker',
-      errorMessage: error instanceof Error ? error.message : String(error),
-      failureStage: 'WORKER_TERMINAL',
-      queueName: 'order-processing',
-      jobName: job.name,
-      jobId: job.id ?? 'unknown',
-      domain: 'orders',
-      component: 'order-processing-worker',
-      terminalFailure: true
-    });
-  });
 
   return worker;
 }
@@ -891,16 +1005,21 @@ async function resolveOrderIdFromWebhookData(
  * A refund of a capture that is not the one this order was paid with: the extra payment of a
  * double charge, or a capture no order has. The order, its coupon, its debt and its credit
  * notes stay as they are. The refund is noted on the order, and the capture issue is closed
- * once the whole of that payment went back.
+ * once the whole of that payment went back. A failed one opens the issue again: no order
+ * shows that this money is still owed.
  */
 async function recordRefundOfOtherPayment(
   tx: Prisma.TransactionClient,
   payment: { orderId: string; providerPaymentId: string | null } | null,
   data: PaymentWebhookJobData,
   normalizedEvent: string
-): Promise<void> {
+): Promise<FailedRefundAlert[]> {
   const processed = normalizedEvent === 'refund.processed';
-  if (payment && (processed || normalizedEvent === 'refund.failed')) {
+  const failed = normalizedEvent === 'refund.failed';
+  if (failed && !(await reopenCaptureIssueAfterFailedRefund(tx, { ...data, orderHasOtherPayment: payment !== null }))) {
+    return [];
+  }
+  if (payment && (processed || failed)) {
     const order = await tx.order.findUnique({ where: { id: payment.orderId }, select: { status: true } });
     if (order) {
       await tx.orderStatusHistory.create({
@@ -921,6 +1040,17 @@ async function recordRefundOfOtherPayment(
   if (processed && data.paymentFullyRefunded) {
     await resolveRefundedCaptureIssues(tx, data.providerPaymentId);
   }
+  if (!failed) {
+    return [];
+  }
+  const amount = data.refundAmountPaise !== undefined ? ` of ${data.refundAmountPaise} paise` : '';
+  return [
+    {
+      template: 'CaptureRefundFailedAtProvider',
+      recipient: data.providerPaymentId,
+      message: `The refund${amount} of Razorpay payment ${data.providerPaymentId} failed at Razorpay${data.providerRefundId ? ` (${data.providerRefundId})` : ''}, so the customer has not received it. ${payment ? 'It was an extra payment on an order that another payment paid for.' : 'No store order exists for this payment.'} Open the payment in the Razorpay Dashboard and refund it again there.`
+    }
+  ];
 }
 
 /** Has an earlier run already done the side effects of this born-confirmed order? */
@@ -1107,7 +1237,7 @@ async function handleProcessOrderUpdate(
 
       // Persist payment capture if provider data is present and not yet recorded (old prepaid flow only).
       if (!isCodSideEffectsJob && !isPrepaidConfirmedSideEffectsJob && order.payment && data.providerPaymentId) {
-        if (order.payment.status !== PAYMENT_STATUS.CAPTURED) {
+        if (!MONEY_RECEIVED_STATUSES.has(order.payment.status)) {
           await tx.payment.update({
             where: { id: order.payment.id },
             data: {
@@ -1277,6 +1407,34 @@ async function handleProcessOrderUpdate(
   }
 }
 
+const PAYMENT_METHOD_MAX_LENGTH = 50;
+
+/**
+ * Remember how the customer paid. Only the webhook says so, and it can arrive before or after
+ * confirm-prepaid records the payment. A stored value is never replaced, and another capture on
+ * the same Razorpay order says nothing about the payment this order was paid with.
+ */
+async function storePaymentMethod(
+  prisma: RealPrismaClient,
+  data: { providerOrderId: string; providerPaymentId: string; method?: unknown }
+): Promise<void> {
+  const method = typeof data.method === 'string' ? data.method.trim().slice(0, PAYMENT_METHOD_MAX_LENGTH) : '';
+  if (!method || !data.providerOrderId || !data.providerPaymentId) {
+    return;
+  }
+  await prisma.payment.updateMany({
+    where: {
+      providerOrderId: data.providerOrderId,
+      method: null,
+      OR: [
+        { providerPaymentId: data.providerPaymentId },
+        { status: { in: [PAYMENT_STATUS.CREATED, PAYMENT_STATUS.FAILED] } }
+      ]
+    },
+    data: { method }
+  });
+}
+
 /**
  * Compare what the gateway captured with what the order was sold for. Never throws: the
  * order must be processed either way, and the 30-minute capture reconciliation repeats
@@ -1337,6 +1495,7 @@ async function handleOrphanCaptureCheck(
   });
   if (payment) {
     // confirm-prepaid (or the old flow) recorded it in the meantime — nothing is orphaned.
+    await storePaymentMethod(prisma, data);
     await verifyCapturedAmount(prisma, data, alertFn);
     return;
   }
@@ -1366,6 +1525,7 @@ async function handleCodSideEffectsFailure(
       where: { id: data.orderId },
       select: {
         id: true,
+        orderNumber: true,
         status: true,
         user: {
           select: {
@@ -1418,7 +1578,7 @@ async function handleCodSideEffectsFailure(
           email: order.user.email,
           phone: order.user.phone,
           template: 'OrderCancelled',
-          data: { orderId: order.id }
+          data: { orderId: order.id, orderNumber: order.orderNumber }
         },
         notificationsQueue,
         `notifications:primary:${order.id}:OrderCancelled:cod-failure`
@@ -1446,7 +1606,7 @@ async function handlePostCaptureRecovery(
   const queueOutcome = async (
     tx: Prisma.TransactionClient,
     orderId: string,
-    notify: { email: string | null; phone: string | null } | null
+    notify: { orderNumber: string; email: string | null; phone: string | null } | null
   ): Promise<void> => {
     if (notify && options.notificationsQueue && (notify.email || notify.phone)) {
       await enqueueOutboxOrQueue(
@@ -1457,7 +1617,7 @@ async function handlePostCaptureRecovery(
           email: notify.email,
           phone: notify.phone,
           template: 'OrderCancelled',
-          data: { orderId }
+          data: { orderId, orderNumber: notify.orderNumber }
         },
         options.notificationsQueue,
         `notifications:primary:${orderId}:OrderCancelled:post-capture-recovery`
@@ -1496,10 +1656,13 @@ async function handlePostCaptureRecovery(
       return;
     }
 
+    // Before reading the order: a cancel, a shipment or a payment retry may be running now.
+    await lockOrderRow(tx, payment.orderId);
     const order = await tx.order.findUnique({
       where: { id: payment.orderId },
       select: {
         id: true,
+        orderNumber: true,
         status: true,
         user: { select: { email: true, phone: true } }
       }
@@ -1509,13 +1672,10 @@ async function handlePostCaptureRecovery(
     }
 
     if (options.bornConfirmed) {
-      await lockOrderRow(tx, order.id);
-      const current = await tx.order.findUnique({ where: { id: order.id }, select: { status: true } });
       // Not ours to cancel once it has shipped, was cancelled (whoever did that queued the
       // refund), or another copy of the job succeeded after this one failed.
       if (
-        !current ||
-        !NOT_YET_SHIPPED_STATUSES.has(current.status) ||
+        !NOT_YET_SHIPPED_STATUSES.has(order.status) ||
         (await sideEffectsAlreadyRan(tx, order.id, 'PREPAID_CONFIRMED'))
       ) {
         return;
@@ -1523,7 +1683,7 @@ async function handlePostCaptureRecovery(
       // The deduction transaction rolled back, so no stock left the shelf and there is
       // nothing to restore. The coupon slot was finalized by confirmPrepaid — give it back.
       const cancelledConfirmed = await tx.order.updateMany({
-        where: { id: order.id, status: current.status },
+        where: { id: order.id, status: order.status },
         data: { status: ORDER_STATUS.CANCELLED }
       });
       if (cancelledConfirmed.count === 0) {
@@ -1534,17 +1694,21 @@ async function handlePostCaptureRecovery(
       await tx.orderStatusHistory.create({
         data: {
           orderId: order.id,
-          fromStatus: current.status,
+          fromStatus: order.status,
           toStatus: ORDER_STATUS.CANCELLED,
           triggeredBy: 'SYSTEM',
           note: reason.cancelReason
         }
       });
-      await queueOutcome(tx, order.id, { email: order.user?.email ?? null, phone: order.user?.phone ?? null });
+      await queueOutcome(tx, order.id, {
+        orderNumber: order.orderNumber,
+        email: order.user?.email ?? null,
+        phone: order.user?.phone ?? null
+      });
       return;
     }
 
-    if (payment.status !== PAYMENT_STATUS.CAPTURED) {
+    if (!MONEY_RECEIVED_STATUSES.has(payment.status)) {
       await tx.payment.update({
         where: { id: payment.id },
         data: {
@@ -1556,10 +1720,11 @@ async function handlePostCaptureRecovery(
       });
     }
 
+    // A late capture can also reach an order whose earlier attempt had failed.
     const cancelled = await tx.order.updateMany({
       where: {
         id: order.id,
-        status: ORDER_STATUS.PENDING_PAYMENT
+        status: { in: [ORDER_STATUS.PENDING_PAYMENT, ORDER_STATUS.PAYMENT_FAILED] }
       },
       data: {
         status: ORDER_STATUS.CANCELLED
@@ -1574,7 +1739,7 @@ async function handlePostCaptureRecovery(
       await tx.orderStatusHistory.create({
         data: {
           orderId: order.id,
-          fromStatus: ORDER_STATUS.PENDING_PAYMENT,
+          fromStatus: order.status,
           toStatus: ORDER_STATUS.CANCELLED,
           triggeredBy: 'SYSTEM',
           note: reason.cancelReason

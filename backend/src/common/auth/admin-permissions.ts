@@ -1,4 +1,4 @@
-import { PrismaClient } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 
@@ -228,7 +228,7 @@ export function resolveAdminPermissionsFromEnv(): AdminPermission[] {
 // (Ops > Merchant admins > Edit permissions, POST /ops/admin-users/:adminUserId/permissions). Do not
 // edit the table by hand: that leaves no audit entry. A change applies when the admin's access token
 // is next issued, at the latest when the current one expires.
-export async function resolveAdminPermissions(prisma: PrismaClient, userId: string): Promise<string[]> {
+export async function resolveAdminPermissions(prisma: Prisma.TransactionClient, userId: string): Promise<string[]> {
   const grants = await prisma.adminPermissionGrant.findMany({
     where: { userId },
     select: { permission: true }

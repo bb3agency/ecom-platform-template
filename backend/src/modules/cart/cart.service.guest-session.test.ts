@@ -78,4 +78,17 @@ describe('CartService guest session token', () => {
     expect(args.create.sessionToken).not.toBe('');
     expect(args.create.sessionToken).toHaveLength(36);
   });
+
+  it('renews the 30 days of a guest cart that is being used', async () => {
+    const existing = { id: 'cart_1', sessionToken: 'guest-token-123', coupon: null, reservations: [], items: [] };
+    const upsertSpy = vi.fn().mockResolvedValue(existing);
+    const fastify = buildFastify(upsertSpy);
+    vi.mocked(fastify.prisma.cart.findUnique).mockResolvedValue(existing as never);
+
+    await new CartService(fastify).getCart(undefined, 'guest-token-123');
+
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
+    const { update } = upsertSpy.mock.calls[0]![0] as { update: { expiresAt: Date } };
+    expect(update.expiresAt.getTime()).toBeGreaterThan(Date.now() + 29 * 24 * 60 * 60 * 1000);
+  });
 });

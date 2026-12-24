@@ -27,12 +27,14 @@ import { createReconciliationWorker } from './reconciliation.worker';
 import { createDeadLetterWorker } from './dead-letter.worker';
 import { attachWorkerLogging } from './worker-logging';
 import {
+  keepAlertAudienceKnown,
   sendStoreSetupReminder,
   sendTechnicalFailureAlert
 } from '../../src/modules/notifications/notification-failure-alert';
 import { findMissingStoreDetails } from '../../src/common/store/store-identity';
 import { adoptLegacyCreditNotes } from '../../src/modules/invoices/generate-credit-note';
 import { SYSTEM_RESTART_CHANNEL } from '../../src/common/restart/system-restart';
+import { createCrashHandler, withinShutdownLimit } from '../../src/common/reliability/process-crash';
 
 dotenv.config();
 
@@ -156,6 +158,7 @@ async function bootstrapWorkers(): Promise<void> {
   const overlayReport = await applyOpsConfigRuntimeOverlay(prismaClient as unknown as OpsConfigRuntimePrismaLike);
   refreshFeatureFlags();
   validateWorkerEnv();
+  keepAlertAudienceKnown(prismaClient);
 
   // Tell the merchant which store details are still blank. The store runs without them.
   try {
@@ -377,8 +380,8 @@ async function bootstrapWorkers(): Promise<void> {
     // The shared client doubles as the products-list cache invalidator after a sale.
     { ...sharedWorkerDeps, redis: workerRedis }
   );
-  const shippingWorker = createShippingWorker(workerRedis, undefined, sharedWorkerDeps);
-  const notificationsWorker = createNotificationsWorker(workerRedis, sharedWorkerDeps);
+  const shippingWorker = createShippingWorker(workerRedis, undefined, { ...sharedWorkerDeps, redis: workerRedis });
+  const notificationsWorker = createNotificationsWorker(workerRedis, { ...sharedWorkerDeps, redis: workerRedis });
   const inventoryAlertsWorker = createInventoryAlertsWorker(workerRedis, sharedWorkerDeps);
   const refundsWorker = createRefundsWorker(workerRedis, sharedWorkerDeps);
   const cartCleanupWorker = createCartCleanupWorker(workerRedis, sharedWorkerDeps);
@@ -486,6 +489,7 @@ async function bootstrapWorkers(): Promise<void> {
 
   let shiprocketRefreshQueue: Queue | null = null;
   let shiprocketRefreshConnection: IORedis | null = null;
+  let courierScheduleTimer: NodeJS.Timeout | undefined;
   // Start Shiprocket token refresh queue when Shiprocket credentials are present.
   // Credential-based detection mirrors resolveDualShippingRuntime — SHIPPING_PROVIDER env var is unused.
   const shiprocketActive =
@@ -514,44 +518,47 @@ async function bootstrapWorkers(): Promise<void> {
       connection: shiprocketRefreshConnection,
       defaultJobOptions
     });
-    if (shiprocketActive) {
-      shiprocketRefreshQueue
-        .add(
-          'shiprocket-token-refresh',
-          {},
-          {
-            repeat: { every: 9 * 24 * 60 * 60 * 1000 },
-            jobId: 'shiprocket-token-refresh-repeatable'
-          }
-        )
-        .catch((err: unknown) => {
-          logger.warn({ err }, 'Failed to register shiprocket-token-refresh repeatable job');
-          void sendTechnicalFailureAlert({
-            prisma: prismaClient,
-            template: 'ShiprocketTokenRefreshSchedule',
-            channel: 'UNKNOWN',
-            recipient: 'shiprocket-scheduler',
-            errorMessage: err instanceof Error ? err.message : String(err),
-            failureStage: 'CORE_LOGIC',
-            domain: 'shipping',
-            component: 'shiprocket-token-refresh-schedule'
+    const courierQueue = shiprocketRefreshQueue;
+    // Remove the legacy 30-min repeatable so we don't run two overlapping schedules
+    // (BullMQ keys repeatables by their repeat options — changing `every` orphans the
+    // old one instead of replacing it).
+    void courierQueue
+      .removeRepeatable('poll-shipment-statuses', { every: 30 * 60 * 1000 }, 'poll-shipment-statuses-repeatable')
+      .catch(() => {
+        // Best-effort cleanup — a missing legacy schedule is fine.
+      });
+    const registerCourierSchedules = (): void => {
+      if (shiprocketActive) {
+        courierQueue
+          .add(
+            'shiprocket-token-refresh',
+            {},
+            {
+              repeat: { every: 9 * 24 * 60 * 60 * 1000 },
+              jobId: 'shiprocket-token-refresh-repeatable'
+            }
+          )
+          .catch((err: unknown) => {
+            logger.warn({ err }, 'Failed to register shiprocket-token-refresh repeatable job');
+            void sendTechnicalFailureAlert({
+              prisma: prismaClient,
+              template: 'ShiprocketTokenRefreshSchedule',
+              channel: 'UNKNOWN',
+              recipient: 'shiprocket-scheduler',
+              errorMessage: err instanceof Error ? err.message : String(err),
+              failureStage: 'CORE_LOGIC',
+              domain: 'shipping',
+              component: 'shiprocket-token-refresh-schedule'
+            });
           });
-        });
+      }
 
-      // Background shipment status polling: runs every 3 min so a status change made
+      // Background shipment status polling, for either courier: runs every 3 min so a status change made
       // on the courier dashboard (e.g. a Shiprocket cancellation) — or a webhook that
       // never arrived — propagates to the site, fires the customer notification, and
       // triggers cancellation refunds almost immediately, not up to half an hour later.
       const POLL_SHIPMENT_INTERVAL_MS = 3 * 60 * 1000;
-      // Remove the legacy 30-min repeatable so we don't run two overlapping schedules
-      // (BullMQ keys repeatables by their repeat options — changing `every` orphans the
-      // old one instead of replacing it).
-      void shiprocketRefreshQueue
-        .removeRepeatable('poll-shipment-statuses', { every: 30 * 60 * 1000 }, 'poll-shipment-statuses-repeatable')
-        .catch(() => {
-          // Best-effort cleanup — a missing legacy schedule is fine.
-        });
-      shiprocketRefreshQueue
+      courierQueue
         .add(
           'poll-shipment-statuses',
           {},
@@ -563,23 +570,39 @@ async function bootstrapWorkers(): Promise<void> {
         .catch((err: unknown) => {
           logger.warn({ err }, 'Failed to register poll-shipment-statuses repeatable job');
         });
-    }
 
-    // In-flight courier booking recovery: every 10 min, resolve booking intents
-    // (PENDING shipment, no AWB) that no create-shipment attempt has touched for
-    // 15 min — look the booking up at the courier and adopt / re-enqueue / release.
-    shiprocketRefreshQueue
-      .add(
-        'reconcile-booking-intents',
-        {},
-        {
-          repeat: { every: 10 * 60 * 1000 },
-          jobId: 'reconcile-booking-intents-repeatable'
-        }
-      )
-      .catch((err: unknown) => {
-        logger.warn({ err }, 'Failed to register reconcile-booking-intents repeatable job');
-      });
+      // In-flight courier booking recovery: every 10 min, resolve booking intents
+      // (PENDING shipment, no AWB) that no create-shipment attempt has touched for
+      // 15 min — look the booking up at the courier and adopt / re-enqueue / release.
+      courierQueue
+        .add(
+          'reconcile-booking-intents',
+          {},
+          {
+            repeat: { every: 10 * 60 * 1000 },
+            jobId: 'reconcile-booking-intents-repeatable'
+          }
+        )
+        .catch((err: unknown) => {
+          logger.warn({ err }, 'Failed to register reconcile-booking-intents repeatable job');
+        });
+    };
+    registerCourierSchedules();
+    // Redis can lose its data while this process keeps running. Registering twice is harmless.
+    courierScheduleTimer = setInterval(() => {
+      void courierQueue
+        .getJobSchedulersCount()
+        .then((count) => {
+          if (count === 0) {
+            logger.warn('Redis has no courier schedules — registering them again');
+            registerCourierSchedules();
+          }
+        })
+        .catch(() => {
+          // Redis does not answer: the next tick asks again.
+        });
+    }, 30_000);
+    courierScheduleTimer.unref();
   }
 
   logger.info('All background workers started successfully and are listening for jobs.');
@@ -587,11 +610,8 @@ async function bootstrapWorkers(): Promise<void> {
   // --- Shutdown orchestration ---
   // restartSubscriber is declared here so shutdown() can close it on any exit path.
   let restartSubscriber: IORedis | null = null;
-  let shuttingDown = false;
-
-  const shutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
+  const closeAll = async () => {
+    clearInterval(courierScheduleTimer);
 
     const closeResults = await Promise.allSettled([
       orderProcessingWorker.close(),
@@ -632,6 +652,9 @@ async function bootstrapWorkers(): Promise<void> {
     ]);
     await prismaClient.$disconnect();
   };
+  let stopping: Promise<void> | null = null;
+  // Whoever asks while a stop is under way waits for that one.
+  const shutdown = () => (stopping ??= withinShutdownLimit(closeAll(), logger));
 
   // --- Restart signal subscriber ---
   // Subscribes to the same channel the cart-cleanup worker publishes to when a
@@ -671,36 +694,30 @@ async function bootstrapWorkers(): Promise<void> {
   // --- Process crash boundary handlers (C2) ---
   // Same rationale as the API process (C1): Node 22 kills on unhandled rejections.
   // We log and attempt an orderly shutdown.
+  const onCrash = createCrashHandler({
+    log: logger,
+    isShuttingDown: () => stopping !== null,
+    shutdown,
+    sendAlert: (template, errorMessage) =>
+      sendTechnicalFailureAlert({
+        prisma: prismaClient,
+        template,
+        channel: 'UNKNOWN',
+        recipient: 'worker-runtime',
+        errorMessage,
+        failureStage: 'PROCESS_RESTART',
+        domain: 'workers',
+        component: 'worker-process',
+        terminalFailure: true,
+        processCrash: true
+      })
+  });
   process.on('unhandledRejection', (reason: unknown) => {
-    logger.fatal({ reason }, 'Worker unhandled promise rejection — initiating shutdown');
-    void sendTechnicalFailureAlert({
-      prisma: prismaClient,
-      template: 'WorkerUnhandledRejection',
-      channel: 'UNKNOWN',
-      recipient: 'worker-runtime',
-      errorMessage: reason instanceof Error ? reason.message : String(reason),
-      failureStage: 'PROCESS_RESTART',
-      domain: 'workers',
-      component: 'worker-process',
-      terminalFailure: true
-    });
-    void shutdown().finally(() => process.exit(1));
+    void onCrash('Worker unhandled promise rejection', 'WorkerUnhandledRejection', reason);
   });
 
   process.on('uncaughtException', (error: Error) => {
-    logger.fatal({ error: error.message, stack: error.stack }, 'Worker uncaught exception — initiating shutdown');
-    void sendTechnicalFailureAlert({
-      prisma: prismaClient,
-      template: 'WorkerUncaughtException',
-      channel: 'UNKNOWN',
-      recipient: 'worker-runtime',
-      errorMessage: error.message,
-      failureStage: 'PROCESS_RESTART',
-      domain: 'workers',
-      component: 'worker-process',
-      terminalFailure: true
-    });
-    void shutdown().finally(() => process.exit(1));
+    void onCrash('Worker uncaught exception', 'WorkerUncaughtException', error);
   });
 }
 

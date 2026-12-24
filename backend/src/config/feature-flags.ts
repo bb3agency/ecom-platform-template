@@ -8,8 +8,6 @@ function getBoolEnv(name: string, fallback = false, env: Record<string, string |
 
 export function resolveFeatureFlags() {
   return {
-    coupons: getBoolEnv('FEATURE_COUPONS_ENABLED', false),
-    reviews: getBoolEnv('FEATURE_REVIEWS_ENABLED', false),
     wishlist: getBoolEnv('FEATURE_WISHLIST_ENABLED', false),
     gstInvoicing: getBoolEnv('FEATURE_GST_INVOICING_ENABLED', false),
     responseEnvelope: getBoolEnv('FEATURE_RESPONSE_ENVELOPE_ENABLED', false)

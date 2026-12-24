@@ -32,6 +32,7 @@ export function InventorySettingsPanel() {
   // editable "0" that one Save click would persist store-wide.
   const [threshold, setThreshold] = useState("");
   const [loaded, setLoaded] = useState(false);
+  const [savedThreshold, setSavedThreshold] = useState<number | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -53,18 +54,21 @@ export function InventorySettingsPanel() {
   }, [success]);
 
   const [reloadTick, setReloadTick] = useState(0);
+  /** Set by typing, cleared by saving: a reload must not replace unsaved input. */
+  const edited = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
     setLoadError(null);
     void api<AdminInventorySettings>("/admin/settings/inventory")
       .then((result) => {
-        if (cancelled) return;
+        if (cancelled || edited.current) return;
         setThreshold(String(result.defaultLowStockThreshold));
+        setSavedThreshold(result.defaultLowStockThreshold);
         setLoaded(true);
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || edited.current) return;
         setLoaded(false);
         setLoadError(getApiErrorMessage(err));
       });
@@ -95,6 +99,12 @@ export function InventorySettingsPanel() {
       return;
     }
 
+    if (parsed.value === savedThreshold) {
+      edited.current = false;
+      toast.info("No changes to save.");
+      return;
+    }
+
     const payload = JSON.stringify({ defaultLowStockThreshold: parsed.value });
     if (pendingKeyRef.current?.payload !== payload) {
       pendingKeyRef.current = { payload, key: createIdempotencyKey() };
@@ -115,7 +125,9 @@ export function InventorySettingsPanel() {
 
     if (result.ok) {
       pendingKeyRef.current = null;
+      edited.current = false;
       setThreshold(String(result.value.defaultLowStockThreshold));
+      setSavedThreshold(result.value.defaultLowStockThreshold);
       setSuccess("Inventory settings updated successfully.");
       setTimeout(() => setSuccess(null), 4000);
       // Low-stock badges and the dashboard "running low" counts are derived
@@ -131,6 +143,7 @@ export function InventorySettingsPanel() {
     }
     if (isApiErrorWithCode(result.error, "CONFLICT")) {
       setError("Someone else just changed these settings. Reload and try again.");
+      edited.current = false;
       retry();
       return;
     }
@@ -169,7 +182,11 @@ export function InventorySettingsPanel() {
           <div className="h-24 animate-pulse rounded-lg bg-muted/60" />
         </div>
       ) : (
-        <form onSubmit={(e) => { e.preventDefault(); void onSave(); }} className="space-y-6">
+        <form
+          onChange={() => { edited.current = true; }}
+          onSubmit={(e) => { e.preventDefault(); void onSave(); }}
+          className="space-y-6"
+        >
           <div className="rounded-xl border border-border bg-muted/10 p-4 sm:p-5 space-y-4">
             <h4 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
               <Package className="h-4 w-4 text-primary" />

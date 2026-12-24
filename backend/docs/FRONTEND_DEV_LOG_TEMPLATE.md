@@ -16,7 +16,7 @@
 | Backend API (local) | `http://localhost:[PORT]/api/v1` |
 | Storefront URL (local) | `http://localhost:[STOREFRONT_PORT]` |
 | Razorpay test key ID | `rzp_test_xxx` |
-| Feature flags active | `FEATURE_COUPONS_ENABLED=[true/false]`, `FEATURE_REVIEWS_ENABLED=[true/false]`, `FEATURE_WISHLIST_ENABLED=[true/false]`, `FEATURE_GST_INVOICING_ENABLED=[true/false]`, `FEATURE_RESPONSE_ENVELOPE_ENABLED=[true/false]` |
+| Feature flags active | `FEATURE_WISHLIST_ENABLED=[true/false]`, `FEATURE_GST_INVOICING_ENABLED=[true/false]`, `FEATURE_RESPONSE_ENVELOPE_ENABLED=[true/false]` |
 | Backend repo path | `../backend` (or absolute path) |
 | Frontend repo path | `.` |
 | Phase 4 start date | [DATE] |
@@ -164,8 +164,8 @@ NEXT_PUBLIC_RAZORPAY_KEY_ID=
 | Customer auth: refresh loop + logout | [ ] | |
 | User profile + addresses CRUD | [ ] | |
 | Wishlist | [ ] | Only if `FEATURE_WISHLIST_ENABLED=true` |
-| Reviews | [ ] | Only if `FEATURE_REVIEWS_ENABLED=true` |
-| Coupon UI (storefront) | [ ] | Only if `FEATURE_COUPONS_ENABLED=true` |
+| Reviews | [ ] | Only if reviews are on in Admin → Settings |
+| Coupon UI (storefront) | [ ] | Only if coupons are on in Admin → Coupons |
 | GST invoice download | [ ] | Only if `FEATURE_GST_INVOICING_ENABLED=true` |
 
 **Tier 6 done when:** All active slices `[x]`. Resend email dry-run logged. Guest cart survives and merges correctly. Payment retry CTA absent for COD orders.

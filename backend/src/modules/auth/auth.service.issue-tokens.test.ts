@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Role } from '@prisma/client';
 import type { FastifyInstance } from 'fastify';
 import { AuthService } from './auth.service';
+import { fakeCounterMulti } from '@common/redis/window-counter.fake';
 
 function buildAuthFastify(user: Record<string, unknown>) {
   const userUpdateMany = vi.fn(async () => ({ count: 1 }));
@@ -13,11 +14,18 @@ function buildAuthFastify(user: Record<string, unknown>) {
       get: vi.fn(async () => null),
       set: vi.fn(async () => 'OK'),
       del: vi.fn(async () => 1),
+      multi() {
+        return fakeCounterMulti(this);
+      },
       incr: vi.fn(async () => 1),
       expire: vi.fn(async () => 1),
       ttl: vi.fn(async () => -1)
     },
     prisma: {
+      $queryRaw: async () => [],
+      async $transaction(run: (tx: unknown) => Promise<unknown>) {
+        return run(this);
+      },
       user: {
         findUnique: vi.fn(async () => user),
         updateMany: userUpdateMany

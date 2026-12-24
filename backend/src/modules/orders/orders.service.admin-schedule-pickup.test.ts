@@ -77,7 +77,8 @@ describe('OrdersService adminSchedulePickup', () => {
     // Pickup Queue" with no slot date. The shipment is covered, so we must still
     // record pickupScheduledDate — otherwise the admin UI re-shows the button on
     // every refresh. Fall back to the action timestamp when no date is returned.
-    vi.stubEnv('SHIPROCKET_EMAIL', 'test@example.com');
+    // Its own account: a sign-in is shared by every call for the same account.
+    vi.stubEnv('SHIPROCKET_EMAIL', 'queued-pickup@example.com');
     vi.stubEnv('SHIPROCKET_PASSWORD', 'secret');
     vi.stubGlobal('fetch', vi.fn()
       .mockResolvedValueOnce({

@@ -24,6 +24,19 @@ function isProductionLikeRuntime(): boolean {
   return env !== 'development' && env !== 'test';
 }
 
+/** What the deployment environment held for the keys the overlay replaced. */
+const replacedEnv = new Map<string, string | undefined>();
+
+/** Every key the overlay replaced at startup, with what the deployment environment held for it. */
+export function replacedDeploymentEnv(): ReadonlyMap<string, string | undefined> {
+  return replacedEnv;
+}
+
+/** The value a key goes back to after a restart when its saved ops value is cleared. */
+export function deploymentEnvValue(key: string): string | undefined {
+  return replacedEnv.has(key) ? replacedEnv.get(key) : process.env[key];
+}
+
 export async function applyOpsConfigRuntimeOverlay(
   prisma: OpsConfigRuntimePrismaLike
 ): Promise<OpsConfigRuntimeOverlayReport> {
@@ -48,7 +61,9 @@ export async function applyOpsConfigRuntimeOverlay(
     }
 
     try {
-      process.env[key] = decryptOpsConfigValue(row.encryptedValue);
+      const value = decryptOpsConfigValue(row.encryptedValue);
+      if (!replacedEnv.has(key)) replacedEnv.set(key, process.env[key]);
+      process.env[key] = value;
       report.appliedKeys.push(key);
     } catch (error) {
       report.failedKeys.push(key);

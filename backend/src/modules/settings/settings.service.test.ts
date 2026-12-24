@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { PrismaClient } from '@prisma/client';
 import type { FastifyInstance } from 'fastify';
+import { setMerchantCouponsEnabled } from '@common/coupons/coupons-feature';
 import * as opsCrypto from '@common/security/ops-config-crypto';
 import { SettingsService } from './settings.service';
 
@@ -196,7 +198,8 @@ describe('SettingsService', () => {
           upsert: vi.fn().mockResolvedValue({
             pickupPincode: '560001',
             minOrderValuePaise: 12000
-          })
+          }),
+          findUnique: vi.fn().mockResolvedValue(null)
         }
       }
     } as unknown as FastifyInstance;
@@ -356,5 +359,46 @@ describe('SettingsService — store profile seller fields', () => {
         sellerState: 'Telangana'
       })
     );
+  });
+});
+
+describe('the first save on any settings page', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  // Until this row exists messages follow the server's switches, so the new row starts with those.
+  const saves: Array<[string, (service: SettingsService, prisma: PrismaClient) => Promise<unknown>]> = [
+    ['shipping', (service) => service.updateShippingSettings({ minOrderValuePaise: 0 })],
+    ['logo', (service) => service.uploadStoreLogo(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]))],
+    ['store profile', (service) => service.updateStoreProfile({ storeName: 'Sweets' })],
+    ['inventory', (service) => service.updateInventorySettings({ defaultLowStockThreshold: 3 })],
+    ['COD and sign-up', (service) => service.updateCodSettings({ mobileOtpSignupEnabled: true })],
+    ['local delivery', (service) => service.updateLocalDeliverySettings({ enabled: false })],
+    ['parcel boxes', (service) => service.updateBoxPresets({ presets: [] })],
+    ['coupons', (_service, prisma) => setMerchantCouponsEnabled(prisma, true)]
+  ];
+
+  it.each(saves)('%s: keeps the message switches of the server', async (_label, save) => {
+    vi.stubEnv('NOTIFY_EMAIL_ENABLED', 'false');
+    vi.stubEnv('NOTIFY_WHATSAPP_ENABLED', 'true');
+    vi.stubEnv('NOTIFY_SMS_ENABLED', '');
+    vi.spyOn(opsCrypto, 'decryptOpsConfigValue').mockReturnValue('true');
+    const upsert = vi.fn().mockResolvedValue({});
+    const prisma = {
+      storeSettings: { upsert, findUnique: vi.fn().mockResolvedValue(null) },
+      opsConfigSecret: {
+        findMany: vi.fn(async ({ where }: { where: { secretKey: { in: string[] } } }) =>
+          where.secretKey.in.includes('NOTIFY_SMS_ENABLED') ? [{ secretKey: 'NOTIFY_SMS_ENABLED', encryptedValue: 'x' }] : []
+        )
+      }
+    } as unknown as PrismaClient;
+
+    await save(new SettingsService({ prisma, log: { error: vi.fn() } } as unknown as FastifyInstance), prisma);
+
+    const { create, update } = upsert.mock.calls[0]![0] as Record<'create' | 'update', Record<string, unknown>>;
+    expect(create).toMatchObject({ notifyEmailEnabled: false, notifySmsEnabled: true, notifyWhatsappEnabled: true });
+    expect(Object.keys(update).filter((key) => key.startsWith('notify'))).toEqual([]);
   });
 });

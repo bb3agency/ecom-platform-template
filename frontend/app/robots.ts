@@ -19,7 +19,8 @@ export default function robots(): MetadataRoute.Robots {
   return {
     rules: {
       userAgent: "*",
-      allow: "/",
+      // The public pictures lie below `/api`. The longest matching rule counts.
+      allow: ["/", "/api/v1/media/"],
       disallow: [...ROBOTS_DISALLOW_PATHS],
     },
     sitemap: absoluteUrl("/sitemap.xml"),

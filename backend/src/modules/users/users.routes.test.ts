@@ -30,6 +30,7 @@ const usersServiceState = vi.hoisted(() => ({
     role: 'CUSTOMER',
     isVerified: true
   })),
+  verifyIdentifierChange: vi.fn(async () => ({})),
   listAddresses: vi.fn(async () => ({ items: [], meta: { page: 1, limit: 20, total: 0, totalPages: 0 } })),
   createAddress: vi.fn(async () => ({
     id: 'addr_1',
@@ -87,6 +88,7 @@ vi.mock('./users.service', () => {
   class MockUsersService {
     getMe = usersServiceState.getMe;
     patchMe = usersServiceState.patchMe;
+    verifyIdentifierChange = usersServiceState.verifyIdentifierChange;
     listAddresses = usersServiceState.listAddresses;
     createAddress = usersServiceState.createAddress;
     updateAddress = usersServiceState.updateAddress;
@@ -141,6 +143,33 @@ describe('users routes', () => {
       expect((route?.preHandler as unknown[]).length, `${method} ${url} should have ≥4 preHandlers`).toBeGreaterThanOrEqual(4);
     }
 
+    await app.close();
+  });
+
+  it('keeps a missing name as null, like the sign-in answers (K6-5)', async () => {
+    const nameless = { id: 'user_1', email: null, phone: '9999999999', firstName: null, lastName: null, role: 'CUSTOMER', isVerified: true };
+    usersServiceState.getMe.mockResolvedValueOnce(nameless as never);
+    usersServiceState.patchMe.mockResolvedValueOnce(nameless as never);
+    usersServiceState.verifyIdentifierChange.mockResolvedValueOnce(nameless as never);
+    const app = Fastify();
+    app.addHook('onRequest', async (request) => {
+      (request as unknown as { user: unknown }).user = { sub: 'user_1', userId: 'user_1', role: 'CUSTOMER' };
+    });
+    await registerUsersRoutes(app);
+
+    const answers = [
+      await app.inject({ method: 'GET', url: '/api/v1/users/me' }),
+      await app.inject({ method: 'PATCH', url: '/api/v1/users/me', payload: { lastName: 'x' } }),
+      await app.inject({
+        method: 'POST',
+        url: '/api/v1/users/me/identifier/change/verify',
+        payload: { type: 'email', currentOtp: '123456', newOtp: '123456' }
+      })
+    ];
+    for (const answer of answers) {
+      expect(answer.statusCode, answer.body).toBe(200);
+      expect(answer.json()).toMatchObject({ firstName: null, lastName: null });
+    }
     await app.close();
   });
 

@@ -21,7 +21,7 @@ import {
 } from "lucide-react";
 import {
   ADMIN_NAV_GROUPS,
-  getAdminNavItems,
+  getPermittedAdminNavItems,
   isAdminNavActive,
   type AdminNavItem,
 } from "@/components/admin/admin-nav-config";
@@ -42,8 +42,7 @@ import { cn } from "@/lib/utils";
 import { BRAND_LOGO_SRC } from "@/lib/constants";
 import { useAuthStore } from "@/stores/auth";
 import { useToastStore } from "@/stores/toast";
-import { filterAdminNavForDelivery } from "@/lib/delivery-mode";
-import { canViewAdminRoute } from "@/lib/permissions";
+import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { redirectToAdminLogin } from "@/lib/admin-auth-navigation";
 import { logoutSession } from "@/lib/auth-api";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
@@ -120,11 +119,15 @@ function AdminConsoleFrame({ children }: { children: ReactNode }) {
     });
   };
 
+  // Badge and bell only show orders, so an admin who may not read them gets neither.
+  const canReadOrders = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.ordersRead);
+
   // Pending-orders count for the sidebar badge + bell. Kept live without a refresh:
   //  - refetches whenever any admin surface mutates order data (notifyAdminDataChanged bus);
   //  - background-polls every 20s so counts move even when the change happened elsewhere
   //    (another admin, a customer checkout, a webhook) — skipped while the tab is hidden.
   const refreshPendingCount = useCallback(() => {
+    if (!canReadOrders) return;
     void api<PaginatedResponse<AdminOrderListItem>>(
       // Orders placed while delivery was off end at CONFIRMED: there is nothing to fulfil, and
       // counting them would leave a badge that never clears.
@@ -134,7 +137,7 @@ function AdminConsoleFrame({ children }: { children: ReactNode }) {
       .catch((err: unknown) => {
         console.error("[AdminConsoleShell] Failed to fetch pending orders count", err);
       });
-  }, [api]);
+  }, [api, canReadOrders]);
 
   useEffect(() => {
     refreshPendingCount();
@@ -224,9 +227,7 @@ function AdminConsoleFrame({ children }: { children: ReactNode }) {
     }
   }
 
-  const permittedNavItems = filterAdminNavForDelivery(getAdminNavItems(), showShipments).filter(
-    (item) => canViewAdminRoute(adminUser, item.routeKey),
-  );
+  const permittedNavItems = getPermittedAdminNavItems(adminUser, showShipments);
 
   const pendingBadge =
     pendingOrdersCount !== null && pendingOrdersCount > 0
@@ -411,24 +412,26 @@ function AdminConsoleFrame({ children }: { children: ReactNode }) {
                 <Search className="size-5" aria-hidden />
               </button>
 
-              <div ref={bellRef} className="relative">
-                <button
-                  ref={bellButtonRef}
-                  type="button"
-                  onClick={() => setBellOpen((v) => !v)}
-                  className="relative flex size-10 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                  aria-label={pendingBadge ? `${pendingBadge} orders to fulfil` : "Notifications"}
-                  aria-expanded={bellOpen}
-                >
-                  <Bell className="size-5" aria-hidden />
-                  {pendingBadge ? (
-                    <span className="absolute right-1 top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-xs font-semibold leading-none text-white ring-2 ring-card tabular">
-                      {pendingBadge}
-                    </span>
-                  ) : null}
-                </button>
-                {bellOpen ? <AdminNotificationsPanel onClose={() => setBellOpen(false)} /> : null}
-              </div>
+              {canReadOrders ? (
+                <div ref={bellRef} className="relative">
+                  <button
+                    ref={bellButtonRef}
+                    type="button"
+                    onClick={() => setBellOpen((v) => !v)}
+                    className="relative flex size-10 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    aria-label={pendingBadge ? `${pendingBadge} orders to fulfil` : "Notifications"}
+                    aria-expanded={bellOpen}
+                  >
+                    <Bell className="size-5" aria-hidden />
+                    {pendingBadge ? (
+                      <span className="absolute right-1 top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-xs font-semibold leading-none text-white ring-2 ring-card tabular">
+                        {pendingBadge}
+                      </span>
+                    ) : null}
+                  </button>
+                  {bellOpen ? <AdminNotificationsPanel onClose={() => setBellOpen(false)} /> : null}
+                </div>
+              ) : null}
             </div>
           </header>
 

@@ -12,6 +12,58 @@ Each entry MUST carry the **Propagation** block (layers · migration · flag · 
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-23
+
+Reliability release after a full review of the shop. No table, column or required setting changes.
+
+### Fixed - orders, stock and payments
+- One cart gives one order, also when two requests arrive together. Stock rows are locked before availability is worked out, and the stock hold of a placed order stays until the order has taken its stock.
+- A refund whose outcome is not known keeps its amount reserved and is settled by asking Razorpay with its receipt. A refund without an order, a stopped worker and a repeated webhook each end in one refund.
+- Cancelling an order saves the refund, the stock, the coupon, the courier cancellation and the customer's message in one step. Setting the status to `CANCELLED` now does exactly what the Cancel button does.
+- A payment confirmation that was cut off can be repeated after five minutes and returns the existing order. The payment window opens with the key the server used (`razorpayKeyId`).
+- Webhooks that could not be saved or queued are answered with an error, so the sender delivers them again. Queue jobs outlive short outages of Postgres and Redis.
+- Invoices follow an edit made just before booking, print the place of supply the tax was computed for, continue past number 99999, and use India time for dates and the financial year.
+
+### Fixed - parcels
+- Delhivery-only stores follow their parcels by polling too. Orders whose parcel was booked but that were never marked shipped are completed. Both look only at the last 30 days.
+- One booking at a time per order. The order page says why a booking failed; a refused courier login is reported to staff.
+- A failed delivery attempt is mailed to the customer (`FailedDelivery`).
+
+### Fixed - products, admin, accounts
+- Saving a product keeps its GST rate, HSN and other attributes. CSV imports and edits change only what they contain; a row is saved completely or not at all.
+- Lists answer 400 to a filter they cannot read. Exports open in Excel and use India time.
+- Sign-in codes use the saved contact details and the channel that works. Sign-in answers are clearer, and sessions last as long as they should.
+- Customer messages leave within seconds instead of about 10. An overtaken message or an expired code is not sent, and a lost channel is not repeated on the others.
+
+### Added
+- Alerts to staff: workers stopped, a crash, a new order or payment problem that nothing repairs, a refund with Razorpay for more than five days, a refund refused by Razorpay, a refused courier login, a break in the audit log. A second alert for the same cause waits.
+- `/health` reports the core version from `PLATFORM_VERSION`; `/health/ready` answers 503 while the workers are down.
+- Site-specific nginx settings live in `/etc/nginx/snippets/<domain>-*.conf` and survive deploys. Backups of the site file go to `/var/backups`.
+- The storefront is built beside the running one and swapped in; the previous build comes back when the new one does not answer.
+
+### Changed
+- API: `CANCELLED` through `PATCH /admin/orders/:id/status` needs `orders:refund`; product `PATCH` merges `attributes` (`null` removes a key); `expectedStatus` on returns and `provider` on `attach-awb` are optional; `reviews` in the product answer is always empty (read `/reviews/product/:slug`); analytics events take the customer from the session; coupon filter `active` leaves out coupons that start later (`scheduled`).
+- Figures: the sales funnel counts shoppers; captured amounts are net of refunds; payments and their export go by the day the money came in.
+- Page-view and search events are no longer recorded (no screen used them).
+- Settings without effect are gone: `EMAIL_PROVIDER`, `SHIPPING_PROVIDER_FAILOVER_ENABLED`, `DELHIVERY_WEBHOOK_ALLOWLIST_CIDR`, `SHIPROCKET_WEBHOOK_ALLOWLIST_CIDR`, `SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS`, `REDIS_KEY_PEPPER`, `FEATURE_COUPONS_ENABLED`, `FEATURE_REVIEWS_ENABLED`. Lines left in `.env` do no harm.
+- `ADMIN_ALERT_EMAIL` receives system alerts when no active operator or admin can be told.
+- Edge limits leave room for many visitors behind one address (`rate-zones.conf.template`, `client.conf.template`, `edge-policy.ts`).
+
+**Propagation:**
+- Severity: **HIGH** - Layers: API (orders, payments, shipping, products, auth, ops), all workers, queues, nginx, deploy scripts
+- Migration: NO - Flag: none - Design impact: none - Breaking: NO for a client that takes backend and frontend together.
+- **Merge backend-core and frontend-core 0.11.0 in ONE pull request**, with the hand-made parts below. The sync opens one pull request per tag: neither passes the checks alone, and each merge deploys.
+- **By hand in each client (not synced):**
+  - `backend/src/modules/notifications/templates/`: `FailedDelivery`, the return line of the refund mail, the text for changing a contact detail. `required-email-templates.test.ts` fails until you do.
+  - `backend/docker-compose.yml` and `Dockerfile`: `BACKEND_CORE_VERSION`, the `invoice-storage` volume in `backend` AND `workers`, `mkdir -p /app/storage/invoices`, `stop_grace_period: 40s`.
+  - `backend/vitest.e2e.config.ts` and `.js`: `pool: 'forks'`.
+  - `.github/workflows/reliability-ci.yml`: Lint; Apply migrations before the integration tests; `OPS_INTEGRATION_DATABASE_URL`. Without the tables the new integration tests fail.
+  - `.github/workflows/deploy.yml`: `deploy-frontend` needs `deploy-backend`; no `commit_sha` input.
+  - `PLATFORM_VERSION`: `requires-backend-core: 0.11.0`.
+- **Before deploying:** make a backup; if you want to keep the invoice PDF files as they are, copy them out of both containers (`docker cp`, this once; a missing PDF is made again when it is opened); check that `RECONCILIATION_AUTO_HEAL_ISSUES` is what the owner wants (present and empty = automatic repairs off, missing = on); `R2_PUBLIC_BASE_URL` / `MEDIA_CDN_BASE_URL` start with `https://`; `OTP_WHATSAPP_ENABLED` is on in a store that sends its codes by WhatsApp; at least 8 GB free disk.
+- **After deploying:** copy saved PDFs into the volume; copy `rate-zones.conf.template` to the server by hand and reload nginx (once per server); on the first runs, orders with a booked parcel move to SHIPPED or DELIVERED and their customers get one message each; compare "refund still open" alerts with the Razorpay Dashboard.
+- Rollback: revert the release commit of the client, backend and frontend together. Read "Rollback procedure" in `docs/CLIENT_VPS_SETUP_GUIDE.md` first: settle refunds whose outcome is unknown, and in a store with Delhivery only remove the parcel-check schedule before the old version starts. Keep the `invoice-storage` volume.
+
 ## [0.10.0] - 2026-12-22
 
 ### Added
@@ -118,7 +170,7 @@ Each entry MUST carry the **Propagation** block (layers · migration · flag · 
 - **Before deploying:**
   - Set `SHIPROCKET_WEBHOOK_TOKEN` / `DELHIVERY_WEBHOOK_TOKEN` in the Ops console and at the courier (since 0.6.2).
   - Check that courier credentials are saved. Without them, pincodes outside local delivery are now undeliverable.
-  - If `RECONCILIATION_AUTO_HEAL_ISSUES` is an explicit list, add the new issues you want repaired. If it is present but EMPTY, every automatic repair is off: remove the line.
+  - If `RECONCILIATION_AUTO_HEAL_ISSUES` is an explicit list, add the new issues you want repaired. If it is present but EMPTY, every automatic repair is off. If the line is missing, the default repairs are ON. Remove or add the line only when the store owner wants that change.
 - **After deploying:** compare "refund still owed" entries from the time of the deploy with the Razorpay Dashboard before retrying them. Customers of repaired orders may get a late confirmation message. Stock that was already wrong needs one manual count.
 - Cancelled invoice numbers must be reported in GSTR-1; have an accountant check a sample credit note and a replaced invoice.
 - Rollback: revert the commit; columns and tables can stay. Do not run old and new workers side by side.

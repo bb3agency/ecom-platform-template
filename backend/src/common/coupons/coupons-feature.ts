@@ -1,5 +1,5 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
-import { resolvePickupPincode } from '@common/shipping/resolve-pickup-pincode';
+import { newStoreSettingsDefaults } from '@common/store/new-store-settings';
 
 type CouponsPrisma = PrismaClient | Prisma.TransactionClient;
 
@@ -51,15 +51,14 @@ export async function setMerchantCouponsEnabled(
   prisma: PrismaClient,
   enabled: boolean
 ): Promise<boolean> {
-  const defaultPickupPincode =
-    (await resolvePickupPincode(prisma, { noopFallback: '500001' })) ?? '500001';
+  const newRow = await newStoreSettingsDefaults(prisma);
 
   const updated = await prisma.storeSettings.upsert({
     where: { singletonKey: SETTINGS_SINGLETON_KEY },
     update: { couponsEnabled: enabled },
     create: {
       singletonKey: SETTINGS_SINGLETON_KEY,
-      pickupPincode: defaultPickupPincode,
+      ...newRow,
       couponsEnabled: enabled
     },
     select: { couponsEnabled: true }

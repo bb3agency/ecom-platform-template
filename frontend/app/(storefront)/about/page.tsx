@@ -1,3 +1,4 @@
+import { mainAddress } from "@/components/storefront/page-metadata";
 import { getPublicStoreConfig } from "@/lib/storefront-settings";
 import Link from "next/link";
 import Image from "next/image";
@@ -5,7 +6,8 @@ import { ChevronRight, Leaf, Heart, Shield, Users, Sprout, Truck, Star } from "l
 import { APP_NAME } from "@/lib/constants";
 
 export const metadata = {
-  title: `About Us — ${APP_NAME}`,
+  title: "About Us",
+  alternates: mainAddress("/about"),
   description:
     "We work directly with 120+ certified farmers across Telangana to bring you chemical-free, traceable produce. Every batch is lab-tested for 300+ pesticide residues.",
 };

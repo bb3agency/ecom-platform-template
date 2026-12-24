@@ -22,6 +22,22 @@ export function AdminProductImportPanel() {
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AdminProductImportResult | null>(null);
 
+  /** Read now: once the file changes on disk, the browser no longer lets the page read this choice. */
+  async function onChoose(input: HTMLInputElement) {
+    const chosen = input.files?.[0];
+    if (!chosen) return;
+    // Emptied, so that choosing the same file name again counts as a new choice.
+    input.value = "";
+    setFile(null);
+    setResult(null);
+    setError(null);
+    try {
+      setFile(new File([await chosen.arrayBuffer()], chosen.name, { type: chosen.type }));
+    } catch {
+      setError("This file could not be read. Choose it again.");
+    }
+  }
+
   async function onImport() {
     if (!canWrite || !file) return;
     setUploading(true);
@@ -72,13 +88,24 @@ export function AdminProductImportPanel() {
             type="file"
             accept=".csv,text/csv"
             className="hidden"
-            onChange={(event) => {
-              setFile(event.target.files?.[0] ?? null);
-              setResult(null);
-              setError(null);
-            }}
+            onChange={(event) => void onChoose(event.target)}
           />
         </label>
+        <div className="grid min-w-0 gap-1 text-xs text-muted-foreground">
+          <p>The first line of the file holds the column names. Each further line is one size of a product.</p>
+          <p className="break-words">
+            <span className="font-medium text-foreground">Required:</span> name, slug, description, categorySlug.
+          </p>
+          <p className="break-words">
+            <span className="font-medium text-foreground">Optional:</span> sku, variantName, price, compareAtPrice,
+            weight, quantity, lowStockThreshold, tags (separated by |), isFeatured, isLocalDeliveryOnly, hsnCode,
+            gstRate.
+          </p>
+          <p>
+            <span className="font-medium text-foreground">Prices are in paise:</span> write ₹299 as 29900. Weight is in
+            grams.
+          </p>
+        </div>
         <div className="flex items-center gap-2">
           <span className="flex size-5 items-center justify-center rounded-full bg-primary/10 text-xs font-semibold text-primary">
             2
@@ -98,6 +125,7 @@ export function AdminProductImportPanel() {
         {error ? (
           <p className="text-xs text-destructive" role="alert">
             {error}
+            {file ? " If you have changed the file, choose it again." : null}
           </p>
         ) : null}
         {result ? (

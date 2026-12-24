@@ -73,7 +73,7 @@ These must be set in `.env` (or VPS secrets manager) before the process starts. 
 - **Generation:** `node -e "console.log(require('crypto').randomBytes(64).toString('hex'))"`
 - **Rotation:** All existing access tokens immediately become invalid. Users are logged out. Short-lived tokens (15–60 min) minimize disruption. Update `.env` and restart.
 - **Must differ from** `JWT_REFRESH_SECRET`.
-- **Fallback use:** `REDIS_KEY_PEPPER` and `IDEMPOTENCY_SCOPE_SECRET` both fall back to this if not explicitly set — set those independently in production.
+- **Fallback use:** `IDEMPOTENCY_SCOPE_SECRET` and `AUDIT_ANCHOR_SECRET` fall back to this if not explicitly set — set those independently in production.
 
 **`JWT_REFRESH_SECRET`**
 - **What:** HMAC-SHA256 key used to sign and verify **refresh tokens** (long-lived). Separate from `JWT_SECRET` so that access token rotation doesn't invalidate long-lived refresh tokens and vice versa.
@@ -130,12 +130,6 @@ These must be set in `.env` (or VPS secrets manager) before the process starts. 
 - **Generation:** `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`
 - **Rotation:** The chain hash of all existing rows is based on the old secret. After rotation, existing rows can no longer be verified with the new secret. Only rotate in case of compromise; treat it as permanent.
 
-**`REDIS_KEY_PEPPER`**
-- **What:** HMAC pepper added to guest coupon Redis key derivation to prevent enumeration. Guest coupon Redis keys are `HMAC(sessionToken, pepper)` — an attacker who knows a session token cannot enumerate Redis keys without also knowing this pepper.
-- **Mechanism:** `src/modules/cart/cart.service.ts` `getRedisKeyPepper()`. Falls back to `JWT_SECRET` if not set — set it independently in production.
-- **Generation:** `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`
-- **Rotation:** All existing guest coupon Redis keys (format `v2:…`) become unreachable because the derived key changes. Guest carts are lost. Only rotate in case of compromise.
-
 **`IDEMPOTENCY_SCOPE_SECRET`**
 - **What:** HMAC key used to fingerprint idempotency scope strings. Idempotency keys are scoped per-client so that key `abc` for client A cannot collide with key `abc` for client B. The fingerprint is `HMAC(scope, IDEMPOTENCY_SCOPE_SECRET)`.
 - **Mechanism:** `src/common/idempotency/idempotency.ts` `buildScopeFingerprint()`. Falls back to `JWT_SECRET` if not set.
@@ -153,7 +147,8 @@ These must be set in `.env` (or VPS secrets manager) before the process starts. 
 ### Admin Alert Delivery
 
 **`ADMIN_ALERT_EMAIL`**
-- **What:** Fallback email address for technical failure alerts when the DB overlay is unavailable (e.g., at first boot before overlay keys are set). Used by workers for startup-check alerts.
+- **What:** Gets the system alerts when no active ops user or admin has an email address, or when they cannot be read from the database and this process never read them before. While there is a staff recipient, alerts go to the staff only. An `@example.com` address is ignored.
+- **Also:** the address given to Shiprocket for a customer without an email when the store profile has no contact email. Fill in the contact email, or Shiprocket's parcel mails for those customers arrive here.
 - **Format:** Valid email address, e.g. `ops@yourclient.com`
 - **Generation:** Choose the ops team inbox.
 - **Rotation:** Update `.env` and restart. Safe to change anytime.
@@ -180,18 +175,18 @@ These are booleans that enable/disable entire product modules. Set once per clie
 
 | Key | Controls |
 |-----|---------|
-| `FEATURE_COUPONS_ENABLED` | Coupon/discount module |
-| `FEATURE_REVIEWS_ENABLED` | Product review module |
 | `FEATURE_WISHLIST_ENABLED` | Wishlist module |
 | `FEATURE_GST_INVOICING_ENABLED` | PDF GST invoice generation |
 | `FEATURE_RESPONSE_ENVELOPE_ENABLED` | Wrap all API responses in `{ success, data, error }` envelope |
+
+Coupons and reviews have no key here: the merchant switches them in the admin panel (Admin → Coupons, Admin → Settings).
 
 **Frontend mirror (Next.js — prefer runtime `GET /store/config` over build-time flags):**
 
 | Key | Controls |
 |-----|---------|
 | `GET /api/v1/store/config` | **Authoritative** for storefront COD, min order, module flags (`couponsEnabled`, `reviewsEnabled`, `wishlistEnabled`, `gstInvoicingEnabled`), and admin GST field visibility in this repo |
-| `NEXT_PUBLIC_IMAGE_CDN_URL` | Prefix for relative product image paths in SSR; must match Ops `R2_PUBLIC_BASE_URL` in production |
+| `NEXT_PUBLIC_IMAGE_CDN_URL` | Prefix for relative product image paths in SSR; must match Ops `R2_PUBLIC_BASE_URL` in production. Once it is an `https://` address, the storefront resizes pictures of this host and of `NEXT_PUBLIC_STOREFRONT_URL` only (`frontend/next.config.ts`). A change needs a new build |
 | `NEXT_PUBLIC_STOREFRONT_URL` | Canonical storefront origin for links; SSR image fallback only when CDN URL unset (never implicit `localhost`) |
 | `NEXT_PUBLIC_FEATURE_*` (legacy) | Deprecated for storefront/admin GST in new work — kept in `.env.example` for backward compatibility only |
 
@@ -207,18 +202,18 @@ DB-backed fields come from `StoreSettings` singleton. Feature flags mirror backe
 
 ### Risk and Admission Control
 
-These are runtime tuning values — safe to adjust without security concern.
+These are runtime tuning values — safe to adjust without security concern. An empty, zero, negative or unreadable `HOT_SKU_*` number or `CART_RESERVATION_*` value counts as not set.
 
 | Key | Purpose | Default |
 |-----|---------|---------|
-| `RISK_VELOCITY_ENABLED` | Enable payment-init velocity checks | `true` |
-| `RISK_PAYMENT_INIT_MAX_PER_HOUR` | Max payment initiations per user per hour | `10` |
+| `RISK_VELOCITY_ENABLED` | Enable payment-init velocity checks | `false` |
+| `RISK_PAYMENT_INIT_MAX_PER_HOUR` | Max payment initiations per user per hour | `30` |
 | `HOT_SKU_VARIANT_IDS` | Comma-separated variant IDs under admission control | *(empty)* |
-| `HOT_SKU_ADMISSION_BUDGET_PER_MINUTE` | Requests allowed through per minute for hot SKUs | `100` |
-| `HOT_SKU_USER_RESERVE_CAP` | Max concurrent reservations per user for hot SKUs | `1` |
-| `HOT_SKU_COOLDOWN_SECONDS` | Cooldown after hot SKU purchase | `30` |
+| `HOT_SKU_ADMISSION_BUDGET_PER_MINUTE` | Requests allowed through per minute and shard for hot SKUs | `120` |
+| `HOT_SKU_USER_RESERVE_CAP` | Most units of a hot SKU one customer can put in the cart | `2` |
+| `HOT_SKU_COOLDOWN_SECONDS` | Wait between two requests of one customer for the same hot SKU | `15` |
 | `HOT_SKU_SHARD_COUNT` | Redis shard count for hot SKU counters | `8` |
-| `CART_RESERVATION_TTL_MINUTES` | How long a cart reservation holds stock | `15` |
+| `CART_RESERVATION_TTL_MINUTES` | How long a cart reservation holds stock. Minutes, without a unit | `20` |
 | `CART_RESERVATION_MAX_HOLD_MINUTES` | Longest one cart may keep renewing the same hold, from when it was first taken. Optional, default `120`; never shorter than the TTL | `120` |
 | `RECONCILIATION_AUTO_HEAL_ISSUES` | Issue types the reconciliation worker auto-resolves (comma-separated). Unset = default safe set: `PAYMENT_CAPTURED_ORDER_NOT_CONFIRMED`, `REFUNDED_STATUS_MISMATCH`, `STALE_PENDING_PAYMENT`, `STALE_PAYMENT_FAILED` (own key since 2026-12-23; a store with an explicit list must add it to keep cancelling abandoned failed payments), `CONFIRMED_ORDER_NOT_PROCESSED` (re-queue stock deduction, invoice and messages), plus the Razorpay capture reconciliation actions `RAZORPAY_CAPTURE_WEBHOOK_MISSING` (re-drive `payment.captured`) and `RAZORPAY_ORPHAN_CAPTURE` (queue `refund-orphan-capture`) — see `REFUND_LIFECYCLE.md` §9. Empty string = disable all auto-heals. `ORDER_SHIPPED_WITHOUT_SHIPMENT` is **not** in the default set (manual review). | *(default safe set when unset)* |
 | `WEBHOOK_INBOX_RECLAIM_AFTER_MINUTES` | How long a `WebhookInboxEvent` row may sit in `PROCESSING` before the `reclaim-stuck-webhook-inbox` sweep (reconciliation queue, every 5 min) re-drives it through the outbox using the `redriveSpec` stored at claim time. Covers a crash between the inbox claim and the outbox write. Re-drive is idempotent: the outbox `jobId` is deterministic per event, so an event whose outbox row already exists is only moved to `ENQUEUED`. **Workers process only**. | `10` |
@@ -270,16 +265,17 @@ These are stored AES-256-GCM encrypted in the `OpsConfigSecret` table and applie
 **`PAYMENT_PROVIDER`**
 - **What:** Selects the active payment provider. Routes all checkout payment calls to the chosen adapter.
 - **Values:** `razorpay` | `cod`. Never `noop` in production.
-- **Rotation:** Update via Ops UI, restart. Existing pending payments continue to use whichever provider created their order record.
+- **What `cod` does not do:** it only takes the gateway away; it does not hide online payment. The checkout still shows "Pay Online", already selected, and an attempt fails with a message that suggests cash on delivery and an alert to the staff. The Ops UI offers only `razorpay`. Until the storefront can hide online payment, do not use `cod` in a live store: keep `razorpay` and switch cash on delivery on in Admin → Settings.
+- **Rotation:** Update via Ops UI, restart. The setting applies to every order, also those paid before the change. After a change from `razorpay` to `cod`, refunds of orders paid online are refused and cannot be recorded by hand, and Razorpay's webhooks are rejected, so such a refund stays *owed* in the admin panel even after it was sent from the Razorpay Dashboard. Finish all refunds first.
 
 **`RAZORPAY_KEY_ID`**
-- **What:** Razorpay publishable key — sent to the frontend so it can open the Razorpay checkout widget. Not secret on its own, but must match `RAZORPAY_KEY_SECRET`.
+- **What:** Razorpay publishable key. The API returns it as `razorpayKeyId` from `payments/prepare-checkout`, `payments/initiate` and `payments/retry`, and the storefront opens the Razorpay checkout widget with it. `NEXT_PUBLIC_RAZORPAY_KEY_ID` of the storefront build is used only when the answer has no key. Not secret on its own, but must match `RAZORPAY_KEY_SECRET`.
 - **Generation:** Razorpay dashboard → API Keys → Key ID.
 
 **`RAZORPAY_KEY_SECRET`**
 - **What:** Razorpay server-side secret. Used to authenticate all Razorpay API calls (order creation, payment capture, refunds). If leaked, an attacker can initiate refunds or read order data.
 - **Generation:** Razorpay dashboard → API Keys → Key Secret. Shown once — save immediately.
-- **Rotation:** Generate new keys in Razorpay dashboard, update via Ops UI, restart. Old keys stop working immediately on Razorpay's side.
+- **Rotation:** Generate new keys in Razorpay dashboard, update `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` together via Ops UI, restart. The storefront follows without a new build. Online payment fails from the moment Razorpay switches the old key off until the restart is done.
 
 **`RAZORPAY_WEBHOOK_SECRET`**
 - **What:** HMAC-SHA256 secret Razorpay uses to sign webhook payloads. The server verifies `X-Razorpay-Signature` against this on every webhook. Without it, the webhook endpoint rejects all events.
@@ -295,7 +291,7 @@ These are stored AES-256-GCM encrypted in the `OpsConfigSecret` table and applie
 - **Format:** `e.g. 103.58.155.0/24,52.66.66.0/24` (get current ranges from Razorpay docs).
 
 **`RAZORPAY_WEBHOOK_MAX_SKEW_SECONDS`**
-- **What:** Maximum age of a webhook event's timestamp before it is rejected. Prevents replay attacks of captured webhook payloads.
+- **What:** How far in the future a Razorpay webhook event may be dated before it is rejected. An old event is accepted, because Razorpay repeats a failed delivery for up to 24 hours; the permanent webhook inbox processes each event once.
 - **Default:** `300` (5 minutes).
 
 **`RAZORPAY_RECONCILE_ENABLED`**
@@ -317,7 +313,7 @@ These are stored AES-256-GCM encrypted in the `OpsConfigSecret` table and applie
 - **Generation:** Delhivery merchant dashboard → Settings → API.
 
 **`DELHIVERY_BASE_URL`**
-- **What:** Delhivery API base URL. Sandbox (`https://staging-express.delhivery.com`) vs production (`https://express.delhivery.com`). Switch to production URL before go-live.
+- **What:** Delhivery API base URL. Sandbox (`https://staging-express.delhivery.com`) vs production (`https://track.delhivery.com`, the default). Switch to production URL before go-live.
 
 **`DELHIVERY_WEBHOOK_TOKEN`**
 - **What:** Bearer token Delhivery sends in webhook headers to authenticate status-update callbacks.
@@ -333,10 +329,11 @@ These are stored AES-256-GCM encrypted in the `OpsConfigSecret` table and applie
 **`DELHIVERY_PICKUP_PINCODE`** / **`SHIPROCKET_PICKUP_PINCODE`**
 - **What:** Default seller pickup pincode used when creating shipments. Must match a registered pickup location in the respective dashboard.
 
-**`SHIPPING_WEBHOOK_ALLOWLIST_CIDR`**, **`DELHIVERY_WEBHOOK_ALLOWLIST_CIDR`**, **`SHIPROCKET_WEBHOOK_ALLOWLIST_CIDR`**
-- **What:** IP allowlists for shipping webhook endpoints, same defense-in-depth pattern as Razorpay.
+**`SHIPPING_WEBHOOK_ALLOWLIST_CIDR`**
+- **What:** IP allowlist for the shipping webhook endpoint, same defense-in-depth pattern as Razorpay. One list for all couriers: enter the addresses of every courier the store uses.
+- **Retired:** `DELHIVERY_WEBHOOK_ALLOWLIST_CIDR`, `SHIPROCKET_WEBHOOK_ALLOWLIST_CIDR`, `SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS` and `SHIPPING_PROVIDER_FAILOVER_ENABLED` never did anything and have been removed. A value still stored in Ops config or in `.env` is ignored.
 
-**`SHIPPING_PROVIDER_FAILOVER_ENABLED`**, **`SHIPPING_CB_FAILURE_THRESHOLD`**, **`SHIPPING_CB_COOLDOWN_MS`**
+**`SHIPPING_CB_FAILURE_THRESHOLD`**, **`SHIPPING_CB_COOLDOWN_MS`**
 - **What:** Circuit-breaker controls per shipping provider. In dual-provider mode, each provider maintains its own process-local circuit breaker — if one trips open, the other continues serving requests. An empty, zero, negative or non-numeric threshold or cooldown falls back to 5 failures / 30000 ms.
 
 **`SHIPPING_NOTIFICATION_SURCHARGE_PAISE`**
@@ -350,11 +347,8 @@ These are stored AES-256-GCM encrypted in the `OpsConfigSecret` table and applie
 **`NOTIFY_EMAIL_ENABLED`** / **`NOTIFY_SMS_ENABLED`** / **`NOTIFY_WHATSAPP_ENABLED`**
 - **What:** Master channel on/off toggles. If `NOTIFY_EMAIL_ENABLED=false`, no email is ever sent regardless of per-template configuration. Useful for disabling a broken provider without redeploying.
 - **Defaults (env layer):** `NOTIFY_EMAIL_ENABLED` → `true`; `NOTIFY_SMS_ENABLED` → `false` (opt-in); `NOTIFY_WHATSAPP_ENABLED` → `false`.
-- **DB-layer override:** `StoreSettings.notifyEmailEnabled` / `notifySmsEnabled` / `notifyWhatsappEnabled` take precedence over the env flag when the `storeSettings` row exists. **Provider** credentials live in `/ops/config` (ops console); the **per-notification channel routing** is a merchant setting in Admin → Settings → Notifications (`GET`/`PATCH /api/v1/admin/settings/notifications`).
-- **Per-template routing is MULTI-channel (backend-core 0.1.30):** `StoreSettings.primaryNotificationChannels[template]` is a SET of channels (`['EMAIL','WHATSAPP']`) — a notification is sent to EVERY selected + provisioned channel (on/off toggles in the admin panel). If none of the configured channels can currently deliver (e.g. WhatsApp turned off), order notifications fall back to **email**. WhatsApp/SMS only send to a recipient (customer, admin, merchant) who has a **phone number on file**. WhatsApp-for-OTP additionally requires the ops `OTP_WHATSAPP_ENABLED` gate.
-
-**`EMAIL_PROVIDER`**
-- **What:** Email provider selection. Currently only `resend` is implemented.
+- **DB-layer override:** `StoreSettings.notifyEmailEnabled` / `notifySmsEnabled` / `notifyWhatsappEnabled` take precedence over the env flag when the `storeSettings` row exists. The first save on any settings page creates the row with the env flags of that moment. **Provider** credentials live in `/ops/config` (ops console); the **per-notification channel routing** is a merchant setting in Admin → Settings → Notifications (`GET`/`PATCH /api/v1/admin/settings/notifications`).
+- **Per-template routing is MULTI-channel (backend-core 0.1.30):** `StoreSettings.primaryNotificationChannels[template]` is a SET of channels (`['EMAIL','WHATSAPP']`) — a notification is sent to EVERY selected + provisioned channel (on/off toggles in the admin panel). If none of the configured channels can currently deliver (e.g. WhatsApp turned off), order notifications fall back to **email**. If email is switched off as well, the message is logged as skipped; staff are alerted only when a switched-on channel has no login. WhatsApp/SMS only send to a recipient (customer, admin, merchant) who has a **phone number on file**. WhatsApp-for-OTP additionally requires the ops `OTP_WHATSAPP_ENABLED` gate.
 
 **`RESEND_API_KEY`**
 - **What:** Resend transactional email API key. Used for all outbound emails (OTP, order confirmation, invite setup, etc.).
@@ -437,9 +431,9 @@ These are stored AES-256-GCM encrypted in the `OpsConfigSecret` table and applie
   - If `socket.remoteAddress` is in this CIDR → trust `X-Forwarded-For` as the real client IP.
   - If not → use `socket.remoteAddress` directly (direct connection, no proxy — spoofed headers ignored).
 - **Format:** e.g. `10.0.0.1/32` (your nginx/LB IP).
-- **Behind Cloudflare:** also list Cloudflare's published ranges, or have Nginx restore the visitor address. Otherwise the client IP is a Cloudflare edge server.
+- **Behind Cloudflare:** also list Cloudflare's published ranges, or have Nginx restore the visitor address (`CLIENT_VPS_SETUP_GUIDE.md` §11.2). Otherwise the client IP is a Cloudflare edge server.
 - **If empty:** no forwarded header is trusted, and every visitor has the address of Nginx or the Docker gateway. Per-IP rate limits are then shared by all visitors.
-- **Why important:** Required for accurate request IP logging, per-IP rate limits, and the webhook and ops IP allowlists.
+- **Why important:** Required for accurate request IP logging, per-IP rate limits, and the webhook and ops IP allowlists. When it is set, it must contain the Docker gateway: the shop's own server calls from there too and is only then free of the limit on product reads.
 
 **`REPLAY_APPROVAL_TOKEN`**
 - **What:** Bearer token required to call the analytics data replay endpoints (`POST /api/v1/admin/analytics/replay`). Prevents accidental or unauthorized replay of analytics pipelines. Plain string comparison.
@@ -448,7 +442,7 @@ These are stored AES-256-GCM encrypted in the `OpsConfigSecret` table and applie
 
 **`REPLAY_AUDIT_RETENTION_DAYS`**
 - **What:** Number of days to keep replay audit entries in Postgres (`AuditChainEntry`). Older entries are replaced by a signed checkpoint, so the chain still verifies. NDJSON files written by older versions are kept as they are.
-- **Default:** `90`.
+- **Default:** `90`, also when it is blank or `0`. Ops config accepts whole numbers from 1; for a long retention enter a large number.
 
 **`INVOICE_STORAGE_ROOT`**
 - **What:** Filesystem path where PDF GST invoices are stored. Must be writable by the process user. Only relevant when GST invoicing is enabled.
@@ -550,7 +544,7 @@ Guardrail scripts (both wired into `npm run ci:reliability-gates`):
 
 - `GET /api/v1/ops/config/overview` — per-domain items with `mutableViaOps`, `requiresRestart`, `runtimeSource`, present/placeholder flags.
 - `GET /api/v1/ops/config/stored` — DB-backed config rows. Per item: `{ domain, key, maskedValue, plaintextValue, keyVersion, requiresRestart, updatedAt }`. **`plaintextValue` is required and returned for every active row — INCLUDING real cryptographic secrets** (`_SECRET`, `_TOKEN`, `_PASSWORD`, `_API_KEY`, `_AUTH_KEY`, `_APP_SECRET`, ops cookie secret, signed approval tokens). This is a deliberate operator-UX policy for the Ops console (gated by ops login + email OTP for writes, fail-closed `ops:read`/`ops:write`, audit chain logging) — see `docs/OPS_CONTROL_PLANE_GUIDE.md`, `docs/HARDENING_HISTORY.md`, and `docs/DECISIONS.md`. `maskedValue` is still returned alongside (`ab****cd` format) for summary/list views. The frontend `isOpsConfigSecretKey()` mirror predicate controls only input-rendering kind (password-type with eye toggle vs plain text) — it no longer gates plaintext disclosure at the HTTP boundary.
-- `POST /api/v1/ops/config/validate` — dry-run: allowlist / bootstrap rejection / provider enum / placeholder checks for the **submitted batch only**. Body: `{ domain?, values }`.
+- `POST /api/v1/ops/config/validate` — dry-run: allowlist / bootstrap rejection / provider enum / placeholder / whole-number checks for the **submitted batch only**. Body: `{ domain?, values }`.
 - `POST /api/v1/ops/config/save` — OTP required (`action: config-save` on `otp/request`). Body: `{ values, challengeId, otpCode, domain? }`.
   - **`domain` optional:** omit to save keys across multiple contract domains in one request (domain resolved per key via `resolveOpsConfigDomainForKey`).
   - **`null` / empty value:** deactivates the DB overlay row (`isActive: false`) without erasing audit history.
@@ -588,7 +582,7 @@ Guardrail scripts (both wired into `npm run ci:reliability-gates`):
 
 ## 10) Operational Playbook
 
-1. **Set bootstrap keys in `.env`:** `DATABASE_URL`, `REDIS_URL`, `REDIS_PASSWORD`, `OPS_DB_ENCRYPTION_KEY`, `JWT_SECRET`, `JWT_REFRESH_SECRET`, `PORT`/`HOST`, `STOREFRONT_URL`, `ADMIN_URL`, `ADMIN_ALERT_EMAIL`, `TURNSTILE_SECRET_KEY`, `AUDIT_ANCHOR_SECRET`, `REDIS_KEY_PEPPER`, `IDEMPOTENCY_SCOPE_SECRET`, `OPS_COOKIE_SECRET`, `OPS_BROWSER_SESSION_TTL_SECONDS`, `OPS_LOGIN_OTP_TTL_SECONDS`, `CLIENT_ID`, feature flags, OTEL vars, and **workers-only** tuning vars: `RECONCILIATION_AUTO_HEAL_ISSUES`, `RESTART_PAYMENT_DRAIN_TIMEOUT_MS`, `RESTART_QUEUE_DRAIN_TIMEOUT_MS`, `RESTART_QUEUE_PAUSE_GRACE_MS`, `RESTART_PAUSE_AND_DRAIN_QUEUES_ENABLED`.
+1. **Set bootstrap keys in `.env`:** `DATABASE_URL`, `REDIS_URL`, `REDIS_PASSWORD`, `OPS_DB_ENCRYPTION_KEY`, `JWT_SECRET`, `JWT_REFRESH_SECRET`, `PORT`/`HOST`, `STOREFRONT_URL`, `ADMIN_URL`, `ADMIN_ALERT_EMAIL`, `TURNSTILE_SECRET_KEY`, `AUDIT_ANCHOR_SECRET`, `IDEMPOTENCY_SCOPE_SECRET`, `OPS_COOKIE_SECRET`, `OPS_BROWSER_SESSION_TTL_SECONDS`, `OPS_LOGIN_OTP_TTL_SECONDS`, `CLIENT_ID`, feature flags, OTEL vars, and **workers-only** tuning vars: `RECONCILIATION_AUTO_HEAL_ISSUES`, `RESTART_PAYMENT_DRAIN_TIMEOUT_MS`, `RESTART_QUEUE_DRAIN_TIMEOUT_MS`, `RESTART_QUEUE_PAUSE_GRACE_MS`, `RESTART_PAUSE_AND_DRAIN_QUEUES_ENABLED`.
 2. **Start the server** and complete ops user bootstrap (first invite + consume).
 3. **Apply DB-overlay keys via Ops UI** (`POST /api/v1/ops/config/save` with OTP): payment credentials, shipping credentials, notification credentials, ops security params (`OPS_METRICS_TOKEN`, `REPLAY_APPROVAL_TOKEN`, `TRUSTED_PROXY_ALLOWLIST_CIDR`, etc.).
 4. **Restart API + workers** to apply overlay.
@@ -607,8 +601,8 @@ All Redis keys and pub/sub channels follow the project-wide convention: `<module
 | Key pattern | TTL | Set by | Used by | Notes |
 |---|---|---|---|---|
 | `products:detail:<productId>` | 5 min | `products.service.ts` | Product detail reads | Invalidated on product update/delete |
-| `products:list:<hash>` | 5 min | `products.service.ts` | Product list reads | Hash of query params |
-| `cart:guest:<hmac>` | Session TTL | `cart.service.ts` | Guest cart reads | HMAC of `sessionToken + REDIS_KEY_PEPPER` |
+| `products:list:<hash>` | 1 min | `products.service.ts` | Product list reads | Hash of query params. Not kept: answers above 120 kB and lists with `minPrice` or `maxPrice` |
+| `guest-coupon-usage:v2:<couponId>:<hash>` | 365 days | `cart.service.ts` | Coupon uses per guest | Hash of the session token |
 | `inventory:stock:<variantId>` | 1 min | `inventory.service.ts` | Stock level reads | Invalidated on stock mutation |
 | `hot-sku:budget:<variantId>:<shard>` | Dynamic | Load-shed admission | Hot SKU rate control | Shard count = `HOT_SKU_SHARD_COUNT` |
 | `cart:reservation:<variantId>:<userId>` | `CART_RESERVATION_TTL_MINUTES` | `cart.service.ts` | Stock hold during checkout | Released on order confirm or expiry |

@@ -7,6 +7,7 @@ import {
   ATTR_SERVICE_VERSION,
   SEMRESATTRS_DEPLOYMENT_ENVIRONMENT
 } from '@opentelemetry/semantic-conventions';
+import { resolveRunningVersion } from '@modules/health/health.service';
 
 let tracingSdk: NodeSDK | null = null;
 
@@ -35,7 +36,7 @@ export async function initializeTracing(): Promise<void> {
   });
 
   const serviceName = process.env.OTEL_SERVICE_NAME?.trim() || 'ecom-backend';
-  const serviceVersion = process.env.npm_package_version?.trim() || '0.0.0';
+  const serviceVersion = resolveRunningVersion();
   const deploymentEnv = process.env.NODE_ENV?.trim() || 'development';
 
   const resource = resourceFromAttributes({

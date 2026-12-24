@@ -193,6 +193,6 @@ Do not store logos at repo root or use duplicate `public/logo.png`.
 
 Integrated paths documented in `FRONTEND_DEV_LOG.md` and `../backend/docs/NEXTJS_FRONTEND_INTEGRATION_GUIDE.md`:
 
-- Checkout: saved `addressId`, `/checkout/success`, guest → `/login?redirect=/checkout`
+- Checkout: saved address fills the form and is sent as `shippingAddress`, `/checkout/success`, guest → `/login?redirect=/checkout`
 - Auth: Turnstile, OTP resend, cookie restore + profile hydrate, cart merge after login
 - Account: `{ items, meta }` for addresses/orders; banned users blocked at `GET /users/me`

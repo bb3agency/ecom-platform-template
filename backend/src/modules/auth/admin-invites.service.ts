@@ -2,10 +2,12 @@ import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { FastifyInstance } from 'fastify';
 import { Role } from '@prisma/client';
-import { normalizeOtpCode } from '@common/auth/otp-code.js';
+import { isMatchedOtpUsable, normalizeOtpCode } from '@common/auth/otp-code.js';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { normalizeMerchantGrantablePermissions } from '@common/auth/admin-permissions';
+import { normalisePhone, phoneSpellings } from '@common/rate-limit/phone-number';
+import { countInWindow } from '@common/redis/window-counter';
 import { validateSetupBaseUrl } from '@common/security/setup-base-url';
 import { sendNotificationFailureAlert } from '@modules/notifications/notification-failure-alert';
 import { OpsService } from '@modules/ops/ops.service';
@@ -107,16 +109,13 @@ export class AdminInvitesService {
       return;
     }
     const existingPhone = await this.fastify.prisma.user.findFirst({
-      where: { phone },
-      select: { id: true, role: true, isBanned: true }
+      where: { phone: { in: phoneSpellings(phone) } },
+      select: { id: true }
     });
     if (!existingPhone) {
       return;
     }
     if (existingPhone.id === reactivateUserId) {
-      return;
-    }
-    if (isDeactivatedMerchantAdmin(existingPhone)) {
       return;
     }
     throw new AppError(ERROR_CODES.CONFLICT, 'User already exists for invite phone number', 409);
@@ -144,7 +143,7 @@ export class AdminInvitesService {
       throw new AppError(ERROR_CODES.CONFLICT, 'Email is already in use by an ops account', 409);
     }
     const existingActiveInvite = await this.fastify.prisma.adminUserInvite.findFirst({
-      where: { inviteEmail, status: { in: ['CREATED', 'EMAIL_SENT'] } }
+      where: { inviteEmail, status: { in: ['CREATED', 'EMAIL_SENT'] }, expiresAt: { gt: new Date() } }
     });
     if (existingActiveInvite) {
       throw new AppError(ERROR_CODES.CONFLICT, 'An active admin invite already exists for this email', 409);
@@ -379,13 +378,17 @@ export class AdminInvitesService {
     }
     const incomingOtpHash = hashOpaqueToken(normalizedOtp);
     if (incomingOtpHash !== storedOtpHash) {
-      const attempts = await this.fastify.redis.incr(attemptKey);
-      if (attempts === 1) {
-        await this.fastify.redis.expire(attemptKey, ADMIN_SETUP_OTP_TTL_SECONDS);
-      }
+      const attempts = await countInWindow(this.fastify.redis, attemptKey, ADMIN_SETUP_OTP_TTL_SECONDS);
       if (attempts >= ADMIN_SETUP_OTP_MAX_ATTEMPTS) {
         await this.fastify.redis.del(otpKey, payloadKey, attemptKey);
       }
+      throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired OTP', 401, {
+        kind: 'auth',
+        hintKey: 'otp_invalid'
+      });
+    }
+    const limits = [{ key: attemptKey, max: ADMIN_SETUP_OTP_MAX_ATTEMPTS }];
+    if (!(await isMatchedOtpUsable(this.fastify.redis, otpKey, storedOtpHash, limits))) {
       throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired OTP', 401, {
         kind: 'auth',
         hintKey: 'otp_invalid'
@@ -418,6 +421,18 @@ export class AdminInvitesService {
     const permissions = normalizeMerchantGrantablePermissions(invite.permissions);
 
     const user = await this.fastify.prisma.$transaction(async (tx) => {
+      // First, so a second accept at the same moment gets the 409; undone if the account cannot be created.
+      const consumeResult = await tx.adminUserInvite.updateMany({
+        where: { id: invite.id, status: { in: ['CREATED', 'EMAIL_SENT'] } },
+        data: {
+          status: 'CONSUMED',
+          consumedAt: new Date()
+        }
+      });
+      if (consumeResult.count === 0) {
+        throw new AppError(ERROR_CODES.CONFLICT, 'Admin invite is no longer active or was already consumed', 409);
+      }
+
       const admin = reactivateUserId
         ? await tx.user.update({
             where: { id: reactivateUserId },
@@ -456,18 +471,6 @@ export class AdminInvitesService {
         })),
         skipDuplicates: true
       });
-
-      // Atomic CAS: only consume if still active (prevents races with concurrent consumption)
-      const consumeResult = await tx.adminUserInvite.updateMany({
-        where: { id: invite.id, status: { in: ['CREATED', 'EMAIL_SENT'] } },
-        data: {
-          status: 'CONSUMED',
-          consumedAt: new Date()
-        }
-      });
-      if (consumeResult.count === 0) {
-        throw new AppError(ERROR_CODES.CONFLICT, 'Admin invite is no longer active or was already consumed', 409);
-      }
 
       return admin;
     });
@@ -508,7 +511,7 @@ export class AdminInvitesService {
     if (!setupName) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Name is required', 400);
     }
-    const setupPhone = input.phone?.trim() || null;
+    const setupPhone = input.phone?.trim() ? normalisePhone(input.phone) : null;
 
     await this.assertMerchantAdminInviteEmailAllowed(invite.inviteEmail);
     const reactivateUser = await this.fastify.prisma.user.findUnique({
@@ -535,7 +538,8 @@ export class AdminInvitesService {
     const attemptKey = this.setupAttemptKey(inviteTokenHash);
 
     await this.fastify.redis.set(payloadKey, JSON.stringify({ name: setupName, phone: setupPhone, passwordHash }), 'EX', ttlSeconds);
-    await this.fastify.redis.set(otpKey, otpHash, 'EX', Math.min(ADMIN_SETUP_OTP_TTL_SECONDS, ttlSeconds));
+    const codeTtlSeconds = Math.min(ADMIN_SETUP_OTP_TTL_SECONDS, ttlSeconds);
+    await this.fastify.redis.set(otpKey, otpHash, 'EX', codeTtlSeconds);
     await this.fastify.redis.del(attemptKey);
 
     // The setup OTP is the second factor that binds invite consumption to control of the
@@ -544,11 +548,12 @@ export class AdminInvitesService {
     // (sending it there would let them consume the invite without the inbox). Mirrors the
     // ops invite setup flow (ops.service.ts sendInviteSetupOtp). The phone is stored as
     // profile data only; it is not proof of identity.
+    const codeExpiresAt = new Date(Date.now() + codeTtlSeconds * 1000).toISOString();
     const otpJobId = `admin-setup-otp-${invite.id}-${Date.now()}-email`;
     try {
       await this.fastify.queues.notifications.add(
         'send-email',
-        { to: invite.inviteEmail, template: 'OtpVerification', data: { otp } },
+        { to: invite.inviteEmail, template: 'OtpVerification', data: { otp }, expiresAt: codeExpiresAt },
         { jobId: otpJobId }
       );
     } catch (error) {
@@ -568,7 +573,7 @@ export class AdminInvitesService {
 
     return {
       message: 'OTP sent successfully',
-      expiresAt: invite.expiresAt.toISOString()
+      expiresAt: codeExpiresAt
     };
   }
 

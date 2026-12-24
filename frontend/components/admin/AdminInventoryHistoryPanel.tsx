@@ -1,9 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AdminPagination } from "@/components/admin/AdminPagination";
 import { AdminSection } from "@/components/admin/AdminSection";
+import { useAdminDataRefreshEffect } from "@/hooks/use-admin-data-refresh-effect";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
+import { useRequestSequence } from "@/hooks/use-request-sequence";
 import {
   buildAdminQuery,
   normalizePagination,
@@ -12,6 +14,7 @@ import {
 } from "@/lib/admin-api";
 import { formatAdminDate } from "@/lib/admin-format";
 import { getApiErrorMessageWithHint } from "@/lib/error-messages";
+import { runLatest } from "@/lib/request-sequence";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import Link from "next/link";
@@ -33,47 +36,53 @@ export function AdminInventoryHistoryPanel({
   const [needsVariantId, setNeedsVariantId] = useState(false);
   const [history, setHistory] = useState<AdminInventoryHistoryResponse | null>(null);
 
+  const sequence = useRequestSequence();
+  /** What was last asked for; paging and refreshes keep to it, whatever is typed in the field. */
+  const shownRef = useRef<{ variantId: string; page: number } | null>(null);
+
   const load = useCallback(
-    async (targetPage: number) => {
-      if (!variantId.trim()) {
+    async (targetVariantId: string, targetPage: number) => {
+      const id = targetVariantId.trim();
+      if (!id) {
         // A missing variant ID is not a failure — it is the panel's starting
         // state, so it renders as a neutral prompt rather than a red error.
         setNeedsVariantId(true);
         setError(null);
         return;
       }
+      shownRef.current = { variantId: id, page: targetPage };
       setNeedsVariantId(false);
       setLoading(true);
       setError(null);
-      try {
-        const response = await api<AdminInventoryHistoryResponse>(
-          `/admin/inventory/history/${variantId.trim()}${buildAdminQuery({
-            page: targetPage,
-            limit: 20,
-          })}`,
-        );
-        setHistory(response);
-      } catch (err) {
-        setError(getApiErrorMessageWithHint(err));
-        setHistory(null);
-      } finally {
-        setLoading(false);
-      }
+      await runLatest(
+        sequence,
+        () =>
+          api<AdminInventoryHistoryResponse>(
+            `/admin/inventory/history/${id}${buildAdminQuery({ page: targetPage, limit: 20 })}`,
+          ),
+        {
+          success: setHistory,
+          error: (err) => {
+            setError(getApiErrorMessageWithHint(err));
+            setHistory(null);
+          },
+          settled: () => setLoading(false),
+        },
+      );
     },
-    [api, variantId],
+    [api, sequence],
   );
 
   useEffect(() => {
-    if (initialVariantId) {
-      setVariantId(initialVariantId);
-    }
-  }, [initialVariantId]);
-
-  useEffect(() => {
-    if (initialVariantId.trim()) {
-      void load(1);
-    }
+    if (!initialVariantId.trim()) return;
+    setVariantId(initialVariantId);
+    void load(initialVariantId, 1);
   }, [initialVariantId, load]);
+
+  const reload = () => {
+    if (shownRef.current) void load(shownRef.current.variantId, shownRef.current.page);
+  };
+  useAdminDataRefreshEffect(reload, "inventory");
 
   const meta = history ? normalizePagination(history) : null;
   const items = readPaginatedItems(history);
@@ -102,7 +111,7 @@ export function AdminInventoryHistoryPanel({
             aria-label="Variant ID"
             className="h-9 w-full min-w-0 sm:w-auto sm:min-w-48 rounded-lg border border-input bg-background px-3 font-mono text-sm text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
           />
-          <Button type="button" size="sm" variant="outline" onClick={() => void load(1)}>
+          <Button type="button" size="sm" variant="outline" onClick={() => void load(variantId, 1)}>
             Load history
           </Button>
         </div>
@@ -179,7 +188,9 @@ export function AdminInventoryHistoryPanel({
               })}
             </ul>
           </div>
-          <AdminPagination meta={meta} onPageChange={(next) => void load(next)} />
+          <AdminPagination meta={meta} onPageChange={(next) => {
+              if (shownRef.current) void load(shownRef.current.variantId, next);
+            }} />
         </>
       ) : null}
     </AdminSection>

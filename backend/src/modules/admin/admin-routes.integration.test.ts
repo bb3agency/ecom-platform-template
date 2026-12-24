@@ -213,6 +213,9 @@ describe('admin routes integration', () => {
       url: '/api/v1/admin/analytics/revenue/export?granularity=day'
     });
     expect(revenueExportResponse.statusCode).toBe(200);
+    // N6-2: a byte order mark, so Excel reads the file as UTF-8.
+    expect([...revenueExportResponse.rawPayload.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+    expect(revenueExportResponse.rawPayload.subarray(3, 11).toString()).toBe('"bucket"');
 
     const inventoryResponse = await app.inject({
       method: 'GET',

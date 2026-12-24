@@ -167,4 +167,19 @@ describe('Fast2smsAdapter', () => {
     const body = JSON.parse(init.body as string);
     expect(body.message).toBe('UnknownAlert{"foo":"bar"}');
   });
+
+  it.each([
+    '9876543210',
+    '09876543210',
+    '+91 09876543210',
+    '+91-98765-43210',
+    '0091 98765 43210'
+  ])('sends to one number however it was typed or saved: %s', async (phone) => {
+    const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(new Response(JSON.stringify({ return: true })));
+
+    await adapter.sendSms({ phone, template: 'OrderConfirmed', data: { orderId: '1' } });
+
+    const [, init] = fetchSpy.mock.calls[0] as [string, { body: string }];
+    expect(JSON.parse(init.body)).toMatchObject({ numbers: '9876543210' });
+  });
 });

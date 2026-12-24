@@ -22,10 +22,15 @@ import {
   type MaintenanceStateRecord
 } from '@common/reliability/maintenance-state';
 import { decryptOpsConfigValue, encryptOpsConfigValue, maskSecretValue, resolveOpsEncryptionKeyVersion } from '@common/security/ops-config-crypto';
+import { isMatchedOtpUsable } from '@common/auth/otp-code.js';
 import { checkOpsIpAllowlist, isOpsIpAllowlistEnforced, isValidIpAllowlistEntry, type OpsIpAllowlistVerdict } from '@common/security/ops-ip-allowlist';
+import { normalisePhone, phoneSpellings } from '@common/rate-limit/phone-number';
+import { countInWindow, endFullCounter } from '@common/redis/window-counter';
 import { validateSetupBaseUrl } from '@common/security/setup-base-url';
-import { sendNotificationFailureAlert, sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
+import { parseWebhookIpAllowlist } from '@common/security/webhook-allowlist';
+import { OPS_SYSTEM_ACTOR_EMAIL, sendNotificationFailureAlert, sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
 import {
+  computeRequiredOpsConfigKeys,
   findMissingStrictOpsConfigKeys,
   isOpsConfigBootstrapKey,
   isOpsConfigMutableKey,
@@ -42,6 +47,7 @@ import {
   type OpsAuditChainReport,
   type OpsAuditChainRow
 } from './ops-audit-chain';
+import { deploymentEnvValue, replacedDeploymentEnv } from './ops-config-runtime';
 import { normalizeOpsOtpCode } from './ops-otp-code.js';
 import { hashOpsOtpRequest, opsOtpRequestContext, type OpsOtpRequestContext } from './ops-otp-request-context';
 import { computeRestartPendingKeys, summarizeOpsQueues, type OpsOverviewQueueLike, type OpsOverviewQueueSummary } from './ops-overview';
@@ -171,6 +177,23 @@ const OPS_CRITICAL_OTP_ACTION_SET = new Set<string>(OPS_CRITICAL_OTP_ACTIONS);
 const OPS_INVITE_SETUP_OTP_TTL_SECONDS = 5 * 60;
 const OPS_INVITE_SETUP_OTP_MAX_ATTEMPTS = 3;
 
+/** Read once at startup, where an entry that cannot be parsed stops the API from starting. */
+const BOOT_PARSED_ALLOWLIST_KEYS = [
+  'TRUSTED_PROXY_ALLOWLIST_CIDR',
+  'RAZORPAY_WEBHOOK_ALLOWLIST_CIDR',
+  'SHIPPING_WEBHOOK_ALLOWLIST_CIDR'
+] as const;
+
+const NUMBER_KEY = /_(MS|SECONDS|DAYS|THRESHOLD|PAISE)$/;
+
+/** Number settings for which 0 means just that: no cooldown, no clock difference allowed, no charge. */
+const NUMBER_KEYS_THAT_MAY_BE_ZERO: ReadonlySet<string> = new Set([
+  'PAYMENT_CB_COOLDOWN_MS',
+  'RAZORPAY_WEBHOOK_MAX_SKEW_SECONDS',
+  'SHIPPING_NOTIFICATION_SURCHARGE_PAISE',
+  'WHATSAPP_OTP_COST_PAISE'
+]);
+
 function getLoginOtpTtlSeconds(): number {
   const raw = Number(process.env.OPS_LOGIN_OTP_TTL_SECONDS ?? 300);
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 300;
@@ -181,10 +204,16 @@ function getBrowserSessionTtlSeconds(): number {
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 3600;
 }
 
+/** `name@example.com` or `Shop name <name@example.com>`. */
+const SENDER_ADDRESS = /^(?:[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+|[^<>]*<[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+>)$/;
 const OPS_LOGIN_OTP_MAX_ATTEMPTS = 5;
-/** Removes the code if it is still the one we read. Returns its remaining life in ms, or 0. */
+const OPS_LOGIN_OTP_MAX_FAILURES = 15;
+const OPS_LOGIN_OTP_FAILURE_WINDOW_SECONDS = 60 * 60;
+/** Removes the code if it is still the one we read and neither counter is full. Returns its remaining life in ms, or 0. */
 const TAKE_LOGIN_OTP_SCRIPT = `
 if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end
+if tonumber(redis.call('get', KEYS[2]) or 0) >= tonumber(ARGV[2]) then return 0 end
+if tonumber(redis.call('get', KEYS[3]) or 0) >= tonumber(ARGV[3]) then return 0 end
 local ttl = redis.call('pttl', KEYS[1])
 redis.call('del', KEYS[1])
 return ttl
@@ -319,7 +348,7 @@ type OpsPrismaLike = {
       };
     }): Promise<OpsUserProfileRecord | null>;
     findFirst(args: {
-      where: { phone?: string };
+      where: { phone?: { in: string[] } };
       select?: { id?: true };
     }): Promise<{ id: string } | null>;
     findMany(args: {
@@ -516,24 +545,25 @@ export class OpsService {
       return preferredOpsUserId;
     }
     const prisma = this.prisma();
-    const existing = await prisma.opsUser.findUnique({ where: { email: 'ops-system@local.internal' } });
+    const existing = await prisma.opsUser.findUnique({ where: { email: OPS_SYSTEM_ACTOR_EMAIL } });
     if (existing) {
       return existing.id;
     }
     try {
       const created = await prisma.opsUser.create({
         data: {
-          email: 'ops-system@local.internal',
+          email: OPS_SYSTEM_ACTOR_EMAIL,
           name: 'Ops System',
           // Synthetic audit-actor row only (no password, no invite, cannot log in).
           // Least privilege: it exists to satisfy the OpsAuditLog FK.
-          permissions: ['OPS_READ']
+          permissions: ['OPS_READ'],
+          isActive: false
         }
       });
 
       return created.id;
     } catch {
-      const concurrentExisting = await prisma.opsUser.findUnique({ where: { email: 'ops-system@local.internal' } });
+      const concurrentExisting = await prisma.opsUser.findUnique({ where: { email: OPS_SYSTEM_ACTOR_EMAIL } });
       if (concurrentExisting) {
         return concurrentExisting.id;
       }
@@ -861,12 +891,13 @@ export class OpsService {
       }
       throw new AppError(ERROR_CODES.CONFLICT, 'Email is already in use by a customer or admin account', 409);
     }
+    // A deactivated operator can be invited again; accepting the invite reactivates the account.
     const existingOpsUser = await prisma.opsUser.findUnique({ where: { email: inviteEmail } });
-    if (existingOpsUser) {
+    if (existingOpsUser?.isActive) {
       throw new AppError(ERROR_CODES.CONFLICT, 'Ops user already exists for invite email', 409);
     }
     const existingActiveInvite = await prisma.opsUserInvite.findFirst({
-      where: { inviteEmail, status: { in: ['CREATED', 'EMAIL_SENT'] } }
+      where: { inviteEmail, status: { in: ['CREATED', 'EMAIL_SENT'] }, expiresAt: { gt: new Date() } }
     });
     if (existingActiveInvite) {
       throw new AppError(ERROR_CODES.CONFLICT, 'An active ops invite already exists for this email', 409);
@@ -986,20 +1017,20 @@ export class OpsService {
     if (!setupName) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Name is required', 400);
     }
-    const setupPhone = input.phone?.trim() || null;
+    const setupPhone = input.phone?.trim() ? normalisePhone(input.phone) : null;
 
     const existingUserByEmail = await this.fastify.prisma.user.findUnique({ where: { email: invite.inviteEmail } });
     if (existingUserByEmail) {
       throw new AppError(ERROR_CODES.CONFLICT, 'Email is already in use by a customer or admin account', 409);
     }
     const existingByEmail = await prisma.opsUser.findUnique({ where: { email: invite.inviteEmail } });
-    if (existingByEmail) {
+    if (existingByEmail?.isActive) {
       throw new AppError(ERROR_CODES.CONFLICT, 'Ops user already exists for invite email', 409);
     }
 
     if (setupPhone) {
-      const existingByPhone = await prisma.opsUser.findFirst({ where: { phone: setupPhone } });
-      if (existingByPhone) {
+      const existingByPhone = await prisma.opsUser.findFirst({ where: { phone: { in: phoneSpellings(setupPhone) } } });
+      if (existingByPhone && existingByPhone.id !== existingByEmail?.id) {
         throw new AppError(ERROR_CODES.CONFLICT, 'Ops user already exists for invite phone number', 409);
       }
     }
@@ -1008,12 +1039,14 @@ export class OpsService {
     const otpHash = hashOpaqueToken(otp);
 
     const ttlSeconds = Math.max(1, Math.floor((invite.expiresAt.getTime() - Date.now()) / 1000));
+    const otpTtlSeconds = Math.min(OPS_INVITE_SETUP_OTP_TTL_SECONDS, ttlSeconds);
+    const otpExpiresAt = new Date(Date.now() + otpTtlSeconds * 1000).toISOString();
     const payloadKey = this.setupPayloadKey(inviteTokenHash);
     const otpKey = this.setupOtpKey(inviteTokenHash);
     const attemptKey = this.setupAttemptKey(inviteTokenHash);
 
     await this.fastify.redis.set(payloadKey, JSON.stringify({ name: setupName, phone: setupPhone }), 'EX', ttlSeconds);
-    await this.fastify.redis.set(otpKey, otpHash, 'EX', Math.min(OPS_INVITE_SETUP_OTP_TTL_SECONDS, ttlSeconds));
+    await this.fastify.redis.set(otpKey, otpHash, 'EX', otpTtlSeconds);
     await this.fastify.redis.del(attemptKey);
 
     const setupOtpJobId = `ops-invite-setup-otp-${invite.id}-${Date.now()}`;
@@ -1025,7 +1058,7 @@ export class OpsService {
           name: setupName,
           action: 'ops-invite-setup',
           code: otp,
-          expiresAt: invite.expiresAt.toISOString()
+          expiresAt: otpExpiresAt
         }
       }, { jobId: setupOtpJobId });
     } catch (error) {
@@ -1045,7 +1078,7 @@ export class OpsService {
 
     return {
       message: 'OTP sent successfully',
-      expiresAt: invite.expiresAt.toISOString()
+      expiresAt: otpExpiresAt
     };
   }
 
@@ -1088,10 +1121,7 @@ export class OpsService {
     }
     const incomingOtpHash = hashOpaqueToken(normalizedSetupOtp);
     if (incomingOtpHash !== storedOtpHash) {
-      const attempts = await this.fastify.redis.incr(attemptKey);
-      if (attempts === 1) {
-        await this.fastify.redis.expire(attemptKey, OPS_INVITE_SETUP_OTP_TTL_SECONDS);
-      }
+      const attempts = await countInWindow(this.fastify.redis, attemptKey, OPS_INVITE_SETUP_OTP_TTL_SECONDS);
       if (attempts >= OPS_INVITE_SETUP_OTP_MAX_ATTEMPTS) {
         await this.fastify.redis.del(otpKey, payloadKey, attemptKey);
       }
@@ -1102,39 +1132,40 @@ export class OpsService {
         retryable: attempts < OPS_INVITE_SETUP_OTP_MAX_ATTEMPTS
       });
     }
+    const limits = [{ key: attemptKey, max: OPS_INVITE_SETUP_OTP_MAX_ATTEMPTS }];
+    if (!(await isMatchedOtpUsable(this.fastify.redis, otpKey, storedOtpHash, limits))) {
+      throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired OTP', 401, {
+        kind: 'auth',
+        hintKey: 'ops_otp_invalid'
+      });
+    }
 
     const existingUserByEmail = await this.fastify.prisma.user.findUnique({ where: { email: invite.inviteEmail } });
     if (existingUserByEmail) {
       throw new AppError(ERROR_CODES.CONFLICT, 'Email is already in use by a customer or admin account', 409);
     }
     const existing = await prisma.opsUser.findUnique({ where: { email: invite.inviteEmail } });
-    if (existing) {
+    if (existing?.isActive) {
       throw new AppError(ERROR_CODES.CONFLICT, 'Ops user already exists for invite email', 409);
     }
 
     if (setupPayload.phone) {
-      const existingByPhone = await prisma.opsUser.findFirst({ where: { phone: setupPayload.phone } });
-      if (existingByPhone) {
+      const existingByPhone = await prisma.opsUser.findFirst({ where: { phone: { in: phoneSpellings(setupPayload.phone) } } });
+      if (existingByPhone && existingByPhone.id !== existing?.id) {
         throw new AppError(ERROR_CODES.CONFLICT, 'Ops user already exists for invite phone number', 409);
       }
+    }
+
+    if (existing) {
+      // While the account is still deactivated nobody can sign in, so none can appear after this.
+      await this.deleteBrowserSessions(existing.id);
     }
 
     // The account, the invite and the audit entry commit together; a CAS race must not leave a
     // dangling opsUser row.
     const opsUser = await this.runAuditedMutation(async ({ tx: rawTx, audit }) => {
       const tx = rawTx as unknown as OpsPrismaLike;
-      const permissions = normalizeStoredOpsPermissions(invite.permissions);
-      const createdUser = await tx.opsUser.create({
-        data: {
-          email: invite.inviteEmail,
-          phone: setupPayload.phone ?? null,
-          name: setupPayload.name,
-          ipAllowlist: invite.ipAllowlist,
-          permissions
-        }
-      });
-
-      // Atomic CAS: only consume if still active (prevents races with concurrent consumption)
+      // First, so a second accept at the same moment gets the 409; undone if the account cannot be created.
       const consumeResult = await tx.opsUserInvite.updateMany({
         where: { id: invite.id, status: { in: ['CREATED', 'EMAIL_SENT'] } },
         data: { status: 'CONSUMED', consumedAt: new Date() }
@@ -1143,8 +1174,28 @@ export class OpsService {
         throw new AppError(ERROR_CODES.CONFLICT, 'Ops invite is no longer active or was already consumed', 409);
       }
 
+      const account = {
+        phone: setupPayload.phone ?? null,
+        name: setupPayload.name,
+        ipAllowlist: invite.ipAllowlist,
+        permissions: normalizeStoredOpsPermissions(invite.permissions)
+      };
+      let user: Pick<OpsUserProfileRecord, 'id' | 'email' | 'name' | 'permissions'>;
+      if (existing) {
+        const reactivated = await tx.opsUser.updateMany({
+          where: { id: existing.id, isActive: false },
+          data: { ...account, isActive: true }
+        });
+        if (reactivated.count === 0) {
+          throw new AppError(ERROR_CODES.CONFLICT, 'Ops user already exists for invite email', 409);
+        }
+        user = { id: existing.id, email: existing.email, name: account.name, permissions: account.permissions };
+      } else {
+        user = await tx.opsUser.create({ data: { ...account, email: invite.inviteEmail } });
+      }
+
       await audit({
-        opsUserId: createdUser.id,
+        opsUserId: user.id,
         actionType: 'INVITE_CONSUMED',
         actionStatus: 'EXECUTED',
         requestId: `invite-consume:${invite.id}`,
@@ -1153,10 +1204,11 @@ export class OpsService {
         method: input.method,
         summary: {
           inviteId: invite.id,
-          inviteEmail: invite.inviteEmail
+          inviteEmail: invite.inviteEmail,
+          ...(existing ? { reactivated: true } : {})
         }
       });
-      return createdUser;
+      return user;
     });
 
     await this.fastify.redis.del(otpKey, payloadKey, attemptKey);
@@ -1350,7 +1402,14 @@ export class OpsService {
     const now = new Date();
     const result = await (tx as unknown as OpsPrismaLike).opsOtpChallenge.updateMany({
       // The attempts are checked again here: wrong codes sent at the same time may have used them up.
-      where: { id: challenge.id, status: challenge.status, consumedAt: null, failedAttempts: { lt: OPS_OTP_MAX_ATTEMPTS } },
+      // So is the operator: another one may have deactivated this account since the code was checked.
+      where: {
+        id: challenge.id,
+        status: challenge.status,
+        consumedAt: null,
+        failedAttempts: { lt: OPS_OTP_MAX_ATTEMPTS },
+        opsUser: { isActive: true }
+      },
       data: { status: 'VERIFIED', consumedAt: now, ...(challenge.status === 'PENDING' ? { verifiedAt: now } : {}) }
     });
     if (result.count === 0) throw this.otpUsedConcurrentlyError();
@@ -1696,12 +1755,10 @@ export class OpsService {
     const profile = isProductionLikeProfile() ? 'production-like' : 'development-like';
     const restartPending = new Set(await this.resolveRestartPendingConfigKeys());
     const strictMissing = profile === 'production-like' ? findMissingStrictOpsConfigKeys(process.env) : [];
+    // Kept apart from strictMissing: /health/ready uses that list too and counts a placeholder as filled in.
     const strictPlaceholderViolations =
       profile === 'production-like'
-        ? strictMissing.filter((key) => {
-            const value = process.env[key];
-            return value !== undefined && isPlaceholderValue(value);
-          })
+        ? computeRequiredOpsConfigKeys(process.env, true).filter((key) => isPlaceholderValue(process.env[key]))
         : [];
 
     await this.appendAuditLog({
@@ -1831,6 +1888,13 @@ export class OpsService {
           code: 'UNSUPPORTED_PROVIDER',
           message: `Unsupported SMS_PROVIDER: ${smsProvider}`
         });
+      } else if (strictProfile && smsProvider === 'noop') {
+        // The worker process refuses to start with it.
+        errors.push({
+          key: 'SMS_PROVIDER',
+          code: 'NOOP_BLOCKED_IN_STRICT_PROFILE',
+          message: 'SMS_PROVIDER=noop is not allowed in production-like profiles.'
+        });
       }
     }
 
@@ -1843,10 +1907,66 @@ export class OpsService {
           message: `Unsupported MEDIA_STORAGE_PROVIDER: ${mediaProvider}`
         });
       } else if (strictProfile && mediaProvider === 'local') {
-        warnings.push({
+        errors.push({
           key: 'MEDIA_STORAGE_PROVIDER',
           code: 'LOCAL_MEDIA_IN_STRICT_PROFILE',
-          message: 'MEDIA_STORAGE_PROVIDER=local is intended for development; use r2 in production.'
+          message: 'MEDIA_STORAGE_PROVIDER=local is for development only; use r2 in production.'
+        });
+      }
+    }
+
+    for (const key of ['R2_PUBLIC_BASE_URL', 'MEDIA_CDN_BASE_URL']) {
+      const value = checkedKeys.includes(key) ? (draftEnv[key] ?? '') : '';
+      if (value && !(value.startsWith('https://') && URL.canParse(value))) {
+        errors.push({
+          key,
+          code: 'INVALID_MEDIA_BASE_URL',
+          message: `${key} must be a full address that starts with https://, for example https://cdn.example.com.`
+        });
+      }
+    }
+
+    for (const key of ['RESEND_API_KEY', 'RESEND_FROM']) {
+      if (!checkedKeys.includes(key)) {
+        continue;
+      }
+      const value = draftEnv[key] ?? '';
+      const fallback = deploymentEnvValue(key)?.trim();
+      if (!value && (!fallback || isPlaceholderValue(fallback))) {
+        errors.push({
+          key,
+          code: 'NEEDED_FOR_SIGN_IN',
+          message: `${key} cannot be empty: the .env file has no value for it, and ops and admin sign-in codes are sent by email.`
+        });
+      } else if (value && key === 'RESEND_API_KEY' && !value.startsWith('re_')) {
+        errors.push({ key, code: 'INVALID_RESEND_API_KEY', message: 'RESEND_API_KEY must start with re_.' });
+      } else if (value && key === 'RESEND_FROM' && !SENDER_ADDRESS.test(value)) {
+        errors.push({
+          key,
+          code: 'INVALID_RESEND_FROM',
+          message: 'RESEND_FROM must be an email address, for example orders@example.com or My Shop <orders@example.com>.'
+        });
+      } else {
+        warnings.push({
+          key,
+          code: 'SIGN_IN_EMAIL_DEPENDS_ON_THIS',
+          message:
+            'Ops and admin sign-in codes are sent with this. If the value is wrong, nobody can sign in after the restart and it has to be corrected on the server. Check it in Resend before saving.'
+        });
+      }
+    }
+
+    for (const key of BOOT_PARSED_ALLOWLIST_KEYS) {
+      if (!checkedKeys.includes(key)) {
+        continue;
+      }
+      try {
+        parseWebhookIpAllowlist(draftEnv[key]);
+      } catch (error) {
+        errors.push({
+          key,
+          code: 'INVALID_IP_ALLOWLIST',
+          message: `${key} must be IP addresses or CIDR ranges separated by commas. ${error instanceof Error ? error.message : ''}`.trim()
         });
       }
     }
@@ -1864,6 +1984,14 @@ export class OpsService {
           key,
           code: 'PLACEHOLDER_BLOCKED_IN_STRICT_PROFILE',
           message: `${key} cannot use placeholder values in production-like profiles.`
+        });
+      }
+      const smallest = NUMBER_KEYS_THAT_MAY_BE_ZERO.has(key) ? 0 : 1;
+      if (NUMBER_KEY.test(key) && !(/^\d+$/.test(value) && Number(value) >= smallest)) {
+        errors.push({
+          key,
+          code: 'INVALID_NUMBER',
+          message: `${key} must be a whole number of ${smallest} or more, without a unit. Leave it empty to remove the saved value.`
         });
       }
     }
@@ -2045,7 +2173,10 @@ export class OpsService {
     const page = Math.max(1, query.page ?? 1);
     const limit = Math.min(100, Math.max(1, query.limit ?? 20));
     const skip = (page - 1) * limit;
-    const where: Record<string, unknown> = query.isActive !== undefined ? { isActive: query.isActive } : {};
+    const where: Record<string, unknown> = {
+      email: { not: OPS_SYSTEM_ACTOR_EMAIL },
+      ...(query.isActive !== undefined ? { isActive: query.isActive } : {})
+    };
 
     const [items, total] = await Promise.all([
       this.prisma().opsUser.findMany({
@@ -2764,13 +2895,13 @@ export class OpsService {
   }
 
   /**
-   * Saved config keys the running process has not loaded yet (needs an API/worker
+   * Saved or cleared config keys the running process has not picked up yet (needs an API/worker
    * restart). Never throws: an undecryptable row (e.g. mid key rotation) yields [].
    */
   private async resolveRestartPendingConfigKeys(): Promise<string[]> {
     try {
       const stored = await this.getStoredConfigSecrets();
-      return computeRestartPendingKeys(stored, process.env);
+      return computeRestartPendingKeys(stored, process.env, replacedDeploymentEnv());
     } catch {
       return [];
     }
@@ -2808,8 +2939,8 @@ export class OpsService {
       this.getLoadShedStatus(),
       this.resolveRestartPendingConfigKeys(),
       summarizeOpsQueues((this.fastify.queues ?? {}) as unknown as Record<string, OpsOverviewQueueLike | undefined>),
-      prisma.opsUser.count(),
-      prisma.opsUser.count({ where: { isActive: true } }),
+      prisma.opsUser.count({ where: { email: { not: OPS_SYSTEM_ACTOR_EMAIL } } }),
+      prisma.opsUser.count({ where: { email: { not: OPS_SYSTEM_ACTOR_EMAIL }, isActive: true } }),
       prisma.user.count({ where: { role: 'ADMIN' } }),
       prisma.user.count({ where: { role: 'ADMIN', isBanned: false } }),
       prisma.opsUserInvite.count({ where: pendingInviteWhere }),
@@ -2996,6 +3127,46 @@ export class OpsService {
       };
     }
 
+    // Wrong codes are also counted per account across codes: 15 in an hour stop new ones.
+    const failKey = `ops:login-otp-fails:${hashOpaqueToken(email)}`;
+    if (Number((await this.fastify.redis.get(failKey)) ?? '0') >= OPS_LOGIN_OTP_MAX_FAILURES) {
+      await endFullCounter(this.fastify.redis, failKey, OPS_LOGIN_OTP_FAILURE_WINDOW_SECONDS);
+      throw new AppError(ERROR_CODES.RATE_LIMIT_EXCEEDED, 'Too many wrong codes. Try again later.', 429, {
+        retryAfterSeconds: Math.max(1, await this.fastify.redis.ttl(failKey))
+      });
+    }
+
+    const answer = {
+      message: 'If a registered ops account exists for this email, an OTP has been sent.',
+      expiresAt: new Date(Date.now() + ttl * 1000).toISOString()
+    };
+    // Of several requests at the same moment, one sends. The lock ends by itself if this process dies.
+    const sendingKey = `ops:login-otp-sending:${hashOpaqueToken(email)}`;
+    if ((await this.fastify.redis.set(sendingKey, '1', 'EX', 10, 'NX')) !== 'OK') {
+      return answer;
+    }
+    try {
+      await this.sendLoginOtp(opsUser, email, otpKey, attemptKey, ttl, input.requestIp);
+    } finally {
+      await this.fastify.redis.del(sendingKey).catch(() => undefined);
+    }
+    return answer;
+  }
+
+  private async sendLoginOtp(
+    opsUser: { id: string; email: string; name: string },
+    email: string,
+    otpKey: string,
+    attemptKey: string,
+    ttl: number,
+    requestIp: string
+  ): Promise<void> {
+    // A code sent in the last minute stays valid instead of being replaced.
+    const recentKey = `ops:login-otp-recent:${hashOpaqueToken(email)}`;
+    if ((await this.fastify.redis.get(recentKey)) && (await this.fastify.redis.get(otpKey))) {
+      return;
+    }
+
     const otp = crypto.randomInt(100000, 999999).toString();
     const otpHash = hashOpaqueToken(otp);
 
@@ -3006,7 +3177,7 @@ export class OpsService {
       actionType: 'OTP_CHALLENGE_REQUESTED',
       actionStatus: 'EXECUTED',
       requestId: jobId,
-      requestIp: input.requestIp,
+      requestIp,
       requestPath: '/api/v1/ops/auth/login/request-otp',
       method: 'POST',
       summary: { channel: 'email', action: 'ops-login' }
@@ -3027,6 +3198,8 @@ export class OpsService {
         }
       }, { jobId });
     } catch (error) {
+      // This code reaches nobody. Without it the operator may ask again at once.
+      await this.fastify.redis.del(otpKey).catch(() => undefined);
       await sendNotificationFailureAlert({
         prisma: this.fastify.prisma,
         template: 'OpsActionOtp',
@@ -3040,11 +3213,7 @@ export class OpsService {
       });
       throw error;
     }
-
-    return {
-      message: 'If a registered ops account exists for this email, an OTP has been sent.',
-      expiresAt: new Date(Date.now() + ttl * 1000).toISOString()
-    };
+    await this.fastify.redis.set(recentKey, '1', 'EX', 60);
   }
 
   /**
@@ -3069,6 +3238,7 @@ export class OpsService {
     const email = input.email.trim().toLowerCase();
     const otpKey = `ops:login-otp:${hashOpaqueToken(email)}`;
     const attemptKey = `ops:login-otp-attempts:${hashOpaqueToken(email)}`;
+    const failKey = `ops:login-otp-fails:${hashOpaqueToken(email)}`;
 
     const stored = await this.fastify.redis.get(otpKey);
     if (!stored) {
@@ -3097,11 +3267,9 @@ export class OpsService {
     }
     const incomingHash = hashOpaqueToken(normalizedOtp);
     if (incomingHash !== storedOtpHash) {
-      const attempts = await this.fastify.redis.incr(attemptKey);
-      if (attempts === 1) {
-        await this.fastify.redis.expire(attemptKey, getLoginOtpTtlSeconds());
-      }
-      if (attempts >= OPS_LOGIN_OTP_MAX_ATTEMPTS) {
+      const attempts = await countInWindow(this.fastify.redis, attemptKey, getLoginOtpTtlSeconds());
+      const failures = await countInWindow(this.fastify.redis, failKey, OPS_LOGIN_OTP_FAILURE_WINDOW_SECONDS);
+      if (attempts >= OPS_LOGIN_OTP_MAX_ATTEMPTS || failures >= OPS_LOGIN_OTP_MAX_FAILURES) {
         await this.fastify.redis.del(otpKey, attemptKey);
       }
       // Audit the failed OTP attempt against the ops user id extracted from the stored token
@@ -3127,7 +3295,18 @@ export class OpsService {
 
     // Taken in one step, so two requests cannot both use the code. Also refuses a code that wrong
     // attempts, or a newer code, replaced since it was read above.
-    const remainingMs = Number(await this.fastify.redis.eval(TAKE_LOGIN_OTP_SCRIPT, 1, otpKey, stored));
+    const remainingMs = Number(
+      await this.fastify.redis.eval(
+        TAKE_LOGIN_OTP_SCRIPT,
+        3,
+        otpKey,
+        attemptKey,
+        failKey,
+        stored,
+        OPS_LOGIN_OTP_MAX_ATTEMPTS,
+        OPS_LOGIN_OTP_MAX_FAILURES
+      )
+    );
     if (!(remainingMs > 0)) {
       throw new AppError(ERROR_CODES.INVALID_CREDENTIALS, 'Invalid or expired login OTP', 401, {
         kind: 'auth',
@@ -3137,7 +3316,7 @@ export class OpsService {
 
     try {
       const session = await this.createBrowserSession(opsUserId, input);
-      await this.fastify.redis.del(attemptKey).catch((error: unknown) => {
+      await this.fastify.redis.del(attemptKey, failKey).catch((error: unknown) => {
         // Expires by itself.
         this.fastify.log.warn({ err: error }, 'Could not clear the ops login attempt counter');
       });
@@ -3228,6 +3407,21 @@ export class OpsService {
       permissions,
       expiresAt: new Date(Date.now() + sessionTtl * 1000).toISOString()
     };
+  }
+
+  /** Signs an operator out everywhere. */
+  private async deleteBrowserSessions(opsUserId: string): Promise<void> {
+    const redis = this.fastify.redis;
+    let cursor = '0';
+    do {
+      const [nextCursor, keys] = await redis.scan(cursor, 'MATCH', `${OPS_BROWSER_SESSION_REDIS_PREFIX}*`, 'COUNT', 500);
+      for (const key of keys) {
+        if ((await redis.get(key))?.includes(opsUserId)) {
+          await redis.del(key);
+        }
+      }
+      cursor = nextCursor;
+    } while (cursor !== '0');
   }
 
   /**

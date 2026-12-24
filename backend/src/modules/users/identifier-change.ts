@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { normalisePhone } from '@common/rate-limit/phone-number';
 
 /**
  * Verified change of an account's login identifiers (email / phone).
@@ -85,7 +86,7 @@ export function normalizeEmail(value: string): string {
 }
 
 export function normalizePhone(value: string): string {
-  return value.trim();
+  return normalisePhone(value);
 }
 
 /** `jonathan@example.com` → `jo••••••@example.com`; never reveals the full value. */

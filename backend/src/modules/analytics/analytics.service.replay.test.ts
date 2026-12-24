@@ -165,6 +165,15 @@ describe('inbox replay', () => {
     await expect(verifyAuditChain(h.audit.prisma, REPLAY_AUDIT_CHAIN)).resolves.toMatchObject({ valid: true });
   });
 
+  it.each(['', '0'])('keeps earlier audit entries when the retention is "%s" (N6-7)', async (days) => {
+    vi.stubEnv('REPLAY_AUDIT_RETENTION_DAYS', days);
+    const h = createHarness();
+    await h.service.replayInboxFailure({ ...inboxReplay, dryRun: true });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await h.service.replayInboxFailure(inboxReplay);
+    expect(h.decisions()).toEqual(['dry-run', 'enqueued']);
+  });
+
   it('leaves the event FAILED and enqueues nothing when its audit record cannot be written', async () => {
     const h = createHarness();
     await h.service.replayInboxFailure({ ...inboxReplay, dryRun: true });

@@ -151,7 +151,18 @@ describe('OrdersService admin ship enqueue', () => {
     ['owed', { refundOwedPaise: 10000, refundPendingAmountPaise: 0 }, false],
     ['with the provider', { refundOwedPaise: 0, refundPendingAmountPaise: 10000 }, false],
     ['the rest is owed after a part refund', { refundedAmountPaise: 4000, refundOwedPaise: 6000 }, false],
-    ['only partly owed', { refundOwedPaise: 9999, refundPendingAmountPaise: 0 }, true]
+    ['only partly owed', { refundOwedPaise: 9999, refundPendingAmountPaise: 0 }, true],
+    ['partly paid out', { status: PaymentStatus.PARTIALLY_REFUNDED, refundedAmountPaise: 4000, refundOwedPaise: 0 }, true],
+    [
+      'partly paid out, with the rest owed',
+      { status: PaymentStatus.PARTIALLY_REFUNDED, refundedAmountPaise: 4000, refundOwedPaise: 6000 },
+      false
+    ],
+    [
+      'partly paid out, with the rest at the provider',
+      { status: PaymentStatus.PARTIALLY_REFUNDED, refundedAmountPaise: 4000, refundOwedPaise: 0, refundPendingAmountPaise: 6000 },
+      false
+    ]
   ])('a full refund that is %s decides whether the order can ship', async (_label, refund, canShip) => {
     const shippingAdd = vi.fn().mockResolvedValue(undefined);
     const order = buildOrder({
@@ -207,5 +218,79 @@ describe('OrdersService admin ship enqueue', () => {
       message: 'Shipment booking is in progress.'
     });
     expect(shippingAdd).not.toHaveBeenCalled();
+  });
+
+  describe('after the courier refused the booking for good', () => {
+    const intent = (meta: Record<string, unknown>) => ({
+      id: 'ship_intent',
+      provider: 'SHIPROCKET',
+      status: 'PENDING',
+      awbNumber: null,
+      webhookPayload: {
+        bookingIntent: {
+          clientReference: 'ORD-2026-00001-R1',
+          startedAt: '2026-01-01T00:00:00.000Z',
+          sweepRequeues: 3,
+          contentKey: 'k',
+          ...meta
+        }
+      }
+    });
+    /** Holds the shipment row, so a press reads what the press before it wrote. */
+    const harness = (shipment: ReturnType<typeof intent>, order: Record<string, unknown> = {}) => {
+      const row = structuredClone(shipment) as Record<string, unknown>;
+      const jobs: unknown[] = [];
+      let previous: Promise<unknown> = Promise.resolve();
+      const client = {
+        $queryRaw: async () => [],
+        storeSettings: { findUnique: async () => ({ pickupPincode: '500001' }) },
+        order: {
+          findUnique: async () => ({ ...buildOrder(order), shipment: structuredClone(row) }),
+          update: vi.fn(async (_args: { data: Record<string, unknown> }) => undefined)
+        },
+        shipment: {
+          findUnique: async () => structuredClone(row),
+          updateMany: async ({ data }: { data: Record<string, unknown> }) => {
+            Object.assign(row, structuredClone(data));
+            return { count: 1 };
+          }
+        },
+        outboxMessage: { create: async ({ data }: { data: unknown }) => jobs.push(data) },
+        // One after the other, as the order's row lock makes them.
+        $transaction: (fn: (tx: unknown) => Promise<unknown>) => {
+          const result = previous.then(() => fn(client));
+          previous = result.catch(() => undefined);
+          return result;
+        }
+      };
+      const service = new OrdersService({ prisma: client, queues: {}, log: { error: vi.fn() } } as unknown as FastifyInstance);
+      return { service, row, jobs, client };
+    };
+
+    it('books again under the same reference, once however often it is pressed', async () => {
+      const { service, row, jobs, client } = harness(intent({ refusedAt: '2026-01-01T01:00:00.000Z' }));
+      const presses = await Promise.allSettled([service.adminShipOrder('order_1'), service.adminShipOrder('order_1')]);
+      expect(presses.map((press) => press.status).sort()).toEqual(['fulfilled', 'rejected']);
+      await expect(service.adminShipOrder('order_1')).rejects.toMatchObject({ message: 'Shipment booking is in progress.' });
+
+      // No job id: the queue would drop one it still remembers.
+      expect(jobs).toEqual([{ queueName: 'shipping', jobName: 'create-shipment', payload: { orderId: 'order_1' } }]);
+      const { bookingIntent } = row.webhookPayload as { bookingIntent: Record<string, unknown> };
+      expect(bookingIntent).toMatchObject({ clientReference: 'ORD-2026-00001-R1', contentKey: 'k', sweepRequeues: 0 });
+      expect(bookingIntent.refusedAt).toBeUndefined();
+      expect(Date.parse(bookingIntent.startedAt as string)).toBeGreaterThan(Date.parse('2026-01-01T00:00:00.000Z'));
+      // The page would otherwise show the old refusal as the answer to this press.
+      expect(client.order.update.mock.calls[0]?.[0].data).toEqual({ shipmentBookingError: null, shipmentBookingFailedAt: null });
+    });
+
+    it('stays blocked while the outcome is unknown, and for an order that must not be shipped', async () => {
+      const unknown = harness(intent({}));
+      await expect(unknown.service.adminShipOrder('order_1')).rejects.toMatchObject({ message: 'Shipment booking is in progress.' });
+      const unpaid = harness(intent({ refusedAt: '2026-01-01T01:00:00.000Z' }), {
+        payment: { ...buildOrder().payment, status: PaymentStatus.CREATED }
+      });
+      await expect(unpaid.service.adminShipOrder('order_1')).rejects.toMatchObject({ statusCode: 422 });
+      expect([...unknown.jobs, ...unpaid.jobs]).toEqual([]);
+    });
   });
 });

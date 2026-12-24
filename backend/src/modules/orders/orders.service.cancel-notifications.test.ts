@@ -37,10 +37,21 @@ function buildSerializedOrderSource(overrides?: Partial<Record<string, unknown>>
   };
 }
 
+const orderCancelledRow = {
+  queueName: 'notifications',
+  jobName: 'send-primary',
+  payload: {
+    email: 'customer@example.com',
+    phone: '9999999999',
+    template: 'OrderCancelled',
+    data: { orderId: 'order_1', orderNumber: 'ORD-2026-00001' }
+  },
+  jobId: 'notifications-primary-order_1-OrderCancelled'
+};
+
 describe('OrdersService cancellation notification enqueue', () => {
   it('enqueues OrderCancelled primary notification for customer cancellation', async () => {
-    const notificationsAdd = vi.fn().mockResolvedValue(undefined);
-    const orderProcessingAdd = vi.fn().mockResolvedValue(undefined);
+    const outboxCreate = vi.fn().mockResolvedValue(undefined);
     const tx = {
       $queryRaw: vi.fn().mockResolvedValue([]),
       order: {
@@ -63,27 +74,17 @@ describe('OrdersService cancellation notification enqueue', () => {
           .fn()
           .mockResolvedValue({ quantity: 5, lowStockThreshold: 0, lowStockAlerted: false })
       },
-      inventoryAdjustment: { create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
+      inventoryAdjustment: { findUnique: async () => null, create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
       couponUsage: {
         findMany: vi.fn().mockResolvedValue([]),
         delete: vi.fn().mockResolvedValue(undefined)
-      }
+      },
+      outboxMessage: { create: outboxCreate }
     };
 
     const fastify = {
       prisma: {
-        $transaction: vi.fn(async (fn: (trx: typeof tx) => Promise<unknown>) => fn(tx)),
-        order: {
-          findUnique: vi.fn().mockResolvedValue({ orderNumber: 'ORD-2026-00001' })
-        }
-      },
-      queues: {
-        notifications: {
-          add: notificationsAdd
-        },
-        orderProcessing: {
-          add: orderProcessingAdd
-        }
+        $transaction: vi.fn(async (fn: (trx: typeof tx) => Promise<unknown>) => fn(tx))
       },
       log: {
         error: vi.fn()
@@ -93,23 +94,11 @@ describe('OrdersService cancellation notification enqueue', () => {
     const service = new OrdersService(fastify);
     await service.cancelMyOrder('user_1', 'order_1');
 
-    expect(notificationsAdd).toHaveBeenCalledWith(
-      'send-primary',
-      expect.objectContaining({
-        email: 'customer@example.com',
-        phone: '9999999999',
-        template: 'OrderCancelled',
-        data: { orderId: 'order_1', orderNumber: 'ORD-2026-00001' }
-      }),
-      expect.objectContaining({
-        jobId: 'notifications-primary-order_1-OrderCancelled'
-      })
-    );
-    expect(orderProcessingAdd).not.toHaveBeenCalled();
+    expect(outboxCreate).toHaveBeenCalledExactlyOnceWith({ data: orderCancelledRow });
   });
 
   it('does not restore inventory when cancelling COD order before worker side effects complete', async () => {
-    const notificationsAdd = vi.fn().mockResolvedValue(undefined);
+    const outboxCreate = vi.fn().mockResolvedValue(undefined);
     const tx = {
       $queryRaw: vi.fn().mockResolvedValue([]),
       order: {
@@ -134,21 +123,17 @@ describe('OrdersService cancellation notification enqueue', () => {
           .fn()
           .mockResolvedValue({ quantity: 5, lowStockThreshold: 0, lowStockAlerted: false })
       },
-      inventoryAdjustment: { create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
+      inventoryAdjustment: { findUnique: async () => null, create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
       couponUsage: {
         findMany: vi.fn().mockResolvedValue([]),
         delete: vi.fn().mockResolvedValue(undefined)
-      }
+      },
+      outboxMessage: { create: outboxCreate }
     };
 
     const fastify = {
       prisma: {
         $transaction: vi.fn(async (fn: (trx: typeof tx) => Promise<unknown>) => fn(tx))
-      },
-      queues: {
-        notifications: { add: notificationsAdd },
-        orderProcessing: { add: vi.fn() },
-        shipping: { add: vi.fn() }
       },
       log: { error: vi.fn() }
     } as unknown as FastifyInstance;
@@ -160,9 +145,7 @@ describe('OrdersService cancellation notification enqueue', () => {
   });
 
   it('enqueues OrderCancelled notifications and refund job for admin refund path', async () => {
-    const notificationsAdd = vi.fn().mockResolvedValue(undefined);
-    const orderProcessingAdd = vi.fn().mockResolvedValue(undefined);
-    const refundsAdd = vi.fn().mockResolvedValue(undefined);
+    const outboxCreate = vi.fn().mockResolvedValue(undefined);
     const tx = {
       $queryRaw: vi.fn().mockResolvedValue([]),
       order: {
@@ -216,30 +199,17 @@ describe('OrdersService cancellation notification enqueue', () => {
           .fn()
           .mockResolvedValue({ quantity: 5, lowStockThreshold: 0, lowStockAlerted: false })
       },
-      inventoryAdjustment: { create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
+      inventoryAdjustment: { findUnique: async () => null, create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
       couponUsage: {
         findMany: vi.fn().mockResolvedValue([]),
         delete: vi.fn().mockResolvedValue(undefined)
-      }
+      },
+      outboxMessage: { create: outboxCreate }
     };
 
     const fastify = {
       prisma: {
-        $transaction: vi.fn(async (fn: (trx: typeof tx) => Promise<unknown>) => fn(tx)),
-        order: {
-          findUnique: vi.fn().mockResolvedValue({ orderNumber: 'ORD-2026-00001' })
-        }
-      },
-      queues: {
-        notifications: {
-          add: notificationsAdd
-        },
-        refunds: {
-          add: refundsAdd
-        },
-        orderProcessing: {
-          add: orderProcessingAdd
-        }
+        $transaction: vi.fn(async (fn: (trx: typeof tx) => Promise<unknown>) => fn(tx))
       },
       log: {
         error: vi.fn()
@@ -252,29 +222,16 @@ describe('OrdersService cancellation notification enqueue', () => {
     };
     const result = await service.adminCancelOrder('order_1');
 
-    expect(notificationsAdd).toHaveBeenCalledWith(
-      'send-primary',
-      expect.objectContaining({
-        email: 'customer@example.com',
-        phone: '9999999999',
-        template: 'OrderCancelled',
-        data: { orderId: 'order_1', orderNumber: 'ORD-2026-00001' }
-      }),
-      expect.objectContaining({
-        jobId: 'notifications-primary-order_1-OrderCancelled'
-      })
-    );
-    expect(orderProcessingAdd).not.toHaveBeenCalled();
-    expect(refundsAdd).toHaveBeenCalledWith(
-      'initiate-razorpay-refund',
-      expect.objectContaining({
-        orderId: 'order_1',
-        reason: 'Order cancelled and refunded by admin'
-      }),
-      expect.objectContaining({
+    expect(outboxCreate).toHaveBeenCalledTimes(2);
+    expect(outboxCreate).toHaveBeenCalledWith({ data: orderCancelledRow });
+    expect(outboxCreate).toHaveBeenCalledWith({
+      data: {
+        queueName: 'refunds',
+        jobName: 'initiate-razorpay-refund',
+        payload: expect.objectContaining({ orderId: 'order_1', reason: 'Order cancelled and refunded by admin' }),
         jobId: 'initiate-razorpay-refund-order_1-full-cancelled'
-      })
-    );
+      }
+    });
     expect(result).toEqual(
       expect.objectContaining({
         status: OrderStatus.CANCELLED,

@@ -84,6 +84,8 @@ export default function AccountSettingsPage() {
     },
   });
 
+  const lastNameEdited = profileForm.formState.dirtyFields.lastName;
+
   const emailForm = useForm<EmailFormData>({
     resolver: zodResolver(emailSchema),
     defaultValues: { email: "" },
@@ -108,7 +110,8 @@ export default function AccountSettingsPage() {
     try {
       const updated = await updateMyProfile(accessToken, {
         firstName: values.firstName,
-        ...(values.lastName ? { lastName: values.lastName } : {}),
+        // Only when it was edited: an empty field may just mean the profile could not be loaded.
+        ...(lastNameEdited ? { lastName: values.lastName ?? "" } : {}),
       });
       setSession(accessToken, updated);
       toast.success("Profile updated");
@@ -144,7 +147,7 @@ export default function AccountSettingsPage() {
     if (accessToken) setSession(accessToken, updated);
     toast.success("Updated. Please sign in again with your new details.");
     setTimeout(() => {
-      window.location.href = "/login";
+      window.location.href = "/login?changed=success";
     }, 1500);
   };
 
@@ -168,15 +171,21 @@ export default function AccountSettingsPage() {
         title="Profile"
         description="Your name as it appears on orders."
       >
-        <form onSubmit={profileForm.handleSubmit(onProfileSubmit)} className="grid gap-4">
+        <form method="post" onSubmit={profileForm.handleSubmit(onProfileSubmit)} className="grid gap-4">
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="grid gap-1.5">
               <label className="text-xs font-bold text-[#23403d]" htmlFor="profile-first-name">
                 First Name
               </label>
-              <input id="profile-first-name" {...profileForm.register("firstName")} className={inputClass} />
+              <input
+                id="profile-first-name"
+                aria-invalid={profileErrors.firstName ? true : undefined}
+                aria-describedby={profileErrors.firstName ? "profile-first-name-error" : undefined}
+                {...profileForm.register("firstName")}
+                className={inputClass}
+              />
               {profileErrors.firstName && (
-                <p className="text-xs text-destructive">{profileErrors.firstName.message}</p>
+                <p id="profile-first-name-error" className="text-xs text-destructive">{profileErrors.firstName.message}</p>
               )}
             </div>
             <div className="grid gap-1.5">
@@ -229,7 +238,7 @@ export default function AccountSettingsPage() {
             </Button>
           </div>
         ) : (
-          <form onSubmit={emailForm.handleSubmit(onEmailSubmit)} className="grid gap-3">
+          <form method="post" onSubmit={emailForm.handleSubmit(onEmailSubmit)} className="grid gap-3">
             {!currentEmail && (
               <p className="text-sm text-[#767676]">
                 No email on your account yet. Add one so you can recover access if you lose your
@@ -244,10 +253,12 @@ export default function AccountSettingsPage() {
                 id="settings-email"
                 type="email"
                 autoComplete="email"
+                aria-invalid={emailErrors.email ? true : undefined}
+                aria-describedby={emailErrors.email ? "settings-email-error" : undefined}
                 {...emailForm.register("email")}
                 className={inputClass}
               />
-              {emailErrors.email && <p className="text-xs text-destructive">{emailErrors.email.message}</p>}
+              {emailErrors.email && <p id="settings-email-error" className="text-xs text-destructive">{emailErrors.email.message}</p>}
             </div>
             <div className="flex gap-2">
               <Button type="submit" size="sm" className="bg-[#23403d] hover:bg-[#1a302e]">
@@ -302,7 +313,7 @@ export default function AccountSettingsPage() {
             </div>
           </div>
         ) : (
-          <form onSubmit={phoneForm.handleSubmit(onPhoneSubmit)} className="grid gap-3">
+          <form method="post" onSubmit={phoneForm.handleSubmit(onPhoneSubmit)} className="grid gap-3">
             {!currentPhone && (
               <p className="text-sm text-[#767676]">
                 No mobile number on your account yet. Add one to enable OTP sign-in and receive
@@ -319,10 +330,12 @@ export default function AccountSettingsPage() {
                 inputMode="tel"
                 placeholder="10-digit mobile number"
                 maxLength={16}
+                aria-invalid={phoneErrors.phone ? true : undefined}
+                aria-describedby={phoneErrors.phone ? "settings-phone-error" : undefined}
                 {...phoneForm.register("phone")}
                 className={inputClass}
               />
-              {phoneErrors.phone && <p className="text-xs text-destructive">{phoneErrors.phone.message}</p>}
+              {phoneErrors.phone && <p id="settings-phone-error" className="text-xs text-destructive">{phoneErrors.phone.message}</p>}
             </div>
             <div className="flex gap-2">
               <Button type="submit" size="sm" className="bg-[#23403d] hover:bg-[#1a302e]" disabled={phoneBusy}>

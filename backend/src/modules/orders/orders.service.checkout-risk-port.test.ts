@@ -1,4 +1,3 @@
-import { PaymentProvider } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
 import { OrdersService } from './orders.service';
 
@@ -12,20 +11,13 @@ describe('OrdersService CheckoutRiskAssessmentPort injection', () => {
       paymentMode: 'PREPAID',
       status: 'PENDING_PAYMENT'
     });
-    const upsert = vi.fn().mockResolvedValue({
-      id: 'pay_1',
-      provider: PaymentProvider.RAZORPAY,
-      providerOrderId: 'rzp_ord_test',
-      amount: 5000,
-      currency: 'INR'
-    });
     const outboxCreate = vi.fn().mockResolvedValue({});
 
     const fastify = {
       checkoutRisk: { assertInitiatePaymentAllowed },
       prisma: {
         order: { findFirst },
-        payment: { upsert },
+        payment: { create: vi.fn().mockResolvedValue({}) },
         outboxMessage: { create: outboxCreate }
       },
       log: { info: vi.fn(), error: vi.fn(), warn: vi.fn() }

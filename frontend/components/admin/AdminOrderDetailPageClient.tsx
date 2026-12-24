@@ -88,13 +88,14 @@ export function AdminOrderDetailPageClient({ orderId }: { orderId: string }) {
 
   return (
     <ConsolePage>
-      <AdminOrderDetailHeader order={order} onChanged={refreshAll} />
+      {/* Only the order: a restarted fulfilment panel would forget the booking it is waiting for. */}
+      <AdminOrderDetailHeader order={order} onChanged={() => void reload()} />
       <AdminOrderRefundOwedNotice order={order} onUpdated={refreshAll} />
 
       <div className="grid min-w-0 grid-cols-1 gap-5 sm:gap-6 lg:grid-cols-3">
         <div className="grid min-w-0 grid-cols-1 content-start gap-5 sm:gap-6 lg:col-span-2">
           <AdminOrderFulfillmentPanel key={`fulfil-${refreshKey}`} initialOrderId={orderId} hideOrderPicker />
-          <AdminOrderItemsPanel orderId={orderId} onUpdated={refreshAll} />
+          <AdminOrderItemsPanel key={`items-${refreshKey}`} orderId={orderId} onUpdated={refreshAll} />
           <AdminOrderReturnRequestsPanel orderId={orderId} />
         </div>
         <div className="grid min-w-0 grid-cols-1 content-start gap-5 sm:gap-6">

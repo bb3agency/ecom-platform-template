@@ -1,5 +1,4 @@
 import { apiClient } from "@/lib/api";
-import { getApiErrorMessageWithHint } from "@/lib/error-messages";
 import { normalizeOtpCodeInput } from "@/lib/otp-code";
 
 export interface SendOpsSetupOtpInput {
@@ -39,4 +38,4 @@ export async function consumeOpsInvite(input: ConsumeOpsInviteInput) {
   });
 }
 
-export { getApiErrorMessageWithHint as getOpsSetupErrorMessage };
+export { getInviteSetupErrorMessage as getOpsSetupErrorMessage } from "@/lib/error-messages";

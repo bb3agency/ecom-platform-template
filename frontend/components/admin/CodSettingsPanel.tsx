@@ -1,12 +1,15 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRefetchKey } from "@/hooks/use-refetch-key";
+import { SettingsLoadError } from "@/components/admin/SettingsLoadError";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
 import { useAdminDelivery } from "@/contexts/admin-delivery-context";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { createIdempotencyKey } from "@/lib/idempotency";
+import { changedFields } from "@/lib/admin-changed-fields";
+import { parseStockInteger } from "@/lib/inventory-status";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { toast } from "@/lib/toast";
 import { Notice } from "@/components/ui/console";
@@ -21,6 +24,17 @@ interface CodSettings {
   returnsEnabled?: boolean;
 }
 
+/** The values this form edits, as the server holds them. */
+function savedValues(settings: CodSettings) {
+  return {
+    isCodEnabled: settings.isCodEnabled,
+    cancellationWindowHours: settings.cancellationWindowHours,
+    mobileOtpSignupEnabled: settings.mobileOtpSignupEnabled ?? false,
+    reviewsEnabled: settings.reviewsEnabled ?? false,
+    returnsEnabled: settings.returnsEnabled ?? true,
+  };
+}
+
 export function CodSettingsPanel() {
   const api = useAuthenticatedApi();
   const { adminUser } = useAdminAuth();
@@ -32,7 +46,7 @@ export function CodSettingsPanel() {
 
   const [settings, setSettings] = useState<CodSettings | null>(null);
   const [isCodEnabled, setIsCodEnabled] = useState(true);
-  const [cancellationWindowHours, setCancellationWindowHours] = useState(24);
+  const [cancellationWindowHours, setCancellationWindowHours] = useState("24");
   const [mobileOtpSignupEnabled, setMobileOtpSignupEnabled] = useState(false);
   const [reviewsEnabled, setReviewsEnabled] = useState(false);
   const [returnsEnabled, setReturnsEnabled] = useState(true);
@@ -47,21 +61,34 @@ export function CodSettingsPanel() {
     if (success) toast.success(success);
   }, [success]);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  /** Set by typing, cleared by saving: a reload must not replace unsaved input. */
+  const edited = useRef(false);
+
+  const showSaved = useCallback((result: CodSettings) => {
+    const values = savedValues(result);
+    setSettings(result);
+    setIsCodEnabled(values.isCodEnabled);
+    setCancellationWindowHours(String(values.cancellationWindowHours));
+    setMobileOtpSignupEnabled(values.mobileOtpSignupEnabled);
+    setReviewsEnabled(values.reviewsEnabled);
+    setReturnsEnabled(values.returnsEnabled);
+  }, []);
+
+  function retryLoad() {
+    setError(null);
+    setLoadAttempt((attempt) => attempt + 1);
+  }
 
   useEffect(() => {
     let cancelled = false;
     async function load() {
       try {
         const result = await api<CodSettings>("/admin/settings/cod");
-        if (cancelled) {
+        if (cancelled || edited.current) {
           return;
         }
-        setSettings(result);
-        setIsCodEnabled(result.isCodEnabled);
-        setCancellationWindowHours(result.cancellationWindowHours);
-        setMobileOtpSignupEnabled(result.mobileOtpSignupEnabled ?? false);
-        setReviewsEnabled(result.reviewsEnabled ?? false);
-        setReturnsEnabled(result.returnsEnabled ?? true);
+        showSaved(result);
       } catch (err) {
         if (!cancelled) {
           setError(getApiErrorMessage(err));
@@ -72,30 +99,38 @@ export function CodSettingsPanel() {
     return () => {
       cancelled = true;
     };
-  }, [api, refetchKey]);
+  }, [api, refetchKey, loadAttempt, showSaved]);
 
   const onSave = async () => {
-    if (!canWrite) return;
+    if (!canWrite || !settings) return;
+    const hours = parseStockInteger(cancellationWindowHours, { label: "Cancellation window", min: 1 });
+    if (!hours.ok) {
+      toast.error(hours.message);
+      return;
+    }
+    const payload = changedFields(savedValues(settings), {
+      isCodEnabled,
+      cancellationWindowHours: hours.value,
+      mobileOtpSignupEnabled,
+      reviewsEnabled,
+      returnsEnabled,
+    });
+    if (Object.keys(payload).length === 0) {
+      edited.current = false;
+      toast.info("No changes to save.");
+      return;
+    }
     try {
       setIsSubmitting(true);
       setError(null);
       setSuccess(null);
-      const payload = {
-        isCodEnabled,
-        cancellationWindowHours,
-        mobileOtpSignupEnabled,
-        reviewsEnabled,
-        returnsEnabled,
-      };
       const updated = await api<CodSettings>("/admin/settings/cod", {
         method: "PATCH",
         idempotencyKey: createIdempotencyKey(),
         body: JSON.stringify(payload),
       });
-      setSettings(updated);
-      setMobileOtpSignupEnabled(updated.mobileOtpSignupEnabled ?? false);
-      setReviewsEnabled(updated.reviewsEnabled ?? false);
-      setReturnsEnabled(updated.returnsEnabled ?? true);
+      edited.current = false;
+      showSaved(updated);
       setSuccess("Settings updated successfully.");
       setTimeout(() => setSuccess(null), 4000);
     } catch (err) {
@@ -120,15 +155,21 @@ export function CodSettingsPanel() {
         </p>
       </div>
 
-      {!settings && !error ? (
+      {!settings && error ? (
+        <SettingsLoadError message={error} onRetry={retryLoad} />
+      ) : !settings ? (
         <div className="space-y-4">
           <div className="h-40 animate-pulse rounded-lg bg-muted/60" />
         </div>
       ) : (
-        <form onSubmit={(e) => { e.preventDefault(); void onSave(); }} className="space-y-6">
+        <form
+          onChange={() => { edited.current = true; }}
+          onSubmit={(e) => { e.preventDefault(); void onSave(); }}
+          className="space-y-6"
+        >
           
           {/* Fail-case warnings */}
-          {deliveryEnabled && isCodEnabled && !settings?.sellerState?.trim() && (
+          {deliveryEnabled && isCodEnabled && !settings.sellerState?.trim() && (
             <div className="flex min-w-0 items-start gap-2.5 rounded-lg border border-warning-soft bg-warning-soft p-3.5 text-xs text-warning overflow-hidden">
               <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden />
               <span>
@@ -191,7 +232,7 @@ export function CodSettingsPanel() {
                     placeholder="24"
                     className={`${inputClass} pr-14`}
                     value={cancellationWindowHours}
-                    onChange={(event) => setCancellationWindowHours(Number(event.target.value || 1))}
+                    onChange={(event) => setCancellationWindowHours(event.target.value)}
                   />
                   <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-medium text-muted-foreground pointer-events-none">
                     hours
@@ -210,7 +251,7 @@ export function CodSettingsPanel() {
                   Seller Operating State
                 </div>
                 <div className="rounded-lg border border-border bg-muted/40 px-3.5 py-2 text-sm text-foreground">
-                  {settings?.sellerState?.trim() || "Not set"}
+                  {settings.sellerState?.trim() || "Not set"}
                 </div>
                 <span className="text-xs text-muted-foreground/80">
                   Edit in Admin → Settings → Store Profile (Tax &amp; Compliance section).
@@ -235,12 +276,13 @@ export function CodSettingsPanel() {
               />
               <div className="space-y-0.5 min-w-0">
                 <span className="text-sm font-medium text-foreground">
-                  Allow Sign-up with Mobile Number (WhatsApp OTP)
+                  Allow Sign-up with Mobile Number
                 </span>
                 <p className="text-xs text-muted-foreground">
                   When enabled, customers see a &quot;Sign up with Mobile&quot; tab on the
-                  registration page. OTP is sent via WhatsApp. Disabled by default — enable
-                  only if WhatsApp messaging is configured.
+                  registration page. The code goes out on the channels chosen for customer codes
+                  under Notifications. Disabled by default — enable only if SMS or WhatsApp
+                  messaging is configured.
                 </p>
               </div>
             </label>

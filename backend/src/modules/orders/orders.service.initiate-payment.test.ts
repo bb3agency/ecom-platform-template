@@ -66,7 +66,7 @@ describe('OrdersService initiatePayment guards', () => {
   });
 
   it('returns 502 and logs when Razorpay createOrder fails', async () => {
-    const paymentUpsert = vi.fn();
+    const paymentCreate = vi.fn();
     const logError = vi.fn();
     const service = new OrdersService({
       log: { error: logError },
@@ -81,7 +81,7 @@ describe('OrdersService initiatePayment guards', () => {
             total: 10_000
           })
         },
-        payment: { upsert: paymentUpsert }
+        payment: { create: paymentCreate }
       },
       checkoutRisk: {
         assertInitiatePaymentAllowed: vi.fn().mockResolvedValue(undefined)
@@ -104,6 +104,6 @@ describe('OrdersService initiatePayment guards', () => {
     });
 
     expect(logError).toHaveBeenCalled();
-    expect(paymentUpsert).not.toHaveBeenCalled();
+    expect(paymentCreate).not.toHaveBeenCalled();
   });
 });

@@ -21,6 +21,8 @@ import { notifyAdminDataChanged } from "@/lib/admin-data-refresh";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 
 const EDITABLE_STATUSES = new Set(["PENDING_PAYMENT", "CONFIRMED"]);
+/** The server refuses item changes once money was received. */
+const PAID_STATUSES = new Set(["CAPTURED", "PARTIALLY_REFUNDED", "REFUNDED"]);
 
 interface AdminOrderItemsPanelProps {
   orderId: string;
@@ -36,21 +38,16 @@ export function AdminOrderItemsPanel({ orderId, onUpdated }: AdminOrderItemsPane
   const [quantities, setQuantities] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [saveAction] = useState(createRetryableAction);
 
-  // Surface transient error/success as global toast popups instead of large in-panel banners.
-  useEffect(() => {
-    if (error) toast.error(error);
-  }, [error]);
+  // Surface transient success as a global toast popup instead of a large in-panel banner.
   useEffect(() => {
     if (success) toast.success(success);
   }, [success]);
 
   const load = useCallback(async () => {
     setLoading(true);
-    setError(null);
     try {
       const detail = await api<AdminOrderDetailFull>(`/admin/orders/${orderId}`);
       const normalized = {
@@ -64,7 +61,7 @@ export function AdminOrderItemsPanel({ orderId, onUpdated }: AdminOrderItemsPane
       }
       setQuantities(next);
     } catch (err) {
-      setError(getApiErrorMessage(err));
+      toast.error(getApiErrorMessage(err));
     } finally {
       setLoading(false);
     }
@@ -75,7 +72,9 @@ export function AdminOrderItemsPanel({ orderId, onUpdated }: AdminOrderItemsPane
   }, [load]);
 
   // Read-only admins still see the items; only editing needs orders:write.
-  const canEditItems = canWrite && order ? EDITABLE_STATUSES.has(order.status) : false;
+  const inEditableStatus = canWrite && order ? EDITABLE_STATUSES.has(order.status) : false;
+  const isPaid = PAID_STATUSES.has(order?.payment?.status ?? "");
+  const canEditItems = inEditableStatus && !isPaid;
 
   async function saveItems() {
     if (!canWrite || !order || !canEditItems) return;
@@ -84,12 +83,11 @@ export function AdminOrderItemsPanel({ orderId, onUpdated }: AdminOrderItemsPane
     if (Object.keys(errors).length > 0) return;
 
     if (updates.length === 0) {
-      setError("Change at least one line item quantity before saving.");
+      toast.error("Change at least one line item quantity before saving.");
       return;
     }
 
     setSaving(true);
-    setError(null);
     setSuccess(null);
     try {
       await saveAction.run({ orderId, updates }, (idempotencyKey) =>
@@ -104,7 +102,7 @@ export function AdminOrderItemsPanel({ orderId, onUpdated }: AdminOrderItemsPane
       onUpdated?.();
       notifyAdminDataChanged(["orders", "dashboard", "payments", "inventory"]);
     } catch (err) {
-      setError(getApiErrorMessage(err));
+      toast.error(getApiErrorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -119,9 +117,11 @@ export function AdminOrderItemsPanel({ orderId, onUpdated }: AdminOrderItemsPane
       description={
         canEditItems
           ? "You can change quantities until the order is being processed."
-          : order
-            ? `${order.items.length} ${order.items.length === 1 ? "item" : "items"}`
-            : undefined
+          : inEditableStatus
+            ? "This order is already paid, so its quantities can't be changed. To correct it, cancel and refund it, then place a new order."
+            : order
+              ? `${order.items.length} ${order.items.length === 1 ? "item" : "items"}`
+              : undefined
       }
       flush
       footer={

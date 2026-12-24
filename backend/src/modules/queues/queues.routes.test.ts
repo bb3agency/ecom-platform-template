@@ -63,5 +63,37 @@ describe('registerQueuesRoutes', () => {
 
     await app.close();
   });
+
+  it('lists a job that gave up with the number of its order', async () => {
+    const app = Fastify();
+    app.decorate('redis', { get: vi.fn().mockResolvedValue(null) } as never);
+    const findMany = vi.fn().mockResolvedValue([{ id: 'order-1', orderNumber: 'ORD-1001' }]);
+    app.decorate('prisma', { order: { findMany } } as never);
+    const entry = (jobId: string, originalData: object) => ({
+      id: jobId,
+      data: { sourceQueue: 'gone', jobName: 'create-shipment', jobId, errorMessage: 'No courier', failedAt: '2026-12-22T10:00:00.000Z', originalData }
+    });
+    const deadLetter = {
+      name: 'dead-letter',
+      getJobCounts: vi.fn().mockResolvedValue({ completed: 3 }),
+      getJobs: vi.fn().mockResolvedValue([
+        entry('a', { orderId: 'order-1' }),
+        entry('b', { orderId: 'order-1' }),
+        entry('c', {})
+      ])
+    };
+    Object.setPrototypeOf(deadLetter, Queue.prototype);
+    app.decorate('queues', { deadLetter } as never);
+    await registerQueuesRoutes(app);
+
+    const response = await app.inject({ method: 'GET', url: '/api/v1/ops/queues/dlq/entries' });
+
+    expect(response.statusCode).toBe(200);
+    const { items } = response.json() as { items: { orderNumber: string | null }[] };
+    expect(items.map((item) => item.orderNumber)).toEqual(['ORD-1001', 'ORD-1001', null]);
+    expect(findMany).toHaveBeenCalledTimes(1);
+    expect(findMany.mock.calls[0]?.[0]).toMatchObject({ where: { id: { in: ['order-1'] } } });
+    await app.close();
+  });
 });
 

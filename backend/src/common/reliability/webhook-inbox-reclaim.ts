@@ -52,7 +52,7 @@ export type WebhookInboxReclaimSummary = {
 
 type ReclaimDeps = {
   prisma: PrismaClient;
-  sendTechnicalFailureAlert: (input: TechnicalFailureAlertInput) => Promise<void>;
+  sendTechnicalFailureAlert: (input: TechnicalFailureAlertInput) => Promise<unknown>;
   config?: WebhookInboxReclaimConfig;
   now?: () => number;
   log?: Record<'info' | 'warn' | 'error', (obj: object, msg: string) => void>;

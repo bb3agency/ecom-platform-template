@@ -1,15 +1,12 @@
 "use client";
 
-import { useState } from "react";
 import { AdminCustomersList } from "@/components/admin/AdminCustomersList";
 import { AdminPageHeader } from "@/components/admin/AdminPageHeader";
-import {
-  allTimeRange,
-  type DateRange,
-} from "@/components/admin/AdminDateRangePicker";
+import { allTimeRange } from "@/components/admin/AdminDateRangePicker";
+import { useAdminDateRange } from "@/hooks/use-admin-date-range";
 
 export default function AdminCustomersPage() {
-  const [range, setRange] = useState<DateRange>(allTimeRange);
+  const [range, setRange] = useAdminDateRange(allTimeRange);
 
   return (
     <div className="flex flex-col gap-6">

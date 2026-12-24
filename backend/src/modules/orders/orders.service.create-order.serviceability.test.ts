@@ -87,6 +87,7 @@ describe('OrdersService createOrder serviceability enforcement', () => {
             pincode: '500001'
           })
         },
+        cart: { findUnique: vi.fn().mockResolvedValue(null) },
         $transaction: transactionSpy.mockRejectedValue(new Error('transaction-failed'))
       },
       log: {
@@ -130,6 +131,7 @@ describe('OrdersService createOrder serviceability enforcement', () => {
     const tx = {
       $executeRaw: vi.fn().mockResolvedValue(undefined),
       $queryRaw: vi.fn().mockResolvedValue([{ nextval: 1n }]),
+      inventory: { findMany: vi.fn().mockResolvedValue([{ variantId: 'variant_1', quantity: 10 }]) },
       // generateUniqueOrderNumber pre-insert check — null = candidate unused
       order: { findUnique: vi.fn().mockResolvedValue(null) },
       cart: {
@@ -170,7 +172,7 @@ describe('OrdersService createOrder serviceability enforcement', () => {
 
     const transactionSpy = vi
       .fn()
-      .mockImplementation(async (fn) => fn(tx));
+      .mockImplementation(async (fn: (client: unknown) => Promise<unknown>) => fn(tx));
 
     const fastify = {
       prisma: {

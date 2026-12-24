@@ -65,6 +65,23 @@ export class CouponsService {
     );
   }
 
+  /** A code stays with the coupon that has it, deleted or not, so a deleted one can be restored. */
+  private async assertCodeIsFree(code: string, exceptCouponId?: string): Promise<void> {
+    const holder = await this.fastify.prisma.coupon.findFirst({
+      where: { code, ...(exceptCouponId ? { id: { not: exceptCouponId } } : {}) }
+    });
+    if (!holder) {
+      return;
+    }
+    throw new AppError(
+      ERROR_CODES.VALIDATION_ERROR,
+      holder.deletedAt
+        ? `Coupon code '${code}' belongs to a deleted coupon. Use another code, or set the status filter to Deleted and restore that coupon.`
+        : `Coupon code '${code}' already exists`,
+      409
+    );
+  }
+
   /**
    * Write the coupon only if it is still the row the caller read, and return the written row.
    * The `updatedAt` match makes the audit entry's `previousState` the true predecessor of
@@ -177,11 +194,14 @@ export class CouponsService {
             ? {
                 isActive: true,
                 deletedAt: null,
+                validFrom: { lte: now },
                 OR: [{ validUntil: null }, { validUntil: { gte: now } }]
               }
-            : query.status === 'deleted'
-              ? { deletedAt: { not: null } }
-              : {})
+            : query.status === 'scheduled'
+              ? { isActive: true, deletedAt: null, validFrom: { gt: now } }
+              : query.status === 'deleted'
+                ? { deletedAt: { not: null } }
+                : {})
     };
 
     const [items, total] = await this.fastify.prisma.$transaction([
@@ -221,17 +241,7 @@ export class CouponsService {
 
     const code = input.code.trim().toUpperCase();
 
-    // Check for existing active coupon with same code
-    const existing = await this.fastify.prisma.coupon.findFirst({
-      where: {
-        code,
-        deletedAt: null
-      }
-    });
-
-    if (existing) {
-      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Coupon code '${code}' already exists`, 409);
-    }
+    await this.assertCodeIsFree(code);
 
     let created: Coupon;
     try {
@@ -299,22 +309,14 @@ export class CouponsService {
 
     // Check for duplicate code if changing code
     if (input.code !== undefined && input.code.trim().toUpperCase() !== existing.code) {
-      const duplicate = await this.fastify.prisma.coupon.findFirst({
-        where: {
-          code: input.code.trim().toUpperCase(),
-          deletedAt: null,
-          id: { not: id }
-        }
-      });
-      if (duplicate) {
-        throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Coupon code '${input.code.trim().toUpperCase()}' already exists`, 409);
-      }
+      await this.assertCodeIsFree(input.code.trim().toUpperCase(), id);
     }
 
     const validFrom = input.validFrom ? this.parseDateOrThrow(input.validFrom, 'validFrom') : undefined;
-    const validUntil = input.validUntil ? this.parseDateOrThrow(input.validUntil, 'validUntil') : undefined;
+    const validUntil =
+      typeof input.validUntil === 'string' ? this.parseDateOrThrow(input.validUntil, 'validUntil') : input.validUntil;
     const resolvedValidFrom = validFrom ?? existing.validFrom;
-    const resolvedValidUntil = validUntil ?? existing.validUntil;
+    const resolvedValidUntil = validUntil === undefined ? existing.validUntil : validUntil;
     if (resolvedValidUntil && resolvedValidUntil < resolvedValidFrom) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, '`validUntil` must be after `validFrom`', 400);
     }
@@ -327,7 +329,9 @@ export class CouponsService {
         ...(input.type !== undefined ? { type: input.type } : {}),
         ...(input.value !== undefined ? { value: Math.floor(input.value) } : {}),
         ...(input.minOrderPaise !== undefined ? { minOrderPaise: Math.floor(input.minOrderPaise) } : {}),
-        ...(input.maxUsesTotal !== undefined ? { maxUsesTotal: Math.floor(input.maxUsesTotal) } : {}),
+        ...(input.maxUsesTotal !== undefined
+          ? { maxUsesTotal: input.maxUsesTotal === null ? null : Math.floor(input.maxUsesTotal) }
+          : {}),
         ...(input.maxUsesPerUser !== undefined
           ? { maxUsesPerUser: input.maxUsesPerUser === null ? null : Math.floor(input.maxUsesPerUser) }
           : {}),
@@ -630,7 +634,9 @@ export class CouponsService {
         ? 'paused'
         : coupon.validUntil && coupon.validUntil < now
           ? 'expired'
-          : 'active';
+          : coupon.validFrom > now
+            ? 'scheduled'
+            : 'active';
 
     return {
       id: coupon.id,
@@ -911,12 +917,7 @@ export class CouponsService {
     this.assertCouponValueWithinTypeBounds(source.type, source.value);
 
     const code = newCode.trim().toUpperCase();
-    const existing = await this.fastify.prisma.coupon.findFirst({
-      where: { code, deletedAt: null }
-    });
-    if (existing) {
-      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Coupon code '${code}' already exists`, 409);
-    }
+    await this.assertCodeIsFree(code);
 
     const validFrom = overrides?.validFrom
       ? this.parseDateOrThrow(overrides.validFrom, 'validFrom')

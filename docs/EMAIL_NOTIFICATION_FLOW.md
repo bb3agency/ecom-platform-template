@@ -60,8 +60,8 @@
 
 ### F. Order Cancelled (`OrderCancelled`)
 - **Trigger:** Admin calls `DELETE /api/v1/admin/orders/{id}/cancel` OR system cancels order
-- **Service:** `orders.service.ts` → `private enqueueOrderCancelledNotifications()`
-- **Enqueue Point:** Line 3055-3065 in `orders.service.ts`
+- **Service:** `orders.service.ts` → `private queueOrderCancelledMessage()` (cancel), `private enqueueOrderCancelledNotifications()` (auto-cancel at payment)
+- **Enqueue Point:** in the same transaction as the cancellation, so both are saved or neither is
 - **Condition:** `if (!email && !phone) return;` (graceful skip if no contact)
 - **Data Passed:** `orderId`
 - **Queue Name:** `notifications` / Job: `send-primary`

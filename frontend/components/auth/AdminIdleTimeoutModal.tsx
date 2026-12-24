@@ -1,13 +1,15 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useAuthStore } from "@/stores/auth";
 import { redirectToAdminLogin } from "@/lib/admin-auth-navigation";
 import { logoutSession } from "@/lib/auth-api";
 import { refreshAccessTokenOnce } from "@/lib/restore-auth-session";
 import { parseAccessTokenClaims } from "@/lib/jwt-utils";
+import { isTransientRequestError } from "@/lib/transient-error";
 import { LogOut, RefreshCw, Timer } from "lucide-react";
 import { useIdleTimeout } from "@/hooks/use-idle-timeout";
+import { useModalFocus } from "@/hooks/use-modal-focus";
 import { useToastStore } from "@/stores/toast";
 import { CssVarBox } from "@/components/ui/CssVarBox";
 
@@ -21,9 +23,11 @@ export function AdminIdleTimeoutModal() {
   const [visible, setVisible] = useState(false);
   const [remainingSec, setRemainingSec] = useState(LOGOUT_COUNTDOWN_SEC);
   const [extending, setExtending] = useState(false);
+  const [extendError, setExtendError] = useState<string | null>(null);
 
   const showWarning = useCallback(() => {
     setRemainingSec(LOGOUT_COUNTDOWN_SEC);
+    setExtendError(null);
     setVisible(true);
   }, []);
   const hideWarning = useCallback(() => setVisible(false), []);
@@ -31,37 +35,16 @@ export function AdminIdleTimeoutModal() {
   const handleLogout = useCallback(() => {
     void (async () => {
       try {
-        await logoutSession(accessToken);
+        await logoutSession(useAuthStore.getState().accessToken);
       } finally {
         useAuthStore.getState().logoutLocalSession();
         redirectToAdminLogin();
       }
     })();
     setVisible(false);
-  }, [accessToken]);
+  }, []);
 
-  const handleExtend = useCallback(async () => {
-    setExtending(true);
-    try {
-      // Single-flight refresh guard (see refreshAccessTokenOnce) — avoids the
-      // single-use-cookie consume race that logs the admin out mid-session.
-      const refreshed = await refreshAccessTokenOnce();
-      const claims = parseAccessTokenClaims(refreshed.accessToken);
-      if (claims?.role === "ADMIN") {
-        setAccessToken(refreshed.accessToken);
-        setVisible(false);
-        useToastStore.getState().push({ variant: "success", message: "Session extended." });
-      } else {
-        handleLogout();
-      }
-    } catch {
-      handleLogout();
-    } finally {
-      setExtending(false);
-    }
-  }, [setAccessToken, handleLogout]);
-
-  useIdleTimeout({
+  const keepSession = useIdleTimeout({
     warningAfterMs: WARNING_AFTER_MS,
     logoutAfterWarningMs: LOGOUT_AFTER_WARNING_MS,
     onWarning: showWarning,
@@ -70,23 +53,47 @@ export function AdminIdleTimeoutModal() {
     enabled: !!accessToken,
   });
 
-  // Countdown timer while warning is visible
+  const handleExtend = useCallback(async () => {
+    setExtending(true);
+    setExtendError(null);
+    try {
+      // Single-flight refresh guard (see refreshAccessTokenOnce) — avoids the
+      // single-use-cookie consume race that logs the admin out mid-session.
+      const refreshed = await refreshAccessTokenOnce();
+      const claims = parseAccessTokenClaims(refreshed.accessToken);
+      if (claims?.role === "ADMIN") {
+        setAccessToken(refreshed.accessToken);
+        keepSession(); // Starts the wait again, which also closes the window.
+        useToastStore.getState().push({ variant: "success", message: "Session extended." });
+      } else {
+        handleLogout();
+      }
+    } catch (err) {
+      // No answer says nothing about the session: the window and its countdown stay.
+      if (isTransientRequestError(err)) setExtendError("Could not reach the server. Try again.");
+      else handleLogout();
+    } finally {
+      setExtending(false);
+    }
+  }, [setAccessToken, handleLogout, keepSession]);
+
+  // Only the countdown on screen. useIdleTimeout signs out, after checking the other tabs.
   useEffect(() => {
     if (!visible) return;
 
     const interval = window.setInterval(() => {
-      setRemainingSec((prev) => {
-        if (prev <= 1) {
-          window.clearInterval(interval);
-          handleLogout();
-          return 0;
-        }
-        return prev - 1;
-      });
+      setRemainingSec((prev) => Math.max(0, prev - 1));
     }, 1000);
 
     return () => window.clearInterval(interval);
-  }, [visible, handleLogout]);
+  }, [visible]);
+
+  // The page below no longer reacts to keys as activity, so the keyboard belongs in the window.
+  const { panelRef, trapFocus } = useModalFocus<HTMLDivElement>(visible);
+  const stayRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (visible) stayRef.current?.focus();
+  }, [visible]);
 
   if (!visible) return null;
 
@@ -97,6 +104,8 @@ export function AdminIdleTimeoutModal() {
 
   return (
     <div
+      ref={panelRef}
+      onKeyDown={trapFocus}
       className="fixed inset-0 z-[100] flex items-center justify-center bg-black/40 backdrop-blur-[2px] animate-in fade-in-0 duration-200"
       role="alertdialog"
       aria-modal="true"
@@ -125,8 +134,15 @@ export function AdminIdleTimeoutModal() {
           />
         </div>
 
+        {extendError ? (
+          <p role="alert" className="mt-4 text-sm text-destructive">
+            {extendError}
+          </p>
+        ) : null}
+
         <div className="mt-6 flex items-center justify-center gap-2">
           <button
+            ref={stayRef}
             type="button"
             disabled={extending}
             onClick={() => void handleExtend()}

@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { AdminCouponsPageContent } from "@/components/admin/AdminCouponsList";
 import { useAdminDataRefreshEffect } from "@/hooks/use-admin-data-refresh-effect";
+import { useAdminDateRange } from "@/hooks/use-admin-date-range";
+import { useRequestSequence } from "@/hooks/use-request-sequence";
 import {
   Tag,
   CheckCircle2,
@@ -15,6 +17,7 @@ import {
   buildAdminQuery,
   coercePaginatedResponse,
   fetchAllPaginatedItems,
+  toIndianDateTime,
   type PaginatedResponse,
   type AdminCouponListItem,
   type AdminCouponAnalyticsItem,
@@ -22,11 +25,11 @@ import {
 import {
   allTimeRange,
   rangeToISO,
-  type DateRange,
 } from "@/components/admin/AdminDateRangePicker";
 import { AdminPageHeader } from "@/components/admin/AdminPageHeader";
 import { useAdminShell } from "@/contexts/admin-shell-context";
 import { formatPaise } from "@/lib/admin-format";
+import { CSV_BYTE_ORDER_MARK } from "@/lib/csv";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { localDay } from "@/lib/local-day";
 import { toast } from "@/lib/toast";
@@ -56,18 +59,18 @@ function KpiCard({
 }) {
   return (
     <div className="flex flex-col justify-center rounded-xl border border-border/40 bg-card p-4 sm:p-5 shadow-sm min-w-0">
-      <div className="flex items-center gap-3 sm:gap-4">
+      <div className="flex flex-wrap items-center gap-3 sm:gap-4">
         <div
           className={`flex h-10 w-10 sm:h-12 sm:w-12 shrink-0 items-center justify-center rounded-xl ${iconBg}`}
         >
           {icon}
         </div>
         <div className="flex flex-col gap-0.5 sm:gap-1 min-w-0">
-          <p className="text-xs sm:text-xs font-medium text-muted-foreground truncate">{label}</p>
+          <p className="text-xs sm:text-xs font-medium text-muted-foreground break-words">{label}</p>
           {loading ? (
             <div className="h-6 sm:h-7 w-16 sm:w-24 animate-pulse rounded bg-muted" />
           ) : (
-            <p className="font-heading text-lg sm:text-2xl font-bold tracking-tight text-foreground truncate">
+            <p className="font-heading text-lg sm:text-2xl lg:text-xl font-bold tracking-tight text-foreground break-words">
               {value}
             </p>
           )}
@@ -134,7 +137,9 @@ function AdminCouponsKpis({ from, to }: AdminCouponsKpisProps) {
   const [counts, setCounts] = useState<CouponCounts | null>(null);
   const [loading, setLoading] = useState(true);
 
+  const requests = useRequestSequence();
   const load = useCallback(async () => {
+    const ticket = requests.begin();
     setLoading(true);
     try {
       const { fromISO, toISO } = rangeToISO(from, to);
@@ -167,6 +172,7 @@ function AdminCouponsKpis({ from, to }: AdminCouponsKpisProps) {
         0,
       );
 
+      if (!requests.isLatest(ticket)) return;
       setCounts({
         total: coercePaginatedResponse(allRes).meta.total,
         active: coercePaginatedResponse(activeRes).meta.total,
@@ -175,11 +181,13 @@ function AdminCouponsKpis({ from, to }: AdminCouponsKpisProps) {
         totalDiscountPaise,
       });
     } catch {
-      // Non-fatal — the list below still loads independently
+      // Non-fatal — the list below still loads independently. No numbers rather than
+      // those of the range chosen before.
+      if (requests.isLatest(ticket)) setCounts(null);
     } finally {
-      setLoading(false);
+      if (requests.isLatest(ticket)) setLoading(false);
     }
-  }, [api, from, to]);
+  }, [api, from, to, requests]);
 
   useEffect(() => {
     void load();
@@ -245,7 +253,7 @@ function AdminCouponsKpis({ from, to }: AdminCouponsKpisProps) {
 // ---------- Page ----------
 
 export default function AdminCouponsPage() {
-  const [range, setRange] = useState<DateRange>(allTimeRange);
+  const [range, setRange] = useAdminDateRange(allTimeRange);
   const { registerExportHandler } = useAdminShell();
   const [exporting, setExporting] = useState(false);
   const api = useAuthenticatedApi();
@@ -271,12 +279,12 @@ export default function AdminCouponsPage() {
           c.value,
           c.usesCount,
           c.status,
-          c.validFrom,
-          c.validUntil ?? "",
+          toIndianDateTime(c.validFrom),
+          toIndianDateTime(c.validUntil),
         ].join(","),
       );
       const csv = [header, ...rows].join("\n");
-      const blob = new Blob([csv], { type: "text/csv" });
+      const blob = new Blob([CSV_BYTE_ORDER_MARK + csv], { type: "text/csv" });
       const objectUrl = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = objectUrl;
@@ -300,6 +308,7 @@ export default function AdminCouponsPage() {
         title="Coupons"
         range={range}
         onRangeChange={setRange}
+        canExport
       />
 
       <AdminCouponsKpis from={range.from} to={range.to} />

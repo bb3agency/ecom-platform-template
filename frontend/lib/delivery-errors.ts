@@ -5,7 +5,7 @@
  */
 
 import { ApiError } from "@/lib/api";
-import { getApiErrorMessage, getApiErrorMessageWithHint } from "@/lib/error-messages";
+import { getAdminServerReason, getApiErrorMessage, getApiErrorMessageWithHint } from "@/lib/error-messages";
 
 export function isDeliveryDisabledError(error: unknown): boolean {
   return error instanceof ApiError && error.code === "DELIVERY_DISABLED";
@@ -26,5 +26,5 @@ export function getReturnRequestErrorMessage(error: unknown): string {
 export function getAdminOrderErrorMessage(error: unknown): string {
   return isDeliveryDisabledError(error)
     ? "This order was placed without delivery, so it stays confirmed and there is nothing to ship or track. You can still cancel or refund it."
-    : getApiErrorMessageWithHint(error);
+    : (getAdminServerReason(error) ?? getApiErrorMessageWithHint(error));
 }

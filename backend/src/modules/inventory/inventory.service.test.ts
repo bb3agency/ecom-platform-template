@@ -136,6 +136,7 @@ function createFakePrisma(options: {
       )
     },
     inventoryAdjustment: {
+      findUnique: async ({ where }: { where: { idempotencyKey: string } }) => (usedKeys.has(where.idempotencyKey) ? { id: 'adj' } : null),
       create: vi.fn(async ({ data }: { data: LedgerRow }) => {
         if (usedKeys.has(data.idempotencyKey)) {
           throw new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
@@ -252,6 +253,25 @@ describe('InventoryService.updateInventory', () => {
 
     expect(fake.ledger).toHaveLength(0);
     expect(fake.rows[0]!.quantity).toBe(10);
+  });
+
+  it('returns 409 and writes nothing when stock moved since the operator loaded the row (ORD-2)', async () => {
+    // Loaded as 10; two units have been sold since.
+    const { client, rows, ledger } = createFakePrisma({ rows: [makeRow({ variantId: 'v1', quantity: 8 })] });
+
+    await expect(
+      new InventoryService(makeFastify(client)).updateInventory('v1', { quantity: 15, expectedQuantity: 10 })
+    ).rejects.toMatchObject({ statusCode: 409, code: 'CONFLICT' });
+    expect(rows[0]?.quantity).toBe(8);
+    expect(ledger).toEqual([]);
+  });
+
+  it('applies the edit when expectedQuantity still matches (ORD-2)', async () => {
+    const { client, rows } = createFakePrisma({ rows: [makeRow({ variantId: 'v1', quantity: 8 })] });
+    client.inventory.findUnique.mockImplementation(async () => withVariant({ ...rows[0]! }));
+
+    await new InventoryService(makeFastify(client)).updateInventory('v1', { quantity: 15, expectedQuantity: 8 });
+    expect(rows[0]?.quantity).toBe(15);
   });
 
   it('treats a duplicate idempotency key as a no-op instead of double-applying', async () => {

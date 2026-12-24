@@ -1,4 +1,10 @@
-import { confirmWithRetry, type ConfirmRetryOptions } from "@/lib/checkout-submit";
+import { ApiError } from "@/lib/api";
+import {
+  confirmWithRetry,
+  isRetryableCheckoutError,
+  type ConfirmRetryOptions,
+} from "@/lib/checkout-submit";
+import type { ConfirmPrepaidInput } from "@/lib/orders-api";
 
 /**
  * A Razorpay payment the customer has made for an existing order (the
@@ -117,4 +123,120 @@ export async function confirmPendingPayment<TOrder extends { status: string }>(
       return { kind: "unconfirmed" };
     }
   }
+}
+
+// ── New checkout (POST /payments/confirm-prepaid) ────────────────────────────
+
+/** A Razorpay payment made at checkout whose order is not confirmed yet. */
+export interface PendingPrepaidConfirmation {
+  /** The customer who paid: nobody else signing in on this tab may see or confirm it. */
+  userId: string;
+  input: ConfirmPrepaidInput;
+  /** Idempotency key of the confirm call: every retry sends the same one. */
+  confirmKey: string;
+}
+
+const confirmationKey = (userId: string) => `pending-checkout:${userId}`;
+
+function isPendingConfirmation(value: unknown, userId: string): value is PendingPrepaidConfirmation {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  const input = record.input as Record<string, unknown> | null | undefined;
+  return (
+    record.userId === userId &&
+    typeof record.confirmKey === "string" &&
+    typeof input?.checkoutSessionId === "string" &&
+    typeof input.razorpayOrderId === "string" &&
+    typeof input.razorpayPaymentId === "string" &&
+    typeof input.razorpaySignature === "string"
+  );
+}
+
+/** Kept across a reload, so checkout offers to confirm this payment instead of taking another. */
+export function savePendingConfirmation(
+  pending: PendingPrepaidConfirmation,
+  storage = sessionStore(),
+): void {
+  try {
+    storage?.setItem(confirmationKey(pending.userId), JSON.stringify(pending));
+  } catch {
+    // Quota or private mode: in-memory state still covers this page view.
+  }
+}
+
+export function loadPendingConfirmation(
+  userId: string,
+  storage = sessionStore(),
+): PendingPrepaidConfirmation | null {
+  try {
+    const parsed: unknown = JSON.parse(storage?.getItem(confirmationKey(userId)) ?? "null");
+    return isPendingConfirmation(parsed, userId) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPendingConfirmation(userId: string, storage = sessionStore()): void {
+  try {
+    storage?.removeItem(confirmationKey(userId));
+  } catch {
+    // Nothing to clear.
+  }
+}
+
+// ── Payment window left open by a reload ─────────────────────────────────────
+
+/** Until then a payment without an order may still be waiting for its automatic refund. */
+const OPEN_PAYMENT_NOTICE_MS = 45 * 60_000;
+const openPaymentKey = (userId: string) => `open-checkout-payment:${userId}`;
+
+/**
+ * Noted when the Razorpay window opens and removed when it answers or is closed. Still there on
+ * the next page load, it means the page went away in between (a phone may drop the tab while the
+ * customer is in their UPI app), so nobody knows whether they paid.
+ */
+export function noteOpenPayment(
+  userId: string,
+  checkout: { checkoutSessionId: string; razorpayOrderId: string },
+  storage = sessionStore(),
+): void {
+  try {
+    storage?.setItem(
+      openPaymentKey(userId),
+      JSON.stringify({
+        checkoutSessionId: checkout.checkoutSessionId,
+        razorpayOrderId: checkout.razorpayOrderId,
+        openedAt: Date.now(),
+      }),
+    );
+  } catch {
+    // Quota or private mode: checkout works as before, without the notice.
+  }
+}
+
+export function hasOpenPayment(userId: string, storage = sessionStore()): boolean {
+  try {
+    const parsed = JSON.parse(storage?.getItem(openPaymentKey(userId)) ?? "null") as { openedAt?: unknown } | null;
+    return typeof parsed?.openedAt === "number" && Date.now() - parsed.openedAt < OPEN_PAYMENT_NOTICE_MS;
+  } catch {
+    return false;
+  }
+}
+
+export function clearOpenPayment(userId: string, storage = sessionStore()): void {
+  try {
+    storage?.removeItem(openPaymentKey(userId));
+  } catch {
+    // Nothing to clear.
+  }
+}
+
+/**
+ * The backend answered and will not confirm this payment (for example its checkout has expired),
+ * so trying again cannot help. Timeouts, 5xx, a rate limit and an ended session are not refusals.
+ */
+export function isConfirmationRefused(error: unknown): boolean {
+  if (!(error instanceof ApiError) || isRetryableCheckoutError(error)) return false;
+  if (error.status === 401) return error.code === "PAYMENT_VERIFICATION_FAILED";
+  return error.status !== 429;
 }

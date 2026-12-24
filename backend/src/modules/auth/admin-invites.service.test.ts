@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi, type Mock } from 'vitest';
 import { AdminInvitesService } from './admin-invites.service';
+import { fakeCounterMulti } from '@common/redis/window-counter.fake';
 
 const actor = {
   opsUserId: 'ops_1',
@@ -90,6 +91,9 @@ function createHarness() {
       get: redisGet,
       set: redisSet,
       del: redisDel,
+      multi() {
+        return fakeCounterMulti(this);
+      },
       incr: redisIncr,
       expire: redisExpire,
       eval: vi.fn(async () => 1)
@@ -350,6 +354,58 @@ describe('AdminInvitesService', () => {
         phone: '+911234567890'
       })
     ).rejects.toThrow('User already exists for invite phone number');
+  });
+
+  describe('a mobile number a customer already has', () => {
+    const customer = { id: 'customer_1', phone: '9876543210' };
+    type PhoneWhere = { phone: string | { in: string[] } };
+
+    function phoneHarness() {
+      const harness = createHarness();
+      const { mocks } = harness;
+      mocks.adminUserInviteFindUnique.mockResolvedValue({
+        id: 'invite_1',
+        inviteEmail: 'merchant@example.com',
+        inviteName: 'Merchant Owner',
+        status: 'EMAIL_SENT',
+        permissions: ['products:read'],
+        expiresAt: new Date(Date.now() + 60_000)
+      });
+      (mocks.userFindFirst as Mock).mockImplementation(async ({ where }: { where: PhoneWhere }) => {
+        const wanted = typeof where.phone === 'string' ? [where.phone] : where.phone.in;
+        return wanted.includes(customer.phone) ? customer : null;
+      });
+      return harness;
+    }
+    const setup = { inviteToken: 'token_1234567890', name: 'Merchant Owner', password: 'securepassword' };
+
+    it.each(['9876543210', '+919876543210', '09876543210', '+91 98765 43210'])(
+      'is refused for an admin however it is typed: %s',
+      async (phone) => {
+        const { service, mocks } = phoneHarness();
+        await expect(service.sendSetupOtp({ ...setup, phone })).rejects.toMatchObject({ statusCode: 409 });
+        expect(mocks.redisSet).not.toHaveBeenCalled();
+      }
+    );
+
+    it('is refused when the invite is accepted, too', async () => {
+      const { service, mocks } = phoneHarness();
+      mocks.redisGet.mockImplementation(async (key: string) => {
+        if (key.includes('payload')) return JSON.stringify({ name: 'Owner', phone: '+919876543210', passwordHash: 'hash' });
+        return key.includes('attempts') ? null : crypto.createHash('sha256').update('123456').digest('hex');
+      });
+      await expect(service.consumeAdminInvite({ inviteToken: 'token_1234567890', otp: '123456' })).rejects.toMatchObject({
+        statusCode: 409
+      });
+      expect(mocks.txUserCreate).not.toHaveBeenCalled();
+    });
+
+    it('a free number is kept in its one spelling', async () => {
+      const { service, mocks } = phoneHarness();
+      await service.sendSetupOtp({ ...setup, phone: '+91 98765 00000' });
+      const payload = (mocks.redisSet.mock.calls as unknown as string[][]).find(([key]) => key?.includes('payload'));
+      expect(JSON.parse(payload![1]!)).toMatchObject({ phone: '9876500000' });
+    });
   });
 
   it('sendSetupOtp never sends the setup OTP to the body-supplied phone, even when SMS is the primary channel', async () => {
@@ -654,7 +710,7 @@ describe('AdminInvitesService', () => {
     ).resolves.toMatchObject({ message: 'OTP sent successfully' });
   });
 
-  it('sendSetupOtp allows phone belonging to a different deactivated merchant admin', async () => {
+  it('sendSetupOtp refuses a phone belonging to a different deactivated merchant admin', async () => {
     const { service, mocks } = createHarness();
     mocks.storeSettingsFindUnique.mockResolvedValue({
       notifyEmailEnabled: true,
@@ -692,7 +748,7 @@ describe('AdminInvitesService', () => {
         password: 'securepassword',
         phone: '+911234567890'
       })
-    ).resolves.toMatchObject({ message: 'OTP sent successfully' });
+    ).rejects.toMatchObject({ statusCode: 409, message: 'User already exists for invite phone number' });
   });
 
   it('sendSetupOtp allows deactivated merchant admin email before consume', async () => {
@@ -795,6 +851,40 @@ describe('AdminInvitesService', () => {
     expect(mocks.adminUserInviteCreate).not.toHaveBeenCalled();
   });
 
+  it('counts simultaneous attempts', async () => {
+    const { service, mocks } = createHarness();
+    const token = 'token_parallel';
+    const hash = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
+    const store = new Map<string, string>([
+      [`admin-invite:setup:payload:${hash(token)}`, JSON.stringify({ name: 'M', phone: null, passwordHash: 'h' })],
+      [`admin-invite:setup:otp:${hash(token)}`, hash('123456')]
+    ]);
+    mocks.redisGet.mockImplementation(async (key: string) => store.get(key) ?? null);
+    (mocks.redisDel as import('vitest').Mock).mockImplementation(async (...keys: string[]) => {
+      keys.forEach((key) => store.delete(key));
+      return keys.length;
+    });
+    (mocks.redisIncr as import('vitest').Mock).mockImplementation(async (key: string) => {
+      store.set(key, String(Number(store.get(key) ?? '0') + 1));
+      return Number(store.get(key));
+    });
+    mocks.adminUserInviteFindUnique.mockResolvedValue({
+      id: 'invite_1',
+      inviteEmail: 'merchant@example.com',
+      inviteName: 'Merchant Owner',
+      status: 'EMAIL_SENT',
+      permissions: ['products:read'],
+      expiresAt: new Date(Date.now() + 60_000)
+    });
+
+    const wrong = Array.from({ length: 3 }, () =>
+      service.consumeAdminInvite({ inviteToken: token, otp: '000000' }).catch(() => undefined)
+    );
+    await expect(service.consumeAdminInvite({ inviteToken: token, otp: '123456' })).rejects.toMatchObject({ statusCode: 401 });
+    await Promise.all(wrong);
+    expect(mocks.txUserCreate).not.toHaveBeenCalled();
+  });
+
   it('reactivates a deactivated merchant admin when invite setup is consumed', async () => {
     const { service, mocks } = createHarness();
     mocks.adminUserInviteFindUnique.mockResolvedValue({
@@ -867,6 +957,41 @@ describe('AdminInvitesService', () => {
     ).rejects.toMatchObject({ statusCode: 409 });
 
     expect(mocks.adminUserInviteCreate).not.toHaveBeenCalled();
+  });
+
+  it('sends a new invite when the earlier one to that email has expired', async () => {
+    const { service, mocks } = createHarness();
+    const expired = { id: 'invite_old', status: 'EMAIL_SENT', expiresAt: new Date(Date.now() - 60_000) };
+    mocks.adminUserInviteFindFirst.mockImplementation((async ({ where }: { where: { expiresAt?: { gt: Date } } }) =>
+      where.expiresAt && expired.expiresAt <= where.expiresAt.gt ? null : expired) as never);
+
+    await expect(
+      service.createAdminInvite({
+        actor,
+        inviteEmail: 'merchant@example.com',
+        inviteName: 'Merchant Owner',
+        permissions: ['orders:read'],
+        setupBaseUrl: 'https://store.example.com'
+      })
+    ).resolves.toMatchObject({ inviteId: 'invite_1' });
+  });
+
+  it('states when the setup code expires, not when the invite does', async () => {
+    const { service, mocks } = createHarness();
+    mocks.adminUserInviteFindUnique.mockResolvedValue({
+      id: 'invite_1',
+      inviteEmail: 'merchant@example.com',
+      inviteName: 'Merchant Owner',
+      status: 'EMAIL_SENT',
+      permissions: ['orders:read'],
+      expiresAt: new Date(Date.now() + 10 * 60_000)
+    });
+
+    const result = await service.sendSetupOtp({ inviteToken: 'token', name: 'Merchant Owner', password: 'long-password' });
+
+    const secondsLeft = (new Date(result.expiresAt).getTime() - Date.now()) / 1000;
+    expect(secondsLeft).toBeLessThanOrEqual(300);
+    expect(secondsLeft).toBeGreaterThan(290);
   });
 
   it('rejects createAdminInvite when setupBaseUrl points to localhost (SSRF guard)', async () => {

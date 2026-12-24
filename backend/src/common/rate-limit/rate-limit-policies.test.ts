@@ -151,6 +151,58 @@ describe('rate-limit policies', () => {
     vi.restoreAllMocks();
   });
 
+  async function buildAuthApp() {
+    const { default: Fastify } = await import('fastify');
+    const { registerGlobalErrorHandler } = await import('@common/errors/error-handler');
+    const { registerRateLimitPlugin } = await import('@common/plugins/rate-limit.plugin');
+    const { registerAuthRoutes } = await import('@modules/auth/auth.routes');
+    const { AuthService } = await import('@modules/auth/auth.service');
+    const { AppError } = await import('@common/errors/app-error');
+    vi.spyOn(AuthService.prototype, 'refresh').mockImplementation(async (token) => {
+      if (!token) throw new AppError('UNAUTHORISED', 'Invalid refresh token', 401);
+      return { accessToken: 'access', refreshToken: 'next' };
+    });
+    vi.spyOn(AuthService.prototype, 'login').mockRejectedValue(new AppError('INVALID_CREDENTIALS', 'Invalid credentials', 401));
+    const app = Fastify();
+    app.decorate('prisma', {} as never);
+    await registerGlobalErrorHandler(app);
+    await registerRateLimitPlugin(app);
+    await registerAuthRoutes(app);
+    return app;
+  }
+
+  it('refreshes a signed-in customer however many visitors share their address', async () => {
+    const app = await buildAuthApp();
+    const refresh = async (cookie?: string) =>
+      (await app.inject({ method: 'POST', url: '/api/v1/auth/refresh', ...(cookie ? { headers: { cookie } } : {}), payload: {} }))
+        .statusCode;
+
+    for (let i = 0; i < 40; i += 1) expect(await refresh()).toBe(401);
+    for (let i = 0; i < 20; i += 1) expect(await refresh(`refresh_token=other-${i}`)).toBe(200);
+    expect(await refresh('refresh_token=mine')).toBe(200);
+
+    const repeated: number[] = [];
+    for (let i = 0; i < 15; i += 1) repeated.push(await refresh('refresh_token=same'));
+    expect(repeated).toContain(429);
+    await app.close();
+    vi.restoreAllMocks();
+  });
+
+  it('limits password sign-in per account, not for everyone at the address together', async () => {
+    const app = await buildAuthApp();
+    const login = async (identifier: string) =>
+      (await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { identifier, password: 'some-password' } })).statusCode;
+
+    const statuses: number[] = [];
+    for (const identifier of ['9876543210', '+91 98765 43210']) {
+      for (let i = 0; i < 7; i += 1) statuses.push(await login(identifier));
+    }
+    expect(statuses).toContain(429);
+    expect(await login('customer@example.com')).toBe(401);
+    await app.close();
+    vi.restoreAllMocks();
+  });
+
   it('uses ops_session cookie as per-user key for admin-tier ops routes with no Bearer token', async () => {
     const { rateLimitKeyGenerator } = await import('./rate-limit-policies');
     const request = buildRequest({

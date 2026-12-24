@@ -132,4 +132,63 @@ describe('cartonize', () => {
   it('default padding is +1 cm per dimension', () => {
     expect(DEFAULT_PACKING_PADDING_CM).toBe(1);
   });
+
+  describe('very large parcels', () => {
+    const line = (
+      lengthCm: number,
+      widthCm: number,
+      heightCm: number,
+      quantity: number,
+      keepUpright = false
+    ): CartonItem => ({ lengthCm, widthCm, heightCm, weightGrams: 200, quantity, keepUpright });
+
+    it('boxes ten products of 100 units at once, without the packing search', () => {
+      const items = Array.from({ length: 10 }, (_, i) => line(11 + i, 8 + i, 4 + i, 100));
+      const startedAt = performance.now();
+      const r = cartonize({ items });
+      expect(performance.now() - startedAt).toBeLessThan(500);
+
+      const itemVolume = items.reduce((s, i) => s + i.lengthCm * i.widthCm * i.heightCm * i.quantity, 0);
+      expect(volume(r)).toBeGreaterThanOrEqual(itemVolume);
+      expect(volume(r)).toBeLessThan(itemVolume * 1.4);
+      expect(Math.max(r.lengthCm, r.widthCm, r.heightCm)).toBeGreaterThanOrEqual(20);
+      expect(r.weightGrams).toBe(200 * 1000 + r.packagingWeightGrams);
+    });
+
+    it('keeps the box small when it holds many different products', () => {
+      const items = Array.from({ length: 70 }, (_, i) => line(10 + (i % 15), 8 + (i % 9), 3 + (i % 7), 1));
+      const itemVolume = items.reduce((s, i) => s + i.lengthCm * i.widthCm * i.heightCm, 0);
+      const r = cartonize({ items, paddingCm: 0 });
+      expect(volume(r)).toBeGreaterThanOrEqual(itemVolume);
+      expect(volume(r)).toBeLessThan(itemVolume * 1.4);
+    });
+
+    it('gives a bulk order of one product the same box the search gave', () => {
+      expect(cartonize({ items: [line(15, 12, 6, 100)] })).toMatchObject({ lengthCm: 16, widthCm: 13, heightCm: 601 });
+    });
+
+    it('still picks the smallest carton that holds the parcel', () => {
+      const boxPresets = [
+        { name: 'L', lengthCm: 61, widthCm: 51, heightCm: 41 },
+        { name: 'S', lengthCm: 40, widthCm: 40, heightCm: 40 }
+      ];
+      expect(cartonize({ items: [line(10, 10, 10, 100)], boxPresets }).boxName).toBe('L');
+    });
+
+    it.each([
+      { name: '60 units of one product', items: [line(15, 12, 6, 60)], box: [16, 13, 361] },
+      {
+        name: '20 units of five products',
+        items: [line(15, 12, 6, 4), line(20, 14, 5, 4), line(9, 9, 18, 4, true), line(25, 17, 3, 4), line(11, 7, 7, 4)],
+        box: [42, 39, 19]
+      },
+      {
+        name: '60 units of three products',
+        items: [line(20, 14, 5, 20), line(9, 9, 18, 20, true), line(11, 7, 7, 20)],
+        box: [41, 41, 51]
+      }
+    ])('searches as before up to 60 units: $name', ({ items, box }) => {
+      expect(cartonize({ items })).toMatchObject({ lengthCm: box[0], widthCm: box[1], heightCm: box[2] });
+    });
+  });
 });

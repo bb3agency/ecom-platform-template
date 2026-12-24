@@ -9,6 +9,7 @@ vi.mock('./orders.service', () => {
   return { OrdersService: MockOrdersService };
 });
 
+import { registerGlobalErrorHandler } from '@common/errors/error-handler';
 import { registerOrdersRoutes } from './orders.routes';
 
 describe('orders routes', () => {
@@ -194,6 +195,24 @@ describe('orders routes', () => {
       expect((route?.preHandler as unknown[]).length, `${method} ${url} should have ≥4 preHandlers`).toBeGreaterThanOrEqual(4);
     }
 
+    await app.close();
+  });
+
+  it.each([
+    ['checkout:session:0b9f2f0e-5a0c-4c0e-9a55-3f1d1f6f8f11', false],
+    ['checkout:session:abc', true],
+    ['cart:1', true]
+  ])('confirm-prepaid takes only the session id prepare-checkout returns (%s)', async (checkoutSessionId, refused) => {
+    const app = Fastify();
+    app.decorate('checkoutRisk', { assertInitiatePaymentAllowed: vi.fn(async () => undefined) } as never);
+    await registerGlobalErrorHandler(app);
+    await registerOrdersRoutes(app);
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/v1/payments/confirm-prepaid',
+      payload: { checkoutSessionId, razorpayOrderId: 'order_1', razorpayPaymentId: 'pay_1', razorpaySignature: 'x' }
+    });
+    expect(response.statusCode === 400).toBe(refused);
     await app.close();
   });
 });

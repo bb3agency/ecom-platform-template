@@ -52,6 +52,20 @@ function createInboxDelegate() {
         return { count: 1 };
       }
     ),
+    findFirst: vi.fn(
+      async ({
+        where
+      }: {
+        where: { provider: string; payloadHash: string; eventKey: { not: string }; status: { not: string } };
+      }) =>
+        [...rows.values()].find(
+          (row) =>
+            row.provider === where.provider &&
+            row.payloadHash === where.payloadHash &&
+            row.eventKey !== where.eventKey.not &&
+            row.status !== where.status.not
+        ) ?? null
+    ),
     findUnique: vi.fn(
       async ({ where }: { where: { provider_eventKey: { provider: string; eventKey: string } } }) =>
         rows.get(key(where.provider_eventKey.provider, where.provider_eventKey.eventKey)) ?? null
@@ -105,6 +119,31 @@ describe('OrdersService Razorpay webhook inbox reliability (be-rel-05)', () => {
     process.env.RAZORPAY_WEBHOOK_SECRET = 'rzp-secret';
   });
 
+  it.each([
+    ['the receipt', { receipt: 'rf_attempt_1' }, 'rf_attempt_1'],
+    ['the notes when there is no receipt', { receipt: null, notes: { refundAttemptId: 'rf_attempt_2' } }, 'rf_attempt_2'],
+    ['neither for a refund made in the Razorpay Dashboard', { receipt: 'my note', notes: [] }, undefined]
+  ])('names the refund attempt from %s', async (_name, fields, expected) => {
+    const { service, inbox, outboxCreate } = createService();
+    const body = Buffer.from(
+      JSON.stringify({
+        event: 'refund.processed',
+        payload: {
+          payment: { entity: { id: 'pay_rf', order_id: 'order_rf' } },
+          refund: { entity: { id: 'rfnd_1', amount: 500, ...fields } }
+        }
+      })
+    );
+    const sig = createHmac('sha256', 'rzp-secret').update(body).digest('hex');
+    await service.processPaymentWebhook(sig, body, 'evt_rf');
+    const [{ data }] = outboxCreate.mock.calls[0] as unknown as [{ data: { payload: Record<string, unknown> } }];
+    expect(data.payload).toMatchObject({ providerRefundId: 'rfnd_1' });
+    expect(data.payload['refundAttemptId']).toBe(expected);
+    expect('refundAttemptId' in data.payload).toBe(expected !== undefined);
+    // The inbox sweep and the operator replay send the stored copy.
+    expect(JSON.stringify([...inbox.rows.values()]).includes('refundAttemptId')).toBe(expected !== undefined);
+  });
+
   it('passes the captured amount, currency and fee from the Razorpay payload to the worker', async () => {
     const { service, outboxCreate } = createService();
     const body = Buffer.from(
@@ -126,6 +165,23 @@ describe('OrdersService Razorpay webhook inbox reliability (be-rel-05)', () => {
     });
   });
 
+  it.each([
+    ['payment.captured', 'upi', 'upi'],
+    ['payment.captured', null, undefined],
+    ['payment.failed', 'upi', undefined]
+  ])('passes how the customer paid to the worker for a captured payment only (%s, %s)', async (event, method, expected) => {
+    const { service, inbox, outboxCreate } = createService();
+    const body = Buffer.from(
+      JSON.stringify({ event, payload: { payment: { entity: { id: 'pay_m', order_id: 'order_m', amount: 9000, method } } } })
+    );
+    await service.processPaymentWebhook(createHmac('sha256', 'rzp-secret').update(body).digest('hex'), body, 'evt_m');
+
+    const [{ data }] = outboxCreate.mock.calls[0] as unknown as [{ data: { payload: Record<string, unknown> } }];
+    expect(data.payload['method']).toBe(expected);
+    // The inbox sweep and the operator replay send the stored copy.
+    expect(JSON.stringify([...inbox.rows.values()]).includes('"method":"upi"')).toBe(expected !== undefined);
+  });
+
   it('releases the event-id lock when the inbox claim throws, so the provider retry is processed', async () => {
     const { service, redis, inbox, outboxCreate } = createService();
     inbox.create.mockRejectedValueOnce(new Error("Can't reach database server"));
@@ -141,6 +197,42 @@ describe('OrdersService Razorpay webhook inbox reliability (be-rel-05)', () => {
     // Razorpay retries the same event once the DB is back.
     await expect(service.processPaymentWebhook(signature, payload, 'evt_1')).resolves.toEqual({ received: true });
     expect(outboxCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers with an error when the outbox row cannot be saved, and queues the next delivery of the event (E6-10)', async () => {
+    const { service, redis, inbox, outboxCreate } = createService();
+    outboxCreate.mockRejectedValueOnce(new Error("Can't reach database server"));
+
+    await expect(service.processPaymentWebhook(signature, payload, 'evt_4')).rejects.toThrow(
+      "Can't reach database server"
+    );
+    expect([...inbox.rows.values()][0]?.status).toBe('FAILED');
+    expect([...redis.values.keys()].some((k) => k.includes('rzp:'))).toBe(false);
+
+    await expect(service.processPaymentWebhook(signature, payload, 'evt_4')).resolves.toEqual({ received: true });
+    expect(outboxCreate).toHaveBeenCalledTimes(2);
+    expect([...inbox.rows.values()].map(({ status }) => status)).toEqual(['ENQUEUED']);
+  });
+
+  it('queues the next delivery also when another event of the payment arrived at the same moment (R7-3)', async () => {
+    const { service, redis, outboxCreate } = createService();
+    outboxCreate.mockRejectedValueOnce(new Error("Can't reach database server"));
+    // The other event's marker appears after this delivery looked for one.
+    const readMarker = redis.get.bind(redis);
+    let read = false;
+    vi.spyOn(redis, 'get').mockImplementation(async (key) => {
+      const before = await readMarker(key);
+      if (!read && before === null && key.includes('rzp:webhook:') && !key.includes('event')) {
+        read = true;
+        redis.values.set(key, 'payment.authorized');
+      }
+      return before;
+    });
+
+    await expect(service.processPaymentWebhook(signature, payload, 'evt_5')).rejects.toThrow("Can't reach");
+    expect(read).toBe(true);
+    await service.processPaymentWebhook(signature, payload, 'evt_5');
+    expect(outboxCreate).toHaveBeenCalledTimes(2);
   });
 
   it('marks a claimed inbox row FAILED and rolls back markers when a later step throws', async () => {
@@ -326,5 +418,62 @@ describe('OrdersService webhook inbox redrive spec (stuck-PROCESSING reclaim)', 
       payload: { awb: 'awb_inbox_1', status: 'IN_TRANSIT' }
     });
     expect(String(row?.redriveSpec?.jobId)).not.toContain(':');
+  });
+
+  it('processes a shipping webhook again after the inbox could not be written', async () => {
+    const { service, inbox, outboxCreate } = createService();
+    const scan = Buffer.from(
+      JSON.stringify({ awb: 'awb_retry', status: 'DELIVERED', description: 'Delivered', occurredAt: new Date().toISOString() })
+    );
+    inbox.create.mockRejectedValueOnce(new Error("Can't reach database server"));
+
+    await expect(service.processShippingWebhook('Token delhivery-token', scan)).rejects.toThrow(
+      "Can't reach database server"
+    );
+    expect(outboxCreate).not.toHaveBeenCalled();
+
+    // The courier sends the same scan again once the database is back.
+    await service.processShippingWebhook('Token delhivery-token', scan);
+    expect(outboxCreate).toHaveBeenCalledTimes(1);
+  });
+
+  describe('when Razorpay delivers an event late', () => {
+    const HOUR = 3600;
+    const refundFailed = (createdAt: number) => {
+      const body = Buffer.from(
+        JSON.stringify({
+          event: 'refund.failed',
+          created_at: createdAt,
+          payload: {
+            payment: { entity: { id: 'pay_late', order_id: 'order_late' } },
+            refund: { entity: { id: 'rfnd_late', amount: 9000 } }
+          }
+        })
+      );
+      return { body, sig: createHmac('sha256', 'rzp-secret').update(body).digest('hex') };
+    };
+    const nowSeconds = () => Math.floor(Date.now() / 1000);
+
+    it.each([6 * HOUR, 23 * HOUR, 72 * HOUR])('accepts an event created %i seconds ago, once', async (age) => {
+      const { service, redis, outboxCreate } = createService();
+      const { body, sig } = refundFailed(nowSeconds() - age);
+
+      await expect(service.processPaymentWebhook(sig, body, 'evt_late')).resolves.toEqual({ received: true });
+      expect(outboxCreate).toHaveBeenCalledTimes(1);
+
+      // Days later the Redis markers are gone; the permanent inbox still knows the event.
+      redis.values.clear();
+      await expect(service.processPaymentWebhook(sig, body, 'evt_late')).resolves.toEqual({ received: true });
+      await expect(service.processPaymentWebhook(sig, body, 'evt_other')).resolves.toEqual({ received: true });
+      await expect(service.processPaymentWebhook(sig, body)).resolves.toEqual({ received: true });
+      expect(outboxCreate).toHaveBeenCalledTimes(1);
+    });
+
+    it('still refuses an event dated in the future', async () => {
+      const { service, outboxCreate } = createService();
+      const { body, sig } = refundFailed(nowSeconds() + 600);
+      await expect(service.processPaymentWebhook(sig, body, 'evt_future')).rejects.toMatchObject({ statusCode: 401 });
+      expect(outboxCreate).not.toHaveBeenCalled();
+    });
   });
 });

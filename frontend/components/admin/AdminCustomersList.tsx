@@ -7,6 +7,7 @@ import { AdminTableScroll } from "@/components/admin/AdminTableScroll";
 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { AdminLoadError } from "@/components/admin/ui/admin-ui";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { KpiCard } from "@/components/admin/ui/kpi-card";
@@ -26,11 +27,12 @@ import {
 import { formatAdminDate, formatPaise } from "@/lib/admin-format";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { useAdminList } from "@/hooks/use-admin-list";
+import { useListSearchBox } from "@/hooks/use-list-search-box";
+import { useRequestSequence } from "@/hooks/use-request-sequence";
 import { useAdminDataRefreshEffect } from "@/hooks/use-admin-data-refresh-effect";
 import {
   Users,
   UserPlus,
-  ShoppingCart,
   UserX,
   Search,
   Eye,
@@ -50,13 +52,12 @@ type CustomerListFilters = { status: string; search: string };
 
 const CUSTOMER_LIST_FILTERS: AdminListFilterSpecs<CustomerListFilters> = {
   status: { defaultValue: "", allowed: ["active", "banned"] },
-  search: { defaultValue: "", param: false },
+  search: { defaultValue: "" },
 };
 
 interface CustomerKpis {
-  total: number;
-  totalPrev: number;
   newCount: number;
+  newCountPrev: number;
   banned: number;
 }
 
@@ -69,20 +70,20 @@ export function AdminCustomersList({
 }) {
   const api = useAuthenticatedApi();
   const trendLabel = trendPeriodLabel(from, to);
-  const [searchInput, setSearchInput] = useState("");
-  const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
 
   // ── KPI state ────────────────────────────────────────────────────────────
   const [customerKpis, setCustomerKpis] = useState<CustomerKpis | null>(null);
   const [kpisLoading, setKpisLoading] = useState(true);
 
+  const kpiRequests = useRequestSequence();
   const loadKpis = useCallback(async () => {
+    const ticket = kpiRequests.begin();
     setKpisLoading(true);
     try {
       const { fromISO, toISO } = rangeToISO(from, to);
       const prev = prevRange(from, to);
 
-      const [totalRes, totalPrevRes, bannedRes] = await Promise.all([
+      const [newRes, newPrevRes, bannedRes] = await Promise.all([
         api<PaginatedResponse<AdminUserListItem>>(
           `/admin/users${buildAdminQuery({ limit: 1, from: fromISO, to: toISO })}`,
         ),
@@ -101,19 +102,19 @@ export function AdminCustomersList({
       const safeTotal = (r: PaginatedResponse<AdminUserListItem>) =>
         coercePaginatedResponse(r).meta.total;
 
-      const periodTotal = safeTotal(totalRes);
+      if (!kpiRequests.isLatest(ticket)) return;
       setCustomerKpis({
-        total: periodTotal,
-        totalPrev: safeTotal(totalPrevRes),
-        newCount: periodTotal,
+        newCount: safeTotal(newRes),
+        newCountPrev: safeTotal(newPrevRes),
         banned: safeTotal(bannedRes),
       });
     } catch {
-      // keep null
+      // Cards show "—", not the numbers of the range chosen before.
+      if (kpiRequests.isLatest(ticket)) setCustomerKpis(null);
     } finally {
-      setKpisLoading(false);
+      if (kpiRequests.isLatest(ticket)) setKpisLoading(false);
     }
-  }, [api, from, to]);
+  }, [api, from, to, kpiRequests]);
 
   useEffect(() => {
     void loadKpis();
@@ -121,8 +122,8 @@ export function AdminCustomersList({
 
   useAdminDataRefreshEffect(loadKpis, ["customers", "dashboard"]);
 
-  const totalTrendPct = customerKpis
-    ? calcTrendPct(customerKpis.total, customerKpis.totalPrev)
+  const newTrendPct = customerKpis
+    ? calcTrendPct(customerKpis.newCount, customerKpis.newCountPrev)
     : null;
 
   const fetchPage = useCallback(
@@ -144,44 +145,32 @@ export function AdminCustomersList({
       ),
     [api, from, to],
   );
-  const { filters, setFilter, data, items, loading, error, setPage } = useAdminList<
+  const { filters, setFilter, data, items, loading, error, setPage, reload } = useAdminList<
     AdminUserListItem,
     CustomerListFilters
   >({
     filters: CUSTOMER_LIST_FILTERS,
     fetchPage,
     refreshScopes: ["customers"],
-    resetKey: `${from}|${to}`,
   });
   const { search, status: banFilter } = filters;
-
+  const onSearch = useCallback((next: string) => setFilter("search", next), [setFilter]);
+  const { input: searchInput, setInput: setSearchInput, submit: submitSearch } = useListSearchBox(search, onSearch);
 
   return (
     <div className="flex min-w-0 flex-col gap-6">
       {/* KPI Cards Row */}
-      <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
-        <KpiCard
-          label="Total Customers"
-          icon={Users}
-          loading={kpisLoading}
-          value={customerKpis ? customerKpis.total.toLocaleString() : "—"}
-          trend={
-            totalTrendPct !== null
-              ? { deltaPct: totalTrendPct, caption: trendLabel }
-              : null
-          }
-        />
+      <div className="grid grid-cols-2 gap-3 sm:gap-4">
         <KpiCard
           label="New Customers"
           icon={UserPlus}
           loading={kpisLoading}
           value={customerKpis ? customerKpis.newCount.toLocaleString() : "—"}
-        />
-        <KpiCard
-          label="Repeat Customers"
-          icon={ShoppingCart}
-          loading={kpisLoading}
-          value="—"
+          trend={
+            newTrendPct !== null
+              ? { deltaPct: newTrendPct, caption: trendLabel }
+              : null
+          }
         />
         <KpiCard
           label="Banned Customers"
@@ -198,7 +187,7 @@ export function AdminCustomersList({
             className="relative col-span-2 w-full min-w-0 flex-1 sm:max-w-sm"
             onSubmit={(event) => {
               event.preventDefault();
-              setFilter("search", searchInput.trim());
+              submitSearch();
             }}
           >
             <Search className="pointer-events-none absolute left-3 top-2.5 size-4 text-muted-foreground" />
@@ -241,9 +230,7 @@ export function AdminCustomersList({
             ))}
           </div>
         ) : error ? (
-          <div className="flex h-64 items-center justify-center p-4 text-sm text-destructive">
-            {error}
-          </div>
+          <AdminLoadError message={error} onRetry={() => void reload()} className="m-4" />
         ) : items.length === 0 ? (
           <div className="p-4">
             <EmptyState
@@ -258,25 +245,6 @@ export function AdminCustomersList({
               <table className="w-full min-w-[700px] text-left text-sm">
                 <thead className="sticky top-0 z-10 bg-card text-xs font-medium text-muted-foreground shadow-[inset_0_-1px_0_0_var(--color-border)]">
                   <tr>
-                    <th className="w-10 px-4 py-3">
-                      <input
-                        type="checkbox"
-                        aria-label="Select all customers"
-                        className="rounded border-border accent-primary"
-                        checked={
-                          items.length > 0 &&
-                          items.every((item) => selectedIds[item.id])
-                        }
-                        onChange={(e) => {
-                          const checked = e.target.checked;
-                          const next: Record<string, boolean> = {};
-                          items.forEach((item) => {
-                            next[item.id] = checked;
-                          });
-                          setSelectedIds(next);
-                        }}
-                      />
-                    </th>
                     <th className="px-4 py-3">Customer</th>
                     <th className="px-4 py-3 text-center">Orders</th>
                     <th className="px-4 py-3 text-right">Lifetime Spend</th>
@@ -291,20 +259,6 @@ export function AdminCustomersList({
                       key={customer.id}
                       className="group transition-colors hover:bg-muted/50"
                     >
-                      <td className="px-4 py-3">
-                        <input
-                          type="checkbox"
-                          aria-label={`Select ${customer.firstName ?? "customer"}`}
-                          className="rounded border-border accent-primary"
-                          checked={Boolean(selectedIds[customer.id])}
-                          onChange={(e) => {
-                            setSelectedIds((prev) => ({
-                              ...prev,
-                              [customer.id]: e.target.checked,
-                            }));
-                          }}
-                        />
-                      </td>
                       <td className="px-4 py-3">
                         <div className="flex items-center gap-3">
                           <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-primary/10 text-xs font-semibold uppercase text-primary">

@@ -2,6 +2,7 @@ import { Worker, type ConnectionOptions } from 'bullmq';
 import { PrismaClient as RealPrismaClient } from '@prisma/client';
 import pino from 'pino';
 import { sendLowStockAlert } from '../../src/modules/notifications/notification-failure-alert';
+import { MAX_STALLED_COUNT } from '../queue-registry';
 
 const log = pino({ name: 'inventory-alerts-worker' });
 
@@ -118,7 +119,7 @@ export function createInventoryAlertsWorker(
         }))
       });
     },
-    { connection }
+    { connection, maxStalledCount: MAX_STALLED_COUNT }
   );
 }
 

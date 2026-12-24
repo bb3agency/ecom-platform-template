@@ -29,6 +29,11 @@ const applyCouponAction = createRetryableAction();
  * open. So guests replay only once a cart response has reached this page.
  */
 let guestCartReceived = false;
+/**
+ * A visitor's first cart answer sets the cart_session cookie. A read or a second item sent while
+ * the first item is being added has no cookie yet and would get another cart, so they wait for it.
+ */
+let guestAdd: Promise<unknown> | null = null;
 
 async function cartRequest(request: Promise<Cart>, accessToken: string | null | undefined): Promise<Cart> {
   const cart = await request;
@@ -52,6 +57,7 @@ function runCartAction(
 }
 
 export async function getCart(accessToken?: string | null): Promise<Cart> {
+  if (!accessToken) await guestAdd;
   return cartRequest(
     storefrontApiClient<Cart>("/cart", {
       method: "GET",
@@ -66,14 +72,19 @@ export async function addCartItem(
   accessToken?: string | null,
 ): Promise<Cart> {
   const body = addCartItemInputSchema.parse(input);
-  return runCartAction(addItemAction, body, accessToken, (idempotencyKey) =>
-    storefrontApiClient<Cart>("/cart/items", {
-      method: "POST",
-      accessToken: accessToken ?? null,
-      idempotencyKey,
-      body: JSON.stringify(body),
-    }),
-  );
+  const add = () =>
+    runCartAction(addItemAction, body, accessToken, (idempotencyKey) =>
+      storefrontApiClient<Cart>("/cart/items", {
+        method: "POST",
+        accessToken: accessToken ?? null,
+        idempotencyKey,
+        body: JSON.stringify(body),
+      }),
+    );
+  if (accessToken) return add();
+  const added = guestAdd ? guestAdd.then(add) : add();
+  guestAdd = added.catch(() => undefined);
+  return added;
 }
 
 export async function updateCartItem(

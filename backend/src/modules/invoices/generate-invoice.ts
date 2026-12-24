@@ -16,7 +16,7 @@ import {
   type GstTaxLineInput
 } from '@common/gst/inclusive-gst';
 import { computeEffectiveGstBillingEnabled } from '@common/gst/gst-billing';
-import { classifyInterStateSupply } from '@common/gst/pincode-state';
+import { classifyInterStateSupply, type IndianGstState } from '@common/gst/pincode-state';
 import { resolvePickupPincode } from '@common/shipping/resolve-pickup-pincode';
 
 /**
@@ -306,13 +306,18 @@ export function formatSequentialInvoiceNumber(year: number, sequence: number): s
   return `INV-${year}-${String(sequence).padStart(5, '0')}`;
 }
 
+/** Calendar year in India, whatever time zone the server runs in: the year of a document number. */
+export function indianCalendarYear(date: Date): number {
+  return Number(new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata', year: 'numeric' }).format(date));
+}
+
 /** Minimal delegate shape so the allocator runs on PrismaClient AND $transaction clients. */
 type InvoiceNumberScanClient = {
   invoice: {
     findMany(args: {
       where: { invoiceNumber: { startsWith: string } };
       select: { invoiceNumber: true };
-      orderBy: { invoiceNumber: 'desc' };
+      orderBy: { invoiceNumber: 'desc' } | { issuedAt: 'desc' };
       take: number;
     }): Promise<Array<{ invoiceNumber: string }>>;
   };
@@ -322,25 +327,28 @@ type InvoiceNumberScanClient = {
  * Next free sequential number for `year`: scans the top rows under the year's
  * prefix (a bounded batch — non-sequence rows like a derived `INV-2026-XYZ1` ref
  * or lexicographic stragglers are filtered out by the numeric parse) and returns
- * max + 1, starting at 1 for a fresh year. Exported for tests.
+ * max + 1, starting at 1 for a fresh year. The latest issued rows are read as well:
+ * numbers sort as text, so past 99999 the longer ones are no longer on top. Exported for tests.
  */
 export async function computeNextSequentialInvoiceNumber(
   client: InvoiceNumberScanClient,
   now: Date = new Date()
 ): Promise<string> {
-  const year = now.getFullYear();
+  const year = indianCalendarYear(now);
   const prefix = `INV-${year}-`;
-  const candidates = await client.invoice.findMany({
-    where: { invoiceNumber: { startsWith: prefix } },
-    select: { invoiceNumber: true },
-    orderBy: { invoiceNumber: 'desc' },
-    take: 25
-  });
   let maxSequence = 0;
-  for (const row of candidates) {
-    const match = /^INV-\d{4}-(\d{5,})$/.exec(row.invoiceNumber);
-    if (match) {
-      maxSequence = Math.max(maxSequence, Number(match[1]));
+  for (const orderBy of [{ invoiceNumber: 'desc' }, { issuedAt: 'desc' }] as const) {
+    const candidates = await client.invoice.findMany({
+      where: { invoiceNumber: { startsWith: prefix } },
+      select: { invoiceNumber: true },
+      orderBy,
+      take: 25
+    });
+    for (const row of candidates) {
+      const match = /^INV-\d{4}-(\d{5,})$/.exec(row.invoiceNumber);
+      if (match) {
+        maxSequence = Math.max(maxSequence, Number(match[1]));
+      }
     }
   }
   return formatSequentialInvoiceNumber(year, maxSequence + 1);
@@ -585,6 +593,11 @@ function snapshotMatchesOrder(snapshot: InvoiceDocumentSnapshot, order: Invoiced
   );
 }
 
+/** State name and GST state code as the documents print them; what was typed when the state is unknown. */
+export function formatPlaceOfSupply(state: IndianGstState | null, typedState: string): string {
+  return state ? `${state.name} (${state.code})` : typedState;
+}
+
 /**
  * Build what the invoice prints from the live order, catalogue and settings: the line
  * items (GST carved out of the GST-inclusive amounts — never added on top), totals and
@@ -602,7 +615,7 @@ function buildInvoiceSnapshot(
   const sellerState = sellerProfile.state;
   // Place-of-supply: pincodes are the primary signal (admin pickup pincode vs
   // shipping-address pincode); typed state strings only disambiguate/fall back.
-  const { isInterState } = classifyInterStateSupply({
+  const { isInterState, buyerState } = classifyInterStateSupply({
     seller: { pincode: sellerProfile.pincode, stateName: sellerState },
     buyer: { pincode: shippingAddress.pincode, stateName: shippingAddress.state }
   });
@@ -613,6 +626,7 @@ function buildInvoiceSnapshot(
   const sgstPaise = lineItems.reduce((sum, item) => sum + item.sgstPaise, 0);
   const igstPaise = lineItems.reduce((sum, item) => sum + item.igstPaise, 0);
   const amountInWords = amountPaiseToIndianWords(order.total);
+  const typedState = (shippingAddress.state ?? 'Unknown').trim();
 
   const document: InvoiceDocument = {
     storeDisplayName: sellerProfile.storeName,
@@ -629,9 +643,10 @@ function buildInvoiceSnapshot(
     buyer: {
       fullName: shippingAddress.fullName ?? 'Customer',
       addressLine: [shippingAddress.line1, shippingAddress.line2, shippingAddress.city].filter(Boolean).join(', '),
-      state: (shippingAddress.state ?? 'Unknown').trim(),
+      state: typedState,
       pincode: shippingAddress.pincode ?? 'N/A'
     },
+    placeOfSupply: formatPlaceOfSupply(buyerState, typedState),
     lineItems,
     subtotalPaise: order.subtotal,
     // Placed without delivery: the merchant's own charge when there was one, otherwise no
@@ -760,6 +775,13 @@ export function isUniqueConstraintViolation(error: unknown): boolean {
   );
 }
 
+/**
+ * An order can only be edited before a courier has it. The replacement runs some seconds later, and
+ * staff may have booked the parcel in between: it has not left the shop yet, so the invoice for it can
+ * still be replaced. Long enough for a few retries, too short for a courier to have collected it.
+ */
+const PARCEL_STILL_HERE_AFTER_EDIT_MS = 10 * 60 * 1000;
+
 /** `OUT_OF_DATE`: the invoice bills other lines than the order has, and may no longer be replaced. */
 export type InvoiceOutcome = 'CURRENT' | 'OUT_OF_DATE';
 
@@ -769,12 +791,13 @@ export type InvoiceOutcome = 'CURRENT' | 'OUT_OF_DATE';
  *
  * @param options.orderEdited the order's items were changed. Only needed for an invoice issued
  *   before snapshots existed, whose lines cannot be compared.
+ * @param options.editedAt when they were changed. A parcel booked right after that is still here.
  */
 export async function generateInvoiceForOrder(
   prisma: PrismaClient,
   orderId: string,
   invoiceStorageAdapter: InvoiceStorageAdapter,
-  options: { orderEdited?: boolean } = {}
+  options: { orderEdited?: boolean; editedAt?: string } = {}
 ): Promise<InvoiceOutcome> {
   // NOT gated on the GST flag — every order gets a document. With GST off it renders as
   // a plain "INVOICE" with no tax columns (see SellerProfile.gstBillingEnabled).
@@ -785,9 +808,10 @@ export async function generateInvoiceForOrder(
   // Sequence race: two orders generating concurrently can both compute the same
   // next number; the invoiceNumber UNIQUE constraint aborts the loser. Retrying
   // re-runs the whole transaction — the fresh scan sees the winner's row and
-  // allocates the next free serial. Three attempts covers realistic contention;
-  // beyond that, surface the failure (the queue path retries the job anyway).
-  const MAX_ALLOCATION_ATTEMPTS = 3;
+  // allocates the next free serial. Each round has one winner, so ten attempts let ten
+  // people download new invoices at once; beyond that, surface the failure (the queue path
+  // retries the job anyway).
+  const MAX_ALLOCATION_ATTEMPTS = 10;
   for (let attempt = 1; attempt <= MAX_ALLOCATION_ATTEMPTS; attempt += 1) {
     try {
       await generateInvoiceForOrderOnce(prisma, orderId, invoiceStorageAdapter, sellerProfile, invoiceLogo);
@@ -795,7 +819,8 @@ export async function generateInvoiceForOrder(
         prisma,
         orderId,
         sellerProfile,
-        options.orderEdited === true
+        options.orderEdited === true,
+        options.editedAt !== undefined && Date.now() - Date.parse(options.editedAt) < PARCEL_STILL_HERE_AFTER_EDIT_MS
       );
       if (pdfMissing) {
         await regenerateInvoicePdfForOrder(prisma, orderId, invoiceStorageAdapter);
@@ -835,7 +860,8 @@ async function replaceOutdatedInvoice(
   prisma: PrismaClient,
   orderId: string,
   sellerProfile: SellerProfile,
-  orderEdited: boolean
+  orderEdited: boolean,
+  justEdited: boolean
 ): Promise<{ outcome: InvoiceOutcome; pdfMissing: boolean }> {
   const isOutdated = (order: InvoicedOrder & { total: number }) => {
     const snapshot = readInvoiceSnapshot(order.invoice?.documentSnapshot);
@@ -865,14 +891,15 @@ async function replaceOutdatedInvoice(
     }
     // A booked parcel may have been collected before the courier tells us, so it counts as sent.
     const dispatched =
-      !(order.status === 'CONFIRMED' || order.status === 'PROCESSING') ||
-      (shipment?.status !== 'CANCELLED' && Boolean(shipment?.awbNumber));
+      !justEdited &&
+      (!(order.status === 'CONFIRMED' || order.status === 'PROCESSING') ||
+        (shipment?.status !== 'CANCELLED' && Boolean(shipment?.awbNumber)));
     if (dispatched || invoice.creditNotes.length > 0 || invoice.irnNumber) {
       return { outcome: 'OUT_OF_DATE', pdfMissing: false };
     }
 
-    const invoiceNumber = await computeNextSequentialInvoiceNumber(tx);
     const issuedAt = new Date();
+    const invoiceNumber = await computeNextSequentialInvoiceNumber(tx, issuedAt);
     const snapshot = buildInvoiceSnapshot(order, sellerProfile, invoiceNumber, issuedAt, { reconstructed: false });
     await tx.invoice.update({
       where: { id: invoice.id },
@@ -942,8 +969,8 @@ async function generateInvoiceForOrderOnce(
     // computeNextSequentialInvoiceNumber). Two concurrent generations can race to
     // the same number — the UNIQUE constraint on invoiceNumber aborts the loser's
     // transaction, and the retry loop around this $transaction re-scans.
-    const invoiceNumber = await computeNextSequentialInvoiceNumber(tx);
     const issuedAt = new Date();
+    const invoiceNumber = await computeNextSequentialInvoiceNumber(tx, issuedAt);
     const snapshot = buildInvoiceSnapshot(order, sellerProfile, invoiceNumber, issuedAt, {
       reconstructed: false
     });

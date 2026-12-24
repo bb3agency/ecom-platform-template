@@ -14,6 +14,7 @@ import {
   readPaginatedItems,
   type PaginatedResponse,
 } from "@/lib/admin-api";
+import { pageToReturnTo } from "@/lib/admin-list";
 import { formatPaise } from "@/lib/admin-format";
 import { getApiErrorMessage } from "@/lib/error-messages";
 
@@ -45,7 +46,10 @@ export function AdminCouponAnalyticsPanel({
         })}`,
       );
       if (!listRequests.isLatest(ticket)) return;
-      setData(coercePaginatedResponse(response));
+      const answer = coercePaginatedResponse<AdminCouponAnalyticsItem>(response);
+      const back = pageToReturnTo(page, answer);
+      if (back === null) setData(answer);
+      else setPage(back);
     } catch (err) {
       if (!listRequests.isLatest(ticket)) return;
       setError(getApiErrorMessage(err));

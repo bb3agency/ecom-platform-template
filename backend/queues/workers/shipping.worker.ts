@@ -1,5 +1,7 @@
 import pino from 'pino';
-import { Queue, Worker, type ConnectionOptions } from 'bullmq';
+import { randomUUID } from 'node:crypto';
+import { DelayedError, Queue, Worker, type ConnectionOptions, type Job } from 'bullmq';
+import type { Redis } from 'ioredis';
 import { OrderStatus, ShippingProvider, ShipmentStatus, type Prisma, PrismaClient as RealPrismaClient } from '@prisma/client';
 import { lockOrderRow } from '@common/orders/lock-order-row';
 import { canTransitionOrder } from '@common/orders/order-state-machine';
@@ -34,15 +36,26 @@ import {
   isBookingIntent,
   readBookingIntentMeta
 } from '@common/shipping/booking-intent';
+import { CourierRefusalError, courierRefusingLogin, isParcelUnknownToCourier } from '@common/shipping/courier-refusal';
 import type { CreateShipmentInput, ShipmentLookupResult } from '@common/interfaces/shipping-provider.interface';
-import { recordNewShipmentScans } from '@common/shipping/shipment-events';
+import { isScanStored, recordNewShipmentScans } from '@common/shipping/shipment-events';
 import { shouldApplyShipmentStatus } from '@common/shipping/shipment-progress';
-import { resolveShipmentReview, shipmentReviewJobId, type ShipmentReview } from '@common/shipping/shipment-review';
+import {
+  cancelRefusedReview,
+  isCourierCancellationLeftToMerchant,
+  resolveShipmentReview,
+  secondBookingReview,
+  sharedParcelKeptReview,
+  shipmentReviewJobId,
+  type ShipmentReview
+} from '@common/shipping/shipment-review';
 import {
   buildShipmentStatusNotification,
+  wasShipmentAnnounced,
   type ShipmentNotificationOrderContext
 } from '@common/shipping/shipment-status-notification';
 import { sendTechnicalFailureAlert } from '../../src/modules/notifications/notification-failure-alert';
+import { MAX_STALLED_COUNT, notificationJobOptions } from '../queue-registry';
 
 const workerLog = pino({ name: 'shipping-worker' });
 
@@ -56,7 +69,16 @@ type ShippingWorkerDeps = {
   createShippingProvider?: typeof createShippingProvider;
   createShippingAdapterForProvider?: (providerKey: 'delhivery' | 'shiprocket') => ReturnType<typeof createShippingAdapterForProvider>;
   sendTechnicalFailureAlert?: typeof sendTechnicalFailureAlert;
+  /** Holds the claim on an order that is being booked. */
+  redis?: Pick<Redis, 'set' | 'eval'>;
 };
+
+/** Longer than one booking can take: every call to a courier ends after 12 seconds at most. */
+const BOOKING_CLAIM_MS = 3 * 60 * 1000;
+const BOOKING_CLAIM_RETRY_MS = 15 * 1000;
+/** Gives the claim back if it is still the caller's own. */
+const RELEASE_BOOKING_CLAIM_SCRIPT =
+  "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0";
 
 type ShippingWebhookJobData = {
   awb: string;
@@ -210,9 +232,17 @@ async function emitShipmentStatusNotification(
   order: ShipmentNotificationOrderContext,
   nextShipmentStatus: ShipmentStatus,
   resolvedAwb: string,
-  courierStatusText: string
+  courierStatusText: string,
+  previousShipmentStatus: ShipmentStatus
 ): Promise<void> {
-  const notification = buildShipmentStatusNotification(order, nextShipmentStatus, resolvedAwb, courierStatusText);
+  const notification = buildShipmentStatusNotification(
+    order,
+    nextShipmentStatus,
+    resolvedAwb,
+    courierStatusText,
+    previousShipmentStatus,
+    nextShipmentStatus === 'IN_TRANSIT' && (await wasShipmentAnnounced(tx, order.id, resolvedAwb))
+  );
   if (notification) {
     await enqueueNotificationOutboxOrQueue(tx, notificationsQueue, 'send-primary', notification.payload, notification.jobId);
   }
@@ -464,15 +494,62 @@ async function updateOrderStatusWithCasCompat(
   return true;
 }
 
+/** Undefined without an estimate, and once it has passed: the message then leaves it out. */
 function estimatedDaysFrom(estimatedDelivery: Date | null | undefined): number | undefined {
-  if (!estimatedDelivery) {
-    return undefined;
-  }
-  return Math.max(0, Math.ceil((estimatedDelivery.getTime() - Date.now()) / (24 * 60 * 60 * 1000)));
+  const msLeft = estimatedDelivery ? estimatedDelivery.getTime() - Date.now() : 0;
+  return msLeft > 0 ? Math.ceil(msLeft / (24 * 60 * 60 * 1000)) : undefined;
+}
+
+/** A refused courier login is mailed about at most this often; it stays wrong until someone corrects it. */
+const LOGIN_REFUSED_ALERT_EVERY_MS = 60 * 60 * 1000;
+
+/** After this many failed tracking calls in a row, one poll run stops asking that courier. */
+const POLL_MAX_FAILURES_IN_A_ROW = 3;
+
+/**
+ * A parcel this old was settled by hand long ago. The sweep does not ship its order when the shipment
+ * row was made, or last touched, longer ago than this; it looks at both, because the status poll keeps
+ * touching the rows it follows. The poll does not ask Delhivery about a row nothing has touched for
+ * this long, which a parcel it follows never becomes. Webhooks and "Check courier" have no limit.
+ */
+const SETTLED_BY_HAND_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** The customer was already told more than "shipped" about a parcel in one of these. */
+const PARCEL_ON_ITS_WAY = new Set<ShipmentStatus>([
+  'IN_TRANSIT',
+  'OUT_FOR_DELIVERY',
+  'FAILED_DELIVERY',
+  'DELIVERED',
+  'RTO_INITIATED',
+  'RTO_DELIVERED'
+]);
+
+/** Merchants type AWBs in by hand, so letter case does not tell two parcels apart. */
+function isSameAwb(a: string | null | undefined, b: string): boolean {
+  return a?.trim().toLowerCase() === b.trim().toLowerCase();
 }
 
 /** Undoes the SHIPPED transition when all the money of the order is going back. */
 class OrderBeingRefundedError extends Error {}
+
+/** True when the queue will not run this job again by itself. `attemptsMade` counts the attempts before this one. */
+function isLastAttempt(job: { attemptsMade?: number; opts?: { attempts?: number | undefined } }): boolean {
+  return (job.attemptsMade ?? 0) + 1 >= (job.opts?.attempts ?? 1);
+}
+
+function isFirstAttempt(job: { attemptsMade?: number }): boolean {
+  return (job.attemptsMade ?? 0) === 0;
+}
+
+const BOOK_AT_COURIER = "Book this parcel in the courier's own dashboard and attach its AWB on the order page.";
+
+/** The text for the order page. Ours and the couriers' are written for people; a database or program error is not. */
+function bookingFailureText(error: unknown): string {
+  if (error instanceof Error && ['Error', 'AppError'].includes(error.name)) {
+    return error.message;
+  }
+  return 'A technical fault stopped the booking. Press "Ship order" again in a few minutes. If it keeps failing, contact support.';
+}
 
 export function createShippingWorker(
   connection: ConnectionOptions,
@@ -485,7 +562,7 @@ export function createShippingWorker(
   const shippingAdapterFactory = deps?.createShippingAdapterForProvider ?? createShippingAdapterForProvider;
   const alertFn = deps?.sendTechnicalFailureAlert ?? sendTechnicalFailureAlert;
   const prisma = deps?.prisma ?? new PrismaClientCtor();
-  const notificationsQueue = notificationsQueueArg ?? new Queue('notifications', { connection });
+  const notificationsQueue = notificationsQueueArg ?? new Queue('notifications', { connection, defaultJobOptions: notificationJobOptions });
   const shippingProvider = shippingProviderFactory();
 
   type BookedShipment = {
@@ -536,35 +613,115 @@ export function createShippingWorker(
     );
   };
 
-  /** Cancels a booking at the courier. Returns only when the courier confirmed it. */
+  /** Cancels a booking at the courier. Returns only when the courier holds it as cancelled. */
   const cancelBookingAtCourier = async (
     adapter: NonNullable<typeof shippingProvider>,
     provider: ShippingProvider,
     booking: { awbNumber: string; shiprocketOrderId?: string | null | undefined }
   ): Promise<void> => {
-    const identifier = await resolveCancelIdentifier(adapter, provider, booking);
-    if (identifier === null) {
-      return;
+    try {
+      const identifier = await resolveCancelIdentifier(adapter, provider, booking);
+      if (identifier === null) {
+        return;
+      }
+      const result = await adapter.cancelShipment(identifier);
+      if (!result.cancelled) {
+        throw new Error(`${provider} did not confirm the cancellation of AWB ${booking.awbNumber}`);
+      }
+    } catch (error) {
+      // An earlier request may have worked although its answer was lost, and a courier may refuse
+      // to cancel a parcel twice. Its own tracking settles it.
+      const tracking = await adapter.trackShipment(booking.awbNumber).catch(() => null);
+      const status = tracking ? mapShipmentWebhookStatus(tracking.status) : null;
+      const cancelled =
+        status === ShipmentStatus.CANCELLED ||
+        // Delhivery shows a cancelled parcel as going back to the seller.
+        (provider === ShippingProvider.DELHIVERY &&
+          (status === ShipmentStatus.RTO_INITIATED || status === ShipmentStatus.RTO_DELIVERED));
+      if (!cancelled) {
+        throw error;
+      }
     }
-    const result = await adapter.cancelShipment(identifier);
-    if (!result.cancelled) {
-      throw new Error(`${provider} did not confirm the cancellation of AWB ${booking.awbNumber}`);
-    }
+  };
+
+  /** Numbers of the other orders that still ship in this parcel (attached with "both orders are in one parcel"). */
+  const findOtherOrdersInParcel = async (orderId: string, awbNumber: string): Promise<string[]> => {
+    const candidates = await prisma.shipment.findMany({
+      where: {
+        orderId: { not: orderId },
+        awbNumber: { equals: awbNumber, mode: 'insensitive' },
+        status: { not: ShipmentStatus.CANCELLED },
+        order: { status: { notIn: [OrderStatus.CANCELLED, OrderStatus.REFUNDED] } }
+      },
+      select: { awbNumber: true, order: { select: { orderNumber: true } } }
+    });
+    // Compared again here: "_" and "%" in an AWB are wildcards in the query above.
+    return candidates
+      .filter((row) => isSameAwb(row.awbNumber, awbNumber))
+      .map((row) => row.order.orderNumber)
+      .sort();
+  };
+
+  /**
+   * Takes one order out of a parcel that still carries others. The courier is not asked to cancel
+   * anything. This order's shipment ends as CANCELLED, so it no longer follows that parcel, and the
+   * merchant is told to take the goods out.
+   */
+  const leaveSharedParcel = async (orderId: string, awbNumber: string, otherOrderNumbers: string[]): Promise<void> => {
+    await prisma.$transaction(async (tx) => {
+      await lockOrderRow(tx, orderId);
+      const order = await tx.order.findUnique({
+        where: { id: orderId },
+        select: { id: true, orderNumber: true, status: true, statusHistory: { select: { note: true } } }
+      });
+      if (!order) return;
+      await recordShipmentReview(tx, notificationsQueue, order, awbNumber, sharedParcelKeptReview(awbNumber, otherOrderNumbers));
+      await tx.shipment.updateMany({ where: { orderId, awbNumber }, data: { status: ShipmentStatus.CANCELLED } });
+    });
+  };
+
+  /**
+   * Tells the merchant, and only the merchant, that the courier did not cancel a parcel: a row on
+   * the order timeline and one email. Written once per AWB, however often the job is run again.
+   */
+  const reportCancelRefused = async (orderId: string, awbNumber: string): Promise<void> => {
+    await prisma.$transaction(async (tx) => {
+      await lockOrderRow(tx, orderId);
+      const order = await tx.order.findUnique({
+        where: { id: orderId },
+        select: { id: true, orderNumber: true, status: true, statusHistory: { select: { note: true } } }
+      });
+      if (order) {
+        await recordShipmentReview(tx, notificationsQueue, order, awbNumber, cancelRefusedReview(awbNumber));
+      }
+    });
+  };
+
+  /**
+   * Queues the cancellation of a booked parcel whose order will not ship. Goes through the
+   * outbox like every other cancellation, so it is retried. No fixed job id: the queue drops a
+   * second job with the id of a finished one. The job skips a parcel that is already cancelled.
+   */
+  const queueBookingCancellation = async (orderId: string, awbNumber: string): Promise<void> => {
+    await prisma.$transaction((tx) => enqueueOutboxJob(tx, 'shipping', 'cancel-shipment', { orderId, awbNumber }));
   };
 
   /**
    * Phase 3 of create-shipment: the courier booking is already persisted on the
    * Shipment row. Re-check the order is still shippable, CAS it to SHIPPED and
-   * notify; if it was cancelled while the provider call was in flight, cancel the
-   * booking at the courier (compensating action). Safe to re-run on retry.
+   * notify; if it was cancelled while the provider call was in flight, queue the
+   * cancellation of the booking (compensating action). Safe to re-run on retry.
+   *
+   * `repairOnly` (the sweep, long after the booking) ships the order or does nothing: whoever
+   * cancelled or moved the order since then saw the AWB and dealt with the parcel.
    */
   const finalizeBookedShipment = async (input: {
     order: BookableOrder;
     provider: ShippingProvider;
-    adapter: typeof shippingProvider;
     booking: BookedShipment;
+    repairOnly?: boolean;
   }): Promise<void> => {
-    const { order, provider, adapter, booking } = input;
+    const { order, provider, booking, repairOnly } = input;
     const outcome: { cancelBooking: boolean } = { cancelBooking: false };
     await prisma.$transaction(async (tx) => {
       const freshOrder = await tx.order.findUnique({
@@ -575,7 +732,8 @@ export function createShippingWorker(
           shipment: {
             select: {
               id: true,
-              awbNumber: true
+              awbNumber: true,
+              status: true
             }
           }
         }
@@ -588,7 +746,8 @@ export function createShippingWorker(
       const carriesThisBooking =
         !freshOrder?.shipment?.awbNumber || freshOrder.shipment.awbNumber === booking.awbNumber;
       const alreadyShipped = freshOrder?.status === OrderStatus.SHIPPED && carriesThisBooking;
-      if (alreadyShipped && order.status !== OrderStatus.SHIPPED) {
+      // The sweep has nothing left to repair then, whatever status it read itself.
+      if (alreadyShipped && (repairOnly || order.status !== OrderStatus.SHIPPED)) {
         return;
       }
       const freshNeedsAwbRecovery = alreadyShipped;
@@ -613,8 +772,9 @@ export function createShippingWorker(
       });
 
       if (!shipped) {
-        outcome.cancelBooking = true;
-        return;
+        // Changed since the read above, possibly by another run shipping it with this booking.
+        // The retry decides on fresh state.
+        throw new Error(`Order ${order.id} changed while its booked shipment was applied — retrying`);
       }
       // Read after the status change: it holds the order row, which a refund request takes too,
       // so one of the two always sees the other.
@@ -632,6 +792,10 @@ export function createShippingWorker(
           note: `Shipment booked by admin via ${providerLabel}`
         }
       });
+
+      if (freshOrder.shipment && PARCEL_ON_ITS_WAY.has(freshOrder.shipment.status)) {
+        return; // Repaired late: the courier's own updates have already reached the customer.
+      }
 
       // Notify customer immediately on shipment booking
       const userEmail = order.user?.email;
@@ -662,32 +826,8 @@ export function createShippingWorker(
       outcome.cancelBooking = true;
     });
 
-    if (!outcome.cancelBooking) {
-      return;
-    }
-    try {
-      if (!adapter) {
-        throw new Error(`No ${provider} adapter configured to cancel orphaned booking ${booking.awbNumber}`);
-      }
-      // Use the same adapter that created the AWB, not the global env-based one.
-      await cancelBookingAtCourier(adapter, provider, booking);
-      await prisma.shipment.updateMany({
-        where: { orderId: order.id, awbNumber: booking.awbNumber },
-        data: { status: ShipmentStatus.CANCELLED }
-      });
-    } catch (error) {
-      await alertFn({
-        prisma,
-        template: 'ShipmentCancellation',
-        channel: 'UNKNOWN',
-        recipient: order.id,
-        errorMessage: error instanceof Error ? error.message : 'Unknown shipment cancel error',
-        failureStage: 'CORE_LOGIC',
-        domain: 'shipping',
-        component: 'create-shipment-compensating-cancel',
-        queueName: 'shipping',
-        jobName: 'create-shipment'
-      });
+    if (outcome.cancelBooking && !repairOnly) {
+      await queueBookingCancellation(order.id, booking.awbNumber);
     }
   };
 
@@ -712,19 +852,49 @@ export function createShippingWorker(
    * short write BEFORE any status/notification work, so a Phase 3 failure leaves the
    * AWB recorded and the retry resumes Phase 3 instead of booking again. Also used
    * to ADOPT a booking found at the courier for an in-flight intent.
+   *
+   * Never replaces another live AWB (attached by an admin, or booked by another worker, while
+   * this one waited for the courier): the order keeps that one and the merchant is told about
+   * both. Returns false then, and the caller must not go on with this booking. Holds the order's
+   * row lock, as "Attach AWB" does.
    */
   const persistCourierBooking = async (input: {
     orderId: string;
     existingShipmentId?: string | undefined;
     provider: ShippingProvider;
     booking: CourierBooking;
-  }): Promise<void> => {
+  }): Promise<boolean> => {
     const { orderId, existingShipmentId, provider, booking } = input;
     const estimatedDelivery =
       booking.estimatedDays != null
         ? new Date(Date.now() + booking.estimatedDays * 24 * 60 * 60 * 1000)
         : null;
-    await prisma.$transaction(async (tx) => {
+    return prisma.$transaction(async (tx) => {
+      await lockOrderRow(tx, orderId);
+      const current = await tx.shipment.findFirst({
+        where: { orderId },
+        select: {
+          awbNumber: true,
+          status: true,
+          order: {
+            select: { id: true, orderNumber: true, status: true, statusHistory: { select: { note: true } } }
+          }
+        }
+      });
+      if (
+        current?.awbNumber &&
+        current.status !== ShipmentStatus.CANCELLED &&
+        !isSameAwb(current.awbNumber, booking.awbNumber)
+      ) {
+        await recordShipmentReview(
+          tx,
+          notificationsQueue,
+          current.order,
+          booking.awbNumber,
+          secondBookingReview(booking.awbNumber, current.awbNumber)
+        );
+        return false;
+      }
       await upsertShipmentCompat(tx, {
         orderId,
         existingShipmentId,
@@ -748,6 +918,7 @@ export function createShippingWorker(
           data: { shiprocketOrderId: booking.shiprocketOrderId }
         });
       }
+      return true;
     });
   };
 
@@ -777,8 +948,8 @@ export function createShippingWorker(
   ): Promise<ShipmentLookupResult> => {
     if (!adapter?.findShipmentByReference) {
       throw new Error(
-        `Cannot verify in-flight ${provider} booking for ${clientReference}: no adapter with booking lookup is configured. ` +
-          'Refusing to book again blind.'
+        `An earlier booking of ${clientReference} at ${provider} cannot be looked up, because the login for this courier ` +
+          'is not configured in the Ops settings. Refusing to book again blind: that could send two parcels.'
       );
     }
     return adapter.findShipmentByReference(clientReference);
@@ -826,7 +997,7 @@ export function createShippingWorker(
         }
       });
       if (!current || bookingContentKey(current) !== contentKey) {
-        throw new Error(`Order ${orderId} was edited while its shipment was being booked — retrying`);
+        throw new Error('The order was edited while it was being booked. Press "Ship order" again.');
       }
       if (existing?.status === ShipmentStatus.CANCELLED) {
         const cleared = await tx.shipment.updateMany({
@@ -844,7 +1015,7 @@ export function createShippingWorker(
           }
         });
         if (cleared.count === 0) {
-          throw new Error(`Shipment for order ${orderId} changed while recording the booking intent — retrying`);
+          throw new Error('The shipment of this order changed while it was being booked. Reload the order.');
         }
         await tx.order.updateMany({ where: { id: orderId }, data: { shiprocketOrderId: null } });
         return existing.id;
@@ -855,7 +1026,7 @@ export function createShippingWorker(
           data: { provider, status: ShipmentStatus.PENDING, webhookPayload }
         });
         if (updated.count === 0) {
-          throw new Error(`Shipment for order ${orderId} changed while recording the booking intent — retrying`);
+          throw new Error('The shipment of this order changed while it was being booked. Reload the order.');
         }
         return existing.id;
       }
@@ -864,6 +1035,26 @@ export function createShippingWorker(
       })) as { id?: string } | null | undefined;
       return created?.id;
     });
+  };
+
+  /**
+   * Opens "Ship order" again on an intent nothing is working on any more. The intent stays: the
+   * next booking looks its reference up at the courier first. True when this call marked it.
+   */
+  const markBookingRefused = async (shipmentId: string): Promise<boolean> => {
+    const intent = { id: shipmentId, status: ShipmentStatus.PENDING, awbNumber: null };
+    const row = await prisma.shipment.findFirst({ where: intent, select: { webhookPayload: true } });
+    const meta = readBookingIntentMeta(row?.webhookPayload);
+    if (!meta || meta.refusedAt) {
+      return false;
+    }
+    const marked = await prisma.shipment.updateMany({
+      where: intent,
+      data: {
+        webhookPayload: { bookingIntent: { ...meta, refusedAt: new Date().toISOString() } }
+      }
+    });
+    return marked.count > 0;
   };
 
   /**
@@ -914,6 +1105,31 @@ export function createShippingWorker(
     });
   };
 
+  const loginAlertedAt = new Map<string, number>();
+  /** Mails the staff when a courier turns down the login saved for it: every rate, booking and status with it fails. */
+  const alertIfLoginRefused = async (error: unknown, jobName: string): Promise<void> => {
+    const courier = courierRefusingLogin(error);
+    if (!courier || Date.now() - (loginAlertedAt.get(courier) ?? 0) < LOGIN_REFUSED_ALERT_EVERY_MS) {
+      return;
+    }
+    loginAlertedAt.set(courier, Date.now());
+    const result = await alertFn({
+      prisma,
+      template: 'CourierLoginRefused',
+      channel: 'UNKNOWN',
+      recipient: courier,
+      errorMessage:
+        `${courier} refuses the login saved in the Ops settings, so rates, bookings and tracking with it fail. ` +
+        `Its answer: ${error instanceof Error ? error.message : String(error)}`,
+      failureStage: 'PROVIDER_RUNTIME',
+      domain: 'shipping',
+      component: 'courier-login',
+      queueName: 'shipping',
+      jobName
+    });
+    if (result === 'failed') loginAlertedAt.delete(courier);
+  };
+
   type StaleBookingIntent = {
     id: string;
     provider: ShippingProvider;
@@ -935,7 +1151,8 @@ export function createShippingWorker(
    *  - cancelled at the courier → release the intent;
    *  - nothing (or a Shiprocket order without AWB) on a still-shippable order →
    *    re-enqueue create-shipment (which looks up again, then books / resumes),
-   *    at most BOOKING_INTENT_MAX_SWEEP_REQUEUES times;
+   *    at most BOOKING_INTENT_MAX_SWEEP_REQUEUES times. After that nothing is retried by itself
+   *    and "Ship order" is open again;
    *  - nothing on an order that is no longer shippable → release the intent.
    * A lookup failure throws: nothing is booked or released.
    */
@@ -951,8 +1168,9 @@ export function createShippingWorker(
 
     if (hasAwb(lookup)) {
       const booking = bookingFromLookup(lookup);
-      await persistCourierBooking({ orderId: order.id, existingShipmentId: intent.id, provider, booking });
-      await finalizeBookedShipment({ order, provider, adapter, booking });
+      if (await persistCourierBooking({ orderId: order.id, existingShipmentId: intent.id, provider, booking })) {
+        await finalizeBookedShipment({ order, provider, booking });
+      }
       return;
     }
 
@@ -1003,10 +1221,14 @@ export function createShippingWorker(
       readBookingIntentMeta(intent.webhookPayload) ?? buildBookingIntentPayload(order.orderNumber, null).bookingIntent;
     if (meta.sweepRequeues >= BOOKING_INTENT_MAX_SWEEP_REQUEUES) {
       if (partial) {
-        throw new Error(
-          `Booking for order ${order.orderNumber} still has no AWB after ${meta.sweepRequeues} sweep retries; ` +
-            `${provider} holds the order — assign the AWB at the courier or cancel it there.`
-        );
+        if (await markBookingRefused(intent.id)) {
+          await alertBookingIntent(
+            order.id,
+            `Booking for order ${order.orderNumber} still has no AWB after ${meta.sweepRequeues} sweep retries; ` +
+              `${provider} holds the order. Press Ship order in admin to try it again, or assign the AWB at the courier.`
+          );
+        }
+        return;
       }
       await releaseBookingIntent(intent.id);
       await alertBookingIntent(
@@ -1018,11 +1240,14 @@ export function createShippingWorker(
     }
 
     const nextRequeue = meta.sweepRequeues + 1;
+    // An attempt will be running again, so the refusal of the last one no longer holds.
+    const running = { ...meta };
+    delete running.refusedAt;
     await prisma.$transaction(async (tx) => {
       const bumped = await tx.shipment.updateMany({
         where: { id: intent.id, status: ShipmentStatus.PENDING, awbNumber: null },
         data: {
-          webhookPayload: { bookingIntent: { ...meta, sweepRequeues: nextRequeue } } as unknown as Prisma.InputJsonValue
+          webhookPayload: { bookingIntent: { ...running, sweepRequeues: nextRequeue } } as unknown as Prisma.InputJsonValue
         }
       });
       if (bumped.count === 0) {
@@ -1033,7 +1258,8 @@ export function createShippingWorker(
         'shipping',
         'create-shipment',
         { orderId: order.id },
-        `create-shipment:${order.id}:intent-sweep-${nextRequeue}`
+        // Per round of booking: the queue drops a job whose id it still remembers from an earlier one.
+        `create-shipment:${order.id}:intent-sweep-${Date.parse(meta.startedAt)}-${nextRequeue}`
       );
     });
   };
@@ -1070,8 +1296,9 @@ export function createShippingWorker(
       try {
         await reconcileBookingIntent(intent);
       } catch (error) {
-        // One intent failing (courier lookup down, manual action needed) must not
-        // block the rest; it is retried on the next sweep and nothing was booked.
+        // One intent failing (courier lookup down, manual action needed) must not block the
+        // rest. It is retried on the next sweep; a booking that was found and stored before the
+        // failure is no longer an intent and is taken up by repairBookedShipments instead.
         await alertBookingIntent(
           intent.order.id,
           error instanceof Error ? error.message : 'Unknown booking-intent reconciliation error'
@@ -1080,9 +1307,130 @@ export function createShippingWorker(
     }
   };
 
+  /**
+   * Marks orders SHIPPED whose parcel is booked but whose order never followed, because the
+   * step after the booking failed on every attempt. Works from the stored row only: the
+   * courier is not called and nothing is booked or cancelled.
+   *
+   * Takes recently touched rows too: the status poll touches them every few minutes.
+   */
+  const repairBookedShipments = async (): Promise<void> => {
+    const notSettledSince = { gte: new Date(Date.now() - SETTLED_BY_HAND_AFTER_MS) };
+    const shipments = await prisma.shipment.findMany({
+      where: {
+        awbNumber: { not: null },
+        status: { not: ShipmentStatus.CANCELLED },
+        createdAt: notSettledSince,
+        updatedAt: notSettledSince,
+        provider: { in: [ShippingProvider.DELHIVERY, ShippingProvider.SHIPROCKET] },
+        order: { status: { in: [OrderStatus.CONFIRMED, OrderStatus.PROCESSING] }, deliveryEnabled: true }
+      },
+      select: {
+        provider: true,
+        awbNumber: true,
+        trackingUrl: true,
+        estimatedDelivery: true,
+        order: {
+          select: { id: true, orderNumber: true, status: true, user: { select: { email: true, phone: true } } }
+        }
+      },
+      orderBy: { updatedAt: 'asc' },
+      take: BOOKING_INTENT_SWEEP_BATCH
+    });
+
+    for (const { order, provider, awbNumber, trackingUrl, estimatedDelivery } of shipments) {
+      if (!awbNumber) continue;
+      try {
+        await finalizeBookedShipment({
+          order,
+          provider,
+          booking: { awbNumber, trackingUrl, estimatedDays: estimatedDaysFrom(estimatedDelivery) },
+          repairOnly: true
+        });
+      } catch (error) {
+        await alertBookingIntent(
+          order.id,
+          `The parcel of order ${order.orderNumber} is booked but the order could not be marked shipped. ` +
+            `It is tried again on the next sweep: ${error instanceof Error ? error.message : 'unknown error'}`
+        );
+      }
+    }
+  };
+
+  /**
+   * Called when "Ship order" failed for the last time, wherever it stopped. The order page is the
+   * only place where the merchant can learn why there is no AWB, so the reason is stored on the
+   * order, unless it has a live parcel or is over by now. The order number also goes into the
+   * error itself, for the alert mail.
+   */
+  const recordBookingFailure = async (orderId: string, error: unknown): Promise<void> => {
+    await prisma.$transaction(async (tx) => {
+      await lockOrderRow(tx, orderId);
+      const order = await tx.order.findUnique({
+        where: { id: orderId },
+        select: { orderNumber: true, status: true, shipment: { select: { awbNumber: true, status: true } } }
+      });
+      if (!order) return;
+      const prefix = `Order ${order.orderNumber}: `;
+      const reason = `${prefix}${bookingFailureText(error)}`.slice(0, 1000);
+      if (error instanceof Error) {
+        error.message = `${prefix}${error.message}`;
+      }
+      const hasParcel = Boolean(order.shipment?.awbNumber) && order.shipment?.status !== ShipmentStatus.CANCELLED;
+      const open: OrderStatus[] = [OrderStatus.CONFIRMED, OrderStatus.PROCESSING, OrderStatus.SHIPPED];
+      if (hasParcel || !open.includes(order.status)) return;
+      await tx.order.update({
+        where: { id: orderId },
+        data: { shipmentBookingError: reason, shipmentBookingFailedAt: new Date() }
+      });
+    });
+  };
+
+  const recordingBookingFailures =
+    (processor: (job: Job) => Promise<void>) =>
+    async (job: Job): Promise<void> => {
+      try {
+        await processor(job);
+      } catch (error) {
+        const isBooking = job.name === 'create-shipment' || job.name === 'create-delhivery-shipment';
+        if (isBooking && isLastAttempt(job)) {
+          const { orderId } = job.data as CreateShipmentJobData;
+          await recordBookingFailure(orderId, error).catch((err: unknown) => {
+            workerLog.error({ err, orderId }, 'Could not store on the order why its booking failed');
+          });
+        }
+        throw error;
+      }
+    };
+
+  /**
+   * With a second worker, two "Ship order" jobs of one order could run at the same moment, and the
+   * courier does not know the first parcel yet when the second job asks for it. The other job waits
+   * and then finds what the first one stored. The claim of a worker that died ends by itself.
+   */
+  const oneBookingAtATime =
+    (processor: (job: Job) => Promise<void>) =>
+    async (job: Job, token?: string): Promise<void> => {
+      const isBooking = job.name === 'create-shipment' || job.name === 'create-delhivery-shipment';
+      if (!isBooking || !deps?.redis) {
+        return processor(job);
+      }
+      const key = `shipping:booking-claim:${(job.data as CreateShipmentJobData).orderId}`;
+      const claim = randomUUID();
+      if ((await deps.redis.set(key, claim, 'PX', BOOKING_CLAIM_MS, 'NX')) !== 'OK') {
+        await job.moveToDelayed(Date.now() + BOOKING_CLAIM_RETRY_MS, token);
+        throw new DelayedError();
+      }
+      try {
+        await processor(job);
+      } finally {
+        await deps.redis.eval(RELEASE_BOOKING_CLAIM_SCRIPT, 1, key, claim).catch(() => undefined);
+      }
+    };
+
   const worker = new WorkerCtor(
     'shipping',
-    async (job) => {
+    oneBookingAtATime(recordingBookingFailures(async (job) => {
       if (job.name === 'create-shipment' || job.name === 'create-delhivery-shipment') {
         const data = job.data as CreateShipmentJobData;
 
@@ -1145,6 +1493,10 @@ export function createShippingWorker(
           return;
         }
         if (order.status === OrderStatus.CANCELLED || order.status === OrderStatus.REFUNDED) {
+          // An earlier run stored the booking but stopped before it could have it cancelled.
+          if (order.shipment?.awbNumber && order.shipment.status === ShipmentStatus.BOOKED) {
+            await queueBookingCancellation(order.id, order.shipment.awbNumber);
+          }
           return;
         }
         if (order.status === OrderStatus.OUT_FOR_DELIVERY || order.status === OrderStatus.DELIVERED) {
@@ -1174,17 +1526,9 @@ export function createShippingWorker(
           if (order.shipment.status !== ShipmentStatus.BOOKED) {
             return;
           }
-          const storedProvider = order.shipment.provider;
-          const resumeAdapter =
-            storedProvider === ShippingProvider.SHIPROCKET
-              ? shippingAdapterFactory('shiprocket')
-              : storedProvider === ShippingProvider.DELHIVERY
-                ? shippingAdapterFactory('delhivery')
-                : null;
           await finalizeBookedShipment({
             order,
-            provider: storedProvider,
-            adapter: resumeAdapter ?? shippingProvider,
+            provider: order.shipment.provider,
             booking: {
               awbNumber: order.shipment.awbNumber,
               trackingUrl: order.shipment.trackingUrl,
@@ -1194,6 +1538,14 @@ export function createShippingWorker(
             }
           });
           return;
+        }
+
+        // The reason an earlier job failed for says nothing about this one, which may be waiting for the courier.
+        if (order.shipmentBookingError && isFirstAttempt(job)) {
+          await prisma.order.updateMany({
+            where: { id: order.id },
+            data: { shipmentBookingError: null, shipmentBookingFailedAt: null }
+          });
         }
 
         // The reference the courier knows this order by. After an abandoned attempt it
@@ -1223,13 +1575,15 @@ export function createShippingWorker(
           const lookup = await lookUpInFlightBooking(lookupAdapter, intentProvider, sentReference);
           if (hasAwb(lookup)) {
             const booking = bookingFromLookup(lookup);
-            await persistCourierBooking({
+            const stored = await persistCourierBooking({
               orderId: order.id,
               existingShipmentId: order.shipment.id,
               provider: intentProvider,
               booking
             });
-            await finalizeBookedShipment({ order, provider: intentProvider, adapter: lookupAdapter, booking });
+            if (stored) {
+              await finalizeBookedShipment({ order, provider: intentProvider, booking });
+            }
             return;
           }
           // Already retired (the courier refused it as cancelled on an earlier attempt): fall
@@ -1240,14 +1594,14 @@ export function createShippingWorker(
             await releaseBookingIntent(order.shipment.id);
             await burnBookingReference(order.id);
             throw new Error(
-              `In-flight booking for order ${order.orderNumber} is cancelled at ${intentProvider}. ` +
-                'The reference has been retired — re-ship from admin to book a fresh one.'
+              `The earlier booking of this order was cancelled at ${intentProvider}. ` +
+                'Press "Ship order" again to book a new one.'
             );
           }
           if (lookup.state === 'found') {
             if (!lookup.shiprocketShipmentId) {
               throw new Error(
-                `${intentProvider} holds an order for ${order.orderNumber} without an AWB or shipment id — manual action required.`
+                `${intentProvider} holds this order without an AWB. Assign the AWB in the courier's own dashboard and attach it on the order page.`
               );
             }
             if (intentMeta?.contentKey === contentKey) {
@@ -1263,7 +1617,7 @@ export function createShippingWorker(
               // cannot be used again; it is retired first, so a crash in between is harmless.
               if (!lookup.shiprocketOrderId || !lookupAdapter) {
                 throw new Error(
-                  `${intentProvider} holds an outdated order for ${order.orderNumber} without an order id — cancel it at the courier.`
+                  `${intentProvider} still holds an older version of this order. Cancel it in the courier's own dashboard.`
                 );
               }
               if (sentReference === currentClientReference) {
@@ -1276,7 +1630,7 @@ export function createShippingWorker(
               const outdated = await lookupAdapter.cancelShipment(lookup.shiprocketOrderId);
               if (!outdated.cancelled) {
                 throw new Error(
-                  `${intentProvider} did not confirm the cancellation of the outdated order it holds for ${order.orderNumber}.`
+                  `${intentProvider} did not confirm that it cancelled an older version of this order.`
                 );
               }
             }
@@ -1292,7 +1646,9 @@ export function createShippingWorker(
 
         const pickupPincode = await resolvePickupPincode(prisma);
         if (!pickupPincode) {
-          throw new Error('Missing pickup pincode configuration');
+          throw new Error(
+            'The pickup pincode of the store is missing. Enter it under Settings → Shipping, then press "Ship order" again.'
+          );
         }
 
         const settings = await prisma.storeSettings.findUnique({
@@ -1317,11 +1673,16 @@ export function createShippingWorker(
           !shippingAddress.state ||
           !shippingAddress.pincode
         ) {
-          throw new Error('Invalid shipping address for shipment booking');
+          throw new Error(
+            'The delivery address is incomplete: a name, phone, address line, city, state and pincode are needed. ' +
+              BOOK_AT_COURIER
+          );
         }
         const normalizedPhone = normalizeIndianShippingPhone(shippingAddress.phone);
         if (!normalizedPhone) {
-          throw new Error('Invalid shipping phone for shipment booking');
+          throw new Error(
+            `The phone number of the delivery address is not a valid Indian mobile number. ${BOOK_AT_COURIER}`
+          );
         }
 
         const variantIds = order.items.map((item) => item.variantId);
@@ -1352,13 +1713,17 @@ export function createShippingWorker(
         // Seller GSTIN remains required when GST invoicing is enabled (merchant-level,
         // one-time setup in Admin → Settings → Store).
         if ((await resolveGstInvoicingEnabled(prisma)) && !sellerGstTin) {
-          throw new Error('Missing seller GSTIN for shipment booking');
+          throw new Error(
+            'GST invoices are on, but the GSTIN of the store is missing. Enter it under Settings → Store, ' +
+              'then press "Ship order" again.'
+          );
         }
-        for (const item of order.items) {
-          const unitWeight = variantWeights.get(item.variantId) ?? 0;
-          if (unitWeight <= 0) {
-            throw new Error(`Missing or invalid variant weight for variant ${item.variantId}`);
-          }
+        const withoutWeight = order.items.filter((item) => (variantWeights.get(item.variantId) ?? 0) <= 0);
+        if (withoutWeight.length > 0) {
+          const names = withoutWeight.map((item) => [item.productName, item.variantName].filter(Boolean).join(' – '));
+          throw new Error(
+            `No weight is saved for ${names.join(', ')}. Enter it on the product page, then press "Ship order" again.`
+          );
         }
         // Resolve the provider for this specific order: prefer order.selectedShippingProvider,
         // fall back to the globally configured SHIPPING_PROVIDER env var.
@@ -1377,8 +1742,8 @@ export function createShippingWorker(
           const adapter = shippingAdapterFactory('delhivery');
           if (!adapter) {
             throw new Error(
-              `Order ${order.id} has shipping locked to DELHIVERY at checkout but the Delhivery ` +
-              `adapter is not configured. Verify Delhivery credentials in Ops config and restart the worker.`
+              'This order was priced with DELHIVERY at checkout, but the Delhivery login is not configured. ' +
+                'Ask your technical operator to check it in the Ops settings, then press "Ship order" again.'
             );
           }
           effectiveShippingProvider = adapter;
@@ -1386,22 +1751,27 @@ export function createShippingWorker(
           const adapter = shippingAdapterFactory('shiprocket');
           if (!adapter) {
             throw new Error(
-              `Order ${order.id} has shipping locked to SHIPROCKET at checkout but the Shiprocket ` +
-              `adapter is not configured. Verify Shiprocket credentials in Ops config and restart the worker.`
+              'This order was priced with SHIPROCKET at checkout, but the Shiprocket login is not configured. ' +
+                'Ask your technical operator to check it in the Ops settings, then press "Ship order" again.'
             );
           }
           effectiveShippingProvider = adapter;
         } else {
           // No provider locked at checkout (legacy orders or single-provider mode): use global default.
           if (!shippingProvider) {
-            throw new Error('Shipping provider is not configured');
+            throw new Error(
+              'No courier login is configured. Ask your technical operator to check it in the Ops settings, ' +
+                'then press "Ship order" again.'
+            );
           }
           effectiveShippingProvider = shippingProvider;
         }
 
         const orderPaymentMode = (order as Record<string, unknown>)['paymentMode'] as string | undefined;
         const isCodOrder = orderPaymentMode === 'COD';
-        if (!isCodOrder && order.payment?.status !== 'CAPTURED') {
+        // A payment that was only refunded in part still holds money for these goods; one that is
+        // going back in full was stopped above.
+        if (!isCodOrder && order.payment?.status !== 'CAPTURED' && order.payment?.status !== 'PARTIALLY_REFUNDED') {
           throw new Error('Shipment booking requires captured payment for prepaid orders');
         }
         const paymentMode: 'Prepaid' | 'COD' = isCodOrder ? 'COD' : 'Prepaid';
@@ -1523,24 +1893,18 @@ export function createShippingWorker(
             ...(resumeProviderOrder ? { existingProviderOrder: resumeProviderOrder } : {})
           });
         } catch (error) {
-          // Booking failed at the courier. Record the reason on the order so the admin UI
-          // can tell the merchant why no AWB arrived — otherwise it reaches only the
-          // worker log and an ops email, neither of which a merchant can read, and the
-          // order just sits with no AWB and no explanation.
           const reason = error instanceof Error ? error.message : String(error);
           // The courier rejected the reference itself as cancelled, so it will reject
           // every retry on it too. Retire it here as well as in the sweep, so the next
           // "Ship order" books a fresh courier order rather than looping on a dead one.
           const referenceIsDead = /cancel+ed state|order is in cancell?ed/i.test(reason);
           try {
-            await prisma.order.update({
-              where: { id: order.id },
-              data: {
-                shipmentBookingError: reason.slice(0, 1000),
-                shipmentBookingFailedAt: new Date(),
-                ...(referenceIsDead ? { shipmentBookingAttempt: { increment: 1 } } : {})
-              } as Record<string, unknown>
-            });
+            if (referenceIsDead) {
+              await burnBookingReference(order.id);
+            }
+            if (intentShipmentId && error instanceof CourierRefusalError && isLastAttempt(job)) {
+              await markBookingRefused(intentShipmentId);
+            }
           } catch {
             // Never let failure bookkeeping mask the original provider error.
           }
@@ -1563,17 +1927,19 @@ export function createShippingWorker(
         // crash) the BullMQ retry sees the stored AWB and resumes Phase 3 instead of
         // booking the courier a second time. This write also turns the intent row
         // (PENDING) into the BOOKED shipment.
-        await persistCourierBooking({
+        const stored = await persistCourierBooking({
           orderId: order.id,
           existingShipmentId: intentShipmentId ?? order.shipment?.id,
           provider: resolvedProvider,
           booking: shipment
         });
+        if (!stored) {
+          return; // The order has another live AWB; whoever stored that one ships the order.
+        }
 
         await finalizeBookedShipment({
           order,
           provider: resolvedProvider,
-          adapter: effectiveShippingProvider,
           booking: {
             awbNumber: shipment.awbNumber,
             trackingUrl: shipment.trackingUrl,
@@ -1615,44 +1981,62 @@ export function createShippingWorker(
           return; // Already cancelled: an earlier run, the courier, or a duplicate request.
         }
 
-        const cancelAdapterKey: 'delhivery' | 'shiprocket' | null =
-          existingShipment.provider === ShippingProvider.SHIPROCKET
-            ? 'shiprocket'
-            : existingShipment.provider === ShippingProvider.DELHIVERY
-              ? 'delhivery'
-              : null;
-
-        // Strict: cancel MUST use the same adapter that created the AWB — never fall back.
-        let cancelAdapter: typeof shippingProvider;
-        if (cancelAdapterKey === 'delhivery') {
-          const adapter = shippingAdapterFactory('delhivery');
-          if (!adapter) {
-            throw new Error(
-              `Cannot cancel AWB ${data.awbNumber}: shipment belongs to DELHIVERY but the Delhivery adapter is not configured.`
-            );
-          }
-          cancelAdapter = adapter;
-        } else if (cancelAdapterKey === 'shiprocket') {
-          const adapter = shippingAdapterFactory('shiprocket');
-          if (!adapter) {
-            throw new Error(
-              `Cannot cancel shipment ${data.awbNumber}: shipment belongs to SHIPROCKET but the Shiprocket adapter is not configured.`
-            );
-          }
-          cancelAdapter = adapter;
-        } else {
-          // No shipment record found — fall back to global provider.
-          if (!shippingProvider) return;
-          cancelAdapter = shippingProvider;
+        // Cancelling the parcel would cancel and refund the other orders in it too. The job of the
+        // last order to be cancelled finds none here and cancels the parcel.
+        const otherOrders = await findOtherOrdersInParcel(data.orderId, data.awbNumber);
+        if (otherOrders.length > 0) {
+          await leaveSharedParcel(data.orderId, data.awbNumber, otherOrders);
+          return;
         }
 
-        // The stored Shiprocket order id belongs to the CURRENT booking. After a re-ship, a
-        // cancel for the previous AWB must not use it, or it would cancel the live parcel.
-        await cancelBookingAtCourier(cancelAdapter, existingShipment.provider, {
-          awbNumber: data.awbNumber,
-          shiprocketOrderId:
-            existingShipment.awbNumber === data.awbNumber ? existingShipment.order?.shiprocketOrderId : null
-        });
+        try {
+          const cancelAdapterKey: 'delhivery' | 'shiprocket' | null =
+            existingShipment.provider === ShippingProvider.SHIPROCKET
+              ? 'shiprocket'
+              : existingShipment.provider === ShippingProvider.DELHIVERY
+                ? 'delhivery'
+                : null;
+
+          // Strict: cancel MUST use the same adapter that created the AWB — never fall back.
+          let cancelAdapter: typeof shippingProvider;
+          if (cancelAdapterKey === 'delhivery') {
+            const adapter = shippingAdapterFactory('delhivery');
+            if (!adapter) {
+              throw new Error(
+                `Cannot cancel AWB ${data.awbNumber}: shipment belongs to DELHIVERY but the Delhivery adapter is not configured.`
+              );
+            }
+            cancelAdapter = adapter;
+          } else if (cancelAdapterKey === 'shiprocket') {
+            const adapter = shippingAdapterFactory('shiprocket');
+            if (!adapter) {
+              throw new Error(
+                `Cannot cancel shipment ${data.awbNumber}: shipment belongs to SHIPROCKET but the Shiprocket adapter is not configured.`
+              );
+            }
+            cancelAdapter = adapter;
+          } else {
+            // No shipment record found — fall back to global provider.
+            if (!shippingProvider) return;
+            cancelAdapter = shippingProvider;
+          }
+
+          // The stored Shiprocket order id belongs to the CURRENT booking. After a re-ship, a
+          // cancel for the previous AWB must not use it, or it would cancel the live parcel.
+          await cancelBookingAtCourier(cancelAdapter, existingShipment.provider, {
+            awbNumber: data.awbNumber,
+            shiprocketOrderId:
+              existingShipment.awbNumber === data.awbNumber ? existingShipment.order?.shiprocketOrderId : null
+          });
+        } catch (error) {
+          if (isLastAttempt(job)) {
+            // The parcel is still on its way and nothing asks again. Without this only a log says so.
+            await reportCancelRefused(data.orderId, data.awbNumber).catch((reportError: unknown) => {
+              workerLog.error({ orderId: data.orderId, err: reportError }, 'Could not report a refused cancellation');
+            });
+          }
+          throw error;
+        }
 
         await prisma.shipment.updateMany({
           where: {
@@ -1670,6 +2054,7 @@ export function createShippingWorker(
       // create-shipment attempt (see common/shipping/booking-intent.ts).
       if (job.name === 'reconcile-booking-intents') {
         await reconcileStaleBookingIntents();
+        await repairBookedShipments();
         return;
       }
 
@@ -1677,15 +2062,17 @@ export function createShippingWorker(
         if (shippingProvider) {
           try {
             await shippingProvider.checkServiceability('110001');
-          } catch {
-            // Intentionally swallowed — the goal is token warmup, not serviceability accuracy.
+          } catch (error) {
+            // The goal is a fresh sign-in, not the answer about the pincode, so the job does not fail.
+            workerLog.warn({ err: error }, 'The regular Shiprocket sign-in did not end in an answer');
+            void alertIfLoginRefused(error, job.name);
           }
         }
         return;
       }
 
       // Background poll: sync non-terminal shipment statuses from the provider.
-      // Runs every 30 min so missed webhooks (e.g. Shiprocket dashboard cancellations)
+      // Runs every 3 min so missed webhooks (e.g. Shiprocket dashboard cancellations)
       // are picked up automatically without manual "Sync" clicks.
       if (job.name === 'poll-shipment-statuses') {
         if (!shippingProvider) return;
@@ -1694,6 +2081,10 @@ export function createShippingWorker(
         const activeShipments = await prisma.shipment.findMany({
           where: {
             awbNumber: { not: null },
+            NOT: {
+              provider: ShippingProvider.DELHIVERY,
+              updatedAt: { lt: new Date(Date.now() - SETTLED_BY_HAND_AFTER_MS) }
+            },
             OR: [
               { status: { notIn: TERMINAL as unknown as ShipmentStatus[] } },
               // Repair lane: shipment already DELIVERED but the order lags behind
@@ -1718,6 +2109,9 @@ export function createShippingWorker(
           take: 50, // Process max 50 per run to avoid long-running jobs
           orderBy: { updatedAt: 'asc' } // Oldest first so stale ones are prioritised
         });
+
+        const failuresInARow = new Map<ShippingProvider, number>();
+        const failedShipmentIds: string[] = [];
 
         for (const shipment of activeShipments) {
           // Send every row to the back of the queue first, whatever happens to it below. The run
@@ -1784,12 +2178,17 @@ export function createShippingWorker(
                     },
                     'DELIVERED',
                     shipment.awbNumber ?? '',
-                    'DELIVERED'
+                    'DELIVERED',
+                    shipment.status
                   );
                 });
               }
-            } catch {
-              // Swallow per-shipment errors — one bad row should not abort the rest.
+            } catch (err) {
+              // One bad row should not abort the rest; the next run tries it again.
+              workerLog.error(
+                { err, orderId: shipment.order.id, awb: shipment.awbNumber },
+                'Could not mark the order of a delivered parcel as delivered'
+              );
             }
             continue;
           }
@@ -1810,7 +2209,28 @@ export function createShippingWorker(
                   ? shippingAdapterFactory('shiprocket')
                   : shippingProvider;
             if (!pollAdapter) continue;
-            const tracking = await pollAdapter.trackShipment(shipment.awbNumber);
+            // A courier that is down or refuses our key would make every call wait for its
+            // timeout, and bookings, cancellations and webhooks wait behind this job.
+            const failures = failuresInARow.get(shipment.provider) ?? 0;
+            if (failures >= POLL_MAX_FAILURES_IN_A_ROW) continue;
+            const tracking = await pollAdapter.trackShipment(shipment.awbNumber).catch((error: unknown) => {
+              failedShipmentIds.push(shipment.id);
+              if (isParcelUnknownToCourier(error)) {
+                failuresInARow.set(shipment.provider, 0);
+                return null;
+              }
+              failuresInARow.set(shipment.provider, failures + 1);
+              void alertIfLoginRefused(error, job.name);
+              if (failures + 1 === POLL_MAX_FAILURES_IN_A_ROW) {
+                workerLog.warn(
+                  { provider: shipment.provider, error: error instanceof Error ? error.message : String(error) },
+                  'Tracking failed several times in a row; the rest of this run skips this courier'
+                );
+              }
+              return null;
+            });
+            if (!tracking) continue;
+            failuresInARow.set(shipment.provider, 0);
             const nextShipmentStatus = mapShipmentWebhookStatus(tracking.status);
             const nextOrderStatus = nextShipmentStatus ? mapShipmentStatusToOrderStatus(nextShipmentStatus) : null;
             const shipmentChanged = nextShipmentStatus !== null && nextShipmentStatus !== shipment.status;
@@ -1820,7 +2240,12 @@ export function createShippingWorker(
             const orderLagging =
               nextOrderStatus != null &&
               priorOrderStatus !== nextOrderStatus &&
-              canTransitionOrder(priorOrderStatus, nextOrderStatus);
+              canTransitionOrder(priorOrderStatus, nextOrderStatus) &&
+              // The merchant was told to decide about this one (ship again, or cancel).
+              !(
+                nextOrderStatus === 'CANCELLED' &&
+                isCourierCancellationLeftToMerchant(shipment.order.statusHistory, shipment.awbNumber)
+              );
             const review = resolveShipmentReview({
               statusText: tracking.status,
               mappedStatus: nextShipmentStatus,
@@ -1927,13 +2352,27 @@ export function createShippingWorker(
                   },
                   nextShipmentStatus,
                   shipment.awbNumber ?? '',
-                  tracking.status
+                  tracking.status,
+                  shipment.status
                 );
               }
             });
-          } catch {
-            // Swallow per-shipment errors — one bad AWB should not abort the rest.
+          } catch (err) {
+            // One bad AWB should not abort the rest; the next run tries it again.
+            workerLog.error(
+              { err, orderId: shipment.order.id, awb: shipment.awbNumber },
+              'Could not store the status the courier reports for a parcel'
+            );
           }
+        }
+
+        // Behind the parcels that were skipped, so the next run starts with those and a few
+        // AWBs the courier always refuses cannot keep the others from being asked about.
+        if (failedShipmentIds.length > 0) {
+          await prisma.shipment.updateMany({
+            where: { id: { in: failedShipmentIds } },
+            data: { updatedAt: new Date() }
+          });
         }
         return;
       }
@@ -1959,6 +2398,8 @@ export function createShippingWorker(
                 : [])
             ]
           },
+          // Several orders can share a parcel. One that still ships comes before a cancelled one.
+          orderBy: { order: { status: 'asc' } },
           include: {
             order: {
               include: {
@@ -2030,16 +2471,14 @@ export function createShippingWorker(
           }
         }
 
-        // Always keep the event, applied or not, so the timeline is complete.
-        await tx.shipmentEvent.create({
-          data: {
-            shipmentId: shipment.id,
-            status: data.status,
-            location: data.location ?? null,
-            description: data.description,
-            occurredAt: occurredAt ?? new Date()
-          }
-        });
+        // Always keep the event, applied or not, so the timeline is complete. The tracking may have
+        // brought the same scan already.
+        const scan = { status: data.status, location: data.location ?? null, description: data.description };
+        if (!(await isScanStored(tx, shipment.id, { ...scan, occurredAt }))) {
+          await tx.shipmentEvent.create({
+            data: { shipmentId: shipment.id, ...scan, occurredAt: occurredAt ?? new Date() }
+          });
+        }
 
         // A status we already hold still counts: it can repair an order that lagged behind.
         // One that was refused as out of order does not.
@@ -2052,7 +2491,12 @@ export function createShippingWorker(
         if (
           nextOrderStatus &&
           priorOrderStatus !== nextOrderStatus &&
-          canTransitionOrder(priorOrderStatus, nextOrderStatus)
+          canTransitionOrder(priorOrderStatus, nextOrderStatus) &&
+          // The merchant was told to decide about this one (ship again, or cancel).
+          !(
+            nextOrderStatus === 'CANCELLED' &&
+            isCourierCancellationLeftToMerchant(shipment.order.statusHistory, resolvedAwb)
+          )
         ) {
           const updated = await updateOrderStatusWithCasCompat(tx, {
             orderId: shipment.order.id,
@@ -2114,7 +2558,8 @@ export function createShippingWorker(
             },
             nextShipmentStatus,
             resolvedAwb,
-            data.status
+            data.status,
+            shipment.status
           );
         }
 
@@ -2161,29 +2606,9 @@ export function createShippingWorker(
           );
         }
       });
-    },
-    { connection }
+    })),
+    { connection, maxStalledCount: MAX_STALLED_COUNT }
   );
-
-  worker.on('failed', (job, error) => {
-    if (!job) return;
-    const attempts = job.opts.attempts ?? 1;
-    if (job.attemptsMade < attempts) return;
-    void alertFn({
-      prisma,
-      template: 'ShippingWorkerTerminalFailure',
-      channel: 'UNKNOWN',
-      recipient: 'shipping-worker',
-      errorMessage: error instanceof Error ? error.message : String(error),
-      failureStage: 'WORKER_TERMINAL',
-      queueName: 'shipping',
-      jobName: job.name,
-      jobId: job.id ?? 'unknown',
-      domain: 'shipping',
-      component: 'shipping-worker',
-      terminalFailure: true
-    });
-  });
 
   return worker;
 }

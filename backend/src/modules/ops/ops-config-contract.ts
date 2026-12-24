@@ -105,7 +105,6 @@ export const OPS_CONFIG_OVERVIEW_GROUPS: Array<{
         requiresRestart: true,
         note: 'Not used by the routing logic. Routing is fully auto-detected from credentials: both DELHIVERY_API_KEY and SHIPROCKET_EMAIL/PASSWORD set → dual mode (cheapest rate per order wins); only one set → that provider is used. Set credentials below — do not change this field.'
       },
-      { key: 'SHIPPING_PROVIDER_FAILOVER_ENABLED', mutableViaOps: true, requiresRestart: true },
       { key: 'SHIPPING_CB_FAILURE_THRESHOLD', mutableViaOps: true, requiresRestart: true },
       { key: 'SHIPPING_CB_COOLDOWN_MS', mutableViaOps: true, requiresRestart: true },
       { key: 'SHIPPING_WEBHOOK_ALLOWLIST_CIDR', mutableViaOps: true, requiresRestart: true, runtimeSource: 'db-overlay' },
@@ -139,9 +138,8 @@ export const OPS_CONFIG_OVERVIEW_GROUPS: Array<{
         mutableViaOps: true,
         requiresRestart: true,
         runtimeSource: 'db-overlay',
-        note: 'Optional. A secret token you create and tell Delhivery to echo in the Authorization header on every webhook push. If not set, all incoming Delhivery webhooks are accepted — use SHIPPING_WEBHOOK_ALLOWLIST_CIDR as the security layer instead. Delhivery does not generate or provide this token; you supply it when registering your webhook endpoint with your account manager.'
+        note: 'Required for Delhivery status updates. A secret token you create and tell Delhivery to echo in the Authorization header on every webhook push. Without it every update from Delhivery is refused. Delhivery does not generate or provide this token; you supply it when registering your webhook endpoint with your account manager.'
       },
-      { key: 'DELHIVERY_WEBHOOK_ALLOWLIST_CIDR', mutableViaOps: true, requiresRestart: true, runtimeSource: 'db-overlay' },
       { key: 'DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS', mutableViaOps: true, requiresRestart: true },
       { key: 'SHIPROCKET_EMAIL', mutableViaOps: true, requiresRestart: true },
       { key: 'SHIPROCKET_BASE_URL', mutableViaOps: true, requiresRestart: true },
@@ -153,9 +151,7 @@ export const OPS_CONFIG_OVERVIEW_GROUPS: Array<{
         note: 'Pickup address nickname in Shiprocket dashboard (defaults to Primary when unset)'
       },
       { key: 'SHIPROCKET_PASSWORD', mutableViaOps: true, requiresRestart: true },
-      { key: 'SHIPROCKET_WEBHOOK_TOKEN', mutableViaOps: true, requiresRestart: true, runtimeSource: 'db-overlay' },
-      { key: 'SHIPROCKET_WEBHOOK_ALLOWLIST_CIDR', mutableViaOps: true, requiresRestart: true, runtimeSource: 'db-overlay' },
-      { key: 'SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS', mutableViaOps: true, requiresRestart: true }
+      { key: 'SHIPROCKET_WEBHOOK_TOKEN', mutableViaOps: true, requiresRestart: true, runtimeSource: 'db-overlay' }
     ]
   },
   {
@@ -172,7 +168,6 @@ export const OPS_CONFIG_OVERVIEW_GROUPS: Array<{
       { key: 'WHATSAPP_OTP_COST_PAISE', mutableViaOps: true, requiresRestart: false, runtimeSource: 'db-overlay', note: 'Integer paise per WhatsApp OTP message, used only for the Ops cost estimate. Default 14 (~₹0.115 + 18% GST).' },
       // Note: Per-template primary notification channels are DB-backed via StoreSettings.primaryNotificationChannels
       // and configurable via PATCH /api/v1/admin/settings/notifications — not via environment variables.
-      { key: 'EMAIL_PROVIDER', mutableViaOps: true, requiresRestart: true, note: 'resend (currently the only supported provider; reserved for future provider selection)' },
       { key: 'SMS_PROVIDER', mutableViaOps: true, requiresRestart: true, note: 'msg91 | fast2sms | noop' },
       { key: 'RESEND_API_KEY', mutableViaOps: true, requiresRestart: true },
       { key: 'RESEND_FROM', mutableViaOps: true, requiresRestart: true },
@@ -305,7 +300,7 @@ function getProviderValue(draftEnv: NodeJS.ProcessEnv, key: string): string {
  *
  * @example
  *   isOpsConfigSecretKey('SHIPPING_PROVIDER')                  // false (selector)
- *   isOpsConfigSecretKey('SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS')// false (number)
+ *   isOpsConfigSecretKey('DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS') // false (number)
  *   isOpsConfigSecretKey('RAZORPAY_KEY_ID')                    // false (public id, early-return)
  *   isOpsConfigSecretKey('RESEND_FROM')                        // false (sender address, early-return)
  *   isOpsConfigSecretKey('RAZORPAY_KEY_SECRET')                // true  (_SECRET)

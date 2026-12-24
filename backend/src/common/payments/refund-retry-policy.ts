@@ -30,7 +30,9 @@ export const REFUND_NOTE = {
   /** A full refund closed the order, but the goods may be gone. */
   stockNotReturned: 'Stock not returned',
   /** A refund of ANOTHER capture on the same Razorpay order. This order's own money did not move. */
-  duplicatePayment: 'Duplicate payment refund'
+  duplicatePayment: 'Duplicate payment refund',
+  /** A refund somebody made in the Razorpay Dashboard. The platform's own refunds go on. */
+  dashboardFailed: 'Razorpay Dashboard refund failed'
 } as const;
 
 export function nextRefundRetryDelayMs(round: number): number | null {
@@ -49,6 +51,7 @@ export function isMerchantOnlyRefundNote(note: string | null): boolean {
     note.startsWith(REFUND_NOTE.stillOwed) ||
     note.startsWith(REFUND_NOTE.failedAtProvider) ||
     note.startsWith(REFUND_NOTE.duplicatePayment) ||
+    note.startsWith(REFUND_NOTE.dashboardFailed) ||
     note.startsWith(REFUND_NOTE.notSent) ||
     note.startsWith(REFUND_NOTE.stockNotReturned) ||
     note.startsWith('Refund retry requested') ||

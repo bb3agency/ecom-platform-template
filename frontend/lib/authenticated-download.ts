@@ -29,12 +29,13 @@ export function createFileDownloader(deps: AuthenticatedApiDeps): FileDownloader
         return response;
       };
 
+      const usedToken = accessToken ?? deps.getAccessToken();
       try {
-        return await send(accessToken ?? deps.getAccessToken());
+        return await send(usedToken);
       } catch (error) {
         if (!(error instanceof ApiError)) throw error;
         if (!shouldAttemptTokenRefresh(error)) throw error;
-        const freshToken = await refreshSessionToken(deps, error);
+        const freshToken = await refreshSessionToken(deps, error, usedToken);
         try {
           return await send(freshToken);
         } catch (retryError) {

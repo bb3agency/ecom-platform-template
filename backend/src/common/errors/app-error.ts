@@ -19,3 +19,5 @@ export class AppError extends Error {
   }
 }
 
+/** A request turned away on purpose while an operator has reduced or stopped traffic: not a failure to alert about. */
+export class TrafficPausedError extends AppError {}

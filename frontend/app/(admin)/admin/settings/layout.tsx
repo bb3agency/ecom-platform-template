@@ -4,13 +4,18 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { ChevronRight } from "lucide-react";
 import { getAdminSettingsLinks } from "@/components/admin/admin-settings-nav-config";
+import { useAdminAuth } from "@/contexts/admin-auth-context";
 import { useAdminDelivery } from "@/contexts/admin-delivery-context";
+import { canViewAdminPath } from "@/lib/permissions";
 import { cn } from "@/lib/utils";
 
 export default function SettingsLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const { deliveryEnabled } = useAdminDelivery();
-  const settingsLinks = getAdminSettingsLinks(deliveryEnabled);
+  const { adminUser } = useAdminAuth();
+  const settingsLinks = getAdminSettingsLinks(deliveryEnabled).filter((link) =>
+    canViewAdminPath(adminUser, link.href),
+  );
 
   // Find active label for breadcrumbs / mobile header
   // (a section that is hidden while delivery is off can still be opened by URL)

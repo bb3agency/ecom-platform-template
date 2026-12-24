@@ -1,4 +1,5 @@
 import { FastifyInstance } from 'fastify';
+import { currentOutboxBacklog } from '@common/reliability/outbox-watch';
 import { findMissingStrictOpsConfigKeys } from '@modules/ops/ops-config-contract';
 
 export type DependencyStatus = 'connected' | 'disconnected';
@@ -39,6 +40,15 @@ const UNKNOWN_QUEUE_SUMMARY = {
   workerFreshness: 'unknown' as WorkerFreshness
 };
 
+/**
+ * Core version this process runs.
+ *
+ * @returns The version the deploy script passes in, else the npm one (local runs), else 'unknown'.
+ */
+export function resolveRunningVersion(): string {
+  return process.env.BACKEND_CORE_VERSION?.trim() || process.env.npm_package_version?.trim() || 'unknown';
+}
+
 class ProbeTimeoutError extends Error {
   constructor(probe: string, timeoutMs: number) {
     super(`${probe} probe timed out after ${timeoutMs}ms`);
@@ -72,7 +82,7 @@ export class HealthService {
     return {
       status: isHealthy ? 'ok' : 'degraded',
       timestamp: new Date().toISOString(),
-      version: process.env.npm_package_version ?? '0.1.0',
+      version: resolveRunningVersion(),
       database,
       redis
     };
@@ -109,7 +119,7 @@ export class HealthService {
     return {
       status: isReady ? 'ready' : 'not_ready',
       timestamp: new Date().toISOString(),
-      version: process.env.npm_package_version ?? '0.1.0',
+      version: resolveRunningVersion(),
       database,
       redis,
       degradationMode,
@@ -122,7 +132,7 @@ export class HealthService {
     return {
       status: 'alive',
       timestamp: new Date().toISOString(),
-      version: process.env.npm_package_version ?? '0.1.0'
+      version: resolveRunningVersion()
     };
   }
 
@@ -170,6 +180,12 @@ export class HealthService {
       const oldest = await queue.getWaiting(0, 0);
       const ageSeconds = oldest[0] ? Math.max(0, Math.floor((Date.now() - oldest[0].timestamp) / 1000)) : 0;
       oldestWaitingAgeSeconds = Math.max(oldestWaitingAgeSeconds, ageSeconds);
+    }
+    // Without workers the queues stay empty: the work waits in the outbox.
+    const outbox = currentOutboxBacklog();
+    if (outbox) {
+      waiting += outbox.waiting;
+      oldestWaitingAgeSeconds = Math.max(oldestWaitingAgeSeconds, Math.floor((Date.now() - outbox.since) / 1000));
     }
     const thresholdRaw = Number(process.env.HEALTH_QUEUE_STALE_WAITING_SECONDS ?? 300);
     const thresholdSeconds = Number.isFinite(thresholdRaw) && thresholdRaw > 0 ? thresholdRaw : 300;

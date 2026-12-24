@@ -207,36 +207,36 @@ export class DashboardService {
   async getTopProducts(query: DashboardTopProductsQuery) {
     const limit = Math.min(query.limit ?? 10, 100);
     const { from, to } = this.resolveRange('30d', query.from, query.to);
-    const items = await this.fastify.prisma.orderItem.findMany({
+    // Added up by the database: every order line of a long range would take gigabytes. A size sold
+    // under two names (the product was renamed) has two rows; the name with more revenue is shown.
+    const items = await this.fastify.prisma.orderItem.groupBy({
+      by: ['variantId', 'productName', 'variantName'],
       where: {
         order: {
           createdAt: { gte: from, lte: to },
           status: { in: includedStatuses }
         }
       },
-      select: {
-        variantId: true,
-        productName: true,
-        variantName: true,
-        quantity: true,
-        totalPrice: true
-      }
+      _sum: { quantity: true, totalPrice: true },
+      orderBy: [{ _sum: { totalPrice: 'desc' } }, { variantId: 'asc' }]
     });
 
     const grouped = new Map<string, { variantId: string; productName: string; variantName: string; quantitySold: number; revenuePaise: number }>();
     for (const item of items) {
       const key = item.variantId;
+      const quantitySold = item._sum.quantity ?? 0;
+      const revenuePaise = item._sum.totalPrice ?? 0;
       const existing = grouped.get(key);
       if (existing) {
-        existing.quantitySold += item.quantity;
-        existing.revenuePaise += item.totalPrice;
+        existing.quantitySold += quantitySold;
+        existing.revenuePaise += revenuePaise;
       } else {
         grouped.set(key, {
           variantId: item.variantId,
           productName: item.productName,
           variantName: item.variantName,
-          quantitySold: item.quantity,
-          revenuePaise: item.totalPrice
+          quantitySold,
+          revenuePaise
         });
       }
     }

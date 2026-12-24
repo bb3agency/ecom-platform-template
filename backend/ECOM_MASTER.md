@@ -296,7 +296,7 @@ Each client repo commit message records which template version it was bootstrapp
 - **Redis per client** inside each Docker Compose stack — memory footprint < 50MB per instance at this scale, complete isolation.
 - **Nginx on the host** — one instance handles all domain routing and SSL. Certbot (host-installed) manages all certificates.
 - **Admin frontend is route-based in same app** — Next.js frontend serves storefront and admin routes from one deployment (no separate admin host/container).
-- **Frontend runs as a PM2 host process** — Next.js is NOT containerised; it runs directly on the VPS host under PM2 for zero-downtime reloads. Each client gets an independent process (`<client-id>-frontend`) on its own port (`3100 + N`).
+- **Frontend runs as a PM2 host process** — Next.js is NOT containerised; it runs directly on the VPS host under PM2, which restarts it in a few seconds on deploy. Each client gets an independent process (`<client-id>-frontend`) on its own port (`3100 + N`).
 - **GitHub Actions self-hosted runner per client** — each client repo has its own runner on that client's VPS (polls GitHub outbound; no inbound SSH for deploys). On every push to `main` after CI passes: `deploy-backend` + optional `deploy-frontend` via `vps-deploy.sh` / `vps-frontend-deploy.sh`. **Setup:** `docs/GITHUB_CD_SELF_HOSTED_RUNNER_GUIDE.md` (Phase 7.6); summary: `docs/CLIENT_VPS_SETUP_GUIDE.md` §22. Monorepos use repo-root `.github/workflows/`; backend-only repos use `backend/.github/workflows/`.
 
 ### 5.2 Docker Compose (Per Client)
@@ -942,7 +942,7 @@ PCI scope, caller-class JSON minimisation (public vs customer vs admin vs ops), 
 | POST | `/api/v1/auth/forgot-password` | Public | Request password reset email |
 | POST | `/api/v1/auth/login` | Public | Email + password login → JWT pair |
 | POST | `/api/v1/auth/refresh` | Cookie | Refresh access token |
-| POST | `/api/v1/auth/logout` | Customer | Invalidate refresh token |
+| POST | `/api/v1/auth/logout` | Access token or refresh cookie | Invalidate refresh token |
 | POST | `/api/v1/auth/admin/login/request-otp` | Public | Admin login step 1 — verify credentials, send OTP to admin email |
 | POST | `/api/v1/auth/admin/login/verify-otp` | Public | Admin login step 2 — verify OTP, issue JWT pair |
 | GET | `/api/v1/users/me` | Customer | Get own profile |
@@ -956,7 +956,7 @@ PCI scope, caller-class JSON minimisation (public vs customer vs admin vs ops), 
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
 | GET | `/api/v1/products` | Public | List products — filter, sort, paginate, full-text search |
-| GET | `/api/v1/products/:slug` | Public | Product detail + variants + reviews |
+| GET | `/api/v1/products/:slug` | Public | Product detail + variants + rating and number of reviews |
 | GET | `/api/v1/products/categories` | Public | Full category tree |
 | GET | `/api/v1/products/categories/:slug/products` | Public | Products in a category |
 
@@ -1190,9 +1190,9 @@ PCI scope, caller-class JSON minimisation (public vs customer vs admin vs ops), 
 - 8 React Email templates: `ORDER_CONFIRMED`, `PAYMENT_FAILED`, `ORDER_SHIPPED`, `OUT_FOR_DELIVERY`, `ORDER_DELIVERED`, `ORDER_CANCELLED`, `LOW_STOCK_ALERT` (admin), `PASSWORD_RESET`
 - All notifications queued via BullMQ — never synchronous in the request cycle
 - Every send attempt creates a `NotificationLog` record
-- Retry logic: 3 attempts with exponential backoff → dead-letter queue on permanent failure
+- Retry logic: 8 attempts over about 10 minutes with exponential backoff → dead-letter queue on permanent failure. A code or link that has expired, or a code that a newer one replaced, is not sent
 
-### 🏷️ Coupons Module (Feature-Flagged: `FEATURE_COUPONS_ENABLED`)
+### 🏷️ Coupons Module (merchant toggle: Admin → Coupons)
 - Discount types: `PERCENTAGE_OFF`, `FLAT_AMOUNT_OFF`, `FREE_SHIPPING`, `BUY_X_GET_Y`
 - Minimum order value, per-customer usage limit, global usage limit
 - Category or product-specific scope
@@ -1243,9 +1243,9 @@ All async work is handled by named BullMQ queues. Workers run in a dedicated wor
 | `shipping` | `create-shipment` (backward compat: `create-delhivery-shipment`), `update-shipment-status`, `shipment-webhook` (legacy alias), `shiprocket-token-refresh` | Admin triggers / Provider webhook |
 | `inventory-alerts` | `check-low-stock` (repeatable — every 1 hour) | Scheduled — runs continuously |
 | `refunds` | `initiate-razorpay-refund` | Order cancellation with captured payment |
-| `analytics` | `record-event` (page-view, add-to-cart, purchase) | Storefront events |
+| `analytics` | `record-event` (add-to-cart, checkout started, payment initiated, purchase). At most 5,000 finished jobs are kept | Cart and order events. Product views are recorded by the browser through `POST /api/v1/analytics/event` |
 | `cart-cleanup` | `delete-expired-guest-carts` (daily), `release-expired-reservations` (every 60s), `scheduled-process-restart` (on-demand, deferred via `POST /api/v1/ops/system/restart`) | Scheduled cleanup + stock release + ops-triggered payment-safe container restart |
-| `outbox-dispatch` | `publish-pending` (repeatable — every 10 sec) | Publishes persisted outbox events to target queues |
+| `outbox-dispatch` | `publish-pending` (repeatable — every 2 sec) | Publishes persisted outbox events to target queues |
 | `reconciliation` | `run-order-lifecycle-check` (repeatable — every 60 min) | Detects lifecycle drift and records reconciliation issues |
 
 **Why BullMQ for payment webhooks specifically:**
@@ -1494,7 +1494,6 @@ SHIPROCKET_PICKUP_PINCODE=<pincode>
 
 # Notifications
 NOTIFY_EMAIL_ENABLED=true
-EMAIL_PROVIDER=resend
 RESEND_API_KEY=re_XXXXXXXX
 EMAIL_FROM=orders@annapoorna.com
 
@@ -1510,8 +1509,6 @@ NOTIFY_WHATSAPP_ENABLED=false
 ### 12.2 Feature Flags (also in `.env`)
 
 ```bash
-FEATURE_COUPONS_ENABLED=false              # Enable when client needs promos
-FEATURE_REVIEWS_ENABLED=false              # Enable when reviews module is active
 FEATURE_WISHLIST_ENABLED=false             # Enable when wishlist module is active
 FEATURE_GST_INVOICING_ENABLED=true         # Always true for Indian clients
 FEATURE_RESPONSE_ENVELOPE_ENABLED=false    # Wraps all 2xx JSON in { success, data, meta? }

@@ -30,10 +30,10 @@ function buildReturnHarness(opts: {
     refundedAmountPaise: number;
     refundPendingAmountPaise: number;
   } | null;
+  discountAmount?: number;
 }) {
   const outbox: OutboxRow[] = [];
   const history: HistoryRow[] = [];
-  const notifications: Array<{ payload: Record<string, unknown> }> = [];
 
   // Two lines of 2 × ₹100 and 1 × ₹100. subtotal 30000, shipping 5000, discount 3000.
   const orderItems = [
@@ -79,7 +79,7 @@ function buildReturnHarness(opts: {
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       findUnique: vi.fn().mockResolvedValue({ quantity: 5, lowStockThreshold: 0, lowStockAlerted: false })
     },
-    inventoryAdjustment: { create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
+    inventoryAdjustment: { findUnique: async () => null, create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
     // The debt is recorded from a fresh read of the payment inside the transaction.
     payment: {
       findUnique: vi.fn(async () =>
@@ -98,14 +98,20 @@ function buildReturnHarness(opts: {
             }
       ),
       updateMany: vi.fn().mockResolvedValue({ count: 1 })
+    },
+    // Only here: the refund job and the message are saved in the transaction of the return.
+    outboxMessage: {
+      create: vi.fn(async (args: { data: OutboxRow }) => {
+        outbox.push(args.data);
+        return args.data;
+      })
     }
   };
 
   const fastify = {
     prisma: {
       returnRequest: {
-        findUnique: vi.fn().mockResolvedValue(returnRow),
-        update: vi.fn().mockResolvedValue({ ...refundedRow, status: opts.returnStatus })
+        findUnique: vi.fn().mockResolvedValue(returnRow)
       },
       // The service calls order.findUnique twice with different selects: once to price the
       // refund, once to find the customer's contact details.
@@ -119,7 +125,7 @@ function buildReturnHarness(opts: {
             status: OrderStatus.DELIVERED,
             paymentMode: opts.paymentMode ?? 'PREPAID',
             subtotal: 30000,
-            discountAmount: 3000,
+            discountAmount: opts.discountAmount ?? 3000,
             items: orderItems.map((i) => ({
               id: i.id,
               quantity: i.quantity,
@@ -140,26 +146,15 @@ function buildReturnHarness(opts: {
         })
       },
       user: { findUnique: vi.fn().mockResolvedValue({ email: 'ops@example.com' }) },
-      outboxMessage: {
-        create: vi.fn(async (args: { data: OutboxRow }) => {
-          outbox.push(args.data);
-          return args.data;
-        })
-      },
       $transaction: vi.fn(async (fn: (arg: unknown) => Promise<unknown>) => fn(tx))
     },
     log: { error: vi.fn(), warn: vi.fn(), info: vi.fn() },
-    queues: {
-      notifications: {
-        add: vi.fn(async (_name: string, payload: Record<string, unknown>) => {
-          notifications.push({ payload });
-        })
-      }
-    },
+    queues: {},
     redis: null
   } as unknown as FastifyInstance;
 
-  return { fastify, service: new OrdersService(fastify), outbox, history, notifications, tx };
+  const messages = () => outbox.filter((row) => row.queueName === 'notifications');
+  return { fastify, service: new OrdersService(fastify), outbox, history, messages, tx };
 }
 
 function refundJobs(outbox: OutboxRow[]) {
@@ -189,7 +184,7 @@ describe('adminUpdateReturnRequest — refund on REFUNDED (defect 1)', () => {
 
     await service.adminUpdateReturnRequest('admin_1', 'rr_1', { status: 'REFUNDED' });
 
-    // Colons are sanitized to hyphens by enqueueOutboxMessage (BullMQ forbids them).
+    // Colons are sanitized to hyphens by writeOutboxMessage (BullMQ forbids them).
     expect(refundJobs(outbox)[0]!.jobId).toBe('initiate-razorpay-refund-return-rr_1');
   });
 
@@ -206,11 +201,11 @@ describe('adminUpdateReturnRequest — refund on REFUNDED (defect 1)', () => {
   });
 
   it('tells the customer the refund is genuinely on its way', async () => {
-    const { service, notifications } = buildReturnHarness({ returnStatus: 'PICKED_UP' });
+    const { service, messages } = buildReturnHarness({ returnStatus: 'PICKED_UP' });
 
     await service.adminUpdateReturnRequest('admin_1', 'rr_1', { status: 'REFUNDED' });
 
-    const data = notifications[0]!.payload['data'] as { returnStatusLine: string };
+    const data = messages()[0]!.payload['data'] as { returnStatusLine: string };
     expect(data.returnStatusLine).toContain('refund approved and sent to your bank');
   });
 
@@ -238,7 +233,7 @@ describe('adminUpdateReturnRequest — refund on REFUNDED (defect 1)', () => {
   });
 
   it('a COD return does not pretend to refund — it records an explicit manual refund owed', async () => {
-    const { service, outbox, history, notifications } = buildReturnHarness({
+    const { service, outbox, history, messages } = buildReturnHarness({
       returnStatus: 'PICKED_UP',
       paymentMode: 'COD',
       payment: {
@@ -262,9 +257,24 @@ describe('adminUpdateReturnRequest — refund on REFUNDED (defect 1)', () => {
     expect(owed!.note).toContain('Refund the customer manually');
 
     // And the customer is told the truth instead of "5-7 business days".
-    const data = notifications[0]!.payload['data'] as { returnStatusLine: string };
+    const data = messages()[0]!.payload['data'] as { returnStatusLine: string };
     expect(data.returnStatusLine).toContain('our team will contact you');
     expect(data.returnStatusLine).not.toContain('5-7 business days');
+  });
+
+  it('says there is nothing to refund when the discount made the returned item free (JREF-7)', async () => {
+    const { service, outbox, history, messages } = buildReturnHarness({ returnStatus: 'PICKED_UP', discountAmount: 30000 });
+
+    await service.adminUpdateReturnRequest('admin_1', 'rr_1', { status: 'REFUNDED' });
+
+    expect(refundJobs(outbox)).toHaveLength(0);
+    expect(history.map((row) => row.note)).toEqual([
+      'Return completed for return request rr_1 — nothing to refund: the discount made these items free. [admin:admin_1]'
+    ]);
+    const data = messages()[0]!.payload['data'] as { returnStatusLine: string };
+    expect(data.returnStatusLine).toBe(
+      'return completed — there is nothing to refund, because the discount made these items free'
+    );
   });
 
   it('asks for no further refund when the whole payment was already refunded', async () => {
@@ -333,21 +343,20 @@ function buildCancelHarness() {
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       findUnique: vi.fn().mockResolvedValue({ quantity: 5, lowStockThreshold: 0, lowStockAlerted: false })
     },
-    inventoryAdjustment: { create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
+    inventoryAdjustment: { findUnique: async () => null, create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
     couponUsage: { findMany: vi.fn().mockResolvedValue([]), delete: vi.fn().mockResolvedValue(undefined) },
-    storeSettings: { findUnique: vi.fn().mockResolvedValue({ cancellationWindowHours: 24 }) }
+    storeSettings: { findUnique: vi.fn().mockResolvedValue({ cancellationWindowHours: 24 }) },
+    outboxMessage: {
+      create: vi.fn(async (args: { data: OutboxRow }) => {
+        outbox.push(args.data);
+        return args.data;
+      })
+    }
   };
 
   const fastify = {
     prisma: {
-      $transaction: vi.fn(async (fn: (arg: unknown) => Promise<unknown>) => fn(tx)),
-      order: { findUnique: vi.fn().mockResolvedValue({ orderNumber: 'ORD-1' }) },
-      outboxMessage: {
-        create: vi.fn(async (args: { data: OutboxRow }) => {
-          outbox.push(args.data);
-          return args.data;
-        })
-      }
+      $transaction: vi.fn(async (fn: (arg: unknown) => Promise<unknown>) => fn(tx))
     },
     queues: { notifications: { add: vi.fn() }, orderProcessing: { add: vi.fn() } },
     log: { error: vi.fn(), warn: vi.fn(), info: vi.fn() },
@@ -411,13 +420,17 @@ describe('customer cancel refund amount (defect 2)', () => {
 // Defect 3 — admin item edits on a paid order
 // --------------------------------------------------------------------------------------
 
-function buildItemEditHarness(payment: { id: string; status: PaymentStatus; amount: number } | null) {
+function buildItemEditHarness(
+  payment: { id: string; status: PaymentStatus; amount: number } | null,
+  paymentMode: 'COD' | 'PREPAID' = 'COD'
+) {
   const paymentUpdateMany = vi.fn().mockResolvedValue({ count: 1 });
   const orderUpdate = vi.fn().mockResolvedValue(undefined);
   const historyCreate = vi.fn().mockResolvedValue(undefined);
   const order = {
     id: 'order_1',
     status: OrderStatus.CONFIRMED,
+    paymentMode,
     subtotal: 20000,
     shippingCharge: 5000,
     discountAmount: 0,
@@ -444,7 +457,7 @@ function buildItemEditHarness(payment: { id: string; status: PaymentStatus; amou
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       findUnique: vi.fn().mockResolvedValue({ quantity: 9, lowStockThreshold: 0, lowStockAlerted: false })
     },
-    inventoryAdjustment: { create: vi.fn().mockResolvedValue({ id: 'adj_1' }) }
+    inventoryAdjustment: { findUnique: async () => null, create: vi.fn().mockResolvedValue({ id: 'adj_1' }) }
   };
 
   const fastify = {
@@ -499,8 +512,24 @@ describe('adminUpdateOrderItems on a paid order (defect 3)', () => {
       data: { amount: 15000 }
     });
     expect(historyCreate).toHaveBeenCalledWith({
-      data: expect.objectContaining({ note: 'Items updated by admin — order total 25000 → 15000 paise' })
+      data: expect.objectContaining({
+        triggeredBy: 'ADMIN',
+        note: 'Items updated by admin — order total ₹250 → ₹150 [admin:admin_1]'
+      })
     });
+  });
+
+  it('leaves the amount of an unpaid online payment as its Razorpay order has it', async () => {
+    const { service, orderUpdate, paymentUpdateMany } = buildItemEditHarness(
+      { id: 'pay_1', status: PaymentStatus.CREATED, amount: 25000 },
+      'PREPAID'
+    );
+
+    await service.adminUpdateOrderItems('admin_1', 'order_1', [{ orderItemId: 'item_1', quantity: 1 }]);
+
+    // The two now differ, which makes initiatePayment create a Razorpay order for the new total.
+    expect(orderUpdate).toHaveBeenCalledWith(expect.objectContaining({ data: { subtotal: 10000, total: 15000 } }));
+    expect(paymentUpdateMany).not.toHaveBeenCalled();
   });
 
   it('still works on an order with no payment row at all', async () => {

@@ -1,5 +1,6 @@
 import { EventEmitter } from 'events';
 import { Job, UnrecoverableError } from 'bullmq';
+import pino from 'pino';
 import { describe, expect, it, vi } from 'vitest';
 import { attachWorkerLogging, isTerminalFailure } from './worker-logging';
 
@@ -44,6 +45,26 @@ describe('attachWorkerLogging', () => {
       }),
       'BullMQ job completed'
     );
+  });
+
+  it('writes down why a lost job could not be put in the dead-letter queue', async () => {
+    const lines: string[] = [];
+    const worker = new WorkerMock('shipping');
+    const deadLetterQueue = { add: async () => Promise.reject(new Error('OOM command not allowed')) };
+    attachWorkerLogging(worker, pino({}, { write: (line: string) => void lines.push(line) }), deadLetterQueue as never);
+    worker.emit('failed', { id: 'job_9', name: 'create-shipment', attemptsMade: 1 }, new Error('x'));
+    await vi.waitFor(() => expect(lines.at(-1)).toContain('Failed to enqueue terminal failure'));
+    expect(lines.at(-1)).toContain('OOM command not allowed');
+  });
+
+  it('logs the runs of the outbox sweep for debugging only', () => {
+    const worker = new WorkerMock('outbox-dispatch');
+    const logger = { debug: vi.fn(), info: vi.fn(), error: vi.fn(), warn: vi.fn() };
+    attachWorkerLogging(worker as never, logger as never);
+    worker.emit('active', { id: 'repeat:1', name: 'publish-pending', attemptsMade: 0 });
+    worker.emit('completed', { id: 'repeat:1', name: 'publish-pending', attemptsMade: 1 });
+    expect(logger.info).not.toHaveBeenCalled();
+    expect(logger.debug).toHaveBeenCalledTimes(2);
   });
 
   it('logs failed jobs with error and attempt', () => {
@@ -123,6 +144,37 @@ describe('attachWorkerLogging', () => {
           }
         }
       }
+    });
+  });
+
+  describe('runs of a schedule', () => {
+    it('keep one dead-letter entry per schedule, with the latest failure, and are alerted every time', async () => {
+      const entries = new Map<string, unknown>();
+      const deadLetterQueue = {
+        remove: async (id: string) => Number(entries.delete(id)),
+        // As BullMQ: an id that is still there is not added again.
+        add: async (_name: string, data: { jobId: string }, options?: { jobId?: string }) => {
+          const id = options?.jobId ?? `entry-${entries.size}`;
+          if (!entries.has(id)) entries.set(id, data);
+        }
+      };
+      const onFailure = vi.fn();
+      const logger = { info: vi.fn(), error: vi.fn(), warn: vi.fn() };
+      const worker = new WorkerMock('outbox-dispatch');
+      attachWorkerLogging(worker, logger as never, deadLetterQueue as never, onFailure);
+
+      for (const run of [1, 2, 3]) {
+        const id = `repeat:outbox-dispatch:publish-pending:${run}`;
+        worker.emit('failed', { id, name: 'publish-pending', attemptsMade: 3, opts: { attempts: 3 } }, new Error(`failure ${run}`));
+        await vi.waitFor(() => expect(logger.warn).toHaveBeenCalledTimes(run));
+      }
+      expect([...entries.values()]).toEqual([expect.objectContaining({ errorMessage: 'failure 3', sourceQueue: 'outbox-dispatch' })]);
+      expect(onFailure).toHaveBeenCalledTimes(3);
+
+      worker.emit('failed', { id: 'repeat:cleanup:1', name: 'cleanup', attemptsMade: 1 }, new Error('x'));
+      worker.emit('failed', { id: 'publish-1', name: 'publish-pending', attemptsMade: 1 }, new Error('x'));
+      worker.emit('failed', { id: 'publish-2', name: 'publish-pending', attemptsMade: 1 }, new Error('x'));
+      await vi.waitFor(() => expect(entries.size).toBe(4));
     });
   });
 });

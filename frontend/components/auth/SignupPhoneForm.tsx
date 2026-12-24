@@ -10,7 +10,8 @@ import {
   getCustomerOtpErrorMessage,
   getRetryAfterSeconds,
 } from "@/lib/error-messages";
-import { sendOtp, verifyOtpAndSignup } from "@/lib/auth-api";
+import { customerCodeChannel } from "@/lib/customer-code-channel";
+import { getOtpChannelConfig, sendOtp, verifyOtpAndSignup, type OtpChannelConfigResponse } from "@/lib/auth-api";
 import { signupPhoneInputSchema } from "@/lib/validators";
 import { AuthErrorBanner } from "@/components/auth/AuthErrorBanner";
 import { TurnstileChallenge } from "@/components/auth/TurnstileChallenge";
@@ -20,7 +21,7 @@ import {
 } from "@/hooks/use-auth-turnstile";
 import type { AuthSession } from "@/types/user";
 
-// Mobile signup OTPs are always sent via WhatsApp.
+/** Used unless the store says it sends codes by email. */
 const SIGNUP_OTP_CHANNEL = "whatsapp" as const;
 
 const OTP_RESEND_COOLDOWN = 60;
@@ -37,6 +38,9 @@ export function SignupPhoneForm({ onSuccess }: SignupPhoneFormProps) {
   const [otpInfo, setOtpInfo] = useState<string | null>(null);
   const [resendCooldown, setResendCooldown] = useState(0);
   const [resending, setResending] = useState(false);
+  const [codeChannel, setCodeChannel] = useState<OtpChannelConfigResponse["channel"] | null>(null);
+  /** The store sends its codes only by email, so the address is needed before a code can be sent. */
+  const codeByEmail = codeChannel === "email";
 
   const {
     required: turnstileRequired,
@@ -51,6 +55,12 @@ export function SignupPhoneForm({ onSuccess }: SignupPhoneFormProps) {
     setTurnstileLoadError,
   } = useAuthTurnstile();
 
+  useEffect(() => {
+    getOtpChannelConfig()
+      .then((config) => setCodeChannel(customerCodeChannel(config)))
+      .catch(() => {/* non-fatal: the server still refuses a code it cannot send */ });
+  }, []);
+
   // Countdown timer
   useEffect(() => {
     if (resendCooldown <= 0) return;
@@ -64,15 +74,15 @@ export function SignupPhoneForm({ onSuccess }: SignupPhoneFormProps) {
   });
 
   const doSendOtp = useCallback(async () => {
-    const phone = form.getValues("phone");
-    // Signup OTPs are always sent via WhatsApp.
+    const { phone, email } = form.getValues();
     const result = await sendOtp({
       phone,
-      channel: SIGNUP_OTP_CHANNEL,
+      channel: codeByEmail ? "email" : SIGNUP_OTP_CHANNEL,
+      ...(email ? { email } : {}),
       ...turnstileField,
     });
     return result;
-  }, [form, turnstileField]);
+  }, [codeByEmail, form, turnstileField]);
 
   const send = async () => {
     if (turnstileMisconfigured) {
@@ -83,8 +93,12 @@ export function SignupPhoneForm({ onSuccess }: SignupPhoneFormProps) {
       setError("Complete the security check below before requesting an OTP.");
       return;
     }
-    const isValid = await form.trigger(["phone"]);
+    const isValid = await form.trigger(["phone", "email"]);
     if (!isValid) return;
+    if (codeByEmail && !form.getValues("email")) {
+      form.setError("email", { message: "Enter your email address. The code is sent there." });
+      return;
+    }
 
     try {
       setError(null);
@@ -96,6 +110,8 @@ export function SignupPhoneForm({ onSuccess }: SignupPhoneFormProps) {
     } catch (err) {
       setOtpInfo(null);
       setError(getApiErrorMessage(err));
+    } finally {
+      bumpTurnstileWidget(); // the token was used up by this request
     }
   };
 
@@ -137,9 +153,11 @@ export function SignupPhoneForm({ onSuccess }: SignupPhoneFormProps) {
   });
 
   return (
-    <form onSubmit={submit} className="grid gap-5">
+    <form method="post" onSubmit={submit} className="grid gap-5">
       <p className="text-sm font-medium text-muted-foreground">
-        Enter your mobile number. A one-time code will be sent via WhatsApp.
+        {codeByEmail
+          ? "Enter your mobile number and email address. A one-time code will be sent to your email."
+          : `Enter your mobile number. A one-time code will be sent ${codeChannel === "whatsapp" ? "via WhatsApp" : codeChannel === "sms" ? "by SMS" : "to it"}.`}
       </p>
 
       <div className="grid gap-1.5">
@@ -152,10 +170,12 @@ export function SignupPhoneForm({ onSuccess }: SignupPhoneFormProps) {
           autoComplete="tel"
           placeholder="9876543210"
           className="h-12 w-full rounded-full border border-border bg-muted px-4 text-sm font-medium text-primary placeholder:text-muted-foreground focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
+          aria-invalid={form.formState.errors.phone ? true : undefined}
+          aria-describedby={form.formState.errors.phone ? "phone-error" : undefined}
           {...form.register("phone")}
         />
         {form.formState.errors.phone && (
-          <p className="text-xs font-bold text-destructive">{form.formState.errors.phone.message}</p>
+          <p id="phone-error" className="text-xs font-bold text-destructive">{form.formState.errors.phone.message}</p>
         )}
       </div>
 
@@ -191,17 +211,23 @@ export function SignupPhoneForm({ onSuccess }: SignupPhoneFormProps) {
       <div className="grid gap-1.5">
         <label htmlFor="signup-email" className="text-sm font-bold text-primary">
           Email{" "}
-          <span className="font-normal text-muted-foreground">(optional)</span>
+          {codeByEmail ? (
+            <span className="font-normal text-destructive">*</span>
+          ) : (
+            <span className="font-normal text-muted-foreground">(optional)</span>
+          )}
         </label>
         <input
           id="signup-email"
           type="email"
           autoComplete="email"
           className="h-12 w-full rounded-full border border-border bg-muted px-4 text-sm font-medium text-primary placeholder:text-muted-foreground focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
+          aria-invalid={form.formState.errors.email ? true : undefined}
+          aria-describedby={form.formState.errors.email ? "signup-email-error" : undefined}
           {...form.register("email")}
         />
         {form.formState.errors.email && (
-          <p className="text-xs font-bold text-destructive">{form.formState.errors.email.message}</p>
+          <p id="signup-email-error" className="text-xs font-bold text-destructive">{form.formState.errors.email.message}</p>
         )}
       </div>
 
@@ -247,7 +273,7 @@ export function SignupPhoneForm({ onSuccess }: SignupPhoneFormProps) {
         )}
       </div>
 
-      {otpInfo && <p className="text-xs font-bold text-success">{otpInfo}</p>}
+      {otpInfo && <p className="text-xs font-bold text-success" role="status">{otpInfo}</p>}
 
       <div className="grid gap-1.5">
         <label htmlFor="signup-otp" className="text-sm font-bold text-primary">OTP</label>
@@ -258,10 +284,12 @@ export function SignupPhoneForm({ onSuccess }: SignupPhoneFormProps) {
           autoComplete="one-time-code"
           maxLength={6}
           className="h-12 w-full rounded-full border border-border bg-muted px-4 text-center text-lg font-bold tracking-[0.5em] text-primary focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
+          aria-invalid={form.formState.errors.otp ? true : undefined}
+          aria-describedby={form.formState.errors.otp ? "signup-otp-error" : undefined}
           {...form.register("otp")}
         />
         {form.formState.errors.otp && (
-          <p className="text-xs font-bold text-destructive">{form.formState.errors.otp?.message}</p>
+          <p id="signup-otp-error" className="text-xs font-bold text-destructive">{form.formState.errors.otp?.message}</p>
         )}
       </div>
 

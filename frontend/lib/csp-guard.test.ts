@@ -1,8 +1,11 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { NextRequest } from "next/server";
-import { getImageProps } from "next/image";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import Image, { getImageProps } from "next/image";
 import { unstable_doesMiddlewareMatch as doesProxyMatch } from "next/experimental/testing/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import nextConfig from "@/next.config";
@@ -93,6 +96,17 @@ describe("styles the policy refuses", () => {
       expect(fill).toContain(`${property}: ${value};`);
     }
     expect(rule('img[data-nimg][style*="color:transparent"]')).toContain("color: transparent;");
+  });
+
+  it("the style of a fill image is on the policy's list, so it is not reported", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const html = renderToStaticMarkup(createElement(Image, { src: "/x.png", alt: "", fill: true }));
+    const style = /<img[^>]* style="([^"]*)"/.exec(html)?.[1] ?? "";
+    expect(style).toContain("position:absolute");
+    const hash = createHash("sha256").update(style).digest("base64");
+    const response = await proxy(new NextRequest("https://store.example/"));
+    expect(directive(response.headers.get(CSP) ?? "", "style-src")).toContain(`'sha256-${hash}'`);
+    vi.unstubAllEnvs();
   });
 
   it("core components contain no inline style attribute or <style> element", () => {

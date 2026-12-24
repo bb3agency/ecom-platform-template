@@ -1,9 +1,12 @@
 import crypto from 'crypto';
 import { FastifyRequest } from 'fastify';
+import * as ipaddr from 'ipaddr.js';
 import { RateLimitOptions } from '@fastify/rate-limit';
 import { recordReliabilityMode } from '@common/observability/metrics';
 import { getEdgeRule } from '@common/security/edge-policy';
+import { isIpAllowlisted, parseWebhookIpAllowlist } from '@common/security/webhook-allowlist';
 import { readMaintenanceStateFromRequest } from '@common/reliability/maintenance-state';
+import { normalisePhone } from './phone-number';
 
 const ONE_MINUTE = '1 minute';
 const LOAD_SHED_CACHE_TTL_MS = 5000;
@@ -102,7 +105,7 @@ function readAuthIdentifier(request: FastifyRequest): string | undefined {
 
   const rawPhone = typeof record.phone === 'string' ? record.phone.trim() : undefined;
   if (rawPhone && rawPhone.length > 0) {
-    return `phone:${rawPhone}`;
+    return `phone:${normalisePhone(rawPhone)}`;
   }
 
   return undefined;
@@ -324,22 +327,88 @@ export const baseRateLimitWindow = ONE_MINUTE;
  * customer behind the same address from signing in. Trying many identifiers is limited in
  * `AuthService.checkIdentifier`.
  */
-function identifierCheckKeyGenerator(request: FastifyRequest): string {
+function identifierKeyGenerator(request: FastifyRequest): string {
   const identifier = (request.body as { identifier?: unknown } | null | undefined)?.identifier;
-  const subject = typeof identifier === 'string' ? identifier.trim().toLowerCase() : 'anonymous';
+  if (typeof identifier !== 'string') {
+    return rateLimitKeyGenerator(request);
+  }
+  const subject = identifier.includes('@') ? identifier.trim().toLowerCase() : normalisePhone(identifier);
   return `tier:auth:path:${getRoutePath(request)}:id:${hashValue(subject)}:ip:${request.ip}`;
+}
+
+function readCookie(request: FastifyRequest, name: string): string | undefined {
+  const part = request.headers.cookie
+    ?.split(';')
+    .map((item) => item.trim())
+    .find((item) => item.startsWith(`${name}=`));
+  return part?.slice(name.length + 1).trim() || undefined;
+}
+
+function sessionKeyGenerator(request: FastifyRequest): string {
+  const subject = readCookie(request, 'refresh_token') ?? 'anonymous';
+  return `tier:auth:path:${getRoutePath(request)}:session:${hashValue(subject)}:ip:${request.ip}`;
+}
+
+/** Nginx, the Next.js server and every CDN add at least one of these when they pass a request on. */
+function wasPassedOn(request: FastifyRequest): boolean {
+  return Object.keys(request.headers).some(
+    (name) => name.startsWith('x-forwarded-') || name.startsWith('cf-') || ['x-real-ip', 'forwarded', 'via'].includes(name)
+  );
+}
+
+/**
+ * True for a request the shop's own server made itself to build a page. It stands for all visitors
+ * together, so a limit per address would be one limit for the whole shop. Such a request comes
+ * straight from this machine or the Docker gateway and names no visitor. A private address counts
+ * only if its `X-Forwarded-For` is believed too (`TRUSTED_PROXY_ALLOWLIST_CIDR`, when it is set).
+ */
+function isOwnShopServer(request: FastifyRequest): boolean {
+  if (wasPassedOn(request) || !ipaddr.isValid(request.ip)) return false;
+  // `::ffff:172.18.0.1` is how a dual-stack socket reports an IPv4 client.
+  const address = ipaddr.process(request.ip);
+  const range = address.range();
+  if (range === 'loopback') return true;
+  return (
+    (range === 'private' || range === 'uniqueLocal') &&
+    // Answers true for an empty list.
+    isIpAllowlisted(address.toString(), parseWebhookIpAllowlist(process.env.TRUSTED_PROXY_ALLOWLIST_CIDR))
+  );
+}
+
+/**
+ * For calls that ask a courier or store rows: a signed-in customer is counted alone, everybody else
+ * by address. The route verifies the token in `preValidation`; without that it counts by address only.
+ */
+function perCustomerOrAddress(guestsPerAddress: number) {
+  return {
+    // Before the `preHandler` hooks, so that a refused request leaves no idempotency record.
+    hook: 'preValidation',
+    max: (request) => (request.user?.sub ? getEdgeRule('cart').appLimitPerMinute : guestsPerAddress),
+    timeWindow: '1 minute',
+    keyGenerator: (request) => {
+      const customer = request.user?.sub;
+      return `path:${getRoutePath(request)}:${customer ? `customer:${customer}` : `ip:${request.ip}`}`;
+    },
+    allowList: isOwnShopServer
+  } satisfies RateLimitOptions;
 }
 
 export const routeRateLimitProfiles = {
   authLogin: {
     max: getEdgeRule('auth').appLimitPerMinute,
     timeWindow: '1 minute',
-    keyGenerator: rateLimitKeyGenerator
+    keyGenerator: identifierKeyGenerator
+  },
+  /** Refresh and sign-out: per session. Every page load of a signed-out visitor also tries a refresh. */
+  authSession: {
+    max: (request) => getEdgeRule(readCookie(request, 'refresh_token') ? 'auth' : 'default').appLimitPerMinute,
+    timeWindow: '1 minute',
+    keyGenerator: sessionKeyGenerator
   },
   authIdentifierCheck: {
     max: Math.max(4, Math.floor(getEdgeRule('auth').appLimitPerMinute / 2)),
     timeWindow: '1 minute',
-    keyGenerator: identifierCheckKeyGenerator
+    keyGenerator: identifierKeyGenerator
   },
   authSensitive: {
     max: Math.max(4, Math.floor(getEdgeRule('auth').appLimitPerMinute / 2)),
@@ -381,9 +450,20 @@ export const routeRateLimitProfiles = {
     timeWindow: '1 minute',
     keyGenerator: rateLimitKeyGenerator
   },
+  /** The product and category reads that the shop's own server needs for its pages. */
+  productRead: {
+    max: getEdgeRule('catalog').appLimitPerMinute,
+    timeWindow: '1 minute',
+    keyGenerator: rateLimitKeyGenerator,
+    allowList: isOwnShopServer
+  },
   cartOps: {
     max: getEdgeRule('cart').appLimitPerMinute,
     timeWindow: '1 minute',
     keyGenerator: rateLimitKeyGenerator
-  }
+  },
+  /** Asks a courier or takes a hold on stock. A shopper needs about 2 a minute, and dozens can share an address. */
+  courierOrStock: perCustomerOrAddress(120),
+  /** Stores one row. A shopper sends about 5 a minute. */
+  visitorEvent: perCustomerOrAddress(300)
 } satisfies Record<string, RateLimitOptions>;

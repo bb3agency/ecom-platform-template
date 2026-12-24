@@ -258,12 +258,12 @@ Expected:
    | --- | --- | --- |
    | Identity / routing | `CLIENT_ID`, `BACKEND_PORT`, `STOREFRONT_URL`, `ADMIN_URL` | Compose names, CORS, emails, redirects |
    | Core | `NODE_ENV=production`, `DATABASE_URL`, `REDIS_URL`, `REDIS_PASSWORD` | Redis URL must include auth in production-like profiles |
-   | Auth | `JWT_SECRET`, `JWT_REFRESH_SECRET`, `REDIS_KEY_PEPPER` | Tokens. JWT secrets fail fast if missing/empty. |
+   | Auth | `JWT_SECRET`, `JWT_REFRESH_SECRET` | Tokens. JWT secrets fail fast if missing/empty. |
    | Security | `TURNSTILE_SECRET_KEY`, `AUDIT_ANCHOR_SECRET`, `IDEMPOTENCY_SCOPE_SECRET` | Request integrity |
    | Ops bootstrap | `OPS_DB_ENCRYPTION_KEY`, `OPS_COOKIE_SECRET` | Required to decrypt `OpsConfigSecret` and sign session cookies; bootstrap-only |
-   | Alert recipient | `ADMIN_ALERT_EMAIL` | Fallback alert email if overlay unavailable |
+   | Alert recipient | `ADMIN_ALERT_EMAIL` | Gets the system alerts when no staff member can be reached |
    | **Email bootstrap** | `RESEND_API_KEY`, `RESEND_FROM` | **Phase 1 only** — needed for `ops-newuser.mjs` invite email. After first ops login, manage via Ops UI. |
-   | Features | `FEATURE_COUPONS_ENABLED`, `FEATURE_REVIEWS_ENABLED`, `FEATURE_WISHLIST_ENABLED`, `FEATURE_GST_INVOICING_ENABLED`, `FEATURE_RESPONSE_ENVELOPE_ENABLED` | Toggle modules |
+   | Features | `FEATURE_WISHLIST_ENABLED`, `FEATURE_GST_INVOICING_ENABLED`, `FEATURE_RESPONSE_ENVELOPE_ENABLED` | Toggle modules. Coupons and reviews are switched in the admin panel |
    | Runtime tuning | `RISK_*`, `HOT_SKU_*`, `CART_RESERVATION_TTL_MINUTES`, `HEALTH_*`, `LOAD_SHED_MODE` | Ops/risk thresholds |
    | Product media | `MEDIA_STORAGE_ROOT`, `MEDIA_CDN_BASE_URL`, `PUBLIC_STORE_URL` | VPS image files + public CDN origin for `ProductImage.url` |
    | Validation verbosity | `ENABLE_VERBOSE_VALIDATION_ERRORS` | Keep `false` in production |
@@ -282,7 +282,7 @@ Expected:
 
    | Group | Keys (representative) | Notes |
    | --- | --- | --- |
-   | Payments | `PAYMENT_PROVIDER`, `RAZORPAY_*`, `PAYMENT_CB_*` | `PAYMENT_PROVIDER`: `razorpay` or `cod`; never `noop` in production |
+   | Payments | `PAYMENT_PROVIDER`, `RAZORPAY_*`, `PAYMENT_CB_*` | `PAYMENT_PROVIDER`: `razorpay`; never `noop` in production (`cod`: see `ENV_VS_DB_CONFIG_REFERENCE.md`) |
    | Shipping | `DELHIVERY_*`, `SHIPROCKET_*`, `SHIPPING_*` | Detection is credential-based — set keys for whichever provider(s) you use; both can be active simultaneously (cheapest rate wins). `SHIPPING_PROVIDER` is ignored. At least one provider must be configured for production. |
    | Webhook security | `RAZORPAY_WEBHOOK_ALLOWLIST_CIDR`, `SHIPPING_WEBHOOK_ALLOWLIST_CIDR`, skew windows, webhook tokens | Hard-fail in production-like profiles if missing |
    | Notifications | `NOTIFY_*`, `RESEND_*`, `MSG91_*`, `FAST2SMS_API_KEY`, `META_WHATSAPP_*`, `SMS_PROVIDER` | Provider credentials; per-template channels configured in `StoreSettings` |
@@ -295,7 +295,7 @@ Expected:
    - After ops login: Ops console → **Product Media (Cloudflare R2)** → set `MEDIA_STORAGE_PROVIDER=r2`, `R2_*`, `R2_PUBLIC_BASE_URL`; save and **restart** API/workers
    - Confirm `GET /api/v1/health/ready` has no `runtimeConfigMissingKeys` for media
    - Run `npm run verify:r2-media` on VPS (ensures R2 keys were not left in `backend/.env`)
-   - Storefront `.env`: `NEXT_PUBLIC_IMAGE_CDN_URL` = same hostname as `R2_PUBLIC_BASE_URL`
+   - Storefront `.env`: `NEXT_PUBLIC_IMAGE_CDN_URL` = same hostname as `R2_PUBLIC_BASE_URL`. The storefront then resizes pictures of this host and of the shop itself only, so pictures stored under an earlier address (e.g. `*.r2.dev`) have to move to it first
    - Admin upload: `POST /api/v1/admin/products/:id/images/upload` — multipart batch, **5 MiB max** each; automatic R2 `PutObject`
    - Local dev: Ops UI `MEDIA_STORAGE_PROVIDER=local` (optional `MEDIA_STORAGE_ROOT`); origin `GET /api/v1/media/products/*`
 
@@ -560,6 +560,18 @@ bash docs/clients/<client-id>/scripts/phase7.5-nginx-tls-preflight.sh
 >
 > Recommended: grant the runner passwordless `sudo cp` / `nginx -t` / `systemctl reload nginx` and set `NGINX_AUTO_RELOAD=1`, so edge-config drift cannot silently outlive a deploy.
 
+> **The rate-limit zones are always copied by hand.** `/etc/nginx/snippets/rate-zones.conf` is one file for every store on the server, and no deploy touches it. After a release that changes `nginx/rate-zones.conf.template`, copy it once per server:
+>
+> ```bash
+> cd /var/www/<client>/backend     # the store with the newest version
+> sudo diff -u /etc/nginx/snippets/rate-zones.conf nginx/rate-zones.conf.template
+> sudo cp /etc/nginx/snippets/rate-zones.conf /var/backups/rate-zones.conf-$(date +%F-%H%M)
+> sudo cp nginx/rate-zones.conf.template /etc/nginx/snippets/rate-zones.conf
+> sudo nginx -t && sudo systemctl reload nginx
+> ```
+>
+> The order does not matter: the zone names stay the same, so the site file of an older store works with the new zones and the other way round. The rates then hold for all stores on the server at once; the bursts come with each store's own site file.
+
 1. Start from repo **`nginx/client.conf.template`** — it encodes **`TRD.md` §3.5** edge limits:
    - HTTP → HTTPS **301**
    - **TLSv1.2** and **TLSv1.3** only, `ssl_prefer_server_ciphers on`
@@ -583,7 +595,74 @@ bash docs/clients/<client-id>/scripts/phase7.5-nginx-tls-preflight.sh
 5. `nginx -t` && `systemctl reload nginx`.
 6. Certbot: obtain certs for customer + `www` domains used by the single frontend host; confirm auto-renew (`certbot renew --dry-run`).
 
-If **`RAZORPAY_WEBHOOK_ALLOWLIST_CIDR`** / **`SHIPPING_WEBHOOK_ALLOWLIST_CIDR`** (or fallback `DELHIVERY_WEBHOOK_ALLOWLIST_CIDR`) are set, ensure **real client IP** reaches the app (Nginx forwards `X-Forwarded-For`; app trusts proxy — validate with a test webhook and your actual egress IPs).
+If **`RAZORPAY_WEBHOOK_ALLOWLIST_CIDR`** / **`SHIPPING_WEBHOOK_ALLOWLIST_CIDR`** are set, ensure **real client IP** reaches the app (Nginx forwards `X-Forwarded-For`; app trusts proxy — validate with a test webhook and your actual egress IPs).
+
+### 11.2 The visitor's address behind Cloudflare
+
+Only for a server with a site that Cloudflare proxies (orange cloud). Nginx then sees Cloudflare's address instead of the visitor's, and its rate limits count everyone who comes through the same Cloudflare server as one visitor. These steps make Nginx use the address Cloudflare names in `CF-Connecting-IP`. They are done by hand, once per server, and hold for every site on it; a site that is not proxied is not affected.
+
+**1. Look first.** No line from the first command means Nginx does not know the visitors' addresses. If it prints lines, the setting is already there: do not add a second one. The second must print `with-http_realip_module` (the Ubuntu and Debian packages have it), and the third must show that `nginx.conf` loads `conf.d`.
+
+```bash
+sudo nginx -T 2>/dev/null | grep -i real_ip
+nginx -V 2>&1 | grep -o with-http_realip_module
+grep -n 'conf.d/\*.conf' /etc/nginx/nginx.conf
+```
+
+In the Cloudflare dashboard of each site, **Pseudo IPv4** must not be set to *Overwrite Headers*, and the managed transform **Remove visitor IP headers** must be off. Both are off by default.
+
+**2. Make the file from Cloudflare's published ranges** (<https://www.cloudflare.com/ips/>), IPv4 and IPv6:
+
+```bash
+T=$(mktemp -d)
+curl -fsSL https://www.cloudflare.com/ips-v4 -o "$T/v4" && curl -fsSL https://www.cloudflare.com/ips-v6 -o "$T/v6"
+awk 1 "$T/v4" "$T/v6" > "$T/ranges"
+cat "$T/ranges"                                         # IPv4 and IPv6 ranges, one per line, nothing else
+grep -cvE '^[0-9a-f.:]+/[0-9]{1,3}$' "$T/ranges"        # must print 0; otherwise stop here
+{
+  echo "# From https://www.cloudflare.com/ips/ on $(date +%F). See CLIENT_VPS_SETUP_GUIDE.md 11.2."
+  sed 's/.*/set_real_ip_from &;/' "$T/ranges"
+  echo 'real_ip_header CF-Connecting-IP;'
+  echo '# 1 when the connection itself comes from Cloudflare, whoever the visitor is.'
+  echo 'geo $realip_remote_addr $from_cloudflare {'
+  echo '  default 0;'
+  sed 's/.*/  & 1;/' "$T/ranges"
+  echo '}'
+} > "$T/cloudflare-real-ip.conf"
+sudo cp "$T/cloudflare-real-ip.conf" /etc/nginx/conf.d/cloudflare-real-ip.conf
+```
+
+**3. Change the origin lock before you reload**, if `/etc/nginx/snippets/cloudflare-only.conf` exists. `allow` and `deny` compare the visitor's address from now on, so the version with Cloudflare's ranges would refuse every visitor. The new version asks where the connection comes from:
+
+```bash
+sudo cp /etc/nginx/snippets/cloudflare-only.conf /var/backups/cloudflare-only.conf.before-real-ip
+echo 'if ($from_cloudflare = 0) { return 403; }' | sudo tee /etc/nginx/snippets/cloudflare-only.conf
+```
+
+Look for other locks of this kind too: `sudo nginx -T 2>/dev/null | grep -nE '^\s*(allow|deny) '` must print nothing that names Cloudflare's ranges. A firewall that lets only Cloudflare in works on the connection and needs no change.
+
+**4. Test and reload.** If `nginx -t` reports an error, nothing has changed yet: go back as in step 6.
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+**5. See that it works.**
+
+- Open the shop on a phone with mobile data and look at `sudo tail -f /var/log/nginx/access.log`: the first column shows the public address of the phone (IPv4 or IPv6), not one of Cloudflare's ranges.
+- Send a request past Cloudflare, from your own computer: `curl -sk -o /dev/null -w '%{http_code}\n' -H 'CF-Connecting-IP: 192.0.2.1' --resolve <domain>:443:<server IP> https://<domain>/`. With the origin lock the answer is `403`, without it `200`. In both cases the log shows **your** address and never `192.0.2.1`: the header counts only on connections from Cloudflare's ranges, every other request keeps the address it comes from.
+- Sign in to the ops console: `GET /api/v1/ops/session` shows your own public address in `clientIp`. The API takes the last address Nginx passes on, so `TRUSTED_PROXY_ALLOWLIST_CIDR` needs only the address Nginx itself has there (the Docker gateway). Take Cloudflare's ranges out if they were listed; they are not needed any more.
+- `sudo grep "limiting requests" /var/log/nginx/error.log | tail` names the visitor after `client:`. After the change no Cloudflare address appears there.
+
+**6. Go back.** Take the file away, put the old lock back if there was one, then test and reload. If you took Cloudflare's ranges out of `TRUSTED_PROXY_ALLOWLIST_CIDR`, put them back.
+
+```bash
+sudo rm /etc/nginx/conf.d/cloudflare-real-ip.conf
+[ -f /var/backups/cloudflare-only.conf.before-real-ip ] && sudo cp /var/backups/cloudflare-only.conf.before-real-ip /etc/nginx/snippets/cloudflare-only.conf
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+**Keep the list current.** The ranges change rarely, but they do. Repeat steps 2 and 4 when Cloudflare announces a change: visitors who come through a range that is missing here are counted together, and the origin lock refuses them.
 
 ---
 
@@ -733,11 +812,13 @@ Production policy:
 | Rate-limit context | `limit_req_zone` in `http {}` (top-level `nginx.conf`), per-route `limit_req` in `location` blocks (not `if`) |
 | Request body limit | `client_max_body_size 20M` in active server block |
 | Auth route limit | `limit_req_zone api_auth rate=20r/m` with `burst=8` |
-| Checkout route limit | `limit_req_zone api_checkout rate=35r/m` with `burst=12` |
-| Admin route limit | `limit_req_zone api_admin rate=60r/m` with `burst=15` |
-| Catalog route limit | `limit_req_zone api_catalog rate=240r/m` with `burst=40` |
-| Cart route limit | `limit_req_zone api_cart rate=90r/m` with `burst=20` |
+| Checkout route limit | `limit_req_zone api_checkout rate=120r/m` with `burst=30` |
+| Admin route limit | `limit_req_zone api_admin rate=180r/m` with `burst=40` |
+| Catalog route limit | `limit_req_zone api_catalog rate=600r/m` with `burst=100` |
+| Cart route limit | `limit_req_zone api_cart rate=600r/m` with `burst=60` |
 | Webhook route limit | `limit_req_zone api_webhook rate=300r/m` with `burst=30` |
+| Limit of all other API routes | `limit_req_zone api_default rate=1200r/m` with `burst=100` |
+| Address the limits count | The visitor's, not Cloudflare's: §11.2 when the site is proxied by Cloudflare |
 | Fastify plugin order parity | `helmet -> cors -> jwt -> rate-limit -> multipart -> swagger(dev) -> prisma -> redis -> bullmq -> error-handler -> observability -> load-shed -> modules -> response-envelope` |
 | Fastify app-layer limiter | `@fastify/rate-limit` is active with tiered route profiles, not edge-only limiting |
 | Container auto-restart | `docker compose` services use `restart: unless-stopped` (supports BRD recovery expectation for container crashes) |
@@ -774,7 +855,7 @@ Safety note: run `contract:admin` only against a controlled non-production targe
 
 ## 18. Backup, DR, and operations
 
-- **Postgres:** daily `pg_dump` (or managed backup) **off** the VPS; periodic restore test (`ECOM_MASTER.md` / `TRD.md` DR themes; repo scripts `npm run dr:*`).
+- **Postgres:** daily `pg_dump` (or managed backup) **off** the VPS; periodic restore test (`ECOM_MASTER.md` / `TRD.md` DR themes; repo scripts `npm run dr:*`). A backup that fails only writes to its log file, so check every week that the newest file in the backup destination is less than a day old and not much smaller than the one before.
 - **Artifacts:** record image tag, git SHA, **non-secret** env checksum in a deploy manifest.
 - **Queues:** if jobs backlog, check **`workers`** container, Redis memory, and provider outages (`TRD.md` §10).
 
@@ -982,9 +1063,9 @@ sudo tail -200 /var/log/nginx/error.log 2>/dev/null | \
 
 echo
 echo "=== 6. Current MaintenanceState row (DB truth) ==="
-DB_URL="$(grep -E '^DATABASE_URL=' .env | head -1 | cut -d= -f2- | sed 's/host\.docker\.internal/127.0.0.1/')"
+DB_URL="$(grep -E '^DATABASE_URL=' .env | head -1 | cut -d= -f2- | sed -e 's/?.*$//' -e 's/host\.docker\.internal/127.0.0.1/')"
 PGPASSWORD="$(echo "$DB_URL" | sed -E 's,^postgres(ql)?://[^:]+:([^@]+)@.*,\2,')" \
-  psql "$(echo "$DB_URL" | sed 's/host\.docker\.internal/127.0.0.1/')" \
+  psql "$DB_URL" \
   -c "SELECT mode, phase, \"pendingUntil\", \"activatedAt\", reason, \"setAt\" FROM \"MaintenanceState\";" 2>/dev/null \
   || echo "(could not query DB directly — try via container: docker exec raghava-organics-backend npx prisma studio)"
 
@@ -1340,16 +1421,41 @@ sudo -u <runner-user> sudo -n true && echo "probe OK"
 
 ### Rollback procedure
 
-```bash
-# Option A: revert commit + push (pipeline re-runs automatically, redeploys previous code)
-git revert HEAD
-git push origin main
+Backend and frontend of one release belong together, so take both back. Do **not** restore a database backup only to go back: orders made since would be lost. Before you start, read the release's `CHANGELOG.md` entry; a release with a migration may need more steps.
 
-# Option B: manual on VPS (immediate, bypasses pipeline)
+1. **List refunds whose outcome is not known yet.** An older version may drop them without telling anybody. On the server:
+
+   ```bash
+   psql "<DATABASE_URL without the part after ?>" -c "select o.\"orderNumber\", p.\"providerPaymentId\", p.\"refundPendingAmountPaise\"/100 as rupees from \"IdempotencyRecord\" i join \"Order\" o on o.id=split_part(i.\"scopeKey\",':',2) join \"Payment\" p on p.\"orderId\"=o.id where i.\"scopeKey\" like 'refund-reservation:%' and i.status='PROCESSING' and p.\"refundPendingAmountPaise\">0 and not (i.\"responsePayload\" ? 'providerRefundId');"
+   ```
+
+   Look each payment up in the Razorpay Dashboard. If no refund is there, note it and refund it there by hand after step 3.
+2. **Store with Delhivery and no Shiprocket login, going back to core 0.10.0 or older:** remove the 3-minute parcel check while the new version still runs, and do not restart the workers afterwards. The old version would ask Delhivery about every old parcel and send late messages, cancellations and refunds.
+
+   ```bash
+   docker exec <client-id>-backend node -e 'const{Queue}=require("bullmq");const q=new Queue("shipping",{connection:{url:process.env.REDIS_URL}});(async()=>{console.log(await q.removeRepeatable("poll-shipment-statuses",{every:180000},"poll-shipment-statuses-repeatable"),(await q.getRepeatableJobs()).map(x=>x.name));process.exit(0)})()'
+   ```
+
+   It prints `true` and a list without `poll-shipment-statuses`.
+3. **Take the release back.** The pipeline then builds the previous code, backend first.
+
+   ```bash
+   # -m 1 only when the pull request was merged with a merge commit
+   git revert -m 1 <release-commit>
+   git push origin main
+   ```
+
+   Do no admin work until the frontend is back too: the new pages with the old server ignore some fields.
+
+If the pipeline cannot run, put the backend back by hand and the frontend as soon as possible after it (`scripts/vps-frontend-deploy.sh`):
+
+```bash
 cd /var/www/<client-id>/backend
 git checkout <previous-good-sha>
 docker compose -p <client-id> -f docker-compose.yml -f docker-compose.prod.yml up -d --build backend workers
 ```
+
+Keep the volume `<client-id>-invoice-storage`: never run `docker compose down -v` or `docker volume prune`.
 
 ### Downtime expectation
 
@@ -1361,7 +1467,7 @@ For zero-downtime deploys, a blue-green or Docker Swarm approach would be requir
 
 ### Frontend CD pipeline (Next.js + PM2)
 
-For monorepo setups where the Next.js frontend lives alongside the backend in the same repository, the same self-hosted runner handles automated frontend deploys via PM2 — achieving **zero-downtime** hot swaps.
+For monorepo setups where the Next.js frontend lives alongside the backend in the same repository, the same self-hosted runner handles automated frontend deploys via PM2. The shop keeps running while the new version is installed and built; it is away only for the few seconds of the PM2 restart.
 
 **How it works:**
 
@@ -1371,10 +1477,11 @@ git push origin main
   → deploy-frontend job picked up by runner
   → vps-frontend-deploy.sh runs locally on VPS:
       → git pull + SHA verification
-      → detect if frontend-relevant files changed (skips build if not)
-      → npm ci + npm run build
-      → pm2 reload <client-id>-frontend --update-env  (zero-downtime)
+      → npm ci + npm run build in <frontend>.build (skipped with SKIP_FRONTEND_BUILD=true)
+      → swap in the finished .next and node_modules
+      → pm2 reload <client-id>-frontend --update-env  (a few seconds away)
       → health check: http://127.0.0.1:<STOREFRONT_PORT>/
+      → if it fails: put the previous build back and reload again
 ```
 
 **Backend and frontend deploy independently.** Changing only a CSS file will not trigger `docker compose build`. Changing only a Prisma schema will not restart the frontend PM2 process.
@@ -1398,7 +1505,7 @@ pm2 startup
 # sudo env PATH=... pm2 startup systemd -u <user> --hp /home/<user>
 ```
 
-After this, `vps-frontend-deploy.sh` uses `pm2 reload` for all subsequent deploys — zero downtime.
+After this, `vps-frontend-deploy.sh` uses `pm2 reload` for all subsequent deploys.
 
 > **PM2 process name convention:** `<client-id>-frontend` (e.g. `foodstore-frontend`). The script auto-derives this from `CLIENT_ID` in the frontend `.env.local` file, or falls back to the parent directory name.
 
@@ -1456,7 +1563,12 @@ Runtime env files are **never written by deploy scripts** — they must be place
 
 #### Frontend downtime expectation
 
-**Zero.** PM2 `reload` is graceful: a new worker process starts and begins accepting connections, the old worker drains its existing connections, then exits. Nginx routes to the port throughout — no maintenance page needed.
+**A few seconds, during the PM2 restart.** The new version is installed and built in `/var/www/<client-id>/frontend.build`; the running shop keeps its own `.next` and `node_modules` until that build is complete. The process runs `npm start` in PM2 fork mode, so `pm2 reload` stops it and starts it again (measured on a test machine: 2–4 s). Nginx shows the maintenance page in that time.
+
+- **Install or build fails:** the running shop is not touched.
+- **The new build does not answer after the reload:** after about one minute of failed checks the script puts the previous `.next` and `node_modules` back, reloads again and marks the deploy as failed. The checkout stays on the new commit, so the previous build then runs with the new `next.config.ts` and `public/`; revert or fix the commit and push.
+- **The deploy is cancelled or killed before the new build has answered:** the previous build is put back and PM2 is reloaded, at once or, if the script was killed outright, at the start of the next deploy.
+- **Disk:** a deploy needs about 1.1 GB free for the second copy. It is removed at the end.
 
 ---
 
@@ -1466,7 +1578,7 @@ Runtime env files are **never written by deploy scripts** — they must be place
 |------|---------|
 | `.github/workflows/deploy.yml` | Deploy workflow at **repo root** for monorepos, or `backend/.github/workflows/deploy.yml` for backend-only repos. `runs-on: ${{ vars.VPS_RUNNER_LABEL \|\| 'self-hosted' }}` — jobs `deploy-backend` and `deploy-frontend` |
 | `scripts/vps-deploy.sh` | Backend deploy script — Docker Compose build + migration + container swap |
-| `scripts/vps-frontend-deploy.sh` | Frontend deploy script — Next.js build + PM2 zero-downtime reload |
+| `scripts/vps-frontend-deploy.sh` | Frontend deploy script — Next.js build in a separate folder, swap + PM2 reload |
 | `scripts/vps-cleanup-template.sh` | **Template** for daily automated VPS cleanup (Docker, PM2, logs, cache) |
 | `scripts/install-vps-cleanup.sh` | **Installer** for per-client cron cleanup (`/etc/cron.daily/vps-cleanup-<client>`) |
 | `backend/docs/templates/scripts/install-github-runner.sh` | Reusable runner installer for client docs/scripts |

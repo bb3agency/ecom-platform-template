@@ -70,10 +70,6 @@ export function buildStockIdempotencyKey(
   return `${cause}:${reference}:${variantId}`;
 }
 
-function isUniqueViolation(error: unknown): boolean {
-  return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
-}
-
 /**
  * The ONLY sanctioned way to change Inventory.quantity.
  *
@@ -87,15 +83,14 @@ function isUniqueViolation(error: unknown): boolean {
  *    read-then-write would lose updates here; `decrement` without the predicate would go
  *    negative.
  *
- * 2. **No double-apply.** The ledger insert carries a deterministic unique key. A duplicate
- *    means this movement already happened, so the stock change is reversed in-place and the
- *    call reports `applied: false`. The reversal is used rather than aborting the transaction
- *    because callers pass a SHARED `tx` that also writes the order — a unique-violation
- *    rollback there would undo unrelated work.
+ * 2. **No double-apply.** Every ledger row carries a deterministic unique key. A row that is
+ *    already there means this movement already happened, so the stock change is reversed
+ *    in-place and the call reports `applied: false`. The row is looked up rather than letting
+ *    the insert fail: callers pass a SHARED `tx` that also writes the order, and Postgres
+ *    refuses every further statement of a transaction after one that failed.
  *
  * 3. **No silent change.** Stock and its ledger row are written in the caller's transaction,
- *    so a committed quantity always has a movement explaining it. The nightly drift check
- *    relies on this holding for every path.
+ *    so a committed quantity always has a movement explaining it.
  *
  * Callers must pass the transaction they are already in; never open a nested one.
  */
@@ -114,22 +109,36 @@ export async function applyStockMovement(
   const magnitude = Math.abs(delta);
 
   // (1) Guarded atomic change. The predicate is what prevents the oversell.
-  if (delta < 0) {
-    const { count } = await tx.inventory.updateMany({
-      where: { variantId: input.variantId, quantity: { gte: magnitude } },
-      data: { quantity: { decrement: magnitude } }
-    });
-    if (count === 0) {
-      throw new InsufficientStockError(input.variantId, magnitude);
+  const { count } = await tx.inventory.updateMany({
+    where: { variantId: input.variantId, ...(delta < 0 ? { quantity: { gte: magnitude } } : {}) },
+    data: { quantity: delta < 0 ? { decrement: magnitude } : { increment: magnitude } }
+  });
+
+  // (2) A movement that already happened is a no-op. Looked up after (1), which waits for any
+  // other transaction moving this variant, so its ledger row is visible here; and before the
+  // out-of-stock refusal, because repeating the sale that emptied the shelf is not a shortage.
+  const recorded = await tx.inventoryAdjustment.findUnique({
+    where: { idempotencyKey: input.idempotencyKey },
+    select: { id: true }
+  });
+  if (recorded) {
+    if (count > 0) {
+      // Reverse step (1). Unguarded on purpose, and only safe BECAUSE it runs in the same
+      // transaction that just made the change: that transaction still holds the row lock, so
+      // the units it added cannot have been taken by anyone else, and the reversing decrement
+      // cannot violate the `quantity >= 0` check constraint. Never move this reversal outside
+      // the transaction.
+      await tx.inventory.updateMany({
+        where: { variantId: input.variantId },
+        data: delta < 0 ? { quantity: { increment: magnitude } } : { quantity: { decrement: magnitude } }
+      });
     }
-  } else {
-    const { count } = await tx.inventory.updateMany({
-      where: { variantId: input.variantId },
-      data: { quantity: { increment: magnitude } }
-    });
-    if (count === 0) {
-      throw new MissingInventoryRowError(input.variantId);
-    }
+    return { applied: false, quantityBefore: null, quantityAfter: null };
+  }
+  if (count === 0) {
+    throw delta < 0
+      ? new InsufficientStockError(input.variantId, magnitude)
+      : new MissingInventoryRowError(input.variantId);
   }
 
   // Read the committed value back so the ledger snapshot is exact rather than derived from a
@@ -145,41 +154,23 @@ export async function applyStockMovement(
   const quantityAfter = current.quantity;
   const quantityBefore = quantityAfter - delta;
 
-  // (2) Ledger row. A duplicate key means we just re-applied a movement that already
-  // happened, so put the stock back and report it as a no-op.
-  try {
-    await tx.inventoryAdjustment.create({
-      data: {
-        variantId: input.variantId,
-        type: input.type,
-        delta,
-        quantityBefore,
-        quantityAfter,
-        reason: input.reason ?? null,
-        actorType: input.actor.type,
-        adminUserId: input.actor.adminUserId ?? null,
-        actorLabel: input.actor.label ?? null,
-        orderId: input.orderId ?? null,
-        returnRequestId: input.returnRequestId ?? null,
-        batchId: input.batchId ?? null,
-        idempotencyKey: input.idempotencyKey
-      }
-    });
-  } catch (error) {
-    if (!isUniqueViolation(error)) {
-      throw error;
+  await tx.inventoryAdjustment.create({
+    data: {
+      variantId: input.variantId,
+      type: input.type,
+      delta,
+      quantityBefore,
+      quantityAfter,
+      reason: input.reason ?? null,
+      actorType: input.actor.type,
+      adminUserId: input.actor.adminUserId ?? null,
+      actorLabel: input.actor.label ?? null,
+      orderId: input.orderId ?? null,
+      returnRequestId: input.returnRequestId ?? null,
+      batchId: input.batchId ?? null,
+      idempotencyKey: input.idempotencyKey
     }
-    // Reverse step (1). Unguarded on purpose, and only safe BECAUSE it runs in the same
-    // transaction that just made the change: that transaction still holds the row lock, so
-    // the units it added cannot have been taken by anyone else, and the reversing decrement
-    // cannot violate the `quantity >= 0` check constraint. Never move this reversal outside
-    // the transaction, and never reorder it before the ledger insert.
-    await tx.inventory.updateMany({
-      where: { variantId: input.variantId },
-      data: delta < 0 ? { quantity: { increment: magnitude } } : { quantity: { decrement: magnitude } }
-    });
-    return { applied: false, quantityBefore: null, quantityAfter: null };
-  }
+  });
 
   // (3) A restock that clears the threshold re-arms low-stock alerting. Without this the
   // alerts worker — which filters on `lowStockAlerted: false` — would never warn about this

@@ -7,7 +7,7 @@ import { OpsOtpDialog } from "@/components/ops/OpsOtpDialog";
 import { OpsServiceHealthPanel } from "@/components/ops/OpsServiceHealthPanel";
 import { useOpsCanWrite } from "@/components/ops/OpsSessionProvider";
 import { useOpsOverview } from "@/components/ops/use-ops-overview";
-import { OpsField, OpsLinesSkeleton, OpsReadOnlyNotice } from "@/components/ops/ui/ops-ui";
+import { OpsField, OpsLinesSkeleton, OpsLoadError, OpsReadOnlyNotice } from "@/components/ops/ui/ops-ui";
 import { ConsolePage, KeyValueList, Notice, PageHeader, Panel, StickyActions } from "@/components/ui/console";
 import { Button } from "@/components/ui/button";
 import { formatOpsDateTime } from "@/lib/ops-format";
@@ -25,7 +25,7 @@ const DELAY_OPTIONS: Array<{ value: number; label: string }> = [
 
 export function OpsSystemPanel() {
   const canWrite = useOpsCanWrite();
-  const { overview, loading } = useOpsOverview();
+  const { overview, loading, error, reload } = useOpsOverview();
   const [delayMinutes, setDelayMinutes] = useState(5);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [scheduledFor, setScheduledFor] = useState<string | null>(null);
@@ -50,6 +50,8 @@ export function OpsSystemPanel() {
           <Panel title="Settings waiting for a restart">
             {loading ? (
               <OpsLinesSkeleton lines={2} />
+            ) : !overview ? (
+              <OpsLoadError message={error ?? "No answer from the server."} onRetry={() => void reload()} />
             ) : pendingKeys.length === 0 ? (
               <p className="text-sm text-muted-foreground">None — the running API already uses every saved setting.</p>
             ) : (
@@ -132,7 +134,7 @@ export function OpsSystemPanel() {
         <KeyValueList
           items={[
             { label: "When", value: DELAY_OPTIONS.find((o) => o.value === delayMinutes)?.label ?? `${delayMinutes} min` },
-            { label: "Settings applied", value: pendingKeys.length > 0 ? `${pendingKeys.length} waiting` : "None waiting" },
+            { label: "Settings applied", value: !overview ? "Not known" : pendingKeys.length > 0 ? `${pendingKeys.length} waiting` : "None waiting" },
           ]}
         />
       </OpsOtpDialog>

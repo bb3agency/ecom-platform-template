@@ -50,8 +50,9 @@ export function AdminReviewsList({
   const { adminUser } = useAdminAuth();
   const canModerate = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.reviewsModerate);
   const [searchInput, setSearchInput] = useState("");
-  const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [actionId, setActionId] = useState<string | null>(null);
+  /** The review whose whole text is shown. */
+  const [openId, setOpenId] = useState<string | null>(null);
   const { confirm, confirmDialog } = useConfirm();
 
   const fetchPage = useCallback(
@@ -86,9 +87,14 @@ export function AdminReviewsList({
     filters: REVIEW_LIST_FILTERS,
     fetchPage,
     refreshScopes: ["reviews"],
-    resetKey: `${from ?? ""}|${to ?? ""}`,
   });
   const { approved: approvedFilter, rating: ratingFilter } = filters;
+  const emptyText =
+    filters.search || ratingFilter || approvedFilter === "true"
+      ? { headline: "No reviews match", description: "Try another search or filter." }
+      : approvedFilter === "false"
+        ? { headline: "No reviews awaiting moderation", description: "Everything is up to date." }
+        : { headline: "No reviews in this period", description: "Reviews appear here once customers write them." };
 
   async function moderate(reviewId: string, approved: boolean) {
     setActionId(reviewId);
@@ -216,23 +222,6 @@ export function AdminReviewsList({
             <table className="w-full min-w-[900px] text-left text-sm">
               <thead className="border-b border-border text-xs font-medium text-muted-foreground">
                 <tr>
-                  <th className="px-3 py-4 w-10">
-                    <input
-                      type="checkbox"
-                      className="rounded border-border accent-primary focus:ring-ring"
-                      checked={
-                        items.length > 0 &&
-                        items.every((r) => selectedIds[r.id])
-                      }
-                      onChange={(e) => {
-                        const next: Record<string, boolean> = {};
-                        items.forEach((r) => {
-                          next[r.id] = e.target.checked;
-                        });
-                        setSelectedIds(next);
-                      }}
-                    />
-                  </th>
                   <th className="px-3 py-4 font-medium w-1/3">Review</th>
                   <th className="px-3 py-4 font-medium">Product</th>
                   <th className="px-3 py-4 font-medium">Customer</th>
@@ -245,11 +234,11 @@ export function AdminReviewsList({
               <tbody className="divide-y divide-border/50">
                 {items.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-4">
+                    <td colSpan={7} className="py-4">
                       <EmptyState
                         icon={MessageSquare}
-                        headline="No reviews awaiting moderation"
-                        description="Everything is up to date."
+                        headline={emptyText.headline}
+                        description={emptyText.description}
                         className="border-none"
                       />
                     </td>
@@ -257,19 +246,6 @@ export function AdminReviewsList({
                 ) : null}
                 {items.map((review) => (
                   <tr key={review.id} className="group hover:bg-muted/40">
-                    <td className="px-3 py-4">
-                      <input
-                        type="checkbox"
-                        className="rounded border-border accent-primary focus:ring-ring"
-                        checked={Boolean(selectedIds[review.id])}
-                        onChange={(e) =>
-                          setSelectedIds((prev) => ({
-                            ...prev,
-                            [review.id]: e.target.checked,
-                          }))
-                        }
-                      />
-                    </td>
                     <td className="px-3 py-4">
                       <div className="flex gap-3">
                         <div className="h-10 w-10 shrink-0 overflow-hidden rounded-md border border-border bg-muted">
@@ -287,17 +263,33 @@ export function AdminReviewsList({
                             </div>
                           )}
                         </div>
-                        <div className="flex flex-col gap-0.5">
-                          <p className="font-semibold text-foreground text-sm line-clamp-1">
+                        <div className="flex min-w-0 flex-col items-start gap-0.5">
+                          <p className="font-semibold text-foreground text-sm line-clamp-1 wrap-anywhere">
                             {review.body
                               ? review.body.split("\n")[0]
                               : "No Title"}
                           </p>
-                          <p className="text-xs text-muted-foreground line-clamp-2">
+                          <p
+                            className={
+                              openId === review.id
+                                ? "text-sm text-foreground whitespace-pre-line wrap-anywhere"
+                                : "text-xs text-muted-foreground line-clamp-2 wrap-anywhere"
+                            }
+                          >
                             {review.body
                               ? review.body
                               : "No review text provided."}
                           </p>
+                          {review.body ? (
+                            <button
+                              type="button"
+                              aria-expanded={openId === review.id}
+                              onClick={() => setOpenId(openId === review.id ? null : review.id)}
+                              className="py-1 text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            >
+                              {openId === review.id ? "Show less" : "Read full review"}
+                            </button>
+                          ) : null}
                         </div>
                       </div>
                     </td>

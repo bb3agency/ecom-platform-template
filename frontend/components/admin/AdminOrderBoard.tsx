@@ -81,10 +81,34 @@ const COLUMN_META: Record<OrderBoardColumnKey, ColumnMeta> = {
   },
 };
 
+/** How many orders the status really has; the server sends at most 100 cards for it. */
+function columnTotal(board: AdminOrderBoard, key: OrderBoardColumnKey): number {
+  return board.totals?.[key] ?? board.columns[key].length;
+}
+
+function MoreOrdersNote({ columnKey, shown, total }: { columnKey: OrderBoardColumnKey; shown: number; total: number }) {
+  if (total <= shown) return null;
+  return (
+    <p className="px-1 text-xs text-muted-foreground">
+      Showing {shown} of {total}.{" "}
+      <Link
+        href={`/admin/orders?status=${columnKey}&range=all`}
+        className="font-medium text-primary underline-offset-4 hover:underline"
+      >
+        See all in the list
+      </Link>
+    </p>
+  );
+}
+
 // ── Order Card ───────────────────────────────────────────────────────────────
 
 function OrderCard({ order }: { order: AdminBoardOrderItem }) {
   const isCod = order.paymentMode === "COD";
+  // Why an order can't ship matters only while its parcel still has to go out.
+  const parcelIsOut =
+    ["OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"].includes(order.status) ||
+    (order.status === "SHIPPED" && Boolean(order.awbNumber) && order.shipmentStatus !== "CANCELLED");
 
   return (
     <Link
@@ -137,7 +161,7 @@ function OrderCard({ order }: { order: AdminBoardOrderItem }) {
             Ready to ship
           </span>
         </div>
-      ) : order.shipBlockReason ? (
+      ) : order.shipBlockReason && !parcelIsOut ? (
         <div className="flex items-center gap-1.5 rounded-lg bg-warning-soft px-2 py-1">
           <AlertTriangle className="h-3 w-3 shrink-0 text-warning " />
           <span className="truncate text-xs text-warning ">
@@ -214,9 +238,11 @@ function BoardSkeleton() {
 function BoardColumn({
   columnKey,
   orders,
+  total,
 }: {
   columnKey: OrderBoardColumnKey;
   orders: AdminBoardOrderItem[];
+  total: number;
 }) {
   const meta = COLUMN_META[columnKey];
   const Icon = meta.icon;
@@ -231,7 +257,7 @@ function BoardColumn({
           <span className="truncate text-sm font-semibold text-foreground">
             {meta.label}{" "}
             <span className="font-normal text-muted-foreground">
-              ({orders.length})
+              ({total})
             </span>
           </span>
         </div>
@@ -244,6 +270,7 @@ function BoardColumn({
 
       {/* Cards */}
       <div className="flex max-h-[calc(100vh-14rem)] flex-col gap-2 overflow-y-auto rounded-b-2xl border-t border-border p-2">
+        <MoreOrdersNote columnKey={columnKey} shown={orders.length} total={total} />
         {orders.length === 0 ? (
           <div className="flex h-24 items-center justify-center">
             <p className="text-xs text-muted-foreground">Empty</p>
@@ -277,7 +304,7 @@ function MobileColumnPicker({
       {ORDER_BOARD_COLUMNS.map((key) => {
         const meta = COLUMN_META[key];
         const Icon = meta.icon;
-        const count = board.columns[key]?.length ?? 0;
+        const count = columnTotal(board, key);
         const active = key === activeKey;
         return (
           <button
@@ -339,6 +366,7 @@ export function AdminOrderBoard() {
                   : [],
               ]),
             ) as Record<OrderBoardColumnKey, AdminBoardOrderItem[]>,
+            totals: response?.totals,
           };
           setBoard(normalized);
           setLoadedAt(new Date());
@@ -364,10 +392,7 @@ export function AdminOrderBoard() {
   }, [load]);
 
   const totalOrders = board
-    ? ORDER_BOARD_COLUMNS.reduce(
-        (sum, key) => sum + (board.columns[key]?.length ?? 0),
-        0,
-      )
+    ? ORDER_BOARD_COLUMNS.reduce((sum, key) => sum + columnTotal(board, key), 0)
     : 0;
 
   const totalActionNeeded = board
@@ -483,6 +508,11 @@ export function AdminOrderBoard() {
             {/* Active column cards */}
             <div className="flex-1 overflow-y-auto rounded-2xl">
               <div className="flex min-h-full flex-col gap-2 rounded-2xl border border-border bg-muted/30 p-2">
+                <MoreOrdersNote
+                  columnKey={mobileCol}
+                  shown={board.columns[mobileCol].length}
+                  total={columnTotal(board, mobileCol)}
+                />
                 {(board.columns[mobileCol] ?? []).length === 0 ? (
                   <div className="flex h-32 items-center justify-center">
                     <p className="text-sm text-muted-foreground">
@@ -505,6 +535,7 @@ export function AdminOrderBoard() {
                 key={key}
                 columnKey={key}
                 orders={board.columns[key] ?? []}
+                total={columnTotal(board, key)}
               />
             ))}
           </div>

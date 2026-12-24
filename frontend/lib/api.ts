@@ -86,11 +86,16 @@ function requestTimeoutMs(path: string, isUpload: boolean): number {
   return 30_000;
 }
 
+/**
+ * Sends the request and reads its answer. The limit counts until the headers are there, and then
+ * anew from each piece of the body: an answer that stops arriving is given up, and a large one
+ * on a slow line may take as long as it needs.
+ */
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
   timeoutMs: number,
-): Promise<Response> {
+): Promise<{ response: Response; body: unknown }> {
   const controller = new AbortController();
   const external = init.signal;
 
@@ -104,21 +109,56 @@ async function fetchWithTimeout(
     }
   }
 
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const giveUp = () => controller.abort();
+  let timeoutId = setTimeout(giveUp, timeoutMs);
+  const restartLimit = () => {
+    clearTimeout(timeoutId);
+    timeoutId = setTimeout(giveUp, timeoutMs);
+  };
+  const timedOut = () => new ApiError("REQUEST_TIMEOUT", "Request timed out", 408);
 
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } catch (error) {
-    if (controller.signal.aborted) {
-      throw new ApiError(
-        "REQUEST_TIMEOUT",
-        "Request timed out",
-        408,
-      );
+    let response: Response;
+    try {
+      response = await fetch(url, { ...init, signal: controller.signal });
+    } catch (error) {
+      throw controller.signal.aborted ? timedOut() : error;
     }
-    throw error;
+    restartLimit();
+    try {
+      return { response, body: await readBody(response, restartLimit) };
+    } catch (error) {
+      if (external?.aborted) throw error;
+      if (controller.signal.aborted) throw timedOut();
+      throw new TypeError("The answer broke off before it was complete", { cause: error });
+    }
   } finally {
     clearTimeout(timeoutId);
+  }
+}
+
+/**
+ * The JSON body of an answer. A success whose body cannot be read is a lost answer, not an
+ * empty one: `fetchWithTimeout` throws it as a timeout, or as the TypeError `fetch` uses for a
+ * lost connection, so callers retry with the same idempotency key. Only a 204 is empty by
+ * design. An error answer without a readable body still has its status.
+ */
+async function readBody(response: Response, onPiece: () => void): Promise<unknown> {
+  if (response.status === 204) return {};
+  try {
+    if (!response.body) return await response.json();
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return JSON.parse(text + decoder.decode());
+      onPiece();
+      text += decoder.decode(value, { stream: true });
+    }
+  } catch (error) {
+    if (!response.ok) return {};
+    throw error;
   }
 }
 
@@ -134,7 +174,7 @@ export async function apiClient<T>(
 
   const hasBody = init.body !== undefined && init.body !== null;
 
-  const response = await fetchWithTimeout(
+  const { response, body } = await fetchWithTimeout(
     url,
     {
       ...init,
@@ -148,8 +188,6 @@ export async function apiClient<T>(
     },
     requestTimeoutMs(path, isFormData),
   );
-
-  const body: unknown = await response.json().catch(() => ({}));
 
   if (isEnvelope<T>(body)) {
     if (!body.success) {

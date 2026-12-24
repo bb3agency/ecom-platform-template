@@ -78,8 +78,8 @@ Pair this with `docs/BACKEND_GO_LIVE_CHECKLIST.md` for final go-live sign-off. T
 
 `useSessionBootstrap()` is mounted in the `<Header>` (storefront layout). It must be hardened:
 
-- [ ] **Expired token detection:** `runStorefrontSessionBootstrap()` checks `isAccessTokenUsable(token)` (from `lib/jwt-utils.ts`), NOT `!!token`. A non-null but expired access token must trigger a refresh, not be accepted as authenticated.
-- [ ] **`useEffect` mirrors the same check:** `if (accessToken && isAccessTokenUsable(accessToken))` before calling `bootstrapStorefrontSessionOnce()`.
+- [ ] **Expired token detection:** `runStorefrontSessionBootstrap()` checks `user && isAccessTokenUsable(token)` (from `lib/jwt-utils.ts`), NOT `!!token`. A non-null but expired access token must trigger a refresh, not be accepted as authenticated.
+- [ ] **`useEffect` mirrors the same check:** `if (accessToken && user && isAccessTokenUsable(accessToken))` before calling `bootstrapStorefrontSessionOnce()`.
 - [ ] **`storefrontSessionStatus` is threaded through auth store:** values are `"checking" | "authenticated" | "guest"`. Starts as `"checking"`.
 - [ ] **New-tab restore works without visible "Please sign in" flash:** When the user opens a second tab (Session 2), Zustand starts empty, bootstrap runs asynchronously, and the checkout form shows a loading skeleton — not a "Please sign in" prompt that could redirect them to `/login`.
 
@@ -114,19 +114,15 @@ Pair this with `docs/BACKEND_GO_LIVE_CHECKLIST.md` for final go-live sign-off. T
 - [ ] Logout uses `logoutLocalSession()`, not `clearSession()` alone.
 - [ ] Non-admin tokens (e.g. CUSTOMER role refresh succeeds but role check fails) redirect to `/dashboard`, not `/admin/login`.
 
-**Session expiry warning (`AdminSessionWarning`):**
-- [ ] Warning banner renders when `accessToken` is within 2 minutes of expiry.
-- [ ] "Extend session" button calls `refreshAccessToken()` and updates store via `setAccessToken()` — no page reload.
-- [ ] Button shows `Loader2` spinner during the network call.
-- [ ] Error state shown if refresh fails ("Session is no longer valid for admin access.").
-- [ ] "Sign in again" button calls `logoutLocalSession()` + redirects to `/admin/login`.
+**Access token expiry (every 15 minutes):**
+- [ ] The next request renews the token by itself, with no message and no page reload; what was typed stays. The warning before a real sign-out is the idle window below.
 
 **Idle timeout (`AdminIdleTimeoutModal` inside `AdminConsoleShell`):**
-- [ ] Warning modal fires after 25 minutes of inactivity (no mouse, keyboard, touch, scroll, or click events).
+- [ ] Warning modal fires after 25 minutes of inactivity in every admin tab (no mouse, keyboard, touch, scroll, or click events).
 - [ ] Modal shows countdown timer from 5:00 to 0:00, decrementing every second.
 - [ ] "Stay signed in" calls `refreshAccessToken()` and dismisses the modal.
 - [ ] "Sign out now" calls `logoutLocalSession()` + redirects to `/admin/login`.
-- [ ] Auto-logout triggers when countdown reaches 0.
+- [ ] Auto-logout triggers when countdown reaches 0, unless another tab was used meanwhile.
 - [ ] User activity while modal is open (any tracked event) dismisses it without logging out.
 - [ ] Idle tracking is disabled when `accessToken` is null (no timers running on the login page).
 
@@ -274,7 +270,7 @@ The shipped storefront uses the new PREPAID flow (`POST /payments/prepare-checko
 - [ ] Audit log view per coupon (`GET /api/v1/admin/coupons/:id/audit`) is accessible from the coupon detail screen, showing actor, timestamp, action, and before/after diff.
 - [ ] UI handles `RATE_LIMIT_EXCEEDED` (429) on coupon write actions with a user-friendly message (e.g. "Too many operations — please wait a moment") rather than a generic error.
 - [ ] `BUY_X_GET_Y` coupon type is disabled/hidden in create/edit forms until v2.2 (backend rejects it with `VALIDATION_ERROR`).
-- [ ] Coupon UI is fully gated on `FEATURE_COUPONS_ENABLED` — if the flag is off the coupon nav item and routes do not render.
+- [ ] Storefront coupon UI is fully gated on `couponsEnabled` from `GET /store/config` (merchant toggle, Admin → Coupons).
 - [ ] Merchant actions are never routed through ops endpoints to simplify UI logic.
 - [ ] Ops load-shed change applies immediately via `POST /ops/load-shed` (single-step, OTP-confirmed) — no separate approval step or confirm/reject UX.
 - [ ] Ops control plane surfaces handle `503 ops_audit_chain_lock_timeout` as retryable after 1–2 second backoff (audit chain lock contention under concurrent ops activity — not a failure).
@@ -292,7 +288,7 @@ The shipped storefront uses the new PREPAID flow (`POST /payments/prepare-checko
 - [ ] Customer detail page loads paginated order history via `GET /api/v1/admin/users/:id/orders` (not by re-fetching the full detail). Requires `users:read`.
 - [ ] Customer ban/unban flow is fully implemented: `PATCH /api/v1/admin/users/:id/ban` (requires `users:write`, mandatory `reason` field) and `DELETE /api/v1/admin/users/:id/ban` (unban). UI reflects `isBanned`, `bannedAt`, `bannedReason` from the customer detail response. Banning a non-customer account (admin) is blocked — UI guards the action on the `role` field.
 - [ ] Admin notes (`GET`/`POST`/`DELETE /api/v1/admin/users/:id/notes`) are gated on `users:read`/`users:write`. Notes are never shown to the customer. Delete confirmation should display the note content before removal.
-- [ ] Inventory bulk-update (`POST /api/v1/admin/inventory/bulk-update`) sends an array of `{ variantId, adjustment, note }` objects (max 100). UI provides clear feedback on the per-variant rollback behaviour when any item fails.
+- [ ] Inventory bulk-update (`POST /api/v1/admin/inventory/bulk-update`) sends `updates`, an array of `{ variantId or sku (exactly one), quantity?, lowStockThreshold? }` objects (max 100). UI shows the rows listed in `failed` (unknown ID or SKU, the other rows are applied) as failed, and a `409` as nothing applied.
 - [ ] Inventory adjustment history (`GET /api/v1/admin/inventory/history/:variantId`) is accessible from the variant detail/stock view, paginated. Requires `inventory:read`.
 - [ ] Product variant delete (`DELETE /api/v1/admin/products/:id/variants/:variantId`) is guarded in UI — action is disabled if the product has only one variant. Backend returns `400` in this case; frontend surfaces it as "Cannot delete the last variant of a product."
 - [ ] Product **deactivate** (`DELETE /api/v1/admin/products/:id`) is labeled **Deactivate** in UI (soft delete — reversible). Product **permanent delete** (`DELETE /api/v1/admin/products/:id/permanent`) is a separate destructive action in `AdminRowActionsMenu` with confirmation; surfaces backend **409** when order history or reviews block deletion.
@@ -300,10 +296,10 @@ The shipped storefront uses the new PREPAID flow (`POST /payments/prepare-checko
 - [ ] Global shipment list (`GET /api/v1/admin/shipments`) and global payment list (`GET /api/v1/admin/payments`) are loaded via their dedicated endpoints, not by aggregating per-order requests. Requires `shipments:read` and `payments:read` respectively.
 - [ ] Return request detail (`GET /api/v1/admin/return-requests/:id`) is accessible from the return request queue. Requires `orders:read`.
 - [ ] Return requests for a specific order are shown in the order detail view via `AdminOrderReturnRequestsPanel` — calls `GET /api/v1/admin/return-requests?orderId=<id>`. Requires `orders:read`. The global returns list also supports `?orderId=` filter (added 2026-06-14).
-- [ ] **Admin permission guard coverage** (added 2026-06-14 audit): all admin mutation buttons in `AdminOrderFulfillmentPanel` are gated — Ship (`orders:write`), Cancel (`orders:write`), Schedule Pickup (`orders:write`), Retrigger Email (`orders:notify`), Refund (`orders:refund`). Verify `hasAdminPermission(user, ADMIN_PERMISSIONS.xxx)` guard wraps every destructive or write action in the fulfillment panel.
+- [ ] **Admin permission guard coverage** (added 2026-06-14 audit): all admin mutation buttons in `AdminOrderFulfillmentPanel` are gated — Ship (`orders:write`), Cancel (`orders:refund`), Schedule Pickup (`orders:write`), Retrigger Email (`orders:notify`), Refund (`orders:refund`). Verify `hasAdminPermission(user, ADMIN_PERMISSIONS.xxx)` guard wraps every destructive or write action in the fulfillment panel.
 - [ ] `AdminPaymentsList` detail drawer shows both `refundedAmountPaise` and `refundPendingAmountPaise` (conditional on > 0) so operators can see in-progress refunds.
 - [ ] Review hard-delete (`DELETE /api/v1/admin/reviews/:id`) requires `reviews:moderate`. UI shows a destructive confirmation modal — this is permanent, not a soft-delete.
-- [ ] Storefront homepage testimonials (`TestimonialsSection`) load from `GET /api/v1/reviews/recent?limit=3` when **`FEATURE_REVIEWS_ENABLED=true`**. Section is hidden when the API returns no approved reviews with written body. PDP reviews use `GET /api/v1/reviews/product/:slug` via `ProductReviewsSection`. Admin moderation (`PATCH /api/v1/admin/reviews/:id/moderate`) is the gate for both surfaces.
+- [ ] Storefront homepage testimonials (`TestimonialsSection`) load from `GET /api/v1/reviews/recent?limit=3` when the merchant has reviews switched on (`reviewsEnabled`). Section is hidden when the API returns no approved reviews with written body. PDP reviews use `GET /api/v1/reviews/product/:slug` via `ProductReviewsSection`. Admin moderation (`PATCH /api/v1/admin/reviews/:id/moderate`) is the gate for both surfaces.
 
 ## 9) Release Validation Commands (Backend Cross-Check)
 

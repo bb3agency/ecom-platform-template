@@ -17,7 +17,7 @@ describe('ProductsService variant management', () => {
         findFirst: vi.fn().mockResolvedValue(null), // no existing variants → sortOrder 0
         create: vi.fn().mockResolvedValue({ id: 'variant_1', sku: 'SKU-1' })
       },
-      inventoryAdjustment: { create: vi.fn() },
+      inventoryAdjustment: { findUnique: async () => null, create: vi.fn() },
       user: { findUnique: vi.fn().mockResolvedValue(null) },
       $transaction: vi.fn(async (arg: unknown) => (arg as (tx: unknown) => Promise<unknown>)(prisma))
     };
@@ -369,6 +369,44 @@ describe('ProductsService variant management', () => {
       where: { id: 'variant_1', updatedAt: existingVariant.updatedAt },
       data: { compareAtPrice: null }
     });
+  });
+
+  it('checks the compare price only when a price is sent (PX-3)', async () => {
+    const stored = {
+      id: 'variant_1',
+      productId: 'prod_1',
+      name: 'Default',
+      price: 30000,
+      compareAtPrice: 25000, // stored below the price by an earlier CSV import
+      isActive: true,
+      updatedAt: new Date('2026-06-01T00:00:00.000Z'),
+      inventory: { quantity: 12, lowStockThreshold: 10 }
+    };
+    const updateMany = vi.fn().mockResolvedValue({ count: 1 });
+    const fastify = {
+      prisma: {
+        productVariant: {
+          findFirst: vi.fn().mockResolvedValue(stored),
+          updateMany,
+          findUniqueOrThrow: vi.fn().mockResolvedValue(stored)
+        },
+        cartItem: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
+        storeSettings: { findUnique: vi.fn().mockResolvedValue(null) }
+      },
+      redis: { scan: vi.fn().mockResolvedValue(['0', []]), del: vi.fn() },
+      log: { error: vi.fn() }
+    } as unknown as FastifyInstance;
+    const service = new ProductsService(fastify);
+
+    await service.adminUpdateProductVariant('prod_1', 'variant_1', { name: 'Jar' });
+    await service.adminUpdateProductVariant('prod_1', 'variant_1', { isActive: false });
+    expect(updateMany).toHaveBeenCalledTimes(2);
+    for (const input of [{ price: 26000 }, { compareAtPrice: 29000 }]) {
+      await expect(service.adminUpdateProductVariant('prod_1', 'variant_1', input)).rejects.toMatchObject({
+        statusCode: 400
+      });
+    }
+    expect(updateMany).toHaveBeenCalledTimes(2);
   });
 
   it('reorders variants: sets sortOrder by position and returns the product', async () => {

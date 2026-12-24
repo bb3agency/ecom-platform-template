@@ -63,13 +63,11 @@ Cross-cutting credential governance notes:
 - Common:
   - `SHIPPING_WEBHOOK_ALLOWLIST_CIDR`
   - `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS`
-  - `SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS`
 - Delhivery:
   - `DELHIVERY_API_KEY`
   - `DELHIVERY_BASE_URL` (optional override)
   - `DELHIVERY_WEBHOOK_TOKEN`
   - `DELHIVERY_PICKUP_PINCODE`
-  - `DELHIVERY_WEBHOOK_ALLOWLIST_CIDR` (legacy fallback)
 - Shiprocket:
   - `SHIPROCKET_EMAIL`
   - `SHIPROCKET_PASSWORD`
@@ -77,7 +75,6 @@ Cross-cutting credential governance notes:
   - `SHIPROCKET_PICKUP_PINCODE`
   - `SHIPROCKET_PICKUP_LOCATION`
   - `SHIPROCKET_BASE_URL` (optional override)
-  - `SHIPROCKET_WEBHOOK_ALLOWLIST_CIDR`
 
 Dispatch policy (applies regardless of provider):
 - Shipment creation is manual-only from admin ship action (`POST /api/v1/admin/orders/:id/ship`).
@@ -101,7 +98,7 @@ Dispatch policy (applies regardless of provider):
 - Meta WhatsApp credentials are required only when `NOTIFY_WHATSAPP_ENABLED=true` (enforced in both `app.config.ts` and `ops-config-contract.ts`)
 
 **Provider-specific notes:**
-- Resend (`EMAIL_PROVIDER=resend`): Transactional email with React Email templates
+- Resend: Transactional email with React Email templates
 - MSG91 (`SMS_PROVIDER=msg91`): India-optimized SMS/OTP with DLT compliance
 - Fast2SMS (`SMS_PROVIDER=fast2sms`): India-optimized SMS/OTP without DLT registration; supports Quick SMS and OTP routes
 - Noop (`SMS_PROVIDER=noop`): SMS channel disabled without provider credentials
@@ -113,7 +110,6 @@ Dispatch policy (applies regardless of provider):
   - `NOTIFY_WHATSAPP_ENABLED` — defaults to `false` if unset (opt-in channel)
 
 - Resend:
-  - `EMAIL_PROVIDER=resend`
   - `RESEND_API_KEY`
   - `RESEND_FROM`
 
@@ -141,7 +137,7 @@ Dispatch policy (applies regardless of provider):
 - Per-template notification channels (DB-backed, **MULTI-channel** since backend-core 0.1.30):
   - Channels for each template are configured in `StoreSettings.primaryNotificationChannels` — a JSON object mapping template name to a **SET** of channels (e.g. `["EMAIL","WHATSAPP"]`; legacy single-string values are still accepted and normalized). A notification fans out to EVERY selected channel.
   - Supported templates track `supportedEmailTemplates` (includes the order lifecycle set, `OtpVerification`/`CustomerOtpVerification`, `PasswordReset`, `ReturnRequestUpdate`, invite/ops templates). Default for every template is `["EMAIL"]`.
-  - **Fallback:** the worker filters the configured set to currently-deliverable channels (enabled + credentials present) and falls back to `["EMAIL"]` when none can deliver — a WhatsApp-only mapping still notifies by email while WhatsApp is off. Multi-channel delivery is best-effort per channel (one failing channel neither blocks the others nor re-sends the ones that succeeded); single-channel keeps strict retry semantics. WhatsApp/SMS legs are skipped for recipients without a phone on file.
+  - **Fallback:** the worker filters the configured set to currently-deliverable channels (enabled + credentials present) and falls back to `["EMAIL"]` when none can deliver — a WhatsApp-only mapping still notifies by email while WhatsApp is off. One failing channel does not block the others: the job is retried for the failed channel only, and channels whose provider already accepted the message are not sent again. WhatsApp/SMS legs are skipped for recipients without a phone on file.
   - OTP-over-WhatsApp additionally requires the ops `OTP_WHATSAPP_ENABLED` gate (paid feature; cost meter on Ops → Config).
   - Merchant UI: **Admin → Settings → Notifications** (`NotificationsChannelPanel`) — per-template on/off toggles for Email/SMS/WhatsApp, with provisioned/enabled guards (re-added 2026-07; the 2026-06-07 removal note is obsolete). API: `PATCH /api/v1/admin/settings/notifications` (`primaryChannels` accepts string OR array per template). Provider credentials/availability stay in ops config (`/ops/config`).
   - Worker reads the channel sets from DB at job processing time, not from environment variables.
@@ -324,7 +320,7 @@ Receive real-time shipment status updates without polling.
      1. `x-api-key: <token>` — **primary** (official Shiprocket docs format)
      2. `x-shiprocket-token: <token>` — alternate header
      3. `Authorization: Bearer <token>` — backward compatibility
-   - Optional: Configure `SHIPROCKET_WEBHOOK_ALLOWLIST_CIDR` for IP-level defense
+   - Optional: Configure `SHIPPING_WEBHOOK_ALLOWLIST_CIDR` (one list for all couriers) for IP-level defense
 
 ### Environment Mapping
 
@@ -338,7 +334,7 @@ SHIPROCKET_PASSWORD=your-api-password
 SHIPROCKET_WEBHOOK_TOKEN=your-webhook-secret
 
 # Optional: IP allowlist for webhook ingress defense
-SHIPROCKET_WEBHOOK_ALLOWLIST_CIDR=
+SHIPPING_WEBHOOK_ALLOWLIST_CIDR=
 
 # Pickup location pincode (your warehouse/fulfillment center)
 SHIPROCKET_PICKUP_PINCODE=560001
@@ -394,11 +390,12 @@ SHIPROCKET_BASE_URL=
 
 ### Env mapping
 - `NOTIFY_EMAIL_ENABLED=true`
-- `EMAIL_PROVIDER=resend`
 - `RESEND_API_KEY=<api key>`
 - `RESEND_FROM="Brand <noreply@yourdomain.com>"`
 
 ## 2.5 MSG91
+
+> **Not ready for use:** our messages carry no MSG91 template id yet, so MSG91 cannot deliver them; use Fast2SMS, or email/WhatsApp, instead.
 
 ### Account + compliance setup
 1. Create MSG91 account.

@@ -53,29 +53,34 @@ import { formatAdminWhen, formatPaise, orderStatusDisplay } from "@/lib/admin-fo
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { ADMIN_DASHBOARD_REFRESH_SCOPES } from "@/lib/admin-data-refresh";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
+import { useRequestSequence } from "@/hooks/use-request-sequence";
 import { useAdminDataRefreshEffect } from "@/hooks/use-admin-data-refresh-effect";
 import { cn } from "@/lib/utils";
 
-/** Shared loader: one request, loading/error state, refresh on admin data changes. */
+/** Shared loader: one request, loading/error state, refresh on admin data changes. The latest request wins. */
 function useDashboardResource<T>(path: string | null) {
   const api = useAuthenticatedApi();
   const [data, setData] = useState<T | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const requests = useRequestSequence();
   const load = useCallback(async () => {
+    const ticket = requests.begin();
     if (!path) return;
     setLoading(true);
     setError(null);
     try {
-      setData(await api<T>(path));
+      const next = await api<T>(path);
+      if (requests.isLatest(ticket)) setData(next);
     } catch (err) {
+      if (!requests.isLatest(ticket)) return;
       setError(getApiErrorMessage(err));
       setData(null);
     } finally {
-      setLoading(false);
+      if (requests.isLatest(ticket)) setLoading(false);
     }
-  }, [api, path]);
+  }, [api, path, requests]);
 
   useEffect(() => {
     void load();

@@ -1,12 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/api";
 import {
+  clearPendingConfirmation,
   clearPendingPayment,
   confirmPendingPayment,
+  isConfirmationRefused,
+  loadPendingConfirmation,
   loadPendingPayment,
   resolvePaymentPageView,
+  savePendingConfirmation,
   savePendingPayment,
   type PendingPayment,
+  type PendingPrepaidConfirmation,
 } from "@/lib/pending-payment";
 
 const payment: PendingPayment = {
@@ -103,5 +108,56 @@ describe("confirmPendingPayment", () => {
       kind: "accepted",
     });
     expect(loadOrder).not.toHaveBeenCalled();
+  });
+});
+
+describe("checkout payment that is not confirmed yet", () => {
+  const pending: PendingPrepaidConfirmation = {
+    userId: "u1",
+    input: {
+      checkoutSessionId: "checkout:1",
+      razorpayOrderId: "order_1",
+      razorpayPaymentId: "pay_1",
+      razorpaySignature: "sig",
+    },
+    confirmKey: "key-1",
+  };
+
+  it("is still known after a reload, with the same key", () => {
+    const storage = memoryStorage();
+    savePendingConfirmation(pending, storage);
+    expect(loadPendingConfirmation("u1", storage)).toEqual(pending);
+    clearPendingConfirmation("u1", storage);
+    expect(loadPendingConfirmation("u1", storage)).toBeNull();
+  });
+
+  it("is not shown to another customer in the same tab", () => {
+    const storage = memoryStorage();
+    savePendingConfirmation(pending, storage);
+    expect(loadPendingConfirmation("u2", storage)).toBeNull();
+  });
+
+  it("ignores a damaged record", () => {
+    const storage = memoryStorage();
+    storage.setItem("pending-checkout:u1", "{oops");
+    expect(loadPendingConfirmation("u1", storage)).toBeNull();
+    storage.setItem("pending-checkout:u1", JSON.stringify({ ...pending, input: { razorpayOrderId: "order_1" } }));
+    expect(loadPendingConfirmation("u1", storage)).toBeNull();
+  });
+
+  it("is dropped only when the backend refuses it for good", () => {
+    expect(isConfirmationRefused(new ApiError("NOT_FOUND", "x", 404))).toBe(true);
+    expect(isConfirmationRefused(new ApiError("PAYMENT_VERIFICATION_FAILED", "x", 401))).toBe(true);
+    for (const error of [
+      new TypeError("Failed to fetch"),
+      new ApiError("REQUEST_TIMEOUT", "x", 408),
+      new ApiError("INTERNAL_ERROR", "x", 503),
+      new ApiError("RATE_LIMIT_EXCEEDED", "x", 429),
+      new ApiError("UNAUTHORISED", "x", 401),
+      new ApiError("CONFLICT", "x", 409, { hintKey: "request_in_progress" }),
+      new Error("boom"),
+    ]) {
+      expect(isConfirmationRefused(error)).toBe(false);
+    }
   });
 });

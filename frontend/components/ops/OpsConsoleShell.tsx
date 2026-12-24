@@ -67,6 +67,7 @@ export function OpsConsoleShell({ children }: OpsConsoleShellProps) {
   const [session, setSession] = useState<OpsSession | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [loadShed, setLoadShed] = useState<OpsLoadShedStatus | null>(null);
+  const [loadShedError, setLoadShedError] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(readCollapsed);
@@ -101,9 +102,11 @@ export function OpsConsoleShell({ children }: OpsConsoleShellProps) {
   const refreshLoadShed = useCallback(async () => {
     try {
       setLoadShed(await getOpsLoadShedStatusClient());
+      setLoadShedError(null);
     } catch (err) {
       if (isOpsUnauthorisedError(err)) router.replace("/ops/login");
       // Other failures: keep the last known mode; the next poll retries.
+      else setLoadShedError(getApiErrorMessage(err));
     }
   }, [router]);
 
@@ -158,7 +161,7 @@ export function OpsConsoleShell({ children }: OpsConsoleShellProps) {
   }
 
   return (
-    <OpsSessionProvider session={session} loadShed={loadShed} refreshLoadShed={refreshLoadShed}>
+    <OpsSessionProvider session={session} loadShed={loadShed} loadShedError={loadShedError} refreshLoadShed={refreshLoadShed}>
       <div className="console-theme ops-console flex h-dvh w-full overflow-hidden bg-background text-foreground">
         {/* Desktop sidebar */}
         <aside

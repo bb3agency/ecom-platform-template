@@ -31,6 +31,7 @@ function makeTx(order: Record<string, unknown>, options: { deducted?: boolean } 
       findUnique: vi.fn(async () => ({ quantity: stock.quantity, lowStockThreshold: 0, lowStockAlerted: false }))
     },
     inventoryAdjustment: {
+      findUnique: async ({ where }: { where: { idempotencyKey: string } }) => (ledger.has(where.idempotencyKey) ? { id: 'adj' } : null),
       create: vi.fn(async ({ data }: { data: { idempotencyKey: string } }) => {
         if (ledger.has(data.idempotencyKey)) {
           throw new Prisma.PrismaClientKnownRequestError('Unique constraint failed', { code: 'P2002', clientVersion: 'test' });

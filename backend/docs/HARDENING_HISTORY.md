@@ -176,7 +176,7 @@ Also created `scripts/install-vps-cleanup.sh` — an installer that copies the t
 
 **Deactivated admin phone number reuse during invite setup — May 30, 2026:**
 Root cause: During admin invite consumption (`POST /api/v1/auth/admin/invites/setup/send-otp`), `assertInvitePhoneAvailable` blocked the phone number if it belonged to *any* user except the exact ID matching the invite email. If a user had an old, deactivated admin account using `+911234567890`, and was then invited on a *new* email address, they were permanently blocked from using their phone number on the new account.
-Changes applied: Updated `assertInvitePhoneAvailable` to skip the conflict check if the existing user owning the phone number is a deactivated merchant admin (`role=ADMIN`, `isBanned=true`). Their phone number is now effectively "freed up" and can be claimed by a new active account. Customers and active ops/admin users still trigger a 409 Conflict.
+Changes applied: Updated `assertInvitePhoneAvailable` to skip the conflict check if the existing user owning the phone number is a deactivated merchant admin (`role=ADMIN`, `isBanned=true`). Corrected December 2026: the check is back for every other account, because the number stays on the deactivated account and phone numbers are unique, so setup failed at its last step. The new admin now gets the 409 before a code is sent and uses another number. Customers and active ops/admin users still trigger a 409 Conflict.
 
 **Admin session persistence, idle timeout, and login/setup UX hardening — May 28, 2026:**
 

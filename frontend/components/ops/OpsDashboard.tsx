@@ -114,6 +114,7 @@ export function OpsDashboard() {
   const { overview, error, loading, refreshing, reload } = useOpsOverview(60_000);
   const [readiness, setReadiness] = useState<ReadinessStatus | null>(null);
   const attention = overview ? buildAttention(overview, readiness) : [];
+  // A job that failed for good is in both counts: still in its own queue and copied to the dead-letter queue.
   const failedJobs = overview?.queues.items.reduce((sum, q) => sum + q.failed, 0) ?? 0;
 
   return (
@@ -178,7 +179,7 @@ export function OpsDashboard() {
           },
           {
             label: "Failed background jobs",
-            value: overview && overview.queues.deadLetterTotal !== null ? overview.queues.deadLetterTotal + failedJobs : "—",
+            value: overview && overview.queues.deadLetterTotal !== null ? Math.max(overview.queues.deadLetterTotal, failedJobs) : "—",
             hint: !overview
               ? undefined
               : overview.queues.deadLetterTotal === null

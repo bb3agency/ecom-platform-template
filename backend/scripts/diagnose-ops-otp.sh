@@ -41,8 +41,9 @@ fi
 CLIENT_ID=$(grep -E '^CLIENT_ID=' .env | head -1 | cut -d= -f2- | tr -d '"' | tr -d "'" | xargs || true)
 [ -z "$CLIENT_ID" ] && CLIENT_ID="ecom"
 
-# Use host loopback DATABASE_URL (host.docker.internal won't resolve on the host).
-HOST_DATABASE_URL=$(grep -E '^DATABASE_URL=' .env | head -1 | cut -d= -f2- | sed 's/host\.docker\.internal/127.0.0.1/')
+# Use host loopback DATABASE_URL (host.docker.internal won't resolve on the host), without
+# Prisma's own parameters (connection_limit), which psql refuses.
+HOST_DATABASE_URL=$(grep -E '^DATABASE_URL=' .env | head -1 | cut -d= -f2- | sed -e 's/?.*$//' -e 's/host\.docker\.internal/127.0.0.1/')
 if [ -z "$HOST_DATABASE_URL" ]; then
   echo "ERROR: DATABASE_URL not found in .env" >&2
   exit 1

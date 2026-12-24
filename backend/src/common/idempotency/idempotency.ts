@@ -6,9 +6,27 @@ import { requestInProgressError } from '@common/errors/request-in-progress';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { recordIdempotencyHit } from '@common/observability/metrics';
 import { redactForReplay } from '@common/security/redaction';
+import { toStorableText } from '@common/security/storable-text';
+import { sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
 
 const IDEMPOTENCY_TTL_HOURS = 24;
 const IDEMPOTENCY_HEADER = 'idempotency-key';
+
+/** Longer than any request can run: a record still PROCESSING after this belongs to one that died. */
+export const ABANDONED_REQUEST_AFTER_MS = 5 * 60 * 1000;
+
+/**
+ * Routes where running an abandoned request again cannot act twice:
+ * - confirm-prepaid returns the order that already exists for the Razorpay order;
+ * - prepare-checkout only creates a new Razorpay order and session, and the browser never saw
+ *   the first one.
+ * Every other route stays "in progress" until the record expires. POST /orders, for one, orders
+ * whatever is in the cart now, which could be a second order.
+ */
+const SAFE_TO_RUN_AGAIN_ROUTES: ReadonlySet<string> = new Set([
+  '/api/v1/payments/confirm-prepaid',
+  '/api/v1/payments/prepare-checkout'
+]);
 
 function toJsonString(value: unknown): string {
   return JSON.stringify(value ?? {});
@@ -139,6 +157,21 @@ export async function idempotencyPreHandler(
     }
 
     if (existing.status === 'PROCESSING') {
+      // The conditional update moves updatedAt forward, so only one caller takes the record over.
+      if (SAFE_TO_RUN_AGAIN_ROUTES.has(route) && delegate.updateMany) {
+        const takenOver = await delegate.updateMany({
+          where: {
+            id: existing.id,
+            status: 'PROCESSING',
+            updatedAt: { lte: new Date(Date.now() - ABANDONED_REQUEST_AFTER_MS) }
+          },
+          data: { expiresAt: buildExpiryDate() }
+        });
+        if (takenOver.count > 0) {
+          request.idempotencyContext = { id: existing.id, route };
+          return;
+        }
+      }
       recordIdempotencyHit(route, 'inflight');
       throw requestInProgressError('Request with this Idempotency-Key is already processing');
     }
@@ -334,6 +367,10 @@ function isTryAgainLater(statusCode: number, payload: unknown): boolean {
   return (payload as { error?: { code?: unknown } }).error?.code === ERROR_CODES.CONFLICT;
 }
 
+/**
+ * Saves the answer for a repeat of the request. The action is over by now, so an answer that cannot
+ * be saved still goes out as it is; the record then stays "in progress" and the key is not run again.
+ */
 export async function idempotencyOnSend(
   request: FastifyRequest,
   reply: FastifyReply,
@@ -348,14 +385,30 @@ export async function idempotencyOnSend(
     typeof payload === 'string'
       ? parseJsonPayload(payload)
       : (payload as Prisma.InputJsonValue | null) ?? Prisma.JsonNull;
-  const sanitizedPayload = redactForReplay(parsedPayload) as Prisma.InputJsonValue;
-  await request.server.prisma.idempotencyRecord.update({
-    where: { id: request.idempotencyContext.id },
-    data: {
-      status: statusCode >= 500 || isTryAgainLater(statusCode, parsedPayload) ? 'FAILED' : 'COMPLETED',
-      responseStatus: statusCode,
-      responsePayload: sanitizedPayload,
-      expiresAt: buildExpiryDate()
-    }
-  });
+  const sanitizedPayload = toStorableText(redactForReplay(parsedPayload)) as Prisma.InputJsonValue;
+  try {
+    await request.server.prisma.idempotencyRecord.update({
+      where: { id: request.idempotencyContext.id },
+      data: {
+        status: statusCode >= 500 || isTryAgainLater(statusCode, parsedPayload) ? 'FAILED' : 'COMPLETED',
+        responseStatus: statusCode,
+        responsePayload: sanitizedPayload,
+        expiresAt: buildExpiryDate()
+      }
+    });
+  } catch (error) {
+    request.log.error({ err: error, route: request.idempotencyContext.route }, 'The answer was sent but not saved for a repeat');
+    void sendTechnicalFailureAlert({
+      prisma: request.server.prisma,
+      template: 'IdempotencyAnswerPersist',
+      channel: 'UNKNOWN',
+      recipient: 'idempotency-record',
+      errorMessage: error instanceof Error ? error.message : String(error),
+      failureStage: 'CORE_LOGIC',
+      domain: 'api',
+      component: 'idempotency-answer-persist',
+      route: request.idempotencyContext.route,
+      method: request.method
+    });
+  }
 }

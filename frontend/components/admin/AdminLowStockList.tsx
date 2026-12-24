@@ -10,6 +10,7 @@ import {
   type AdminInventoryListItem,
   type PaginatedResponse,
 } from "@/lib/admin-api";
+import { pageToReturnTo } from "@/lib/admin-list";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { useRequestSequence } from "@/hooks/use-request-sequence";
@@ -65,7 +66,10 @@ export function AdminLowStockList({ focus = null }: AdminLowStockListProps) {
         `/admin/inventory/low-stock${buildAdminQuery({ page, limit: PAGE_SIZE })}`,
       );
       if (!listRequests.isLatest(ticket)) return;
-      setData(coercePaginatedResponse(response));
+      const answer = coercePaginatedResponse<AdminInventoryListItem>(response);
+      const back = pageToReturnTo(page, answer);
+      if (back === null) setData(answer);
+      else setPage(back);
     } catch (err) {
       if (!listRequests.isLatest(ticket)) return;
       setError(getApiErrorMessage(err));

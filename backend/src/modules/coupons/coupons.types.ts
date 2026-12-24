@@ -18,7 +18,11 @@ export type CreateCouponInput = {
   isActive?: boolean;
 };
 
-export type UpdateCouponInput = Partial<CreateCouponInput>;
+/** On update, null clears the end date or the total limit. */
+export type UpdateCouponInput = Partial<Omit<CreateCouponInput, 'maxUsesTotal' | 'validUntil'>> & {
+  maxUsesTotal?: number | null;
+  validUntil?: string | null;
+};
 
 export type UpdateCouponStatusInput = {
   isActive: boolean;
@@ -28,7 +32,7 @@ export type AdminListCouponsQuery = {
   page?: number;
   limit?: number;
   code?: string;
-  status?: 'active' | 'expired' | 'paused';
+  status?: CouponStatus;
   /** Filter by CouponType: PERCENTAGE_OFF | FLAT_AMOUNT_OFF | FREE_SHIPPING */
   type?: 'PERCENTAGE_OFF' | 'FLAT_AMOUNT_OFF' | 'FREE_SHIPPING';
   from?: string;
@@ -43,7 +47,7 @@ export type CouponAnalyticsQuery = {
 };
 
 // Extended status with deleted state
-export type CouponStatus = 'active' | 'paused' | 'expired' | 'deleted';
+export type CouponStatus = 'active' | 'scheduled' | 'paused' | 'expired' | 'deleted';
 
 // Coupon scope output (deserialized from DB)
 export type CouponScope = {

@@ -8,6 +8,7 @@ import { registerBullmqPlugin } from './common/plugins/bullmq.plugin';
 import { registerCorsPlugin } from './common/plugins/cors.plugin';
 import { registerCookiePlugin } from './common/plugins/cookie.plugin';
 import { registerHelmetPlugin } from './common/plugins/helmet.plugin';
+import { registerJsonBodyParser } from './common/plugins/json-body.plugin';
 import { registerJwtPlugin } from './common/plugins/jwt.plugin';
 import { registerMultipartPlugin } from './common/plugins/multipart.plugin';
 import { registerPrismaPlugin } from './common/plugins/prisma.plugin';
@@ -26,19 +27,12 @@ import { registerResponseEnvelopeHook } from '@common/hooks/response-envelope.ho
 import { featureFlags, refreshFeatureFlags } from '@config/feature-flags';
 import { sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
 import { recordProcessCrash } from '@common/observability/metrics';
+import { createCrashHandler, withinShutdownLimit } from '@common/reliability/process-crash';
 import { isIpAllowlisted, parseWebhookIpAllowlist } from '@common/security/webhook-allowlist';
 import { applyOpsConfigRuntimeOverlay, type OpsConfigRuntimePrismaLike } from './modules/ops/ops-config-runtime';
 import type Redis from 'ioredis';
 import { guardRedisDuplicate } from '@common/redis/redis-connection';
 import { SYSTEM_RESTART_CHANNEL, type RestartSignalPayload } from '@common/restart/system-restart';
-
-function normalizeRoutePath(url: string): string {
-  const rawPath = url.split('?')[0] ?? '';
-  if (rawPath.length > 1 && rawPath.endsWith('/')) {
-    return rawPath.slice(0, -1);
-  }
-  return rawPath;
-}
 
 async function bootstrap(): Promise<void> {
   validateBootstrapEnv();
@@ -116,38 +110,7 @@ async function bootstrap(): Promise<void> {
     });
   });
 
-  fastify.addContentTypeParser(
-    'application/json',
-    { parseAs: 'buffer' },
-    (request, payload, done) => {
-      try {
-        const routePath = normalizeRoutePath(request.url);
-        const shouldKeepRawBody =
-          routePath === '/api/v1/payments/webhook' ||
-          routePath === '/api/v1/shipping/webhook' ||
-          routePath === '/api/v1/notifications/webhook/meta-whatsapp';
-
-        if (shouldKeepRawBody) {
-          // Preserve the exact raw bytes for HMAC signature verification.
-          // Converting to string and back risks subtle byte-level mismatches
-          // that would cause Razorpay webhook signature validation to fail.
-          done(null, payload);
-          return;
-        }
-
-        const text = payload.toString('utf8').trim();
-        if (text.length === 0) {
-          done(null, {});
-          return;
-        }
-
-        const parsed = JSON.parse(text) as unknown;
-        done(null, parsed);
-      } catch (error) {
-        done(error as Error);
-      }
-    }
-  );
+  registerJsonBodyParser(fastify);
 
   // Locked order from TRD §4.2 / rules §7:
   // helmet -> cors -> cookie -> jwt -> rate-limit -> multipart -> swagger -> prisma -> redis -> bullmq -> modules
@@ -175,14 +138,14 @@ async function bootstrap(): Promise<void> {
   // Graceful shutdown — defined before listen() so crash handlers can reference it.
   // restartSubscriber is declared here so gracefulShutdown() can close it on any exit path.
   let restartSubscriber: InstanceType<typeof Redis> | null = null;
-  let shuttingDown = false;
-  const gracefulShutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
+  const closeAll = async () => {
     await fastify.close();
     await shutdownTracing();
     await restartSubscriber?.quit().catch(() => { /* best-effort */ });
   };
+  let stopping: Promise<void> | null = null;
+  // Whoever asks while a stop is under way waits for that one.
+  const gracefulShutdown = () => (stopping ??= withinShutdownLimit(closeAll(), fastify.log));
 
   await fastify.listen({
     host: appConfig.host,
@@ -201,10 +164,10 @@ async function bootstrap(): Promise<void> {
 
   // --- Signal handlers ---
   process.once('SIGINT', () => {
-    void gracefulShutdown();
+    void gracefulShutdown().finally(() => process.exit(0));
   });
   process.once('SIGTERM', () => {
-    void gracefulShutdown();
+    void gracefulShutdown().finally(() => process.exit(0));
   });
 
   // --- Restart signal subscriber ---
@@ -261,38 +224,32 @@ async function bootstrap(): Promise<void> {
   // Node 22 defaults to --unhandled-rejections=throw; without these handlers an
   // unhandled rejection in any async path (plugin, hook, background timer) kills
   // the process silently. We log and initiate an orderly shutdown instead.
+  const onCrash = createCrashHandler({
+    log: fastify.log,
+    isShuttingDown: () => stopping !== null,
+    shutdown: gracefulShutdown,
+    sendAlert: (template, errorMessage) =>
+      sendTechnicalFailureAlert({
+        prisma: prismaClient,
+        template,
+        channel: 'UNKNOWN',
+        recipient: 'api-process',
+        errorMessage,
+        failureStage: 'PROCESS_RESTART',
+        domain: 'infrastructure',
+        component: 'api-process',
+        terminalFailure: true,
+        processCrash: true
+      })
+  });
   process.on('unhandledRejection', (reason: unknown) => {
-    fastify.log.fatal({ reason }, 'Unhandled promise rejection — initiating shutdown');
     recordProcessCrash('unhandled_rejection');
-    void sendTechnicalFailureAlert({
-      prisma: prismaClient,
-      template: 'ApiUnhandledRejection',
-      channel: 'UNKNOWN',
-      recipient: 'api-process',
-      errorMessage: reason instanceof Error ? reason.message : String(reason),
-      failureStage: 'PROCESS_RESTART',
-      domain: 'infrastructure',
-      component: 'api-process',
-      terminalFailure: true
-    });
-    void gracefulShutdown().finally(() => process.exit(1));
+    void onCrash('Unhandled promise rejection', 'ApiUnhandledRejection', reason);
   });
 
   process.on('uncaughtException', (error: Error) => {
-    fastify.log.fatal({ error: error.message, stack: error.stack }, 'Uncaught exception — initiating shutdown');
     recordProcessCrash('uncaught_exception');
-    void sendTechnicalFailureAlert({
-      prisma: prismaClient,
-      template: 'ApiUncaughtException',
-      channel: 'UNKNOWN',
-      recipient: 'api-process',
-      errorMessage: error.message,
-      failureStage: 'PROCESS_RESTART',
-      domain: 'infrastructure',
-      component: 'api-process',
-      terminalFailure: true
-    });
-    void gracefulShutdown().finally(() => process.exit(1));
+    void onCrash('Uncaught exception', 'ApiUncaughtException', error);
   });
 }
 

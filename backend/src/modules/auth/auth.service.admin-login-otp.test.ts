@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { AuthService } from './auth.service';
+import { fakeCounterMulti } from '@common/redis/window-counter.fake';
 
 function stableHash(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
@@ -47,12 +48,19 @@ function createHarness(overrides: {
       get: redisGet,
       set: redisSet,
       del: redisDel,
+      multi() {
+        return fakeCounterMulti(this);
+      },
       incr: redisIncr,
       expire: redisExpire,
       ttl: vi.fn().mockResolvedValue(-1)
     },
     queues: { notifications: { add: notificationsAdd } },
     prisma: {
+      $queryRaw: async () => [],
+      async $transaction(run: (tx: unknown) => Promise<unknown>) {
+        return run(this);
+      },
       user: { findUnique: userFindUnique, findFirst: vi.fn().mockResolvedValue(null) },
       adminPermissionGrant: { findMany: permGrantFindMany },
       refreshToken: {
@@ -167,6 +175,24 @@ describe('AuthService.requestAdminLoginOtp', () => {
       password: 'correctpass',
       clientIp: '127.0.0.1'
     });
+
+    expect(mocks.notificationsAdd).toHaveBeenCalledWith(
+      'send-email',
+      expect.objectContaining({ template: 'OtpVerification', to: 'admin@example.com' }),
+      expect.any(Object)
+    );
+  });
+
+  it('sends the admin login OTP by email when the store has switched email notifications off', async () => {
+    const { service, mocks } = createHarness();
+    mocks.storeSettingsFindUnique.mockResolvedValue({
+      notifyEmailEnabled: false,
+      notifySmsEnabled: false,
+      notifyWhatsappEnabled: false,
+      primaryNotificationChannels: { OtpVerification: 'EMAIL' }
+    });
+
+    await service.requestAdminLoginOtp({ email: 'admin@example.com', password: 'correctpass', clientIp: '127.0.0.1' });
 
     expect(mocks.notificationsAdd).toHaveBeenCalledWith(
       'send-email',

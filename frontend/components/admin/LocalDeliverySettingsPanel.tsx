@@ -1,11 +1,14 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRefetchKey } from "@/hooks/use-refetch-key";
+import { SettingsLoadError } from "@/components/admin/SettingsLoadError";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { createIdempotencyKey } from "@/lib/idempotency";
+import { changedFields } from "@/lib/admin-changed-fields";
+import { parseStockInteger } from "@/lib/inventory-status";
 import type { AdminLocalDeliverySettings } from "@/lib/admin-api";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { toast } from "@/lib/toast";
@@ -37,7 +40,9 @@ export function LocalDeliverySettingsPanel() {
   const canWrite = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.settingsWrite);
   const refetchKey = useRefetchKey();
 
-  const [loaded, setLoaded] = useState(false);
+  /** The settings as last loaded or saved; null until they have loaded. */
+  const [saved, setSaved] = useState<AdminLocalDeliverySettings | null>(null);
+  const loaded = saved !== null;
   const [enabled, setEnabled] = useState(false);
   const [rows, setRows] = useState<PincodeRow[]>([]);
   const [defaultFeeRupees, setDefaultFeeRupees] = useState("20");
@@ -45,6 +50,28 @@ export function LocalDeliverySettingsPanel() {
   const [estimatedDays, setEstimatedDays] = useState("1");
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  /** Set by typing, cleared by saving: a reload must not replace unsaved input. */
+  const edited = useRef(false);
+
+  const showSaved = useCallback((result: AdminLocalDeliverySettings) => {
+    setSaved(result);
+    setEnabled(result.enabled);
+    setRows(
+      result.pincodes.map((entry) => ({
+        pincode: entry.pincode,
+        feeRupees: paiseToRupeesString(entry.feePaise),
+      })),
+    );
+    setDefaultFeeRupees(paiseToRupeesString(result.defaultFeePaise));
+    setFreeAboveRupees(paiseToRupeesString(result.freeAbovePaise));
+    setEstimatedDays(String(result.estimatedDays));
+  }, []);
+
+  function retryLoad() {
+    setError(null);
+    setLoadAttempt((attempt) => attempt + 1);
+  }
 
   useEffect(() => {
     if (error) toast.error(error);
@@ -54,36 +81,25 @@ export function LocalDeliverySettingsPanel() {
     let cancelled = false;
     void api<AdminLocalDeliverySettings>("/admin/settings/local-delivery")
       .then((result) => {
-        if (cancelled) return;
-        setEnabled(result.enabled);
-        setRows(
-          result.pincodes.map((entry) => ({
-            pincode: entry.pincode,
-            feeRupees: paiseToRupeesString(entry.feePaise),
-          }))
-        );
-        setDefaultFeeRupees(paiseToRupeesString(result.defaultFeePaise) || "20");
-        setFreeAboveRupees(paiseToRupeesString(result.freeAbovePaise));
-        setEstimatedDays(String(result.estimatedDays));
-        setLoaded(true);
+        if (cancelled || edited.current) return;
+        showSaved(result);
       })
       .catch((err) => {
         if (!cancelled) {
           setError(getApiErrorMessage(err));
-          setLoaded(true);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [api, refetchKey]);
+  }, [api, refetchKey, loadAttempt, showSaved]);
 
   function updateRow(index: number, patch: Partial<PincodeRow>) {
     setRows((current) => current.map((row, i) => (i === index ? { ...row, ...patch } : row)));
   }
 
   async function onSave() {
-    if (!canWrite) return;
+    if (!canWrite || !saved) return;
 
     const seen = new Set<string>();
     for (const row of rows) {
@@ -99,33 +115,43 @@ export function LocalDeliverySettingsPanel() {
       seen.add(pincode);
     }
 
+    const defaultFeePaise = rupeesStringToPaise(defaultFeeRupees);
+    if (defaultFeePaise === null) {
+      toast.error("Enter the default fee. Use 0 to deliver for free.");
+      return;
+    }
+    const days = parseStockInteger(estimatedDays, { label: "Estimated days", min: 1 });
+    if (!days.ok) {
+      toast.error(days.message);
+      return;
+    }
+
+    const changes = changedFields({ ...saved, pincodes: saved.pincodes.map(({ pincode, feePaise }) => ({ pincode, feePaise })) }, {
+      enabled,
+      pincodes: rows.map((row) => ({
+        pincode: row.pincode.trim(),
+        feePaise: rupeesStringToPaise(row.feeRupees),
+      })),
+      defaultFeePaise,
+      freeAbovePaise: rupeesStringToPaise(freeAboveRupees),
+      estimatedDays: days.value,
+    });
+    if (Object.keys(changes).length === 0) {
+      edited.current = false;
+      toast.info("No changes to save.");
+      return;
+    }
+
     setIsSubmitting(true);
     setError(null);
     try {
       const updated = await api<AdminLocalDeliverySettings>("/admin/settings/local-delivery", {
         method: "PATCH",
         idempotencyKey: createIdempotencyKey(),
-        body: JSON.stringify({
-          enabled,
-          pincodes: rows.map((row) => ({
-            pincode: row.pincode.trim(),
-            feePaise: rupeesStringToPaise(row.feeRupees),
-          })),
-          defaultFeePaise: rupeesStringToPaise(defaultFeeRupees) ?? 2000,
-          freeAbovePaise: rupeesStringToPaise(freeAboveRupees),
-          estimatedDays: Math.max(1, Math.min(7, parseInt(estimatedDays || "1", 10) || 1)),
-        }),
+        body: JSON.stringify(changes),
       });
-      setEnabled(updated.enabled);
-      setRows(
-        updated.pincodes.map((entry) => ({
-          pincode: entry.pincode,
-          feeRupees: paiseToRupeesString(entry.feePaise),
-        }))
-      );
-      setDefaultFeeRupees(paiseToRupeesString(updated.defaultFeePaise) || "20");
-      setFreeAboveRupees(paiseToRupeesString(updated.freeAbovePaise));
-      setEstimatedDays(String(updated.estimatedDays));
+      edited.current = false;
+      showSaved(updated);
       toast.success("Local delivery settings updated successfully.");
     } catch (err) {
       setError(getApiErrorMessage(err));
@@ -148,13 +174,16 @@ export function LocalDeliverySettingsPanel() {
         </p>
       </div>
 
-      {!loaded ? (
+      {!loaded && error ? (
+        <SettingsLoadError message={error} onRetry={retryLoad} />
+      ) : !loaded ? (
         <div className="space-y-4">
           <div className="h-20 animate-pulse rounded-lg bg-muted/60" />
           <div className="h-20 animate-pulse rounded-lg bg-muted/60" />
         </div>
       ) : (
         <form
+          onChange={() => { edited.current = true; }}
           onSubmit={(e) => {
             e.preventDefault();
             void onSave();
@@ -229,7 +258,7 @@ export function LocalDeliverySettingsPanel() {
                       type="number"
                       min={0}
                       step="0.01"
-                      placeholder={`Default (₹${defaultFeeRupees || "20"})`}
+                      placeholder={defaultFeeRupees ? `Default (₹${defaultFeeRupees})` : "Default fee"}
                       aria-label={`Delivery fee for pincode ${row.pincode || index + 1}`}
                       className={`${inputClass} pl-9`}
                       value={row.feeRupees}
@@ -241,7 +270,10 @@ export function LocalDeliverySettingsPanel() {
                     type="button"
                     aria-label={`Remove pincode ${row.pincode || index + 1}`}
                     disabled={!canWrite}
-                    onClick={() => setRows((current) => current.filter((_, i) => i !== index))}
+                    onClick={() => {
+                      edited.current = true;
+                      setRows((current) => current.filter((_, i) => i !== index));
+                    }}
                     className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-border text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive disabled:opacity-50 cursor-pointer"
                   >
                     <Trash2 className="h-4 w-4" />
@@ -253,7 +285,10 @@ export function LocalDeliverySettingsPanel() {
             <button
               type="button"
               disabled={!canWrite}
-              onClick={() => setRows((current) => [...current, { pincode: "", feeRupees: "" }])}
+              onClick={() => {
+                edited.current = true;
+                setRows((current) => [...current, { pincode: "", feeRupees: "" }]);
+              }}
               className="flex min-h-11 items-center gap-2 rounded-lg border border-dashed border-border px-4 py-2 text-sm font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground disabled:opacity-50 cursor-pointer"
             >
               <Plus className="h-4 w-4" />

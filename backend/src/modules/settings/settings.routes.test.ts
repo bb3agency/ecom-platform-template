@@ -1,7 +1,9 @@
 import Fastify from 'fastify';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { resolveLocalDeliveryQuote } from '@common/shipping/local-delivery';
 import { registerSettingsRoutes } from './settings.routes';
+import type { LocalDeliverySettingsResponse } from './settings.types';
 
 // Define mock types for test fixtures
 interface MockError {
@@ -61,12 +63,17 @@ function createApp() {
     ...fullSettingsRecord,
     ...args.update
   }));
-  app.decorate('prisma', {
+  const prisma = {
+    opsConfigSecret: { findMany: async () => [] },
+    $transaction: async (run: (tx: unknown) => Promise<unknown>) => run(prisma),
+    $queryRaw: async () => [{ id: 'settings-1' }],
     storeSettings: {
       findUnique: storeSettingsFindUnique,
+      update: async (args: { data: Record<string, unknown> }) => ({ ...fullSettingsRecord, ...args.data }),
       upsert: storeSettingsUpsert
     }
-  } as unknown as Parameters<typeof app.decorate>[1] & { storeSettings: unknown });
+  };
+  app.decorate('prisma', prisma as unknown as Parameters<typeof app.decorate>[1] & { storeSettings: unknown });
   return app;
 }
 
@@ -259,6 +266,107 @@ describe('settings routes', () => {
       payload: { isCodEnabled: true }
     });
     expect(patchRes.statusCode).toBe(200);
+
+    await app.close();
+  });
+
+  it('keeps a blank pincode fee blank, so the default fee applies; 0 stays a real free delivery', async () => {
+    const app = createApp();
+    await registerSettingsRoutes(app);
+
+    const patchRes = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/admin/settings/local-delivery',
+      headers: { authorization: 'Bearer token' },
+      payload: {
+        enabled: true,
+        defaultFeePaise: 5000,
+        freeAbovePaise: null,
+        pincodes: [
+          { pincode: '560001', feePaise: null },
+          { pincode: '560002', feePaise: 0 },
+          { pincode: '560003' }
+        ]
+      }
+    });
+    expect(patchRes.statusCode).toBe(200);
+    const saved = patchRes.json() as LocalDeliverySettingsResponse;
+    expect(saved.pincodes).toEqual([
+      { pincode: '560001', feePaise: null },
+      { pincode: '560002', feePaise: 0 },
+      { pincode: '560003', feePaise: null }
+    ]);
+    expect(saved.freeAbovePaise).toBeNull();
+    expect(resolveLocalDeliveryQuote(saved, '560001')?.shippingChargePaise).toBe(5000);
+    expect(resolveLocalDeliveryQuote(saved, '560002')?.shippingChargePaise).toBe(0);
+
+    const badFee = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/admin/settings/local-delivery',
+      headers: { authorization: 'Bearer token' },
+      payload: { pincodes: [{ pincode: '560001', feePaise: -1 }] }
+    });
+    expect(badFee.statusCode).toBe(400);
+
+    await app.close();
+  });
+
+  it('stores null for a cleared store-profile field, whether null or an empty string is sent', async () => {
+    const app = createApp();
+    await registerSettingsRoutes(app);
+    const patchStore = (payload: Record<string, unknown>) =>
+      app.inject({
+        method: 'PATCH',
+        url: '/api/v1/admin/settings/store',
+        headers: { authorization: 'Bearer token' },
+        payload
+      });
+    const fields = [
+      'storeName',
+      'websiteUrl',
+      'logoUrl',
+      'contactEmail',
+      'contactPhone',
+      'gstin',
+      'fssaiNumber',
+      'sellerLegalName',
+      'sellerAddress',
+      'sellerState',
+      'facebookUrl',
+      'instagramUrl'
+    ];
+
+    for (const field of fields) {
+      const cleared = await patchStore({ [field]: null });
+      expect([field, cleared.statusCode]).toEqual([field, 200]);
+      expect([field, (cleared.json() as Record<string, unknown>)[field]]).toEqual([field, null]);
+    }
+    const blank = await patchStore({ gstin: '', sellerLegalName: '' });
+    expect(blank.json()).toMatchObject({ gstin: null, sellerLegalName: null, storeName: 'Test Store' });
+    expect((await patchStore({ contactEmail: 'not-an-email' })).statusCode).toBe(400);
+
+    await app.close();
+  });
+
+  it('keeps null for the other settings that may be cleared', async () => {
+    const app = createApp();
+    await registerSettingsRoutes(app);
+
+    const cod = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/admin/settings/cod',
+      headers: { authorization: 'Bearer token' },
+      payload: { sellerState: null }
+    });
+    expect((cod.json() as { sellerState: unknown }).sellerState).toBeNull();
+
+    const boxes = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/admin/settings/box-presets',
+      headers: { authorization: 'Bearer token' },
+      payload: { presets: [], packagingWeightGrams: null }
+    });
+    expect((boxes.json() as { packagingWeightGrams: unknown }).packagingWeightGrams).toBeNull();
 
     await app.close();
   });

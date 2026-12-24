@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Prisma } from '@prisma/client';
 import type { Prisma as PrismaTypes } from '@prisma/client';
 import {
@@ -64,6 +64,7 @@ function createFakeTx(initial: Record<string, InventoryRow>) {
       }
     },
     inventoryAdjustment: {
+      findUnique: async ({ where }: { where: { idempotencyKey: string } }) => (keys.has(where.idempotencyKey) ? { id: 'adj' } : null),
       create: async (args: { data: LedgerRow }) => {
         const key = args.data.idempotencyKey;
         if (key && keys.has(key)) {
@@ -204,6 +205,39 @@ describe('applyStockMovement — idempotency', () => {
 
     expect(f.quantityOf('v1')).toBe(8);
     expect(f.ledger).toHaveLength(1);
+  });
+
+  it('reports a repeat of the sale that emptied the shelf as done, not as out of stock', async () => {
+    const f = createFakeTx({ v1: { quantity: 2, lowStockThreshold: 5, lowStockAlerted: false } });
+    const movement = {
+      variantId: 'v1',
+      delta: -2,
+      type: 'SALE' as const,
+      idempotencyKey: 'sale:o1:v1',
+      actor: SYSTEM
+    };
+
+    await applyStockMovement(f.tx, movement);
+
+    await expect(applyStockMovement(f.tx, movement)).resolves.toMatchObject({ applied: false });
+    expect(f.quantityOf('v1')).toBe(0);
+  });
+
+  it('never lets the ledger insert fail on a repeat, which would end the shared transaction', async () => {
+    const f = createFakeTx({ v1: { quantity: 10, lowStockThreshold: 5, lowStockAlerted: false } });
+    const create = vi.spyOn(f.tx.inventoryAdjustment, 'create');
+    const movement = {
+      variantId: 'v1',
+      delta: -2,
+      type: 'SALE' as const,
+      idempotencyKey: 'sale:o1:v1',
+      actor: SYSTEM
+    };
+
+    await applyStockMovement(f.tx, movement);
+    await applyStockMovement(f.tx, movement);
+
+    expect(create).toHaveBeenCalledTimes(1);
   });
 
   it('distinguishes two different causes against the same order', async () => {

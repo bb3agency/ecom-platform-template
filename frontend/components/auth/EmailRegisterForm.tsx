@@ -30,8 +30,10 @@ export function EmailRegisterForm({ onSuccess }: EmailRegisterFormProps) {
     ready: turnstileReady,
     misconfigured: turnstileMisconfigured,
     siteKey: turnstileSiteKey,
+    widgetKey,
     turnstileField,
     onTurnstileTokenChange,
+    bumpTurnstileWidget,
     turnstileLoadError,
     setTurnstileLoadError,
   } = useAuthTurnstile();
@@ -65,11 +67,12 @@ export function EmailRegisterForm({ onSuccess }: EmailRegisterFormProps) {
     } catch (err) {
       setInfo(null);
       setError(getApiErrorMessage(err));
+      bumpTurnstileWidget(); // the token was used up by this request
     }
   });
 
   return (
-    <form onSubmit={handleSubmit} className="grid gap-5">
+    <form method="post" onSubmit={handleSubmit} className="grid gap-5">
       <div className="grid gap-4 md:grid-cols-2">
         <div className="grid gap-1.5">
           <label htmlFor="firstName" className="text-sm font-bold text-primary">
@@ -79,9 +82,11 @@ export function EmailRegisterForm({ onSuccess }: EmailRegisterFormProps) {
             id="firstName"
             type="text"
             className="h-12 w-full rounded-full border border-border bg-muted px-4 text-sm font-medium text-primary placeholder:text-muted-foreground focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
+            aria-invalid={form.formState.errors.firstName ? true : undefined}
+            aria-describedby={form.formState.errors.firstName ? "firstName-error" : undefined}
             {...form.register("firstName")}
           />
-          <p className="text-xs font-bold text-destructive">
+          <p id="firstName-error" className="text-xs font-bold text-destructive">
             {form.formState.errors.firstName?.message}
           </p>
         </div>
@@ -94,9 +99,11 @@ export function EmailRegisterForm({ onSuccess }: EmailRegisterFormProps) {
             id="lastName"
             type="text"
             className="h-12 w-full rounded-full border border-border bg-muted px-4 text-sm font-medium text-primary placeholder:text-muted-foreground focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
+            aria-invalid={form.formState.errors.lastName ? true : undefined}
+            aria-describedby={form.formState.errors.lastName ? "lastName-error" : undefined}
             {...form.register("lastName")}
           />
-          <p className="text-xs font-bold text-destructive">
+          <p id="lastName-error" className="text-xs font-bold text-destructive">
             {form.formState.errors.lastName?.message}
           </p>
         </div>
@@ -113,9 +120,11 @@ export function EmailRegisterForm({ onSuccess }: EmailRegisterFormProps) {
           autoComplete="tel"
           placeholder="9876543210"
           className="h-12 w-full rounded-full border border-border bg-muted px-4 text-sm font-medium text-primary placeholder:text-muted-foreground focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
+          aria-invalid={form.formState.errors.phone ? true : undefined}
+          aria-describedby={form.formState.errors.phone ? "phone-reg-error" : undefined}
           {...form.register("phone")}
         />
-        <p className="text-xs font-bold text-destructive">{form.formState.errors.phone?.message}</p>
+        <p id="phone-reg-error" className="text-xs font-bold text-destructive">{form.formState.errors.phone?.message}</p>
       </div>
 
       <div className="grid gap-1.5">
@@ -127,9 +136,11 @@ export function EmailRegisterForm({ onSuccess }: EmailRegisterFormProps) {
           type="email"
           autoComplete="email"
           className="h-12 w-full rounded-full border border-border bg-muted px-4 text-sm font-medium text-primary placeholder:text-muted-foreground focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
+          aria-invalid={form.formState.errors.email ? true : undefined}
+          aria-describedby={form.formState.errors.email ? "email-reg-error" : undefined}
           {...form.register("email")}
         />
-        <p className="text-xs font-bold text-destructive">{form.formState.errors.email?.message}</p>
+        <p id="email-reg-error" className="text-xs font-bold text-destructive">{form.formState.errors.email?.message}</p>
       </div>
 
       <div className="grid gap-1.5">
@@ -141,15 +152,18 @@ export function EmailRegisterForm({ onSuccess }: EmailRegisterFormProps) {
           type="password"
           autoComplete="new-password"
           className="h-12 w-full rounded-full border border-border bg-muted px-4 text-sm font-medium text-primary placeholder:text-muted-foreground focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
+          aria-invalid={form.formState.errors.password ? true : undefined}
+          aria-describedby={form.formState.errors.password ? "password-reg-error" : undefined}
           {...form.register("password")}
         />
-        <p className="text-xs font-bold text-destructive">
+        <p id="password-reg-error" className="text-xs font-bold text-destructive">
           {form.formState.errors.password?.message}
         </p>
       </div>
 
       <TurnstileChallenge
         siteKey={turnstileSiteKey}
+        key={widgetKey}
         onTokenChange={onTurnstileTokenChange}
         onLoadError={setTurnstileLoadError}
       />
@@ -164,7 +178,7 @@ export function EmailRegisterForm({ onSuccess }: EmailRegisterFormProps) {
         </p>
       ) : null}
 
-      {info && !error ? <p className="text-xs font-bold text-success">{info}</p> : null}
+      {info && !error ? <p className="text-xs font-bold text-success" role="status">{info}</p> : null}
       <AuthErrorBanner message={error} />
 
       <button

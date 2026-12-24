@@ -116,7 +116,7 @@ describe('OrdersService webhook idempotency integration', () => {
     expect(orderProcessingJobs).toHaveLength(1);
   });
 
-  it('releases webhook idempotency lock when enqueue fails so retries can proceed', async () => {
+  it('answers with an error when the event cannot be queued, and takes the next delivery of it (E6-10)', async () => {
     const { service, orderProcessingAdd } = createServiceHarness();
     orderProcessingAdd.mockRejectedValueOnce(new Error('queue unavailable')).mockResolvedValueOnce(undefined);
     const payload = Buffer.from(
@@ -127,10 +127,23 @@ describe('OrdersService webhook idempotency integration', () => {
     );
     const signature = createHmac('sha256', 'rzp-secret').update(payload).digest('hex');
 
-    await expect(service.processPaymentWebhook(signature, payload)).resolves.toEqual({ received: true });
+    await expect(service.processPaymentWebhook(signature, payload)).rejects.toThrow('queue unavailable');
 
     await expect(service.processPaymentWebhook(signature, payload)).resolves.toEqual({ received: true });
     expect(orderProcessingAdd).toHaveBeenCalledTimes(2);
+  });
+
+  it('answers with an error when a courier scan cannot be queued, and takes the next delivery of it (E6-10)', async () => {
+    const { service, shippingAdd } = createServiceHarness();
+    shippingAdd.mockRejectedValueOnce(new Error('queue unavailable')).mockResolvedValueOnce(undefined);
+    const payload = Buffer.from(
+      JSON.stringify({ awb: 'awb_retry', status: 'IN_TRANSIT', description: 'x', occurredAt: new Date().toISOString() })
+    );
+
+    await expect(service.processShippingWebhook('Token delhivery-token', payload)).rejects.toThrow('queue unavailable');
+
+    await expect(service.processShippingWebhook('Token delhivery-token', payload)).resolves.toEqual({ received: true });
+    expect(shippingAdd).toHaveBeenCalledTimes(2);
   });
 
   it('rejects payment webhook with invalid signature', async () => {

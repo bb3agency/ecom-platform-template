@@ -1,4 +1,5 @@
 import { PrismaClient, Role } from '@prisma/client';
+import Redis from 'ioredis';
 import pino from 'pino';
 import { decryptOpsConfigValue } from '@common/security/ops-config-crypto';
 import { resolveStoreWebsiteUrl, type MissingStoreDetail } from '@common/store/store-identity';
@@ -35,6 +36,8 @@ export type TechnicalFailureAlertInput = {
   method?: string;
   statusCode?: number;
   terminalFailure?: boolean;
+  /** The process ends because of this error and is started again by Docker. */
+  processCrash?: boolean;
 };
 
 export type NotificationFailureStage = TechnicalFailureStage;
@@ -121,8 +124,77 @@ function normalizeErrorSignature(message: string): string {
     .trim();
 }
 
+/** Prisma and Postgres texts for a database that is gone, cuts the connection or does not answer. */
+const DATABASE_OUTAGE_ERROR = new RegExp(
+  [
+    "can't reach database server",
+    'database server .* was reached but timed out',
+    'server has closed the connection',
+    'error in postgresql connection',
+    'timed out fetching a new connection from the connection pool',
+    'unable to start a transaction in the given time',
+    'the database system is (starting up|shutting down|in recovery mode|not yet accepting connections)',
+    'terminating connection due to administrator command'
+  ].join('|'),
+  'i'
+);
+
+/**
+ * One outage makes every route, job and process fail, and that is one event to report. A terminal
+ * failure is also a lost piece of work, so it keeps its own alerts, unless it is a run of a
+ * schedule (BullMQ names those `repeat:…`): the next run does the same work.
+ */
+function isDatabaseOutage(input: TechnicalFailureAlertInput): boolean {
+  const losesWork = input.terminalFailure === true && !input.jobId?.startsWith('repeat:');
+  return !losesWork && DATABASE_OUTAGE_ERROR.test(input.errorMessage);
+}
+
+const DATABASE_OUTAGE_KEY = 'notifications:alert-sent:database-outage';
+/** How soon a process asks again whether the one that took on the outage mail got it out. */
+const DATABASE_OUTAGE_RECHECK_MS = 30 * 1000;
+
+/** Runs one command on a connection of its own, as this module is used by processes with different clients. */
+async function withRedis<T>(run: (redis: Redis) => Promise<T>): Promise<T> {
+  const url = process.env.REDIS_URL?.trim();
+  if (!url) throw new Error('REDIS_URL is not set');
+  const redis = new Redis(url, {
+    lazyConnect: true,
+    family: 4,
+    connectTimeout: 1_000,
+    commandTimeout: 1_000,
+    maxRetriesPerRequest: 0,
+    retryStrategy: () => null
+  });
+  redis.on('error', () => undefined);
+  try {
+    await redis.connect();
+    return await run(redis);
+  } finally {
+    redis.disconnect();
+  }
+}
+
+/** False when this mail already went out in the current window, from any process. Without Redis it is sent. */
+async function claimSharedMail(key: string): Promise<boolean> {
+  try {
+    return (await withRedis((redis) => redis.set(key, '1', 'PX', ALERT_WINDOW_MS, 'NX'))) === 'OK';
+  } catch (error) {
+    logger.warn({ error: errorText(error), key }, 'Redis did not answer; sending the alert from this process');
+    return true;
+  }
+}
+
+async function releaseSharedMail(key: string): Promise<void> {
+  try {
+    await withRedis((redis) => redis.del(key));
+  } catch (error) {
+    logger.warn({ error: errorText(error), key }, 'Could not leave the alert to another process');
+  }
+}
+
 /** Two alerts are repeats of each other only if every one of these matches. */
 function buildAlertSignature(input: TechnicalFailureAlertInput): string {
+  if (isDatabaseOutage(input)) return 'database-outage';
   return [
     input.failureStage,
     input.domain ?? 'system',
@@ -158,7 +230,8 @@ function acquireAlertSlot(input: TechnicalFailureAlertInput): AlertWindow | null
     window = { startedAt: now, sent: 0, suppressed: 0, references: [], digestTimer: null };
     alertWindows.set(signature, window);
   }
-  const limit = input.terminalFailure ? TERMINAL_ALERTS_PER_WINDOW : REPEATABLE_ALERTS_PER_WINDOW;
+  const isOutage = isDatabaseOutage(input);
+  const limit = input.terminalFailure && !isOutage ? TERMINAL_ALERTS_PER_WINDOW : REPEATABLE_ALERTS_PER_WINDOW;
   if (window.sent < limit) {
     window.sent += 1;
     return window;
@@ -168,7 +241,8 @@ function acquireAlertSlot(input: TechnicalFailureAlertInput): AlertWindow | null
   if (window.references.length < MAX_DIGEST_REFERENCES) {
     window.references.push(describeOccurrence(input));
   }
-  if (!window.digestTimer) {
+  // No digest for an outage: what is held back is the same event again.
+  if (!window.digestTimer && !isOutage) {
     const open = window;
     window.digestTimer = setTimeout(() => {
       open.digestTimer = null;
@@ -234,7 +308,19 @@ type AlertAudience = { recipients: string[]; clientName: string; websiteUrl: str
 /** Last audience read successfully, so a database outage can still be reported. */
 let lastKnownAudience: AlertAudience | null = null;
 
+/** `ADMIN_ALERT_EMAIL`, for when no staff member can be told. The sample of .env.example is no mailbox. */
+function fallbackRecipients(): string[] {
+  const email = (process.env.ADMIN_ALERT_EMAIL ?? '').trim().toLowerCase();
+  return email.includes('@') && !email.endsWith('@example.com') ? [email] : [];
+}
+
+/** Active operators and admins; `ADMIN_ALERT_EMAIL` when there are none or they cannot be read. */
 async function resolveAlertAudience(prisma: PrismaClient): Promise<AlertAudience> {
+  const audience = await resolveStaffAudience(prisma);
+  return audience.recipients.length > 0 ? audience : { ...audience, recipients: fallbackRecipients() };
+}
+
+async function resolveStaffAudience(prisma: PrismaClient): Promise<AlertAudience> {
   try {
     const [recipients, metadata] = await Promise.all([
       resolveFailureAlertRecipients(prisma),
@@ -243,13 +329,35 @@ async function resolveAlertAudience(prisma: PrismaClient): Promise<AlertAudience
     lastKnownAudience = { recipients, ...metadata };
     return lastKnownAudience;
   } catch (error) {
-    if (!lastKnownAudience) throw error;
-    logger.error({ error: errorText(error) }, 'Alert recipients could not be read; using the last known list');
-    return lastKnownAudience;
+    if (!lastKnownAudience && fallbackRecipients().length === 0) throw error;
+    logger.error(
+      { error: errorText(error) },
+      `Alert recipients could not be read; using ${lastKnownAudience ? 'the last known list' : 'ADMIN_ALERT_EMAIL'}`
+    );
+    return lastKnownAudience ?? { recipients: [], ...describeStore(null) };
   }
 }
 
-/** Sends one template to every active ops user and admin. Never throws. */
+/**
+ * Reads the alert recipients now and every hour, so that a process whose very first alert is about
+ * the database being away knows whom to tell.
+ *
+ * @param prisma - The process's client.
+ * @returns Stops the hourly read.
+ */
+export function keepAlertAudienceKnown(prisma: PrismaClient): () => void {
+  const read = () => {
+    resolveAlertAudience(prisma).catch((error: unknown) => {
+      logger.error({ error: errorText(error) }, 'Alert recipients could not be read');
+    });
+  };
+  read();
+  const timer = setInterval(read, 60 * 60 * 1000);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
+/** Sends one template to every active ops user and admin, or else to `ADMIN_ALERT_EMAIL`. Never throws. */
 async function emailAlertAudience(
   prisma: PrismaClient,
   template: string,
@@ -264,7 +372,7 @@ async function emailAlertAudience(
     }
     const { recipients, clientName, websiteUrl } = await resolveAlertAudience(prisma);
     if (recipients.length === 0) {
-      logger.error(context, 'ALERT NOT SENT: there is no active ops user or admin with an email address');
+      logger.error(context, 'ALERT NOT SENT: there is no active ops user or admin with an email address, and ADMIN_ALERT_EMAIL is not set');
       return 'unconfigured';
     }
 
@@ -292,6 +400,9 @@ async function emailAlertAudience(
   }
 }
 
+/** Row in OpsUser that audit entries without a signed-in operator point to. No person and no mailbox. */
+export const OPS_SYSTEM_ACTOR_EMAIL = 'ops-system@local.internal';
+
 async function resolveFailureAlertRecipients(prisma: PrismaClient): Promise<string[]> {
   const [opsUsers, adminUsers] = await Promise.all([
     prisma.opsUser.findMany({
@@ -311,7 +422,8 @@ async function resolveFailureAlertRecipients(prisma: PrismaClient): Promise<stri
   const recipients = new Set<string>();
   for (const user of opsUsers) {
     const email = user.email?.trim().toLowerCase();
-    if (email) {
+    // Older versions created this row active.
+    if (email && email !== OPS_SYSTEM_ACTOR_EMAIL) {
       recipients.add(email);
     }
   }
@@ -333,7 +445,13 @@ async function resolveClientMetadata(prisma: PrismaClient): Promise<{ clientName
       websiteUrl: true
     }
   });
+  return describeStore(settings);
+}
 
+function describeStore(settings: { storeName: string | null; websiteUrl: string | null } | null): {
+  clientName: string;
+  websiteUrl: string;
+} {
   const websiteUrl = resolveStoreWebsiteUrl(settings);
   // An unnamed store is still identifiable by its address.
   const clientName = (settings?.storeName ?? '').trim() || websiteUrl.replace(/^https?:\/\//, '') || 'Unnamed store';
@@ -371,31 +489,49 @@ function deliverFailureEmail(input: TechnicalFailureAlertInput): Promise<AlertDe
  * users. Best-effort: it never throws, and says in the logs why an alert was not sent.
  *
  * Repeats of the same failure are capped per 15-minute window and then summed up in one
- * digest. The first alert of a distinct failure is always sent.
+ * digest. The first alert of a distinct failure is always sent. A database outage is one failure
+ * for all processes together, mailed again only if it still lasts after the window.
+ *
+ * @returns What happened to it. A caller that alerts only once about something must not record it
+ *   as told when this is 'failed'.
  */
-export async function sendTechnicalFailureAlert(alert: TechnicalFailureAlertInput): Promise<void> {
+export async function sendTechnicalFailureAlert(alert: TechnicalFailureAlertInput): Promise<AlertDeliveryResult> {
   // A thrown value that is not an Error has no message. Callers do not wait for this promise, and
   // an unhandled rejection stops the process.
   const input: TechnicalFailureAlertInput = { ...alert, errorMessage: String(alert.errorMessage ?? 'Unknown error') };
   if (input.template === 'NotificationDeliveryFailure') {
-    return;
+    return 'suppressed';
   }
   if (ALERT_SEVERITY_MAP[input.failureStage] === 'suppressed') {
-    return;
+    return 'suppressed';
+  }
+  // A process that crashes after every start has forgotten its earlier alerts each time.
+  if (input.processCrash) {
+    const key = `notifications:alert-sent:crash:${input.component ?? 'unknown'}`;
+    if (!(await claimSharedMail(key))) return 'suppressed';
+    const crashResult = await deliverFailureEmail(input);
+    if (crashResult !== 'sent') await releaseSharedMail(key);
+    return crashResult;
   }
   // A restart raises a handful of one-off alerts at most; none may be held back.
   if (input.failureStage === 'PROCESS_RESTART') {
-    await deliverFailureEmail(input);
-    return;
+    return deliverFailureEmail(input);
   }
   const window = acquireAlertSlot(input);
   if (!window) {
-    return;
+    return 'suppressed';
+  }
+  const isOutage = isDatabaseOutage(input);
+  if (isOutage && !(await claimSharedMail(DATABASE_OUTAGE_KEY))) {
+    window.startedAt = Date.now() - ALERT_WINDOW_MS + DATABASE_OUTAGE_RECHECK_MS;
+    return 'suppressed';
   }
   const result = await deliverFailureEmail(input);
   if (result !== 'sent') {
     window.sent -= 1;
+    if (isOutage) await releaseSharedMail(DATABASE_OUTAGE_KEY);
   }
+  return result;
 }
 
 export type LowStockAlertItem = { sku: string; quantity: number; lowStockThreshold: number };

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { AdminPagination } from "@/components/admin/AdminPagination";
 import { AdminTableScroll } from "@/components/admin/AdminTableScroll";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
@@ -9,12 +9,14 @@ import { useRequestSequence } from "@/hooks/use-request-sequence";
 import { useAdminDataRefreshEffect } from "@/hooks/use-admin-data-refresh-effect";
 import {
   buildAdminQuery,
+  buildInventoryUpdate,
   coercePaginatedResponse,
   type AdminInventoryListItem,
   type AdminInventoryStockFilter,
   readPaginatedItems,
   type PaginatedResponse,
 } from "@/lib/admin-api";
+import { pageToReturnTo } from "@/lib/admin-list";
 import { getApiErrorMessage, isApiErrorWithCode } from "@/lib/error-messages";
 import { extractAdminValidationFields } from "@/lib/admin-form-validation";
 import { createIdempotencyKey } from "@/lib/idempotency";
@@ -35,6 +37,7 @@ import { AlertCircle, Boxes, History, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { AdminLoadError } from "@/components/admin/ui/admin-ui";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -78,6 +81,8 @@ export function AdminInventoryList({
   const [data, setData] = useState<PaginatedResponse<AdminInventoryListItem> | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [quantity, setQuantity] = useState("");
+  /** Quantity on screen when editing began; a background refresh must not move it. */
+  const [loadedQuantity, setLoadedQuantity] = useState(0);
   const [threshold, setThreshold] = useState("");
   const [reasonCode, setReasonCode] = useState("");
   const [reasonNote, setReasonNote] = useState("");
@@ -108,7 +113,10 @@ export function AdminInventoryList({
         })}`,
       );
       if (!listRequests.isLatest(ticket)) return;
-      setData(coercePaginatedResponse(response));
+      const answer = coercePaginatedResponse<AdminInventoryListItem>(response);
+      const back = pageToReturnTo(page, answer);
+      if (back === null) setData(answer);
+      else setPage(back);
     } catch (err) {
       if (!listRequests.isLatest(ticket)) return;
       setError(getApiErrorMessage(err));
@@ -127,6 +135,7 @@ export function AdminInventoryList({
   function startEdit(row: AdminInventoryListItem) {
     setEditingId(row.variantId);
     setQuantity(String(row.quantity));
+    setLoadedQuantity(row.quantity);
     setThreshold(String(row.lowStockThreshold));
     setReasonCode("");
     setReasonNote("");
@@ -141,16 +150,16 @@ export function AdminInventoryList({
 
   async function saveEdit(variantId: string) {
     const nextErrors: RowFieldErrors = {};
-    const payload: { quantity?: number; lowStockThreshold?: number; reason?: string } = {};
+    const entered: { quantity?: number; lowStockThreshold?: number } = {};
 
     if (quantity.trim()) {
       const parsed = parseStockInteger(quantity, { label: "On-hand quantity", min: 0 });
-      if (parsed.ok) payload.quantity = parsed.value;
+      if (parsed.ok) entered.quantity = parsed.value;
       else nextErrors.quantity = parsed.message;
     }
     if (threshold.trim()) {
       const parsed = parseStockInteger(threshold, { label: "Low-stock threshold", min: 0 });
-      if (parsed.ok) payload.lowStockThreshold = parsed.value;
+      if (parsed.ok) entered.lowStockThreshold = parsed.value;
       else nextErrors.lowStockThreshold = parsed.message;
     }
 
@@ -160,10 +169,11 @@ export function AdminInventoryList({
       setError("Check the highlighted field: stock values must be whole numbers.");
       return;
     }
+    const payload = buildInventoryUpdate({ loadedQuantity, ...entered });
     if (payload.quantity === undefined && payload.lowStockThreshold === undefined) {
-      setFieldErrors({ quantity: "Enter a quantity or a threshold." });
+      setFieldErrors({ quantity: "Enter a new quantity or a threshold." });
       setFailedVariantId(variantId);
-      setError("Enter an on-hand quantity or a low-stock threshold before saving.");
+      setError("Enter a new on-hand quantity or a low-stock threshold before saving.");
       return;
     }
 
@@ -204,10 +214,15 @@ export function AdminInventoryList({
 
     setFailedVariantId(variantId);
     if (isApiErrorWithCode(result.error, "CONFLICT")) {
-      setError(
-        "Another adjustment for this variant was saved first. The row has been refreshed — re-enter your change and try again.",
-      );
+      // Close the edit: its starting quantity is out of date, so saving it again would only
+      // conflict again. A re-entered change is a new action with its own idempotency key.
+      pendingKeyRef.current = null;
+      setEditingId(null);
       await load();
+      // After the reload, which clears the message when it starts.
+      setError(
+        "Stock for this variant changed after you opened it. The row has been refreshed — re-enter your change and try again.",
+      );
       return;
     }
     if (isApiErrorWithCode(result.error, "VALIDATION_ERROR")) {
@@ -275,7 +290,9 @@ export function AdminInventoryList({
         </div>
       ) : null}
 
-      {error && (
+      {error && !data && !loading ? (
+        <AdminLoadError message={error} onRetry={() => void load()} />
+      ) : error ? (
         <div
           role="alert"
           className="flex items-center gap-2 rounded-lg border border-destructive/20 bg-destructive/5 px-4 py-3 text-sm text-destructive"
@@ -283,7 +300,7 @@ export function AdminInventoryList({
           <AlertCircle className="h-4 w-4 shrink-0" />
           {error}
         </div>
-      )}
+      ) : null}
 
       <div className="flex min-w-0 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
         {loading && items.length === 0 ? (
@@ -298,7 +315,7 @@ export function AdminInventoryList({
               </div>
             ))}
           </div>
-        ) : items.length === 0 ? (
+        ) : !data ? null : items.length === 0 ? (
           <EmptyState
             icon={Boxes}
             headline={stockFilter ? "No variants match this filter" : "No inventory rows found"}
@@ -341,8 +358,8 @@ export function AdminInventoryList({
                     const rowFailed = failedVariantId === row.variantId;
 
                     return (
+                      <Fragment key={row.id}>
                       <tr
-                        key={row.id}
                         className={cn(
                           "group transition-colors hover:bg-muted/50",
                           rowFailed && "bg-destructive/5",
@@ -356,37 +373,6 @@ export function AdminInventoryList({
                               <AlertCircle className="h-3 w-3 shrink-0" aria-hidden />
                               Last save failed for this row
                             </p>
-                          ) : null}
-                          {isEditing ? (
-                            <div className="mt-2 grid min-w-0 gap-2 sm:grid-cols-[auto_1fr]">
-                              <label className="grid min-w-0 gap-1 text-xs font-medium text-muted-foreground">
-                                Reason
-                                <select
-                                  className={reasonControlClass}
-                                  value={reasonCode}
-                                  aria-label="Adjustment reason"
-                                  onChange={(event) => setReasonCode(event.target.value)}
-                                >
-                                  <option value="">No reason given</option>
-                                  {STOCK_REASON_CODES.map((code) => (
-                                    <option key={code} value={code}>
-                                      {code}
-                                    </option>
-                                  ))}
-                                </select>
-                              </label>
-                              <label className="grid min-w-0 gap-1 text-xs font-medium text-muted-foreground">
-                                Note (optional)
-                                <input
-                                  className={reasonControlClass}
-                                  value={reasonNote}
-                                  maxLength={STOCK_REASON_NOTE_MAX}
-                                  placeholder="e.g. two cartons crushed in transit"
-                                  aria-label="Adjustment note"
-                                  onChange={(event) => setReasonNote(event.target.value)}
-                                />
-                              </label>
-                            </div>
                           ) : null}
                         </td>
                         <td className="px-4 py-3 font-mono text-xs text-muted-foreground">
@@ -496,7 +482,8 @@ export function AdminInventoryList({
                                   Adjust
                                 </Button>
                               ))}
-                            {onViewHistory && (
+                            {/* Save and Cancel take its place, or the row would be cut off at 1280 px. */}
+                            {onViewHistory && !isEditing && (
                               <Button
                                 type="button"
                                 size="sm"
@@ -511,6 +498,43 @@ export function AdminInventoryList({
                           </div>
                         </td>
                       </tr>
+                      {isEditing ? (
+                        // A line of its own: beside the stock fields there is no room to type a note.
+                        <tr className={cn(rowFailed && "bg-destructive/5")}>
+                          <td colSpan={7} className="px-4 pt-2 pb-3">
+                            <div className="grid min-w-0 gap-2 sm:grid-cols-[auto_1fr]">
+                              <label className="grid min-w-0 gap-1 text-xs font-medium text-muted-foreground">
+                                Reason
+                                <select
+                                  className={reasonControlClass}
+                                  value={reasonCode}
+                                  aria-label="Adjustment reason"
+                                  onChange={(event) => setReasonCode(event.target.value)}
+                                >
+                                  <option value="">No reason given</option>
+                                  {STOCK_REASON_CODES.map((code) => (
+                                    <option key={code} value={code}>
+                                      {code}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                              <label className="grid min-w-0 gap-1 text-xs font-medium text-muted-foreground">
+                                Note (optional)
+                                <input
+                                  className={reasonControlClass}
+                                  value={reasonNote}
+                                  maxLength={STOCK_REASON_NOTE_MAX}
+                                  placeholder="e.g. two cartons crushed in transit"
+                                  aria-label="Adjustment note"
+                                  onChange={(event) => setReasonNote(event.target.value)}
+                                />
+                              </label>
+                            </div>
+                          </td>
+                        </tr>
+                      ) : null}
+                      </Fragment>
                     );
                   })}
                 </tbody>

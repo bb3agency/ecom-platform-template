@@ -34,6 +34,11 @@ export function buildCheckoutOutcomeUrl(order: { id: string; status?: string | n
 
 export type OrderLoadState = "loading" | "loaded" | "failed";
 
+/** Whether to say the order details are loading. A failed load is over, not loading. */
+export function isOrderDetailLoading(orderId: string | null, orderLoad: OrderLoadState): boolean {
+  return Boolean(orderId) && orderLoad === "loading";
+}
+
 /**
  * - `not-completed`: checkout said so, or the loaded order is cancelled/refunded.
  * - `pending`: still loading the order — do not count a purchase yet.

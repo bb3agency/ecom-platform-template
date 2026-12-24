@@ -190,6 +190,24 @@ describe('load shed guard', () => {
       await expect(loadShedGuard(request as never, {} as never)).resolves.toBeUndefined();
     });
 
+    it('records an order that is already paid while maintenance is active, but starts no new checkout', async () => {
+      const guard = (route: string) => loadShedGuard(buildRequest(route, 'POST', activeState) as never, {} as never);
+
+      await expect(guard('/api/v1/payments/confirm-prepaid')).resolves.toBeUndefined();
+      expect(shouldBlockForMaintenance(activeState, '/api/v1/payments/confirm-prepaid')).toBe(false);
+
+      for (const route of [
+        '/api/v1/orders',
+        '/api/v1/cart/items',
+        '/api/v1/payments/prepare-checkout',
+        '/api/v1/payments/initiate',
+        '/api/v1/payments/retry'
+      ]) {
+        await expect(guard(route), route).rejects.toBeInstanceOf(AppError);
+        expect(shouldBlockForMaintenance(activeState, route), route).toBe(true);
+      }
+    });
+
     it('blocks new checkout mutations during pending phase', async () => {
       const request = buildRequest('/api/v1/orders', 'POST', pendingState);
       invalidateLoadShedProcessCache();

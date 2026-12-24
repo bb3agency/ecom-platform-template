@@ -1,11 +1,18 @@
-import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import {
   type SendResult,
   type SendWhatsappInput,
   type WhatsappProviderAdapter
 } from '@common/interfaces/notification-provider.interface';
+import { normalisePhone } from '@common/rate-limit/phone-number';
+import { MessageNotTakenError, MessageRefusedError, providerHttpError } from '../delivery-errors';
 import { WhatsappTemplateRegistry } from '../whatsapp-template-registry';
+
+/**
+ * Meta names the reason in the body, also with HTTP 400: something went wrong (131000), service
+ * unavailable (131016), too many messages (130429), too many to this customer (131056).
+ */
+const TEMPORARY_ERROR_CODES: ReadonlySet<number> = new Set([130429, 131000, 131016, 131056]);
 
 type MetaWhatsAppAdapterOptions = {
   accessToken: string;
@@ -44,11 +51,12 @@ export class MetaWhatsAppAdapter implements WhatsappProviderAdapter {
 
     const providerPayload = await this.parsePayload(response);
     if (!response.ok) {
-      throw new AppError(
-        ERROR_CODES.INTERNAL_ERROR,
-        `Meta WhatsApp request failed: ${response.status}`,
-        502
-      );
+      const message = `Meta WhatsApp request failed: ${response.status}`;
+      const code = (providerPayload.error as { code?: unknown } | undefined)?.code;
+      if (typeof code === 'number' && TEMPORARY_ERROR_CODES.has(code)) {
+        throw new MessageNotTakenError(ERROR_CODES.INTERNAL_ERROR, message, 502);
+      }
+      throw providerHttpError(response.status, message);
     }
 
     const messageId = this.extractMessageId(providerPayload);
@@ -166,10 +174,11 @@ export class MetaWhatsAppAdapter implements WhatsappProviderAdapter {
   }
 
   private normalizePhone(phone: string): string {
-    const digits = phone.replace(/\D/g, '');
-    if (digits.length < 10 || digits.length > 15) {
-      throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Invalid phone format for Meta WhatsApp delivery', 400);
+    const number = normalisePhone(phone);
+    if (!/^\d{10,15}$/.test(number)) {
+      throw new MessageRefusedError(ERROR_CODES.VALIDATION_ERROR, 'Invalid phone format for Meta WhatsApp delivery', 400);
     }
-    return digits;
+    // Ten digits are an Indian number; any other number already carries its country code.
+    return number.length === 10 ? `91${number}` : number;
   }
 }

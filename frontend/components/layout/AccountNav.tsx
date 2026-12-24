@@ -4,6 +4,8 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { LayoutDashboard, Package, MapPin, Settings, LogOut } from "lucide-react";
 import { useAuthStore } from "@/stores/auth";
+import { useCartStore } from "@/stores/cart";
+import { useWishlistStore } from "@/stores/wishlist";
 import { logoutSession } from "@/lib/auth-api";
 import { cn } from "@/lib/utils";
 
@@ -36,6 +38,8 @@ export function AccountNav() {
       await logoutSession(accessToken);
     } finally {
       useAuthStore.getState().logoutLocalSession();
+      useCartStore.getState().clearCart();
+      useWishlistStore.getState().clear();
       router.replace("/login");
     }
   }

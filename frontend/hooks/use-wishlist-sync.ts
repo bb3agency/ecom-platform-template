@@ -7,6 +7,18 @@ import { getWishlist } from "@/lib/wishlist-api";
 import { mergeGuestWishlistAfterAuth } from "@/lib/post-auth-wishlist-merge";
 import { useStoreConfig } from "@/components/providers/StoreConfigProvider";
 
+/** Resolves when no change to the account's list is on its way to the server. */
+function savesAnswered(): Promise<void> {
+  return new Promise((resolve) => {
+    if (useWishlistStore.getState().savesPending === 0) return resolve();
+    const stop = useWishlistStore.subscribe((state) => {
+      if (state.savesPending > 0) return;
+      stop();
+      resolve();
+    });
+  });
+}
+
 export function useWishlistSync() {
   const { wishlistEnabled } = useStoreConfig();
   const accessToken = useAuthStore((s) => s.accessToken);
@@ -34,10 +46,19 @@ export function useWishlistSync() {
         // Push any guest-saved favourites into the account, then load the
         // server wishlist as the source of truth for the signed-in session.
         await mergeGuestWishlistAfterAuth(token);
-        const wishlist = await getWishlist(token, { limit: 100 });
-        if (!cancelled) {
-          const items = Array.isArray(wishlist.items) ? wishlist.items : [];
-          setItems(items.map((i) => i.product.id));
+        for (let read = 0; read < 3 && !cancelled; read += 1) {
+          const { savesDone } = useWishlistStore.getState();
+          const wishlist = await getWishlist(token, { limit: 100 });
+          if (cancelled) return;
+          const now = useWishlistStore.getState();
+          if (now.savesPending === 0 && now.savesDone === savesDone) {
+            const items = Array.isArray(wishlist.items) ? wishlist.items : [];
+            setItems(items.map((i) => i.product.id));
+            return;
+          }
+          // A heart clicked meanwhile may be missing from this answer, so what is shown stays.
+          // The list is read again once that change is saved.
+          await savesAnswered();
         }
       } catch {
         // Ignore failure, retain local state

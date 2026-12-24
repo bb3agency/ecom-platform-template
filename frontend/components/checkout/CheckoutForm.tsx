@@ -23,24 +23,44 @@ import {
 } from "./LocalDeliveryNotices";
 import { CHECKOUT_DELIVERY_DISABLED_MESSAGE, isDeliveryDisabledError } from "@/lib/delivery-errors";
 import {
+  CART_CHANGED_MESSAGE,
+  CART_CONFLICT_MESSAGE,
   buildCheckoutFingerprint,
   buildDeliveryQuoteFields,
   confirmWithRetry,
+  getSoldOutMessage,
   findMatchingSavedAddress,
   getCheckoutSubmitState,
+  getServiceUnavailableMessage,
   haveDeliveryTermsChanged,
   isOutcomeUnknownError,
   isPriceChangedError,
+  isSameCart,
+  isValidCheckoutPhone,
+  normalizeCheckoutPhone,
+  pickAddressToPrefill,
   refreshAfterPriceChange,
   resolveCheckoutTotalPaise,
   resolveSubmitAttemptKeys,
   settleSubmitAttemptKeys,
   shouldRecheckDeliverySwitch,
+  shouldShowEmptyCart,
   type SubmitAttemptKeys,
 } from "@/lib/checkout-submit";
 import { buildCheckoutOutcomeUrl } from "@/lib/checkout-outcome";
+import {
+  clearOpenPayment,
+  clearPendingConfirmation,
+  hasOpenPayment,
+  isConfirmationRefused,
+  loadPendingConfirmation,
+  noteOpenPayment,
+  savePendingConfirmation,
+  type PendingPrepaidConfirmation,
+} from "@/lib/pending-payment";
 import { deliveryTermsChangedMessage, sameDeliveryTerms, type DeliveryTerms } from "@/lib/delivery-mode";
 import { createIdempotencyKey } from "@/lib/idempotency";
+import { AccountScope, sessionAccountId } from "@/components/auth/AccountScope";
 import { useAuthStore } from "@/stores/auth";
 import { useCartStore } from "@/stores/cart";
 import { createMyAddress, getMyAddresses, type UserAddress } from "@/lib/users-api";
@@ -48,13 +68,12 @@ import {
   createOrder,
   prepareCheckout,
   confirmPrepaid,
-  type ConfirmPrepaidInput,
   type CreateOrderInput,
   type PrepareCheckoutInput,
 } from "@/lib/orders-api";
 import { formatPrice } from "@/lib/format-price";
 import { CartLineProductDetails } from "@/components/cart/CartLineProductDetails";
-import { useCartSync } from "@/hooks/use-cart-sync";
+import { useCartSync, useSessionKnown } from "@/hooks/use-cart-sync";
 import { getCartLineImageAlt, getCartLineImageUrl } from "@/lib/cart-line-display";
 import { useRefreshStoreConfig, useStoreConfig } from "@/components/providers/StoreConfigProvider";
 import { formatAppliedCouponLabel, isFreeShippingCoupon } from "@/lib/coupon-display";
@@ -78,8 +97,7 @@ const schema = z.object({
   phone: z
     .string()
     .trim()
-    .min(10, "Enter a phone number with at least 10 digits.")
-    .max(15, "Phone number must be 15 digits or fewer."),
+    .refine(isValidCheckoutPhone, "Enter a phone number with 10 to 15 digits."),
   line1: z
     .string()
     .trim()
@@ -112,18 +130,17 @@ interface ShippingQuote {
   paymentMode: CheckoutValues["paymentMode"];
 }
 
-/** A Razorpay payment that was captured but whose order is not confirmed yet. */
-interface PendingPrepaidConfirmation {
-  input: ConfirmPrepaidInput;
-  confirmKey: string;
-}
-
 /** Error copy plus whether to offer the orders page (outcome may be unknown). */
 interface CheckoutError {
   message: string;
   showOrdersLink: boolean;
 }
 
+const COD_NOT_AVAILABLE_MESSAGE =
+  "Cash on Delivery is not available for this pincode. Choose Pay Online or try another address.";
+
+/** The couriers' firm "no" for this pincode and payment mode; asking again does not change it. */
+const isPincodeRefused = (err: unknown) => err instanceof ApiError && err.code === "PINCODE_NOT_SERVICEABLE";
 
 function addressToFormValues(addr: UserAddress): Partial<CheckoutValues> {
   return {
@@ -137,7 +154,22 @@ function addressToFormValues(addr: UserAddress): Partial<CheckoutValues> {
   };
 }
 
+/** Whether this tab's session now belongs to a different customer than `customerId`. */
+function isOtherCustomerNow(customerId: string): boolean {
+  const current = sessionAccountId(useAuthStore.getState());
+  return Boolean(customerId && current && current !== customerId);
+}
+
+/** Another customer signing in on this device starts with an empty form of their own. */
 export function CheckoutForm() {
+  return (
+    <AccountScope>
+      <CheckoutFormContent />
+    </AccountScope>
+  );
+}
+
+function CheckoutFormContent() {
   const router = useSafeRouter();
   const [checkoutError, setCheckoutError] = useState<CheckoutError | null>(null);
   const setError = (message: string | null, showOrdersLink = false) =>
@@ -146,15 +178,22 @@ export function CheckoutForm() {
   // (a fresh prepare-checkout would charge the customer a second time).
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingPrepaidConfirmation | null>(null);
   const [confirmingPayment, setConfirmingPayment] = useState(false);
+  // The page was reloaded while a payment was open: the customer says first that they did not pay.
+  const [paymentUnclear, setPaymentUnclear] = useState(false);
   // Idempotency keys survive an identical retry after a timeout/5xx (see resolveSubmitAttemptKeys).
   const submitKeysRef = useRef<SubmitAttemptKeys | null>(null);
+  // The order exists and the outcome page is opening: the emptied cart needs no delivery rates.
+  const orderFinishedRef = useRef(false);
   const [quoteRetryNonce, setQuoteRetryNonce] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [savedAddresses, setSavedAddresses] = useState<UserAddress[]>([]);
+  // False while the list is unknown: an empty list alone does not mean there are no addresses.
+  const [savedAddressesLoaded, setSavedAddressesLoaded] = useState(false);
   const [selectedAddressId, setSelectedAddressId] = useState<string | null>(null);
   const [shippingQuote, setShippingQuote] = useState<ShippingQuote | null>(null);
   const [shippingQuoteLoading, setShippingQuoteLoading] = useState(false);
   const [shippingQuoteError, setShippingQuoteError] = useState<string | null>(null);
+  const [quoteRefused, setQuoteRefused] = useState(false);
   // Local-delivery-only items that cannot reach the entered pincode. Set when the backend
   // refuses the quote; blocks checkout until the customer removes them.
   const [blockedLocalDelivery, setBlockedLocalDelivery] = useState<{
@@ -184,7 +223,7 @@ export function CheckoutForm() {
   /** No courier, but the owner delivers and charges for it: the address is a delivery address. */
   const ownerDelivers = !deliveryEnabled && selfDeliveryChargePaise > 0;
   const refreshStoreConfig = useRefreshStoreConfig();
-  // Bumped after the mount-time coupon reset so the cart re-syncs from the
+  // Set after the coupon reset of this visit so the cart re-syncs from the
   // server AFTER the removal — otherwise an in-flight initial getCart could
   // resolve later and restore the stale coupon it fetched pre-removal.
   const [couponResetDone, setCouponResetDone] = useState(false);
@@ -192,19 +231,38 @@ export function CheckoutForm() {
   const accessToken = useAuthStore((s) => s.accessToken);
   const storefrontSessionStatus = useAuthStore((s) => s.storefrontSessionStatus);
   const user = useAuthStore((s) => s.user);
+  const userId = useAuthStore(sessionAccountId) ?? "";
   const cart = useCartStore((s) => s.cart);
+  const cartSynced = useCartStore((s) => s.isServerSynced);
   const setCart = useCartStore((s) => s.setCart);
   const clearCart = useCartStore((s) => s.clearCart);
   const clearPendingMerge = useCartStore((s) => s.clearPendingMerge);
+
+  // Tells a session that ended on this page from a guest's visit.
+  const [hadSession, setHadSession] = useState(false);
+  useEffect(() => {
+    if (accessToken) setHadSession(true);
+  }, [accessToken]);
+
+  // A payment made before the page was reloaded or left: offer to confirm it, not to pay again.
+  useEffect(() => {
+    if (!userId) return;
+    const stored = loadPendingConfirmation(userId);
+    if (stored) setPendingConfirmation((current) => current ?? stored);
+    setPaymentUnclear(!stored && hasOpenPayment(userId));
+  }, [userId]);
 
   // Each checkout visit starts WITHOUT a coupon. The backend keeps couponId on
   // the cart until an order is created, so a coupon applied in an abandoned
   // checkout silently carried over to the next visit (and looked "stuck" even
   // across completed orders when the local store held a stale cart). Clear any
-  // leftover coupon once on mount — removeCartCoupon is an idempotent no-op
-  // when none is applied. A coupon the user applies DURING this visit is kept.
+  // leftover coupon once per visit, as soon as it is known whose cart it is —
+  // removeCartCoupon is an idempotent no-op when none is applied. A coupon the
+  // user applies DURING this visit is kept.
   const userAppliedCouponRef = useRef(false);
+  const sessionKnown = useSessionKnown();
   useEffect(() => {
+    if (!sessionKnown || couponResetDone || userAppliedCouponRef.current) return;
     let cancelled = false;
     void removeCartCoupon(accessToken)
       .then((next) => {
@@ -220,9 +278,9 @@ export function CheckoutForm() {
     return () => {
       cancelled = true;
     };
-    // Mount-only: rerunning on token changes mid-checkout would wipe an applied coupon.
+    // Not on token changes: rerunning mid-checkout would wipe an applied coupon.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [sessionKnown]);
 
   const form = useForm<CheckoutValues>({
     resolver: zodResolver(schema),
@@ -241,6 +299,9 @@ export function CheckoutForm() {
     },
   });
 
+  // True once an address was typed, picked or filled in; later loads only refresh the list.
+  const addressSettledRef = useRef(false);
+
   // Load and auto-fill default saved address on mount (authenticated customers only)
   useEffect(() => {
     if (!accessToken || storefrontSessionStatus === "checking") return;
@@ -252,10 +313,12 @@ export function CheckoutForm() {
         if (cancelled) return;
 
         setSavedAddresses(addrs);
+        setSavedAddressesLoaded(true);
 
         // Auto-select default address (or first if no default)
-        const defaultAddr = addrs.find((a) => a.isDefault) ?? addrs[0];
+        const defaultAddr = pickAddressToPrefill(addrs, addressSettledRef.current);
         if (defaultAddr) {
+          addressSettledRef.current = true;
           setSelectedAddressId(defaultAddr.id);
 
           // Auto-fill form fields with default address
@@ -274,6 +337,7 @@ export function CheckoutForm() {
         // Non-fatal: user can enter address manually
         if (!cancelled) {
           setSavedAddresses([]);
+          setSavedAddressesLoaded(false);
         }
       });
 
@@ -316,9 +380,12 @@ export function CheckoutForm() {
     deliveryNoticeRef.current?.scrollIntoView({ block: "center", behavior: reduceMotion ? "auto" : "smooth" });
   }, [deliveryChangeNotice]);
 
+  const paymentNoticeRef = useRef<HTMLDivElement>(null);
+
   const cartTotalPaise = cart?.total;
+  const cartIsEmpty = cart?.items.length === 0;
   useEffect(() => {
-    if (deliveryEnabled || !accessToken || pincode?.length !== 6) {
+    if (deliveryEnabled || !accessToken || pincode?.length !== 6 || cartIsEmpty || orderFinishedRef.current) {
       setTaxPreview(null);
       return;
     }
@@ -336,11 +403,18 @@ export function CheckoutForm() {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, deliveryEnabled, pincode, cartTotalPaise]);
+  }, [accessToken, deliveryEnabled, pincode, cartTotalPaise, cartIsEmpty]);
 
   useEffect(() => {
-    // Delivery off: nothing to quote. Also clears whatever a quote left behind before the flip.
-    if (!deliveryEnabled || !accessToken || !pincode || pincode.length !== 6) {
+    // Delivery off or an empty cart: nothing to quote. Also clears whatever an earlier quote left behind.
+    if (
+      !deliveryEnabled ||
+      !accessToken ||
+      !pincode ||
+      pincode.length !== 6 ||
+      cartIsEmpty ||
+      orderFinishedRef.current
+    ) {
       setShippingQuote(null);
       setShippingQuoteLoading(false);
       setShippingQuoteError(null);
@@ -394,6 +468,11 @@ export function CheckoutForm() {
             return;
           }
           setBlockedLocalDelivery(null);
+          setQuoteRefused(isPincodeRefused(err));
+          if (isPincodeRefused(err) && paymentMode === "COD") {
+            setShippingQuoteError(COD_NOT_AVAILABLE_MESSAGE);
+            return;
+          }
           const isProviderError =
             err instanceof ApiError &&
             (err.code === "CONFIG_NOT_READY" || err.code === "INTERNAL_ERROR");
@@ -412,7 +491,12 @@ export function CheckoutForm() {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, deliveryEnabled, pincode, paymentMode, cart?.coupon?.id, cart?.subtotal, quoteRetryNonce]);
+  }, [accessToken, deliveryEnabled, pincode, paymentMode, cart?.coupon?.id, cart?.subtotal, cartIsEmpty, quoteRetryNonce]);
+
+  // The advice after a refused COD order is done with once the customer follows it.
+  useEffect(() => {
+    setCheckoutError((current) => (current?.message === COD_NOT_AVAILABLE_MESSAGE ? null : current));
+  }, [pincode, paymentMode]);
 
   const clearSavedAddressOnManualEdit = () => {
     if (selectedAddressId) setSelectedAddressId(null);
@@ -424,6 +508,7 @@ export function CheckoutForm() {
       ...rest,
       onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
         void onChange(event);
+        addressSettledRef.current = true;
         clearSavedAddressOnManualEdit();
       },
     };
@@ -446,7 +531,11 @@ export function CheckoutForm() {
       setCart(next);
       setCouponCode("");
     } catch (err) {
-      setCouponError(getApiErrorMessageWithHint(err));
+      setCouponError(
+        err instanceof ApiError && err.code === "NOT_FOUND"
+          ? "This coupon code is not valid."
+          : getApiErrorMessageWithHint(err),
+      );
     } finally {
       setCouponLoading(false);
     }
@@ -488,8 +577,10 @@ export function CheckoutForm() {
             <ShoppingBag className="size-8 text-primary" aria-hidden />
           </div>
         </div>
-        <p className="mb-6 text-sm font-medium text-muted-foreground">
-          Please sign in to place an order.
+        <p className="mb-6 text-sm font-medium text-muted-foreground" role={hadSession ? "status" : undefined}>
+          {hadSession
+            ? "Your session has ended. Please sign in again to place your order."
+            : "Please sign in to place an order."}
         </p>
         <Link
           href="/login?redirect=/checkout"
@@ -501,12 +592,39 @@ export function CheckoutForm() {
     );
   }
 
+  const cartItems = cart?.items ?? [];
+  const showEmptyCart = shouldShowEmptyCart({
+    cartSynced,
+    itemCount: cartItems.length,
+    submitting,
+    pendingConfirmation: pendingConfirmation !== null,
+    outcomeUnknown: checkoutError?.showOrdersLink ?? false,
+  });
+  if (showEmptyCart) {
+    return (
+      <div className="rounded-[20px] bg-card p-8 shadow-sm text-center" role="status">
+        <div className="mb-4 flex justify-center">
+          <div className="flex size-16 items-center justify-center rounded-full bg-secondary">
+            <ShoppingBag className="size-8 text-primary" aria-hidden />
+          </div>
+        </div>
+        <p className="mb-6 text-sm font-medium text-muted-foreground">Your cart is empty.</p>
+        <Link
+          href="/products"
+          className="inline-flex h-12 items-center justify-center rounded-full bg-primary px-8 text-sm font-bold text-white transition-colors hover:bg-accent"
+        >
+          Browse products
+        </Link>
+      </div>
+    );
+  }
+
   const selectSavedAddress = (addr: UserAddress) => {
+    addressSettledRef.current = true;
     setSelectedAddressId(addr.id);
     form.reset({ ...form.getValues(), ...addressToFormValues(addr), saveAddress: false });
   };
 
-  const cartItems = cart?.items ?? [];
   const cartSubtotal = cart?.subtotal ?? cartItems.reduce((s, i) => s + i.priceSnapshot * i.quantity, 0);
   const cartDiscount = couponsEnabled ? (cart?.discountAmount ?? 0) : 0;
   const hasAppliedCoupon = couponsEnabled && Boolean(cart?.coupon);
@@ -549,7 +667,6 @@ export function CheckoutForm() {
     configAvailable,
     belowMinOrder,
     blockedLocalDelivery: blockedLocalDelivery !== null,
-    pendingConfirmation: pendingConfirmation !== null,
     pincodeComplete,
     shippingQuoteLoading,
     hasShippingQuote,
@@ -567,6 +684,7 @@ export function CheckoutForm() {
     submitKeysRef.current = null;
     setPendingConfirmation(null);
     clearPendingMerge();
+    orderFinishedRef.current = true;
     clearCart();
     router.push(buildCheckoutOutcomeUrl(order));
   };
@@ -578,35 +696,73 @@ export function CheckoutForm() {
    */
   const runPrepaidConfirmation = async (pending: PendingPrepaidConfirmation) => {
     setConfirmingPayment(true);
+    // Stays true after success, until the outcome page opens.
+    setSubmitting(true);
     setError(null);
     try {
       const confirmedOrder = await confirmWithRetry(() => {
         const token = useAuthStore.getState().accessToken ?? accessToken;
-        if (!token) {
+        // Only the customer who paid confirms; the stored record waits for them.
+        if (!token || isOtherCustomerNow(pending.userId)) {
           throw new ApiError("UNAUTHORISED", "Session expired", 401);
         }
         return confirmPrepaid(pending.input, token, pending.confirmKey);
       });
+      clearPendingConfirmation(pending.userId);
+      if (isOtherCustomerNow(pending.userId)) return;
       finishPrepaidOrder(confirmedOrder);
     } catch (confirmError) {
+      setSubmitting(false);
+      if (isConfirmationRefused(confirmError)) {
+        clearPendingConfirmation(pending.userId);
+        setPendingConfirmation(null);
+        setError(
+          `We couldn't confirm this payment. Check your orders first: the order may already be there. If it isn't, contact us with payment reference ${pending.input.razorpayPaymentId} before you pay again.`,
+          true,
+        );
+        return;
+      }
       // Keep the captured payment pending: the customer retries confirmation,
       // never a new checkout (that would charge them twice).
       setPendingConfirmation(pending);
       setError(
-        `Your payment went through, but we couldn't confirm your order yet (${getApiErrorMessage(confirmError)}). Please retry confirmation and don't pay again.`,
+        `Don't pay again. Your payment went through, but we couldn't confirm your order yet (${getApiErrorMessage(confirmError)}). Please retry confirmation.`,
         true,
       );
     } finally {
       setConfirmingPayment(false);
-      setSubmitting(false);
     }
   };
 
+  /**
+   * The order is priced from the cart on the server, which another tab or device may have changed.
+   * False: the new cart is on screen now and the customer has to review it first.
+   */
+  const isCartAsShown = async (token: string, fingerprint: string): Promise<boolean> => {
+    const previous = submitKeysRef.current;
+    const current = await getCart(token);
+    if (isSameCart(cart, current)) return true;
+    const emptied = current.items.length === 0;
+    // The earlier, unanswered try may be what emptied the cart: repeating it returns that order.
+    if (emptied && previous?.reusable && previous.fingerprint === fingerprint) return true;
+    submitKeysRef.current = null;
+    setCart(current);
+    setQuoteRetryNonce((n) => n + 1);
+    setError(
+      emptied ? CART_CONFLICT_MESSAGE : CART_CHANGED_MESSAGE,
+      emptied || (previous?.outcomeUnknown ?? false),
+    );
+    return false;
+  };
+
   const reportSubmitError = (err: unknown) => {
-    if (isPriceChangedError(err)) {
-      // The backend already re-priced the cart: reload it and the delivery quote so
+    const cartConflict = err instanceof ApiError && err.code === "CONFLICT";
+    if (cartConflict || isPriceChangedError(err)) {
+      // The cart on the server is not the one on screen (the backend re-priced it, or it was
+      // changed or ordered meanwhile): reload it and the delivery quote so
       // the new total shows, and keep the message up until the customer resubmits.
-      setError(getApiErrorMessage(err));
+      if (cartConflict) setError(CART_CONFLICT_MESSAGE, true);
+      else setError(getApiErrorMessage(err));
       void refreshAfterPriceChange({
         loadCart: () => getCart(useAuthStore.getState().accessToken ?? accessToken),
         setCart,
@@ -624,13 +780,16 @@ export function CheckoutForm() {
       });
       setBlockedNoticeOpen(true);
       setError("Some items in your cart can't be delivered to this pincode.");
-    } else if (isOutcomeUnknownError(err)) {
-      // The backend may have committed the order even though we got no answer.
+    } else if (isOutcomeUnknownError(err) && submitKeysRef.current?.outcomeUnknown) {
+      // An order request was sent (now or in an earlier try) and the backend may have
+      // committed the order even though we got no answer.
       // Retrying the identical submit replays the same idempotency key (safe).
       setError(
         "We couldn't confirm whether your order went through. Check your orders before trying again. Retrying here will not place a duplicate.",
         true,
       );
+    } else if (isPincodeRefused(err) && paymentMode === "COD") {
+      setError(COD_NOT_AVAILABLE_MESSAGE);
     } else if (isDeliveryDisabledError(err)) {
       setError(CHECKOUT_DELIVERY_DISABLED_MESSAGE);
     } else if (err instanceof ApiError && err.code === "VALIDATION_ERROR") {
@@ -639,13 +798,9 @@ export function CheckoutForm() {
       err instanceof ApiError &&
       (err.code === "CONFIG_NOT_READY" || err.code === "INTERNAL_ERROR")
     ) {
-      setError(
-        deliveryEnabled
-          ? "Our payment or delivery service is temporarily unavailable. Please try COD, or contact us to complete your order."
-          : "Our payment service is temporarily unavailable. Please try again in a few minutes, or contact us to complete your order.",
-      );
+      setError(getServiceUnavailableMessage({ deliveryEnabled, isCodEnabled }));
     } else {
-      setError(getApiErrorMessage(err));
+      setError(getSoldOutMessage(err) ?? getApiErrorMessage(err));
     }
   };
 
@@ -658,6 +813,11 @@ export function CheckoutForm() {
     const token = useAuthStore.getState().accessToken ?? accessToken;
     if (!token) {
       setError("Your session has ended. Please sign in again to place your order.");
+      return;
+    }
+    if (paymentUnclear && (!deliveryEnabled || values.paymentMode === "PREPAID")) {
+      setError("You may have paid already. Please read the payment notice on this page first.");
+      paymentNoticeRef.current?.scrollIntoView({ block: "center" });
       return;
     }
     setError(null);
@@ -703,7 +863,7 @@ export function CheckoutForm() {
 
       const enteredAddress = {
         fullName: values.fullName,
-        phone: values.phone,
+        phone: normalizeCheckoutPhone(values.phone),
         line1: values.line1,
         ...(values.line2?.trim() ? { line2: values.line2.trim() } : {}),
         city: values.city,
@@ -711,9 +871,7 @@ export function CheckoutForm() {
         pincode: values.pincode,
       };
 
-      let addressId = selectedAddressId;
-
-      if (!addressId && values.saveAddress) {
+      if (!selectedAddressId && values.saveAddress) {
         // Reuse an identical saved entry (e.g. saved by an earlier attempt that was
         // dismissed or failed) instead of adding a duplicate on every retry.
         const existing = findMatchingSavedAddress(savedAddresses, enteredAddress);
@@ -721,9 +879,8 @@ export function CheckoutForm() {
           existing ??
           (await createMyAddress(token, {
             ...enteredAddress,
-            isDefault: savedAddresses.length === 0,
+            isDefault: savedAddressesLoaded && savedAddresses.length === 0,
           }));
-        addressId = saved.id;
         if (!existing) setSavedAddresses((prev) => [...prev, saved]);
         setSelectedAddressId(saved.id);
         form.setValue("saveAddress", false);
@@ -733,31 +890,30 @@ export function CheckoutForm() {
         notes: values.notes,
         ...buildDeliveryQuoteFields({ deliveryEnabled, selfDeliveryChargePaise }, activeQuote),
       };
-      const destination = addressId ? { addressId } : { shippingAddress: enteredAddress };
+      // Always the address on screen: a saved one may have been edited or deleted elsewhere.
+      const destination = { shippingAddress: enteredAddress };
 
       // COD: create order directly (order confirmed immediately)
       if (submitPaymentMode === "COD") {
         const orderInput: CreateOrderInput = { ...destination, paymentMode: "COD", ...quoteFields };
-        attemptKeys = resolveSubmitAttemptKeys(
-          submitKeysRef.current,
-          buildCheckoutFingerprint({ paymentMode: "COD", payload: orderInput }),
-        );
+        const fingerprint = buildCheckoutFingerprint({ paymentMode: "COD", payload: orderInput });
+        if (!(await isCartAsShown(token, fingerprint))) {
+          setSubmitting(false);
+          return;
+        }
+        attemptKeys = resolveSubmitAttemptKeys(submitKeysRef.current, fingerprint);
         submitKeysRef.current = attemptKeys;
         const order = await createOrder(orderInput, token, attemptKeys.orderKey);
         submitKeysRef.current = null;
+        if (isOtherCustomerNow(userId)) return;
         clearPendingMerge();
+        orderFinishedRef.current = true;
         clearCart();
         router.push(buildCheckoutOutcomeUrl(order));
         return;
       }
 
       // PREPAID: prepare checkout session (no DB order yet)
-      const razorpayKey = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
-      if (!razorpayKey) {
-        setError("Payment gateway is not configured. Contact support.");
-        setSubmitting(false);
-        return;
-      }
       if (!window.Razorpay) {
         setError("Payment SDK unavailable. Refresh and try again.");
         setSubmitting(false);
@@ -765,15 +921,30 @@ export function CheckoutForm() {
       }
 
       const prepareInput: PrepareCheckoutInput = { ...destination, ...quoteFields };
-      attemptKeys = resolveSubmitAttemptKeys(
-        submitKeysRef.current,
-        buildCheckoutFingerprint({ paymentMode: "PREPAID", payload: prepareInput }),
-      );
+      const fingerprint = buildCheckoutFingerprint({
+        paymentMode: "PREPAID",
+        payload: prepareInput,
+        cart: { couponId: cart?.coupon?.id ?? null, totalPaise: cartPayableTotal },
+      });
+      if (!(await isCartAsShown(token, fingerprint))) {
+        setSubmitting(false);
+        return;
+      }
+      attemptKeys = resolveSubmitAttemptKeys(submitKeysRef.current, fingerprint);
       submitKeysRef.current = attemptKeys;
       const checkout = await prepareCheckout(prepareInput, token, attemptKeys.prepareKey);
       // Prepared: a new attempt (after a dismissed modal) gets fresh keys.
       submitKeysRef.current = null;
       attemptKeys = null;
+      if (isOtherCustomerNow(userId)) return;
+
+      // The key the server made this payment with; the one built in here may have been replaced since.
+      const razorpayKey = checkout.razorpayKeyId || process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
+      if (!razorpayKey) {
+        setError("Payment gateway is not configured. Contact support.");
+        setSubmitting(false);
+        return;
+      }
 
       const confirmKey = createIdempotencyKey();
       const razorpay = new window.Razorpay({
@@ -796,6 +967,7 @@ export function CheckoutForm() {
           // Money is captured from here on: hold the confirmation payload so it can
           // be retried with the same key and never trigger a fresh checkout.
           const pending: PendingPrepaidConfirmation = {
+            userId,
             input: {
               checkoutSessionId: checkout.checkoutSessionId,
               razorpayOrderId: response.razorpay_order_id,
@@ -805,15 +977,21 @@ export function CheckoutForm() {
             confirmKey,
           };
           setPendingConfirmation(pending);
+          if (pending.userId) {
+            savePendingConfirmation(pending);
+            clearOpenPayment(pending.userId);
+          }
           await runPrepaidConfirmation(pending);
         },
         modal: {
           ondismiss: () => {
+            if (userId) clearOpenPayment(userId);
             setSubmitting(false);
           },
         },
       });
 
+      // The window stays open for another try after a failure, so the note stays until it closes.
       razorpay.on("payment.failed", (response: Record<string, unknown>) => {
         const err = response.error as Record<string, unknown> | undefined;
         const isCancelled =
@@ -827,6 +1005,7 @@ export function CheckoutForm() {
         );
       });
 
+      if (userId) noteOpenPayment(userId, checkout);
       razorpay.open();
     } catch (err) {
       if (attemptKeys) {
@@ -863,8 +1042,13 @@ export function CheckoutForm() {
 
   return (
     <form
+      method="post"
       id="checkout-form"
       onSubmit={submit}
+      // Enter (Go on a phone keyboard) in a field must not place the order; the button does.
+      onKeyDown={(event) => {
+        if (event.key === "Enter" && (event.target as HTMLElement).tagName === "INPUT") event.preventDefault();
+      }}
       className="grid min-w-0 grid-cols-1 gap-5 lg:grid-cols-5 lg:items-start lg:gap-8"
     >
       {/* Details: what we need from the shopper. */}
@@ -876,7 +1060,27 @@ export function CheckoutForm() {
             Store settings are temporarily unavailable. Please refresh the page before placing an order.
           </div>
         ) : null}
-        <div role="status" aria-live="polite" className="contents">
+        {/* Busy while a payment is being confirmed: only a confirmation that failed is read out. */}
+        <div role="status" aria-live="polite" aria-busy={confirmingPayment || undefined} className="contents">
+          {pendingConfirmation ? (
+            <div className="grid gap-3 rounded-xl border border-warning-soft bg-warning-soft px-4 py-3 text-sm text-warning">
+              <p className="font-bold">Payment received, order not confirmed yet</p>
+              <p className="text-xs">
+                Payment reference{" "}
+                <span className="font-mono font-bold">{pendingConfirmation.input.razorpayPaymentId}</span>.
+                Keep this page open and retry. If it keeps failing, contact us with this reference.
+              </p>
+              <button
+                type="button"
+                onClick={() => void runPrepaidConfirmation(pendingConfirmation)}
+                disabled={confirmingPayment}
+                aria-busy={confirmingPayment || undefined}
+                className="h-11 w-full rounded-xl bg-primary text-sm font-bold text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {confirmingPayment ? "Confirming…" : "Retry confirmation"}
+              </button>
+            </div>
+          ) : null}
           {deliveryChangeNotice && !pendingConfirmation ? (
             <div
               ref={deliveryNoticeRef}
@@ -884,6 +1088,32 @@ export function CheckoutForm() {
             >
               <Info className="mt-0.5 size-4 shrink-0" aria-hidden />
               {deliveryChangeNotice}
+            </div>
+          ) : null}
+          {paymentUnclear && !pendingConfirmation ? (
+            <div
+              ref={paymentNoticeRef}
+              className="flex items-start gap-2 rounded-xl border border-warning-soft bg-warning-soft px-4 py-3 text-sm text-warning"
+            >
+              <Info className="mt-0.5 size-4 shrink-0" aria-hidden />
+              <div className="grid gap-2">
+                <p>
+                  You started an online payment, but this page was reloaded before it finished. If you
+                  completed the payment, do not pay again. A payment without an order is refunded
+                  automatically.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (userId) clearOpenPayment(userId);
+                    setPaymentUnclear(false);
+                    setError(null);
+                  }}
+                  className="min-h-11 justify-self-start font-bold underline underline-offset-2 hover:no-underline"
+                >
+                  I have not paid. Continue
+                </button>
+              </div>
             </div>
           ) : null}
         </div>
@@ -1106,11 +1336,15 @@ export function CheckoutForm() {
                 <div className="flex gap-2">
                   <input
                     type="text"
+                    aria-label="Promo code"
+                    aria-invalid={couponError ? true : undefined}
+                    aria-describedby={couponError ? "coupon-error" : undefined}
                     placeholder="Enter coupon code"
                     value={couponCode}
                     onChange={(e) => { setCouponCode(e.target.value.toUpperCase()); setCouponError(null); }}
+                    onKeyDown={(e) => { if (e.key === "Enter") void handleApplyCoupon(); }}
                     disabled={couponLoading}
-                    className="flex-1 rounded-xl border border-border bg-muted px-4 py-2.5 text-sm font-bold uppercase placeholder:font-normal placeholder:normal-case placeholder:text-muted-foreground focus:border-primary focus:bg-card focus:outline-none disabled:opacity-60"
+                    className="min-w-0 flex-1 rounded-xl border border-border bg-muted px-4 py-2.5 text-sm font-bold uppercase placeholder:font-normal placeholder:normal-case placeholder:text-muted-foreground focus:border-primary focus:bg-card focus:outline-none disabled:opacity-60"
                   />
                   <button
                     type="button"
@@ -1122,7 +1356,11 @@ export function CheckoutForm() {
                   </button>
                 </div>
               )}
-              {couponError && <p className="mt-2 text-xs font-medium text-accent">{couponError}</p>}
+              {couponError && (
+                <p id="coupon-error" role="alert" className="mt-2 text-xs font-medium text-destructive">
+                  {couponError}
+                </p>
+              )}
             </div>
           </div>
         ) : null}
@@ -1186,7 +1424,7 @@ export function CheckoutForm() {
                   <div className="min-w-0 flex-1">
                     <CartLineProductDetails
                       item={item}
-                      nameClassName="truncate text-xs font-bold text-primary sm:text-sm"
+                      nameClassName="line-clamp-2 break-words text-xs font-bold text-primary sm:text-sm"
                       descriptionClassName="text-xs text-muted-foreground line-clamp-1"
                       variantClassName="mt-0.5 text-xs font-semibold text-foreground"
                     />
@@ -1264,7 +1502,7 @@ export function CheckoutForm() {
             {shippingQuoteError && (
               <div className="rounded-xl bg-warning-soft px-3 py-2 text-xs font-medium text-warning" role="status">
                 <p>{shippingQuoteError}</p>
-                {!blockedLocalDelivery && (
+                {!blockedLocalDelivery && !quoteRefused && (
                   <button
                     type="button"
                     onClick={() => setQuoteRetryNonce((n) => n + 1)}
@@ -1344,14 +1582,26 @@ export function CheckoutForm() {
         </div>
 
         {/* ── Place Order ───────────────────────────────────────────────── */}
-        <button
-          type="submit"
-          className="hidden h-12 w-full rounded-xl bg-primary text-base font-bold text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60 lg:block"
-          disabled={submitDisabled}
-          aria-busy={submitting || undefined}
-        >
-          {submitState.label}
-        </button>
+        {pendingConfirmation ? (
+          <button
+            type="button"
+            onClick={() => void runPrepaidConfirmation(pendingConfirmation)}
+            disabled={confirmingPayment}
+            aria-busy={confirmingPayment || undefined}
+            className="hidden h-12 w-full rounded-xl bg-primary text-base font-bold text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60 lg:block"
+          >
+            {confirmingPayment ? "Confirming…" : "Retry confirmation"}
+          </button>
+        ) : (
+          <button
+            type="submit"
+            className="hidden h-12 w-full rounded-xl bg-primary text-base font-bold text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60 lg:block"
+            disabled={submitDisabled}
+            aria-busy={submitting || undefined}
+          >
+            {submitState.label}
+          </button>
+        )}
 
         {blockedLocalDelivery && (
           <LocalDeliveryBlockedNotice
@@ -1363,26 +1613,6 @@ export function CheckoutForm() {
             onChangeAddress={() => form.setFocus("pincode")}
           />
         )}
-
-        {pendingConfirmation ? (
-          <div className="grid gap-3 rounded-xl border border-warning-soft bg-warning-soft px-4 py-3 text-sm text-warning">
-            <p className="font-bold">Payment received, order not confirmed yet</p>
-            <p className="text-xs">
-              Payment reference{" "}
-              <span className="font-mono font-bold">{pendingConfirmation.input.razorpayPaymentId}</span>.
-              Keep this page open and retry. If it keeps failing, contact us with this reference.
-            </p>
-            <button
-              type="button"
-              onClick={() => void runPrepaidConfirmation(pendingConfirmation)}
-              disabled={confirmingPayment}
-              aria-busy={confirmingPayment || undefined}
-              className="h-11 w-full rounded-xl bg-primary text-sm font-bold text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {confirmingPayment ? "Confirming…" : "Retry confirmation"}
-            </button>
-          </div>
-        ) : null}
 
         {/* Always-mounted live region so failures are announced, not just painted. */}
         <div role="alert" aria-live="assertive" aria-atomic="true">

@@ -58,10 +58,10 @@ describe('OrdersService adminListShipments', () => {
     expect(shipmentFindMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
-          OR: [
+          OR: expect.arrayContaining([
             { awbNumber: { contains: 'AWB123', mode: 'insensitive' } },
             { order: { orderNumber: { contains: 'AWB123', mode: 'insensitive' } } }
-          ]
+          ])
         })
       })
     );

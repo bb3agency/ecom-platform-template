@@ -1,6 +1,9 @@
 "use client";
 
-import { Loader2 } from "lucide-react";
+import { AlertTriangle, Loader2 } from "lucide-react";
+
+import { Button } from "@/components/ui/button";
+import { Notice } from "@/components/ui/console";
 
 export function AdminLoadingBlock({ label = "Loading..." }: { label?: string }) {
   return (
@@ -8,6 +11,31 @@ export function AdminLoadingBlock({ label = "Loading..." }: { label?: string }) 
       <Loader2 className="mb-4 h-8 w-8 animate-spin text-primary" />
       <p className="text-sm font-medium text-muted-foreground">{label}</p>
     </div>
+  );
+}
+
+interface AdminLoadErrorProps {
+  message: string;
+  onRetry: () => void;
+  className?: string;
+}
+
+/** A list that could not be loaded, with a way to try again. */
+export function AdminLoadError({ message, onRetry, className }: AdminLoadErrorProps) {
+  return (
+    <Notice
+      tone="danger"
+      icon={AlertTriangle}
+      title="Couldn't load this list"
+      className={className}
+      action={
+        <Button type="button" size="sm" variant="outline" onClick={onRetry}>
+          Try again
+        </Button>
+      }
+    >
+      {message}
+    </Notice>
   );
 }
 

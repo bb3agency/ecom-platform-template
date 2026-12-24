@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { AdminReviewsList } from "@/components/admin/AdminReviewsList";
 import { useAdminDataRefreshEffect } from "@/hooks/use-admin-data-refresh-effect";
+import { useAdminDateRange } from "@/hooks/use-admin-date-range";
+import { useRequestSequence } from "@/hooks/use-request-sequence";
 import {
   Star,
   MessageSquare,
@@ -25,7 +27,6 @@ import {
   trendPeriodLabel,
   prevRange,
   rangeToISO,
-  type DateRange,
 } from "@/components/admin/AdminDateRangePicker";
 import { AdminPageHeader } from "@/components/admin/AdminPageHeader";
 import { CssVarBox } from "@/components/ui/CssVarBox";
@@ -67,18 +68,18 @@ function KpiCard({
 }) {
   return (
     <div className="flex flex-col justify-center rounded-xl border border-border/40 bg-card p-4 sm:p-5 shadow-sm min-w-0">
-      <div className="flex items-center gap-3 sm:gap-4">
+      <div className="flex flex-wrap items-center gap-3 sm:gap-4">
         <div
           className={`flex h-10 w-10 sm:h-12 sm:w-12 shrink-0 items-center justify-center rounded-xl ${iconBg}`}
         >
           {icon}
         </div>
         <div className="flex flex-col gap-0.5 sm:gap-1 min-w-0">
-          <p className="text-xs sm:text-xs font-medium text-muted-foreground truncate">{label}</p>
+          <p className="text-xs sm:text-xs font-medium text-muted-foreground break-words">{label}</p>
           {loading ? (
             <div className="h-6 sm:h-7 w-16 sm:w-24 animate-pulse rounded bg-muted" />
           ) : (
-            <p className="font-heading text-lg sm:text-2xl font-bold tracking-tight text-foreground truncate">
+            <p className="font-heading text-lg sm:text-2xl font-bold tracking-tight text-foreground break-words">
               {value}
             </p>
           )}
@@ -134,7 +135,9 @@ function AdminReviewsKpis({ from, to, trendLabel }: AdminReviewsKpisProps) {
   const [kpis, setKpis] = useState<ReviewKpis | null>(null);
   const [loading, setLoading] = useState(true);
 
+  const requests = useRequestSequence();
   const load = useCallback(async () => {
+    const ticket = requests.begin();
     setLoading(true);
     try {
       const { fromISO, toISO } = rangeToISO(from, to);
@@ -184,6 +187,7 @@ function AdminReviewsKpis({ from, to, trendLabel }: AdminReviewsKpisProps) {
       const g = (r: PaginatedResponse<unknown>) =>
         coercePaginatedResponse(r).meta.total;
 
+      if (!requests.isLatest(ticket)) return;
       setKpis({
         total: g(totalRes),
         published: g(publishedRes),
@@ -196,11 +200,12 @@ function AdminReviewsKpis({ from, to, trendLabel }: AdminReviewsKpisProps) {
         pendingPrev: g(pendingPrevRes),
       });
     } catch {
-      // silently keep kpis null — cards will show "—"
+      // Cards show "—", not the numbers of the range chosen before.
+      if (requests.isLatest(ticket)) setKpis(null);
     } finally {
-      setLoading(false);
+      if (requests.isLatest(ticket)) setLoading(false);
     }
-  }, [api, from, to]);
+  }, [api, from, to, requests]);
 
   useEffect(() => {
     void load();
@@ -242,7 +247,7 @@ function AdminReviewsKpis({ from, to, trendLabel }: AdminReviewsKpisProps) {
         loading={loading}
       />
       <KpiCard
-        label="Positive Reviews"
+        label="Published Reviews"
         value={kpis ? kpis.published.toLocaleString() : "—"}
         icon={<ThumbsUp className="h-5 w-5 text-info" />}
         iconBg="bg-info-soft"
@@ -286,7 +291,9 @@ function AdminReviewsRatingOverview({
   const [summary, setSummary] = useState<AdminReviewSummary | null>(null);
   const [loading, setLoading] = useState(true);
 
+  const requests = useRequestSequence();
   const load = useCallback(async () => {
+    const ticket = requests.begin();
     setLoading(true);
     try {
       const response = await api<AdminReviewSummary>(
@@ -295,13 +302,13 @@ function AdminReviewsRatingOverview({
           to: toIsoDateRange(to, true),
         })}`,
       );
-      setSummary(response);
+      if (requests.isLatest(ticket)) setSummary(response);
     } catch {
-      setSummary(null);
+      if (requests.isLatest(ticket)) setSummary(null);
     } finally {
-      setLoading(false);
+      if (requests.isLatest(ticket)) setLoading(false);
     }
-  }, [api, from, to]);
+  }, [api, from, to, requests]);
 
   useEffect(() => {
     void load();
@@ -382,7 +389,7 @@ function AdminReviewsRatingOverview({
 // ── Page ─────────────────────────────────────────────────────────────────────
 
 export default function AdminReviewsPage() {
-  const [range, setRange] = useState<DateRange>(allTimeRange);
+  const [range, setRange] = useAdminDateRange(allTimeRange);
   const trendLabel = trendPeriodLabel(range.from, range.to);
 
   return (

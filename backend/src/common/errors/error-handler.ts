@@ -1,10 +1,11 @@
+import { Prisma } from '@prisma/client';
 import { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { AppError } from './app-error';
+import { AppError, TrafficPausedError } from './app-error';
 import { ERROR_CODES } from './error-codes';
 import { STATE_CONFLICT_HINT } from './request-in-progress';
 import { recordCheckoutPath } from '@common/observability/metrics';
 import { redactSensitiveData } from '@common/security/redaction';
-import { sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
+import { keepAlertAudienceKnown, sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
 
 type ValidationError = FastifyError & {
   validation?: unknown;
@@ -80,6 +81,58 @@ function frameworkClientErrorHint(error: ValidationError): string {
   }
 }
 
+/**
+ * A database error that says something about the moment, not about a fault in the program:
+ * - lost: another request has just saved the same thing (P2002) or removed it (P2025);
+ * - busy: the transaction waited too long or was picked to end a deadlock. Nothing of it was saved.
+ */
+function databaseContention(error: unknown): 'lost' | 'busy' | null {
+  if (error instanceof Prisma.PrismaClientKnownRequestError) {
+    if (error.code === 'P2002' || error.code === 'P2025') return 'lost';
+    if (error.code === 'P2028' || error.code === 'P2034') return 'busy';
+  }
+  // Prisma has no code of its own for a deadlock outside an interactive transaction.
+  const fromDatabase =
+    error instanceof Prisma.PrismaClientKnownRequestError || error instanceof Prisma.PrismaClientUnknownRequestError;
+  return fromDatabase && /\b40P01\b/.test(error.message) ? 'busy' : null;
+}
+
+/** Postgres (22021, 22P05) and the Prisma engine cannot store a zero character or half of a character pair. */
+const UNSTORABLE_TEXT_ERROR = /[`"](22021|22P05)[`"]|\bhex escape\b/;
+
+/** JSON writes both kinds as an escape. A backslash the text itself holds is written twice. */
+const UNSTORABLE_TEXT = /(?<!\\)(?:\\\\)*\\u(?:0000|d[89a-f][0-9a-f]{2})/i;
+
+/**
+ * True for an error that only says that something in the request cannot be read: an escape in a
+ * cookie, a character the database cannot store, or an upload that is not complete. The same
+ * error over text that is not from the request, such as a courier's answer, is a failure of ours.
+ */
+function isUnreadableRequest(error: ValidationError, request: FastifyRequest): boolean {
+  if (error instanceof URIError) return true;
+  if (request.isMultipart?.()) {
+    return (
+      error.code === 'ERR_STREAM_PREMATURE_CLOSE' ||
+      /^Multipart: Boundary not found$|terminated early due to unexpected end of multipart data$/.test(error.message) ||
+      UNSTORABLE_TEXT_ERROR.test(error.message)
+    );
+  }
+  return (
+    UNSTORABLE_TEXT_ERROR.test(error.message) &&
+    UNSTORABLE_TEXT.test(JSON.stringify([request.params, request.query, request.body, request.cookies]))
+  );
+}
+
+/**
+ * The text of an unexpected error for the alert. Only the last line of a Prisma error: the lines
+ * before it print the whole query.
+ */
+function alertText(error: ValidationError): string {
+  return error instanceof Prisma.PrismaClientValidationError
+    ? `Prisma refused the query: ${error.message.trim().split('\n').at(-1) ?? ''}`
+    : error.message;
+}
+
 function normalizedValidationFields(validation: unknown): Array<{ field: string; rule: string; message: string }> {
   if (!Array.isArray(validation)) {
     return [];
@@ -107,9 +160,8 @@ export async function registerGlobalErrorHandler(fastify: FastifyInstance): Prom
     statusCode: number;
     request: FastifyRequest;
     component: string;
-    terminalFailure?: boolean;
   }): void => {
-    const routePath = typeof args.request.routeOptions.url === 'string' ? args.request.routeOptions.url : args.request.url;
+    const routePath = args.request.routeOptions.url ?? 'unknown route';
     void sendTechnicalFailureAlert({
       prisma: fastify.prisma,
       template: 'RouteHandlerFailure',
@@ -122,15 +174,21 @@ export async function registerGlobalErrorHandler(fastify: FastifyInstance): Prom
       route: routePath,
       method: args.request.method,
       statusCode: args.statusCode,
-      terminalFailure: args.terminalFailure ?? false
+      terminalFailure: false
     });
   };
+
+  let stopReadingAudience: (() => void) | undefined;
+  fastify.addHook('onReady', async () => {
+    stopReadingAudience = keepAlertAudienceKnown(fastify.prisma);
+  });
+  fastify.addHook('onClose', async () => stopReadingAudience?.());
 
   fastify.setErrorHandler(
     (error: ValidationError, request: FastifyRequest, reply: FastifyReply): void => {
       if (error instanceof AppError) {
         maybeTrackCheckoutFailure(request);
-        if (error.statusCode >= 500) {
+        if (error.statusCode >= 500 && !(error instanceof TrafficPausedError)) {
           dispatchTechnicalFailureAlert({
             errorMessage: error.message,
             statusCode: error.statusCode,
@@ -276,7 +334,8 @@ export async function registerGlobalErrorHandler(fastify: FastifyInstance): Prom
       // malformed body) carry a real 4xx statusCode. Honour it instead of masking as a
       // 500: nothing is broken server-side, so no technical-failure alert fires and the
       // caller gets an actionable status + safe message. The raw error is logged (warn).
-      const frameworkStatus = typeof error.statusCode === 'number' ? error.statusCode : 0;
+      const frameworkStatus =
+        typeof error.statusCode === 'number' ? error.statusCode : isUnreadableRequest(error, request) ? 400 : 0;
       if (frameworkStatus >= 400 && frameworkStatus < 500) {
         maybeTrackCheckoutFailure(request);
         fastify.log.warn(
@@ -303,6 +362,58 @@ export async function registerGlobalErrorHandler(fastify: FastifyInstance): Prom
         return;
       }
 
+      const contention = databaseContention(error);
+      if (contention) {
+        maybeTrackCheckoutFailure(request);
+        fastify.log.warn(
+          {
+            error: redactSensitiveData(sanitizeUnexpectedError(error)),
+            request: { id: request.id, method: request.method, url: request.url }
+          },
+          contention === 'lost' ? 'Request lost against another one that changed the same row' : 'Database too busy for this request'
+        );
+        if (contention === 'lost') {
+          reply.status(409).send({
+            success: false,
+            error: {
+              code: ERROR_CODES.CONFLICT,
+              message: 'This was changed or already saved at the same moment. Reload the page.',
+              statusCode: 409,
+              details: {
+                kind: 'business_rule',
+                hintKey: STATE_CONFLICT_HINT,
+                retryable: false,
+                remediation: 'Reload the page to see the latest state.'
+              }
+            }
+          });
+          return;
+        }
+        // Still reported: a transaction that cannot start can also mean that the database is away.
+        dispatchTechnicalFailureAlert({
+          errorMessage: error.message,
+          statusCode: 503,
+          request,
+          component: 'database-busy'
+        });
+        reply.status(503).send({
+          success: false,
+          error: {
+            code: ERROR_CODES.INTERNAL_ERROR,
+            message: 'Too many requests at the same moment. Please try again.',
+            statusCode: 503,
+            details: {
+              kind: 'transient',
+              hintKey: 'database_busy',
+              retryable: true,
+              retryAfterSeconds: 2,
+              remediation: 'Wait a moment, then send the same request again.'
+            }
+          }
+        });
+        return;
+      }
+
       maybeTrackCheckoutFailure(request);
       fastify.log.error(
         {
@@ -317,11 +428,10 @@ export async function registerGlobalErrorHandler(fastify: FastifyInstance): Prom
       );
 
       dispatchTechnicalFailureAlert({
-        errorMessage: error.message,
+        errorMessage: alertText(error),
         statusCode: 500,
         request,
-        component: 'unhandled-error-handler',
-        terminalFailure: true
+        component: 'unhandled-error-handler'
       });
 
       // Generic 500 body only — no internal classification fields (kind/hintKey) and no error

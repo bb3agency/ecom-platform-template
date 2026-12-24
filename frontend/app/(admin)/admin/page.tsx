@@ -7,6 +7,7 @@ import {
 } from "@/components/admin/AdminDateRangePicker";
 import { AdminPageHeader } from "@/components/admin/AdminPageHeader";
 import type { DateRange } from "@/components/admin/AdminDateRangePicker";
+import { AdminPermissionGate } from "@/components/auth/AdminPermissionGate";
 import { ConsolePage } from "@/components/ui/console";
 import {
   AdminActionQueuePanel,
@@ -52,7 +53,7 @@ export default function AdminDashboardPage() {
 
   return (
     <ConsolePage>
-      <AdminPageHeader title="Dashboard" range={range} onRangeChange={setRange} />
+      <AdminPageHeader title="Dashboard" range={range} onRangeChange={setRange} canExport={canExport} />
 
       <AdminActionQueuePanel />
 
@@ -60,13 +61,19 @@ export default function AdminDashboardPage() {
 
       <div className="grid min-w-0 grid-cols-1 gap-5 sm:gap-6 xl:grid-cols-3">
         <AdminSalesChartPanel from={range.from} to={range.to} className="xl:col-span-2" />
-        <AdminRecentOrdersPanel />
+        <AdminPermissionGate permission={ADMIN_PERMISSIONS.ordersRead}>
+          <AdminRecentOrdersPanel />
+        </AdminPermissionGate>
       </div>
 
       <div className="grid min-w-0 grid-cols-1 gap-5 sm:gap-6 lg:grid-cols-2 xl:grid-cols-3">
         <AdminTopProductsPanel from={range.from} to={range.to} />
-        <AdminSalesByCategoryPanel from={range.from} to={range.to} />
-        <AdminLowStockPanel className="lg:col-span-2 xl:col-span-1" />
+        <AdminPermissionGate permission={ADMIN_PERMISSIONS.analyticsRead}>
+          <AdminSalesByCategoryPanel from={range.from} to={range.to} />
+        </AdminPermissionGate>
+        <AdminPermissionGate permission={ADMIN_PERMISSIONS.inventoryRead}>
+          <AdminLowStockPanel className="lg:col-span-2 xl:col-span-1" />
+        </AdminPermissionGate>
       </div>
     </ConsolePage>
   );

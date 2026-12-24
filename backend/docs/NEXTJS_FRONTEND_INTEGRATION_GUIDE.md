@@ -27,7 +27,7 @@ Public, no auth. Returns only customer-safe fields:
 | `isCodEnabled` | DB `StoreSettings` | Show/hide COD at checkout |
 | `minOrderValuePaise` | DB `StoreSettings` | Block checkout below minimum (0 = none) |
 | `mobileOtpSignupEnabled` | DB `StoreSettings` | Show mobile OTP signup tab |
-| `couponsEnabled` | Backend `FEATURE_COUPONS_ENABLED` | Cart coupon UI, PDP promos |
+| `couponsEnabled` | DB `StoreSettings` (merchant toggle, Admin → Coupons) | Cart coupon UI, PDP promos |
 | `reviewsEnabled` | DB `StoreSettings` (merchant toggle, Admin → Settings) | PDP reviews, homepage testimonials |
 | `returnsEnabled` | DB `StoreSettings` (merchant toggle, Admin → Settings) | Show/hide the return-request CTA on delivered orders (server also enforces) |
 | `deliveryEnabled` | Ops delivery switch | `false`: prepaid only, hide every shipping line, pincode gate and tracking promise (absent, never "Free"). Backend also sends `isCodEnabled`/`returnsEnabled` as `false`. If config cannot be loaded, assume **`true`** |
@@ -313,7 +313,7 @@ For provider-facing retry/backoff boundaries (timeouts, retry eligibility, and n
 | OTP verify | `POST /api/v1/auth/verify-otp` | Returns `accessToken` + `user`; sets **refresh cookie**. 3 wrong codes on one phone in 15 min delete the live OTP and lock sends for that phone (`otp:verify-fails:<phone>`) — show "too many attempts, try again later" on `429` |
 | Email login | `POST /api/v1/auth/login` | |
 | Refresh | `POST /api/v1/auth/refresh` | Uses **cookie**, returns new access token |
-| Logout | `POST /api/v1/auth/logout` | Customer auth required |
+| Logout | `POST /api/v1/auth/logout` | Always clears the refresh cookie and returns `200`; also works after the access token has expired |
 
 **Frontend pattern (`TRD.md` §12 + §6.4):**
 
@@ -527,7 +527,7 @@ Paths below are **exact prefixes**; always use **`/api/v1`**.
 ### 5.1 Catalogue (`TRD.md` §7.4)
 
 - `GET /products` — query: `category`, `search`, `minPrice`, `maxPrice`, `tags`, `sort`, `inStock`, `page`, `limit` (`sort`: `price_asc`, `price_desc`, `newest`, `popularity`; default `inStock=true` when omitted)
-- `GET /products/:slug` — detail; reviews only when feature enabled
+- `GET /products/:slug` — detail with `rating` and `reviewCount` (0 while reviews are off); `reviews` is always empty, the reviews come from `GET /reviews/product/:slug`
 - `GET /products/categories`
 - `GET /products/categories/:slug/products`
 
@@ -546,7 +546,7 @@ Storefront rendering model (`TRD.md` §12.1): use ISR patterns (`generateStaticP
 - `GET /cart/delivery-rates?pincode=<6-digit>&paymentMode=PREPAID|COD` — authenticated cart + destination; **`paymentMode` defaults to `PREPAID`**; COD quotes may differ from prepaid. On error (`503`, `422`, etc.) show shipping unavailable — **never** display a false “Free” fallback. When the merchant has GST billing on, the response also carries optional `taxBreakup { gstBillingEnabled, isInterState, taxableAmountPaise, cgstPaise, sgstPaise, igstPaise }` — the GST **included** in the GST-inclusive goods total (items − discount; shipping is untaxed), classified intra/inter-state server-side from the store pickup pincode vs the delivery pincode. Render it as an informational "included in total" card (see `CheckoutForm`); never add it on top of the total, and treat absence as "don't show tax rows".
 - `GET /store/config` (public) — runtime storefront flags + COD/min order (see §1.2). No auth.
 
-### 5.4 Reviews (`§7.7`) — if `FEATURE_REVIEWS_ENABLED`
+### 5.4 Reviews (`§7.7`) — if `reviewsEnabled`
 
 - `GET /reviews/recent` (public, latest merchant-approved reviews for homepage testimonials; query `limit`, default 3, max 10). Returns only reviews with non-empty **trimmed** body on **active** products, ordered by `updatedAt` desc (approval time). Payload omits `userId`, `orderId`, `approved`; includes `productName` / `productSlug`.
 - `GET /reviews/product/:slug` (public, moderated list)
@@ -560,12 +560,12 @@ Storefront rendering model (`TRD.md` §12.1): use ISR patterns (`generateStaticP
 | PDP reviews | `ProductReviewsSection` → `lib/reviews-api.ts` | `GET /reviews/product/:slug` |
 | Shared formatters | `lib/review-display.ts` | Privacy-friendly names, dates, star clamp |
 
-When `FEATURE_REVIEWS_ENABLED=false`, `/reviews/recent` and `/reviews/product/:slug` return empty lists — hide testimonials and PDP review blocks (homepage section returns `null` automatically).
+When the merchant has reviews switched off (`reviewsEnabled: false`), `/reviews/recent` and `/reviews/product/:slug` return empty lists — hide testimonials and PDP review blocks (homepage section returns `null` automatically).
 
 ### 5.5 Orders & payments (`§7.8`)
 
 - `POST /orders` — COD only; single DB transaction; body must include `paymentMode: 'COD'`; re-validates shipping inside transaction; returns order in `CONFIRMED` state immediately. Re-prices cart lines against live variant prices: stale snapshot → cart re-priced + `409 PRICE_CHANGED` (backend-core 0.5.0)
-- `POST /payments/prepare-checkout` — PREPAID only; `{ addressId?, shippingAddress?, notes? }` → creates Redis checkout session + Razorpay order; returns `{ checkoutSessionId, razorpayOrderId, amount, currency }` (**no DB order created yet**). `409 PRICE_CHANGED` like `POST /orders`
+- `POST /payments/prepare-checkout` — PREPAID only; `{ addressId?, shippingAddress?, notes? }` → creates Redis checkout session + Razorpay order; returns `{ checkoutSessionId, razorpayOrderId, amount, currency, razorpayKeyId }` (**no DB order created yet**). `409 PRICE_CHANGED` like `POST /orders`
 - `POST /payments/confirm-prepaid` — PREPAID only; `{ checkoutSessionId, razorpayOrderId, razorpayPaymentId, razorpaySignature }` → verifies signature + creates the order; returns order; **idempotent**: a replay returns the order already created for that Razorpay order, whatever its status. **The order can come back `CANCELLED`** (coupon limit reached after payment → full refund queued) — see §6.3
 - `POST /payments/retry` — PREPAID only; retry for `PAYMENT_FAILED` orders (order must exist from old flow); returns `400 VALIDATION_ERROR` for COD orders. `initiate`/`retry` reuse the existing Razorpay order while the amount is unchanged (backend-core 0.5.0), so an open modal or second tab still matches
 - `GET /orders/:id` — **own orders only**; response includes `paymentMode` field; **filters out `PENDING_PAYMENT` and `PAYMENT_FAILED` orders on customer pages** (only CONFIRMED+ visible)
@@ -598,7 +598,7 @@ Invoice response contract notes:
 **Checkout integration:**
 
 - `POST /orders` accepts **`addressId`** (saved address owned by user) **or** inline **`shippingAddress`** snapshot (`anyOf` in schema).
-- Storefront: Settings saves addresses via `POST /users/me/addresses`; checkout selects a saved row → send `addressId`; optional “Save this address” on new entry creates address then orders with `addressId`.
+- Storefront: Settings saves addresses via `POST /users/me/addresses`; checkout fills the form from the selected saved row and always sends the address on screen as `shippingAddress`, so an edit or deletion elsewhere does not change where the order goes; optional “Save this address” on new entry creates the address too.
 - Do **not** send `line2: null` in JSON — omit the field when empty (`additionalProperties: false` on body schemas).
 
 UI should treat these as authenticated customer-only resources and apply the same refresh-retry policy as other protected routes.
@@ -626,9 +626,9 @@ Courier rate quotes and AWB bookings send the **real shipping box** dimensions, 
 
 ### 6.1 Razorpay (PREPAID) sequence — New flow (no DB order until payment succeeds)
 
-1. **`POST /payments/prepare-checkout`** with `addressId` or `shippingAddress` + optional `notes` → returns `{ checkoutSessionId, razorpayOrderId, amount, currency }`. **No order created yet — only Redis checkout session + Razorpay order.**
+1. **`POST /payments/prepare-checkout`** with `addressId` or `shippingAddress` + optional `notes` → returns `{ checkoutSessionId, razorpayOrderId, amount, currency, razorpayKeyId }`. **No order created yet — only Redis checkout session + Razorpay order.**
 2. Load **`https://checkout.razorpay.com/v1/checkout.js`** from Razorpay CDN (**not** bundled npm — `TRD.md` §12.1 PCI note).
-3. Open Razorpay Checkout modal with **`key` = `NEXT_PUBLIC_RAZORPAY_KEY_ID`** and **`order_id`** from step 1.
+3. Open Razorpay Checkout modal with **`key` = `razorpayKeyId`** from step 1 (`NEXT_PUBLIC_RAZORPAY_KEY_ID` only when it is missing) and **`order_id`** from step 1.
 4. **On payment success** (Razorpay callback) → **`POST /payments/confirm-prepaid`** with `{ checkoutSessionId, razorpayOrderId, razorpayPaymentId, razorpaySignature }`. Run it through `confirmWithRetry` (`lib/checkout-submit.ts`): bounded backoff (1 s, 2.5 s) on retryable failures, **same payload + same idempotency key** on every attempt. Keep the pending confirmation when the modal closes.
 5. Backend verifies Razorpay signature + creates the order (payment marked `CAPTURED`, cart cleared, coupon finalized, `process-order-update` outbox row for inventory/notifications/invoice). Normally `CONFIRMED`; `CANCELLED` + refund queued if the coupon limit was reached after payment.
 6. Redirect with **`buildCheckoutOutcomeUrl(order)`** (`lib/checkout-outcome.ts`) → `/checkout/success?orderId={orderId}`, plus `&outcome=not-completed` when the order is `CANCELLED`/`REFUNDED`. Never hardcode the success URL.
@@ -663,8 +663,8 @@ These live in core files (`lib/**`, `components/checkout/**`, `app/(storefront)/
 | Concern | Rule | Where |
 | --- | --- | --- |
 | Customer API calls | Every customer call goes through `storefrontApiClient`: 401 → single-flight refresh → one retry with the **same** idempotency key; session cleared if refresh fails | `lib/storefront-api-client.ts`, wired in `stores/auth.ts` |
-| Idempotency keys | Keys are kept per request fingerprint (`buildCheckoutFingerprint` = payment mode + payload, **not** the local cart). An identical retry after a retryable failure (timeout, network, 5xx/503, 409 `CONFLICT` with `details.hintKey: "request_in_progress"`) reuses the keys, so a timed-out COD order replays instead of failing with "Cart is empty". Any other 4xx, including every other `CONFLICT`, is a refusal; the next submit gets new keys (a 429/401 after an unknown outcome keeps them). See `ROUTE_SURFACE_COMPLETE_REFERENCE.md` §Idempotency | `resolveSubmitAttemptKeys`, `settleSubmitAttemptKeys`, `isRetryableCheckoutError` in `lib/checkout-submit.ts` |
-| confirm-prepaid retry | `confirmWithRetry` retries with backoff (1 s, 2.5 s) using the same payload + key. A captured payment whose confirm call failed is no longer dropped | `lib/checkout-submit.ts` |
+| Idempotency keys | Keys are kept per request fingerprint (`buildCheckoutFingerprint` = payment mode + payload, plus the coupon and cart total for PREPAID; for COD **not** the local cart). An identical retry after a retryable failure (timeout, network, 5xx/503, 409 `CONFLICT` with `details.hintKey: "request_in_progress"`) reuses the keys, so a timed-out COD order replays instead of failing with "Cart is empty". Only the prepare-checkout key ages out, after 25 minutes, because its checkout can be paid for 30. Any other 4xx, including every other `CONFLICT`, is a refusal; the next submit gets new keys (a 429/401 after an unknown outcome keeps them). See `ROUTE_SURFACE_COMPLETE_REFERENCE.md` §Idempotency | `resolveSubmitAttemptKeys`, `settleSubmitAttemptKeys`, `isRetryableCheckoutError` in `lib/checkout-submit.ts` |
+| confirm-prepaid retry | `confirmWithRetry` retries with backoff (1 s, 2.5 s) using the same payload + key. A captured payment whose confirm call failed is no longer dropped: it is kept in `sessionStorage` per customer, so checkout offers to confirm it after a reload, until it succeeds or the backend refuses it | `lib/checkout-submit.ts`, `lib/pending-payment.ts` |
 | `PRICE_CHANGED` (409) | `isPriceChangedError` / `getPriceChangedItems`; `refreshAfterPriceChange` reloads cart + delivery quote (never throws) so the new total shows before the customer pays | `lib/checkout-submit.ts`, `components/checkout/CheckoutForm.tsx` |
 | Cancelled-after-payment order | `confirm-prepaid` can return `CANCELLED`, and a `CONFIRMED` prepaid order can be cancelled shortly after if post-capture stock deduction fails. `resolveCheckoutOutcome` returns `placed` / `not-completed` / `pending`; for `not-completed` the success page says the payment was received, the order could not be completed and a full refund has started (5–7 working days, `getNotCompletedCopy`). `shouldTrackPurchase` fires PURCHASE only for `placed`. Never show "Order placed" for a `CANCELLED`/`REFUNDED` order | `lib/checkout-outcome.ts`, `app/(storefront)/checkout/success/page.tsx` |
 | Refund status on order page | `<OrderRefundNotice order={order} />` renders "Refund on its way" / "Refund complete" for cancelled or refunded prepaid orders, nothing otherwise. **Theme action per client:** mount it under the header in `app/(account)/orders/[id]/page.tsx` (theme file, not synced, so core sync will not add it) | `components/account/OrderRefundNotice.tsx`, `getOrderRefundNotice` in `lib/checkout-outcome.ts` |
@@ -685,7 +685,7 @@ Never call `.map()` / `.filter()` on a raw API response without confirming it is
 | Area | Helper / pattern | Location |
 | --- | --- | --- |
 | Admin lists | `getPaginatedItems`, `readPaginatedItems`, `coercePaginatedResponse`, `ensureArray` | `frontend/lib/admin-api.ts` |
-| Admin list hook | `useAdminList` owns URL-synced filters + page (page resets to 1 inside the filter setter), last-request-wins loading, loading/empty/error state and refetch; results normalised via `coercePaginatedResponse`. Used by orders, customers, products, categories, coupons, reviews and payments. New admin lists must use it | `frontend/hooks/use-admin-list.ts` (rules + tests: `frontend/lib/admin-list.ts`) |
+| Admin list hook | `useAdminList` owns filters + page that follow the address, also when a link to the open list is clicked (page resets to 1 inside the filter setter), last-request-wins loading, loading/empty/error state and refetch; results normalised via `coercePaginatedResponse`. Used by orders, customers, products, categories, coupons, reviews and payments. New admin lists must use it | `frontend/hooks/use-admin-list.ts` (rules + tests: `frontend/lib/admin-list.ts`) |
 | Storefront PLP/search | `mapProductListResponse` accepts array or `{ items }` | `frontend/lib/product-adapters.ts` |
 | Account addresses/orders | `unwrapItems()` in `getMyAddresses` / `getMyOrders` | `frontend/lib/users-api.ts` |
 
@@ -694,7 +694,9 @@ Never call `.map()` / `.filter()` on a raw API response without confirming it is
 | Concern | Rule | Where |
 | --- | --- | --- |
 | Date ranges | `toIsoDateRange(date, endOfDay)` turns a `YYYY-MM-DD` picker value into the **local** day boundary (`00:00:00.000` / `23:59:59.999` local) as ISO. Every admin from/to filter and export uses it; do not build `T00:00:00Z` strings (UTC midnight shifted IST ranges by 5.5 h) | `frontend/lib/admin-api.ts` |
-| List pages | `useAdminList({ filters, fetchPage, refreshScopes, resetKey?, pageParam? })`: URL-synced filters + `page` (`replaceState`, defaults dropped; `param: false` keeps free-text search local), page reset inside the filter setter and when `resetKey` (e.g. the page date range) changes, `status` = `loading \| error \| empty \| ready`, `reload()`, `notifyAdminDataChanged` refresh. URL params added in 0.5.0: `page`; categories/customers `status`; coupons `status`, `type`; reviews `rating`. `use-admin-list-resource.ts` was removed | `hooks/use-admin-list.ts`, `lib/admin-list.ts` |
+| List pages | `useAdminList({ filters, fetchPage, refreshScopes, pageParam? })`: filters + `page` come from `useSearchParams()` (never `window.location` during render: it still holds the previous page's address) and are written with `replaceState(null, …)`, defaults dropped; `param: false` keeps a filter local. Page reset inside the filter setter; a page that has become empty gives way to the last one with rows (the address is not rewritten for that, and a list never writes to the address of another page); `status` = `loading \| error \| empty \| ready`, `reload()`, `notifyAdminDataChanged` refresh. URL params added in 0.5.0: `page`; categories/customers `status`; coupons `status`, `type`; reviews `rating`. `use-admin-list-resource.ts` was removed | `hooks/use-admin-list.ts`, `lib/admin-list.ts` |
+| Date range in the address | List pages keep their range with `useAdminDateRange(defaultRange)`: `?range=all` or `?range=2026-12-01..2026-12-23`. A new range drops `page` in the same write, so Back and refresh return to the same rows | `hooks/use-admin-date-range.ts` |
+| Search box | `?search=` on orders, products and customers. `useListSearchBox` writes it after a typing pause, not per keystroke, and the box follows a link or Back | `hooks/use-list-search-box.ts` |
 | Not yet on `useAdminList` | returns, shipments, inventory (plus search and coupon analytics) use `useRequestSequence` directly. Move them to `useAdminList` when next touched | `components/admin/Admin{Returns,Shipments,Inventory}List.tsx` |
 | Stale responses | Any loader outside `useAdminList` takes a ticket with `begin()` and writes state only while `isLatest(ticket)` (last request wins) | `lib/request-sequence.ts`, `hooks/use-request-sequence.ts` |
 | Double-submit | Wrap admin mutations in `createMutationGate().run(key, task)`: synchronous single-flight, a second click resolves `{ ok: false, reason: "busy" }` without calling the API. A React `busy` state alone lets two same-tick clicks through | `lib/mutation-gate.ts` (used by `AdminCustomerDetailPanel`) |
@@ -732,6 +734,7 @@ Public `GET /products` and PDP require **`isActive: true`** and at least one **a
 | Date range | `AdminDateRangePicker.tsx` — presets (Today, 7d, 30d, 90d), custom range, `prevRange` / `trendPeriodLabel` for KPI comparison copy |
 | Env (backend) | **Ops UI** → Product Media (`MEDIA_STORAGE_PROVIDER`, `R2_*`) — not bootstrap `.env` |
 | Env (frontend) | `NEXT_PUBLIC_IMAGE_CDN_URL` — must match `R2_PUBLIC_BASE_URL` |
+| Picture hosts | `next/image` resizes pictures of the CDN host and of the shop itself; give a picture of any other host the `unoptimized` prop. Without an `https://` CDN setting every https host is accepted. A picture of more than 64 megapixels is sent as it is (`frontend/next.config.ts`) |
 | Preflight | `npm run verify:r2-media` + `/health/ready` missing-keys |
 
 **Cloudflare setup:** Create R2 bucket, API token (Object Read & Write), bind custom domain (e.g. `cdn.shop.example.com`) to the bucket. Set `R2_PUBLIC_BASE_URL` to that hostname. Cache aggressively at the edge; do not cache admin upload routes.
@@ -742,15 +745,13 @@ Public `GET /products` and PDP require **`isActive: true`** and at least one **a
 
 Backend bootstrap toggles (`ECOM_MASTER.md` §12.2, `.env.example`):
 
-- `FEATURE_COUPONS_ENABLED`
-- `FEATURE_REVIEWS_ENABLED`
 - `FEATURE_WISHLIST_ENABLED`
 - `FEATURE_GST_INVOICING_ENABLED` — backend PDF invoice generation
 - `FEATURE_RESPONSE_ENVELOPE_ENABLED` — when `true`, all success JSON is wrapped in `{ success, data, meta? }`
 
 **Storefront + admin GST visibility (runtime — preferred):**
 
-Fetch **`GET /api/v1/store/config`** (§1.2). Fields `couponsEnabled`, `wishlistEnabled`, `gstInvoicingEnabled` mirror the backend `FEATURE_*` flags. `isCodEnabled`, `minOrderValuePaise`, `reviewsEnabled` and `returnsEnabled` come from DB `StoreSettings` (merchant toggles).
+Fetch **`GET /api/v1/store/config`** (§1.2). Fields `wishlistEnabled`, `gstInvoicingEnabled` mirror the backend `FEATURE_*` flags. `isCodEnabled`, `minOrderValuePaise`, `couponsEnabled`, `reviewsEnabled` and `returnsEnabled` come from DB `StoreSettings` (merchant toggles).
 
 **Legacy build-time keys (`frontend/.env.example`):** `NEXT_PUBLIC_FEATURE_*` — not authoritative in this repo; kept for backward compatibility only.
 
@@ -824,7 +825,7 @@ Prefix all paths with **`/api/v1/admin`**. All require **ADMIN JWT** + permissio
 | --- | --- | --- |
 | **Coupons** | `GET/POST .../coupons`, `PATCH .../coupons/:id`, `PATCH .../coupons/:id/status`, `DELETE .../coupons/:id`, `POST .../coupons/:id/restore`, `GET .../coupons/:id/audit` | Full promo lifecycle including soft-delete + restore. **`DELETE` and `restore` must not send a JSON body** — empty-body Fastify schemas previously caused false `VALIDATION_ERROR`. List usage column: compact `used / limit` via `formatCouponUsageLabel()`. Hard delete is never allowed. Audit log per coupon with tamper-evident chain. Write mutations enforce per-admin rate limits — surface `RATE_LIMIT_EXCEEDED` (429) to operator. Respect **`BUY_X_GET_Y`** rejection until v2.2. |
 | **Coupon analytics** | `GET .../coupons/analytics` | Redemption count + total discount totals |
-| **Reviews** | `GET .../reviews`, `PATCH .../reviews/:id/moderate` | Moderation queue (`productName`, `productSlug`) when **`FEATURE_REVIEWS_ENABLED`** |
+| **Reviews** | `GET .../reviews`, `PATCH .../reviews/:id/moderate` | Moderation queue (`productName`, `productSlug`) when the merchant has reviews switched on |
 | **Shipping settings** | `GET/PATCH .../settings/shipping` | Pickup pincode + MOV |
 | **Store profile** | `GET/PATCH .../settings/store` | Identity, GSTIN, FSSAI, branding inputs supported by API |
 | **Notification toggles** | `GET/PATCH .../settings/notifications` | Channel on/off |
@@ -933,7 +934,7 @@ The storefront uses a distinct bootstrap path from the admin. `useSessionBootstr
 
 | Invariant | Rule |
 |-----------|------|
-| **Token expiry detection** | MUST check `isAccessTokenUsable(accessToken)`, NOT just `!!accessToken`. A non-null but expired token must trigger a refresh, not be accepted as "authenticated". |
+| **Token expiry detection** | MUST check `user && isAccessTokenUsable(accessToken)`, NOT just `!!accessToken`. An expired token, or a token without a loaded user (the refresh cookie now belongs to another account, after a sign-in in another tab), must trigger a refresh, not be accepted as "authenticated". |
 | **`storefrontSessionStatus`** | Zustand field: `"checking" \| "authenticated" \| "guest"`. Starts as `"checking"`. Set to `"authenticated"` only after a valid + usable token is confirmed. Set to `"guest"` after refresh fails. |
 | **Multi-tab behaviour** | A new tab starts with no Zustand state (memory-only), so `accessToken = null`. Bootstrap runs, finds the valid refresh cookie, gets a new token, and calls `setSession()`. Do NOT expose "Please sign in" to the user during this window — it causes premature redirects to `/login` even though they are authenticated in Session 1. |
 | **Session status gating in UI** | Any component that shows "Please sign in" or redirects to login MUST check `storefrontSessionStatus === "checking"` first and render a skeleton instead, not the login prompt. |
@@ -943,10 +944,10 @@ The storefront uses a distinct bootstrap path from the admin. `useSessionBootstr
 import { isAccessTokenUsable } from "@/lib/jwt-utils";
 
 async function runStorefrontSessionBootstrap() {
-  const { accessToken, ... } = useAuthStore.getState();
+  const { accessToken, user, ... } = useAuthStore.getState();
 
-  // CRITICAL: expired tokens must not short-circuit the bootstrap
-  if (accessToken && isAccessTokenUsable(accessToken)) {
+  // CRITICAL: expired tokens, or tokens without a profile, must not short-circuit the bootstrap
+  if (accessToken && user && isAccessTokenUsable(accessToken)) {
     setStorefrontSessionStatus("authenticated");
     return;
   }
@@ -959,7 +960,7 @@ async function runStorefrontSessionBootstrap() {
 }
 
 // In useEffect deps:
-if (accessToken && isAccessTokenUsable(accessToken)) {
+if (accessToken && user && isAccessTokenUsable(accessToken)) {
   setStorefrontSessionStatus("authenticated");
   return;
 }
@@ -1022,17 +1023,16 @@ This pattern applies to **all** authenticated client-component fetches: addresse
    → logoutLocalSession() — resets restore guards + clears store
    → clearSession() — memory only; used after failed restore without unblocking guards
 
-4. Session expiry warning (AdminSessionWarning):
-   - Shows when accessToken is within 2 minutes of expiry
-   - "Extend session" button: calls refreshAccessToken(), updates store via setAccessToken()
-   - "Sign in again" button: logoutLocalSession() + redirect to /admin/login
+4. Access token expiry (every 15 minutes) needs no warning:
+   - The next request renews the token by itself (useAuthenticatedApi / useFileDownloader)
+   - The admin is warned before a real sign-out by the idle window (5.)
 
 5. Idle timeout (AdminIdleTimeoutModal inside AdminConsoleShell):
-   - Warning fires after 25 minutes of no user activity
+   - Warning fires after 25 minutes of no user activity in any admin tab
    - Modal shows 5:00 countdown, decrements every second
    - "Stay signed in": calls refreshAccessToken(), dismisses modal
    - "Sign out now": logoutLocalSession() + redirect
-   - Auto-logout when countdown reaches 0
+   - Auto-logout when countdown reaches 0, unless another tab was used meanwhile
    - Any user activity (mouse/keyboard/touch/scroll) while warning is showing: dismiss modal
    - Hook disabled when accessToken is null (no-op for unauthenticated state)
 

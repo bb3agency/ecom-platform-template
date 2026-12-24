@@ -38,6 +38,7 @@ describe('CartService analytics producer', () => {
             ]
           })
         },
+        $queryRaw: vi.fn().mockResolvedValue([]),
         productVariant: {
           findFirst: vi.fn().mockResolvedValue({
             id: 'variant_1',
@@ -46,6 +47,7 @@ describe('CartService analytics producer', () => {
           })
         },
         cartItem: {
+          findMany: vi.fn().mockResolvedValue([]),
           findFirst: vi.fn().mockResolvedValue(null),
           create: vi.fn().mockResolvedValue(undefined)
         }
@@ -109,8 +111,10 @@ describe('CartService analytics producer', () => {
             variantId: 'variant_1',
             quantity: 2
           }),
-          delete: vi.fn().mockResolvedValue(undefined)
-        }
+          findMany: vi.fn().mockResolvedValue([]),
+          deleteMany: vi.fn().mockResolvedValue({ count: 1 })
+        },
+        $queryRaw: vi.fn().mockResolvedValue([])
       },
       queues: {
         analytics: {

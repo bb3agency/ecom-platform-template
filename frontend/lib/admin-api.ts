@@ -201,6 +201,8 @@ export interface AdminBoardOrderItem {
 
 export interface AdminOrderBoard {
   columns: Record<OrderBoardColumnKey, AdminBoardOrderItem[]>;
+  /** Every order in the status; a column carries at most 100. Absent on older backends. */
+  totals?: Partial<Record<OrderBoardColumnKey, number>>;
 }
 
 export const ORDER_BOARD_COLUMNS: OrderBoardColumnKey[] = [
@@ -516,6 +518,15 @@ export function isValidProductHsnCode(value: string): boolean {
   return PRODUCT_HSN_PATTERN.test(value.trim());
 }
 
+/** GST slabs that a rate stored as a fraction (0.18) can stand for, as the backend reads it (product-tax-fields.ts). */
+const GST_SLABS_STORED_AS_FRACTION = new Set([3, 5, 12, 18, 28, 40]);
+
+/** The GST percentage to show for a stored rate: 0.18 is 18, while 0.25 and 1.5 are real rates. */
+export function gstRateToPercent(rate: number): number {
+  const asFraction = Math.round(rate * 100);
+  return rate < 1 && GST_SLABS_STORED_AS_FRACTION.has(asFraction) ? asFraction : rate;
+}
+
 export function buildProductTaxAttributes(input: {
   gstInvoicingEnabled: boolean;
   gstRate: string;
@@ -541,10 +552,7 @@ export function buildProductTaxAttributes(input: {
   }
 
   if (hasGstRate) {
-    attributes.gstRate = Math.min(
-      100,
-      Math.max(0, Math.round(Number(input.gstRate))),
-    );
+    attributes.gstRate = Math.min(100, Math.max(0, Number(input.gstRate)));
   }
 
   return { attributes: attributes as AdminCreateProductInput["attributes"] };
@@ -689,7 +697,7 @@ export interface AdminCouponListItem {
   isActive: boolean;
   validFrom: string;
   validUntil: string | null;
-  status: "active" | "expired" | "paused" | "deleted";
+  status: "active" | "scheduled" | "expired" | "paused" | "deleted";
   applicableTo?: { productIds?: string[]; categoryIds?: string[] } | null;
   createdBy?: string | null;
   updatedBy?: string | null;
@@ -722,7 +730,8 @@ export interface AdminUpdateCouponInput {
   type?: "PERCENTAGE_OFF" | "FLAT_AMOUNT_OFF" | "FREE_SHIPPING";
   value?: number;
   minOrderPaise?: number;
-  maxUsesTotal?: number;
+  /** Null clears the limit. */
+  maxUsesTotal?: number | null;
   maxUsesPerUser?: number | null;
   validFrom?: string;
   validUntil?: string | null;
@@ -783,6 +792,7 @@ export interface AdminShipmentDetail {
 
 export interface AdminBulkInventoryResult {
   updated: number;
+  /** The SKU or variant ID of every row no variant was found for, as it was sent. */
   failed: string[];
   /** Groups every movement of this run; findable in each variant's history. */
   batchId: string;
@@ -868,6 +878,34 @@ export interface AdminInventoryListItem {
   lowStockThreshold: number;
   lowStockAlerted: boolean;
   variant: AdminInventoryVariant;
+}
+
+/** Body of PATCH /admin/inventory/:variantId. */
+export interface AdminInventoryUpdate {
+  quantity?: number;
+  /** The quantity the operator was looking at; the backend answers 409 when it has changed. */
+  expectedQuantity?: number;
+  lowStockThreshold?: number;
+  reason?: string;
+}
+
+/**
+ * Stock edit for one inventory row. The quantity is sent only when the operator changed it, so
+ * saving just the threshold can never overwrite stock that moved since the row was loaded.
+ */
+export function buildInventoryUpdate(input: {
+  loadedQuantity: number;
+  quantity?: number;
+  lowStockThreshold?: number;
+}): AdminInventoryUpdate {
+  return {
+    ...(input.quantity !== undefined && input.quantity !== input.loadedQuantity
+      ? { quantity: input.quantity, expectedQuantity: input.loadedQuantity }
+      : {}),
+    ...(input.lowStockThreshold !== undefined
+      ? { lowStockThreshold: input.lowStockThreshold }
+      : {}),
+  };
 }
 
 /** `?stock=` on GET /admin/inventory — reservation-aware, same rule as the dashboard tiles. */
@@ -1129,6 +1167,14 @@ export function toIsoDateRange(date: string, endOfDay = false): string {
   const local = new Date(endOfDay ? `${date}T23:59:59.999` : `${date}T00:00:00.000`);
   if (Number.isNaN(local.getTime())) return "";
   return local.toISOString();
+}
+
+/** An instant as Indian time for an export file: "2026-04-01 00:45". Blank stays blank. */
+export function toIndianDateTime(iso: string | null | undefined): string {
+  const time = iso ? Date.parse(iso) : Number.NaN;
+  if (Number.isNaN(time)) return "";
+  // India is UTC+05:30 all year.
+  return new Date(time + 330 * 60_000).toISOString().slice(0, 16).replace("T", " ");
 }
 
 export function buildOrdersExportQuery(params: {

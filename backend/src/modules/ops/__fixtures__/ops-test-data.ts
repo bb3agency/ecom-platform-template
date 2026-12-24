@@ -252,7 +252,7 @@ export const testDataFactory = {
    * Helper: Creates a mock Redis client for testing (can be replaced with real Redis in E2E).
    */
   createMockRedis: () => {
-    const store = new Map<string, any>();
+    const store = new Map<string, unknown>();
     return {
       set: vi.fn(async (key: string, value: unknown) => {
         store.set(key, value);

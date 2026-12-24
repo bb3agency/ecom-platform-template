@@ -6,6 +6,7 @@ import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 
 import { AuthService } from './auth.service';
+import { fakeCounterMulti } from '@common/redis/window-counter.fake';
 
 function createFastifyMock() {
   const redisTtl = vi.fn(async () => -1);
@@ -29,10 +30,17 @@ function createFastifyMock() {
         del: redisDel,
         set: redisSet,
         get: redisGet,
+        multi() {
+          return fakeCounterMulti(this);
+        },
         incr: redisIncr,
         expire: redisExpire
       },
       prisma: {
+        $queryRaw: async () => [],
+        async $transaction(run: (tx: unknown) => Promise<unknown>) {
+          return run(this);
+        },
         user: {
           findUnique: userFindUnique,
           update: userUpdate

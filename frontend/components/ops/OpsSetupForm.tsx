@@ -42,6 +42,7 @@ export function OpsSetupForm({ token }: OpsSetupFormProps) {
         ...(phone.trim() ? { phone: phone.trim() } : {}),
       });
       setExpiresAt(response.expiresAt);
+      setOtp("");
     } catch (err) {
       setError(getOpsSetupErrorMessage(err));
     } finally {
@@ -79,7 +80,7 @@ export function OpsSetupForm({ token }: OpsSetupFormProps) {
   }
 
   return (
-    <form onSubmit={otpSent ? onCompleteSetup : onSendOtp} className="flex min-w-0 flex-col gap-4" noValidate>
+    <form method="post" onSubmit={otpSent ? onCompleteSetup : onSendOtp} className="flex min-w-0 flex-col gap-4" noValidate>
       <fieldset disabled={otpSent} className="flex min-w-0 flex-col gap-4">
         <OpsField label="Full name" htmlFor="setup-name" error={nameError}>
           <Input
@@ -111,10 +112,10 @@ export function OpsSetupForm({ token }: OpsSetupFormProps) {
           htmlFor="setup-otp"
           hint={
             secondsLeft === 0 ? (
-              <span className="text-destructive">The invite link has expired. Ask for a new invite.</span>
+              <span className="text-destructive">This code has expired. Send a new one.</span>
             ) : (
               <>
-                We emailed a code to your invite address. Invite expires in{" "}
+                We emailed a code to your invite address. It expires in{" "}
                 <span className="tabular font-medium text-foreground">{formatClock(secondsLeft ?? 0)}</span>.
               </>
             )
@@ -137,9 +138,20 @@ export function OpsSetupForm({ token }: OpsSetupFormProps) {
       {error ? <Notice tone="danger">{error}</Notice> : null}
 
       {otpSent ? (
-        <Button type="submit" className="h-10 w-full" loading={isSubmitting} disabled={!isCompleteOtpCode(otp)}>
-          Activate account
-        </Button>
+        <>
+          <Button type="submit" className="h-10 w-full" loading={isSubmitting} disabled={!isCompleteOtpCode(otp)}>
+            Activate account
+          </Button>
+          <Button
+            type="button"
+            variant="link"
+            className="h-auto self-start px-0"
+            onClick={() => void onSendOtp()}
+            disabled={isSubmitting}
+          >
+            Send a new code
+          </Button>
+        </>
       ) : (
         <Button type="submit" className="h-10 w-full" loading={isSubmitting}>
           Email me a code

@@ -1,12 +1,15 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { consumeAdminInvite, sendAdminSetupOtp } from "@/lib/admin-setup-api";
-import { getApiErrorMessageWithHint } from "@/lib/error-messages";
+import { createCountdown } from "@/lib/countdown";
+import { getInviteSetupErrorMessage } from "@/lib/error-messages";
 import { isCompleteOtpCode, normalizeOtpCodeInput } from "@/lib/otp-code";
-import { getAdminOtpChannelConfig } from "@/lib/admin-auth-api";
+import { getServerClockOffsetMs } from "@/lib/server-clock";
 import { Eye, EyeOff, Loader2, CheckCircle2, Lock, User, Phone } from "lucide-react";
+
+const RESEND_COOLDOWN_SEC = 60;
 
 interface AdminSetupFormProps {
   token: string;
@@ -22,62 +25,35 @@ export function AdminSetupForm({ token }: AdminSetupFormProps) {
   const [expiresAt, setExpiresAt] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
-  const [otpChannel, setOtpChannel] = useState<"sms" | "whatsapp" | "email">("email");
-  const [loadingChannel, setLoadingChannel] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
   const [otpRemainingSec, setOtpRemainingSec] = useState(0);
+  /** Codes sent so far: each new one restarts the resend cooldown. */
+  const [codesSent, setCodesSent] = useState(0);
   const [resendCooldown, setResendCooldown] = useState(0);
 
+  // One timer per countdown, restarted when a new code is sent and stopped on unmount.
   useEffect(() => {
+    if (!expiresAt) return;
+    const countdown = createCountdown(setOtpRemainingSec);
+    const expiryMs = new Date(expiresAt).getTime();
+    countdown.start(expiryMs);
     let cancelled = false;
-    void getAdminOtpChannelConfig()
-      .then((response) => {
-        if (!cancelled) {
-          setOtpChannel(response.channel);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setOtpChannel("email");
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoadingChannel(false);
-        }
-      });
+    // Then line it up with the server clock, so a wrong device clock can't expire a fresh code.
+    void getServerClockOffsetMs().then((offsetMs) => {
+      if (!cancelled) countdown.start(expiryMs - offsetMs);
+    });
     return () => {
       cancelled = true;
+      countdown.stop();
     };
-  }, []);
+  }, [expiresAt]);
 
-  const startOtpCountdown = useCallback((expiryIso: string) => {
-    const expiryMs = new Date(expiryIso).getTime();
-    const remaining = Math.max(0, Math.ceil((expiryMs - Date.now()) / 1000));
-    setOtpRemainingSec(remaining);
-    const interval = window.setInterval(() => {
-      setOtpRemainingSec((prev) => {
-        if (prev <= 1) {
-          window.clearInterval(interval);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-  }, []);
-
-  const startResendCooldown = useCallback(() => {
-    setResendCooldown(60);
-    const interval = window.setInterval(() => {
-      setResendCooldown((prev) => {
-        if (prev <= 1) {
-          window.clearInterval(interval);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-  }, []);
+  useEffect(() => {
+    if (codesSent === 0) return;
+    const countdown = createCountdown(setResendCooldown);
+    countdown.start(Date.now() + RESEND_COOLDOWN_SEC * 1000);
+    return countdown.stop;
+  }, [codesSent]);
 
   async function requestOtp() {
     setError(null);
@@ -91,10 +67,9 @@ export function AdminSetupForm({ token }: AdminSetupFormProps) {
       });
       setStep("otp");
       setExpiresAt(response.expiresAt);
-      startOtpCountdown(response.expiresAt);
-      startResendCooldown();
+      setCodesSent((n) => n + 1);
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getInviteSetupErrorMessage(err));
     } finally {
       setIsLoading(false);
     }
@@ -112,10 +87,9 @@ export function AdminSetupForm({ token }: AdminSetupFormProps) {
         ...(phone.trim() ? { phone } : {}),
       });
       setExpiresAt(response.expiresAt);
-      startOtpCountdown(response.expiresAt);
-      startResendCooldown();
+      setCodesSent((n) => n + 1);
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getInviteSetupErrorMessage(err));
     } finally {
       setIsLoading(false);
     }
@@ -128,25 +102,21 @@ export function AdminSetupForm({ token }: AdminSetupFormProps) {
       await consumeAdminInvite({ token, otp: normalizeOtpCodeInput(otp) });
       router.replace("/admin/login");
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getInviteSetupErrorMessage(err));
     } finally {
       setIsLoading(false);
     }
   }
 
   const canSubmitDetails =
-    !loadingChannel &&
-    name.trim().length > 0 &&
-    password.trim().length >= 8 &&
-    (otpChannel === "email" || phone.trim().length > 0);
+    name.trim().length > 0 && password.trim().length >= 8;
 
   return (
     <section className="mx-auto grid w-full max-w-xl gap-5 rounded-xl border border-border bg-white p-6 shadow-sm">
       <div>
         <h1 className="font-heading text-2xl font-semibold text-primary">Admin setup</h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Complete your invite onboarding using OTP via{" "}
-          {otpChannel === "sms" ? "SMS" : otpChannel === "whatsapp" ? "WhatsApp" : "email"}.
+          Complete your invite onboarding using OTP via email.
         </p>
       </div>
 
@@ -202,14 +172,13 @@ export function AdminSetupForm({ token }: AdminSetupFormProps) {
           <label className="grid min-w-0 grid-cols-1 gap-1.5 text-sm font-medium text-primary">
             <span className="flex items-center gap-1.5">
               <Phone className="h-3.5 w-3.5 text-muted-foreground" />
-              Phone {otpChannel === "email" ? "(optional)" : "(required)"}
+              Phone (optional)
             </span>
             <input
               value={phone}
               onChange={(event) => setPhone(event.target.value)}
               placeholder="+91 98765 43210"
               className="h-11 rounded-lg border border-border bg-muted/30 px-3 text-sm text-primary placeholder:text-muted-foreground/60 focus:border-ring focus:outline-none"
-              required={otpChannel !== "email"}
             />
           </label>
 
@@ -263,8 +232,7 @@ export function AdminSetupForm({ token }: AdminSetupFormProps) {
       ) : (
         <div className="grid min-w-0 grid-cols-1 gap-4">
           <p className="text-sm text-muted-foreground">
-            Enter the 6-digit OTP sent to{" "}
-            {otpChannel === "email" ? "your email" : "your phone"}.
+            Enter the 6-digit OTP sent to your email.
             {otpRemainingSec > 0 ? (
               <span className="ml-1 text-warning">
                 Expires in {Math.floor(otpRemainingSec / 60)}:

@@ -67,8 +67,8 @@ Use these three tracker files when you need explicit phase-by-phase progress and
 5. Confirm **VPS slot availability**: which backend port (`3000+N`) and storefront port (`3100+N`) will be assigned. See `docs/CLIENT_VPS_SETUP_GUIDE.md` §3 (Port assignment).
 6. Confirm **`CLIENT_ID`** slug (e.g. `foodstore`, `fashionhub`) — must be unique across all clients on this VPS.
 7. Confirm **feature flags**: which optional modules the client needs active at launch. Record each flag and its value:
-   - `FEATURE_COUPONS_ENABLED` — enable only when the client plans to run promo/discount campaigns. When enabled, the full coupon admin (create/edit/pause/soft-delete/restore/audit) is available and counts against per-admin rate limits.
-   - `FEATURE_REVIEWS_ENABLED` — enable when the storefront review module is active.
+   - Coupons (Admin → Coupons, no `.env` key) — enable only when the client plans to run promo/discount campaigns. The coupon admin (create/edit/pause/soft-delete/restore/audit) counts against per-admin rate limits.
+   - Reviews (Admin → Settings, no `.env` key) — enable when the client wants product reviews.
    - `FEATURE_WISHLIST_ENABLED` — enable for higher-intent repeat-browse categories.
    - `FEATURE_GST_INVOICING_ENABLED` — always `true` for Indian clients.
 8. Record all of the above in a scoping note before touching any code or config.
@@ -103,7 +103,7 @@ Use these three tracker files when you need explicit phase-by-phase progress and
 
 2. **Shipping provider** (Delhivery or Shiprocket):
    - **Delhivery:** Obtain `DELHIVERY_API_KEY` from the Delhivery partner portal. Note `DELHIVERY_BASE_URL` (sandbox vs production). Create a webhook endpoint (`https://<domain>/api/v1/shipping/webhook`).
-   - **Shiprocket:** Obtain `SHIPROCKET_EMAIL` and `SHIPROCKET_PASSWORD`. Create a webhook endpoint. Note egress IPs for `SHIPROCKET_WEBHOOK_ALLOWLIST_CIDR`.
+   - **Shiprocket:** Obtain `SHIPROCKET_EMAIL` and `SHIPROCKET_PASSWORD`. Create a webhook endpoint. Note egress IPs for `SHIPPING_WEBHOOK_ALLOWLIST_CIDR`.
    - Reference: `docs/THIRD_PARTY_INTEGRATIONS_SETUP_AND_KEY_MANAGEMENT_GUIDE.md` §3 (Shipping).
 
 3. **SMS provider** (MSG91 or Fast2SMS):
@@ -178,8 +178,8 @@ Before Phase 5 sign-off and again during Phase 12 go-live validation, verify:
    - `OPS_COOKIE_SECRET=<32-char-hex>` — signs ops session cookies; bootstrap-only
    - `STOREFRONT_URL=https://<domain>`
    - `ADMIN_URL=https://<domain>/admin` (or subdomain)
-   - `ADMIN_ALERT_EMAIL=<ops email>` — fallback alert delivery
-   - `TURNSTILE_SECRET_KEY`, `AUDIT_ANCHOR_SECRET`, `IDEMPOTENCY_SCOPE_SECRET`, `REDIS_KEY_PEPPER`
+   - `ADMIN_ALERT_EMAIL=<ops email>` — gets the system alerts when no staff member can be reached
+   - `TURNSTILE_SECRET_KEY`, `AUDIT_ANCHOR_SECRET`, `IDEMPOTENCY_SCOPE_SECRET`
    - `RESEND_API_KEY`, `RESEND_FROM` — **Phase 1 only**, needed for `ops-newuser.mjs` invite email
    - Feature flags per Phase 0 scoping
 
@@ -818,7 +818,7 @@ git push origin main
    ```
 
    > **After this, all future deploys are fully automated.** Every `git push` to `main` triggers:
-   > CI gates → self-hosted runner → `vps-frontend-deploy.sh` → `npm run build` → `pm2 reload` (zero downtime). No SSH required.
+   > CI gates → self-hosted runner → `vps-frontend-deploy.sh` → `npm run build` → `pm2 reload` (a few seconds away). No SSH required.
 
    **GitHub repo setup (one-time):** Add to the client repo at Settings → Secrets and variables → Actions:
    | Type | Name | Value |
@@ -855,19 +855,19 @@ git push origin main
 1. **Razorpay webhook:**
    - Go to Razorpay Dashboard → Settings → Webhooks.
    - Update (or create) the webhook URL to: `https://<domain>/api/v1/payments/webhook`.
-   - Confirm active events: `payment.captured`, `payment.failed`, `refund.created`, `refund.failed`.
+   - Confirm active events: `payment.captured`, `payment.failed`, `refund.processed`, `refund.failed`.
    - Confirm `RAZORPAY_WEBHOOK_SECRET` in backend `.env` matches the webhook secret in dashboard.
 
 2. **Delhivery webhook:**
    - Go to Delhivery partner portal → Webhooks.
    - Register: `https://<domain>/api/v1/shipping/webhook`.
-   - Confirm `DELHIVERY_WEBHOOK_ALLOWLIST_CIDR` in backend `.env` includes Delhivery egress IPs.
+   - Confirm `SHIPPING_WEBHOOK_ALLOWLIST_CIDR` (Ops UI) includes Delhivery egress IPs.
 
 3. **Shiprocket webhook** (if used):
    - **CRITICAL:** Ensure an API User is active in Shiprocket (Settings → Additional Settings → API Users) before attempting to access the Webhooks page, otherwise the page will render blank.
    - Go to Shiprocket settings → Webhooks.
    - Register: `https://<domain>/api/v1/shipping/webhook`.
-   - Confirm `SHIPROCKET_WEBHOOK_ALLOWLIST_CIDR` in backend `.env` includes Shiprocket egress IPs.
+   - Confirm `SHIPPING_WEBHOOK_ALLOWLIST_CIDR` (Ops UI) includes Shiprocket egress IPs.
 
 4. **Verify webhook receipt:** After registration, use each provider's "send test webhook" feature or trigger a test event and confirm it arrives and is processed in backend logs.
 

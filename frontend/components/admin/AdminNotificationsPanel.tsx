@@ -55,6 +55,9 @@ export function AdminNotificationsPanel({ onClose }: AdminNotificationsPanelProp
   const [tab, setTab] = useState<Tab>("pending");
   const [pendingOrders, setPendingOrders] = useState<AdminOrderListItem[]>([]);
   const [issueOrders, setIssueOrders] = useState<AdminOrderListItem[]>([]);
+  // All matching orders, as the bell counts them; the lists above hold the first 8.
+  const [pendingCount, setPendingCount] = useState(0);
+  const [issuesCount, setIssuesCount] = useState(0);
   const [loadingPending, setLoadingPending] = useState(true);
   const [loadingIssues, setLoadingIssues] = useState(true);
   const [errorPending, setErrorPending] = useState(false);
@@ -80,8 +83,10 @@ export function AdminNotificationsPanel({ onClose }: AdminNotificationsPanelProp
       "/admin/orders?limit=8&status=CONFIRMED&deliveryEnabled=true",
     )
       .then((res) => {
-        if (!cancelled)
-          setPendingOrders(coercePaginatedResponse(res).items as AdminOrderListItem[]);
+        if (cancelled) return;
+        const list = coercePaginatedResponse(res);
+        setPendingOrders(list.items as AdminOrderListItem[]);
+        setPendingCount(list.meta.total);
       })
       .catch(() => { if (!cancelled) setErrorPending(true); })
       .finally(() => { if (!cancelled) setLoadingPending(false); });
@@ -96,16 +101,15 @@ export function AdminNotificationsPanel({ onClose }: AdminNotificationsPanelProp
       "/admin/orders?limit=8&status=PAYMENT_FAILED",
     )
       .then((res) => {
-        if (!cancelled)
-          setIssueOrders(coercePaginatedResponse(res).items as AdminOrderListItem[]);
+        if (cancelled) return;
+        const list = coercePaginatedResponse(res);
+        setIssueOrders(list.items as AdminOrderListItem[]);
+        setIssuesCount(list.meta.total);
       })
       .catch(() => { if (!cancelled) setErrorIssues(true); })
       .finally(() => { if (!cancelled) setLoadingIssues(false); });
     return () => { cancelled = true; };
   }, [api, refreshKey]);
-
-  const pendingCount = pendingOrders.length;
-  const issuesCount = issueOrders.length;
 
   const loading = tab === "pending" ? loadingPending : loadingIssues;
   const hasError = tab === "pending" ? errorPending : errorIssues;
@@ -151,7 +155,7 @@ export function AdminNotificationsPanel({ onClose }: AdminNotificationsPanelProp
           Pending Orders
           {pendingCount > 0 && (
             <span className="flex h-4 min-w-[16px] items-center justify-center rounded-full bg-warning px-1 text-xs font-bold text-white">
-              {pendingCount}
+              {pendingCount > 99 ? "99+" : pendingCount}
             </span>
           )}
         </button>
@@ -168,7 +172,7 @@ export function AdminNotificationsPanel({ onClose }: AdminNotificationsPanelProp
           Payment Issues
           {issuesCount > 0 && (
             <span className="flex h-4 min-w-[16px] items-center justify-center rounded-full bg-destructive px-1 text-xs font-bold text-white">
-              {issuesCount}
+              {issuesCount > 99 ? "99+" : issuesCount}
             </span>
           )}
         </button>
@@ -246,7 +250,7 @@ export function AdminNotificationsPanel({ onClose }: AdminNotificationsPanelProp
       {/* Footer */}
       <div className="border-t border-border/30 p-2">
         <Link
-          href={tab === "pending" ? "/admin/orders?status=CONFIRMED&deliveryEnabled=true" : "/admin/orders?status=PAYMENT_FAILED"}
+          href={tab === "pending" ? "/admin/orders?status=CONFIRMED&deliveryEnabled=true&range=all" : "/admin/orders?status=PAYMENT_FAILED&range=all"}
           onClick={onClose}
           className="flex w-full items-center justify-center rounded-lg py-2 text-xs font-medium text-muted-foreground hover:bg-muted/50 hover:text-foreground transition-colors"
         >

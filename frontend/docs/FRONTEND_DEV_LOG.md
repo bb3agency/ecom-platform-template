@@ -731,10 +731,10 @@ NEXT_PUBLIC_IMAGE_CDN_URL=https://cdn.raghavaorganics.com
 **Basic Information Card:**
 - **Product Name** + **SKU** side-by-side (`sm:grid-cols-2`). Labels use uppercase tracking-wider typography (`text-xs font-bold uppercase tracking-wider`).
 - **Short Description:** textarea → `metaDescription` (API max 500); live counter (`{shortDesc.length}/160` in UI).
-- **Description:** full textarea with a **styled rich-text toolbar mockup** containing Lucide icon buttons: Bold, Italic, Underline, Strikethrough, Align Left, Bullet List, Numbered List, Quote, Link, Image, Expand. Toolbar sits in a `bg-muted/20` bar above the textarea. Live character counter (`{description.length}/2000`).
+- **Description:** plain textarea (the toolbar mockup was removed: its buttons did nothing). Live character counter (`{description.length}/2000`).
 
 **Pricing & Inventory Card:**
-- **Price**, **Compare at Price** — Rupee inputs converted to paise for API. **Low Stock Threshold** sent on variant create (`lowStockThreshold`).
+- **Price**, **Compare at Price** — Rupee inputs converted to paise for API. **Low Stock Threshold** sent on variant create (`lowStockThreshold`) only when filled in; blank uses the store's default.
 - **Track Inventory** toggle (create flow UI only where applicable).
 
 **Price Conversion (Rupees ↔ Paise):**
@@ -819,7 +819,7 @@ NEXT_PUBLIC_IMAGE_CDN_URL=https://cdn.raghavaorganics.com
 | **Status** (Draft / Active) | `isActive` (`true` = Active, `false` = Draft) on `POST /admin/products` and `PATCH /admin/products/:id` |
 | **Short description** | `metaDescription` (max **500** chars in API; UI counter may still show `/160`) |
 | **Featured** toggle (Publish card) | `isFeatured` |
-| **Low stock threshold** (create flow) | `variants[].lowStockThreshold` on create payload |
+| **Low stock threshold** (create flow) | `variants[].lowStockThreshold` on create payload, only when filled in (blank = the store's default) |
 | **Variant table** | Added **Cmp. At (₹)** column; compare-at price in paise via variant PATCH/POST |
 
 **Removed (no backend model):** `costPrice`, `visibility`, `publishDate`.

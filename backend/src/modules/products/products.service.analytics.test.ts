@@ -11,47 +11,7 @@ function createRedisMock() {
   };
 }
 
-describe('ProductsService analytics producers', () => {
-  it('enqueues PAGE_VIEW event when listing products without search query', async () => {
-    const analyticsAdd = vi.fn().mockResolvedValue(undefined);
-    const redis = createRedisMock();
-    const fastify = {
-      prisma: {
-        $transaction: vi.fn().mockResolvedValue([[], 0]),
-        product: {
-          findMany: vi.fn(),
-          count: vi.fn()
-        }
-      },
-      queues: {
-        analytics: {
-          add: analyticsAdd
-        }
-      },
-      redis,
-      log: {
-        error: vi.fn()
-      }
-    } as unknown as FastifyInstance;
-
-    const service = new ProductsService(fastify);
-    await service.listProducts({ page: 1, limit: 20 });
-
-    expect(analyticsAdd).toHaveBeenCalledWith(
-      'record-event',
-      expect.objectContaining({
-        eventType: 'PAGE_VIEW',
-        sessionId: 'catalog:all',
-        payload: expect.objectContaining({
-          category: null
-        })
-      }),
-      expect.objectContaining({
-        jobId: expect.stringContaining('analytics-PAGE_VIEW-catalog-all-')
-      })
-    );
-  });
-
+describe('ProductsService public reads', () => {
   it('applies in-stock variant filter when listing products', async () => {
     const analyticsAdd = vi.fn().mockResolvedValue(undefined);
     const redis = createRedisMock();
@@ -110,8 +70,7 @@ describe('ProductsService analytics producers', () => {
     );
   });
 
-  it('enqueues SEARCH event when listProducts has search query', async () => {
-    const analyticsAdd = vi.fn().mockResolvedValue(undefined);
+  function listFastify(item: Record<string, unknown>) {
     const redis = createRedisMock();
     const product = {
       id: 'prod_1',
@@ -121,98 +80,48 @@ describe('ProductsService analytics producers', () => {
       tags: [],
       isFeatured: false,
       category: { id: 'cat_1', name: 'Dairy', slug: 'dairy' },
-      variants: []
+      variants: [],
+      ...item
     };
-    const findMany = vi.fn().mockResolvedValue([product]);
-    const count = vi.fn().mockResolvedValue(1);
+    const analyticsAdd = vi.fn().mockResolvedValue(undefined);
     const fastify = {
       prisma: {
         $transaction: vi.fn(async (ops: Array<Promise<unknown>>) => Promise.all(ops)),
-        product: {
-          findMany,
-          count
-        },
-        storeSettings: {
-          findUnique: vi.fn().mockResolvedValue({ reviewsEnabled: false })
-        },
-        cartReservation: {
-          groupBy: vi.fn().mockResolvedValue([])
-        }
+        product: { findMany: vi.fn().mockResolvedValue([product]), count: vi.fn().mockResolvedValue(1) },
+        storeSettings: { findUnique: vi.fn().mockResolvedValue({ reviewsEnabled: false }) },
+        cartReservation: { groupBy: vi.fn().mockResolvedValue([]) }
       },
-      queues: {
-        analytics: {
-          add: analyticsAdd
-        }
-      },
+      queues: { analytics: { add: analyticsAdd } },
       redis,
-      log: {
-        error: vi.fn()
-      }
+      log: { error: vi.fn() }
     } as unknown as FastifyInstance;
+    return { service: new ProductsService(fastify), redis, analyticsAdd };
+  }
 
-    const service = new ProductsService(fastify);
+  it('records no event for a list or a search: nobody reads them (P8-1)', async () => {
+    const { service, redis, analyticsAdd } = listFastify({});
+    const fresh = await service.listProducts({ page: 1, limit: 20 });
     await service.listProducts({ search: 'milk', page: 1, limit: 20 });
-
-    expect(analyticsAdd).toHaveBeenCalledWith(
-      'record-event',
-      expect.objectContaining({
-        eventType: 'SEARCH',
-        sessionId: 'search:milk',
-        payload: expect.objectContaining({
-          search: 'milk'
-        })
-      }),
-      expect.objectContaining({
-        jobId: expect.stringContaining('analytics-SEARCH-search-milk-')
-      })
-    );
+    redis.get.mockResolvedValue(JSON.stringify(fresh));
+    expect(await service.listProducts({ page: 1, limit: 20 })).toEqual(fresh);
+    expect(analyticsAdd).not.toHaveBeenCalled();
   });
 
-  it('enqueues PRODUCT_VIEW event when loading product by slug', async () => {
-    const analyticsAdd = vi.fn().mockResolvedValue(undefined);
-    const redis = createRedisMock();
-    const fastify = {
-      prisma: {
-        product: {
-          findFirst: vi.fn().mockResolvedValue({
-            id: 'prod_1',
-            slug: 'fresh-milk',
-            name: 'Fresh Milk',
-            category: { id: 'cat_1', name: 'Dairy', slug: 'dairy' },
-            variants: []
-          })
-        },
-        storeSettings: {
-          findUnique: vi.fn().mockResolvedValue({ reviewsEnabled: false })
-        }
-      },
-      queues: {
-        analytics: {
-          add: analyticsAdd
-        }
-      },
-      redis,
-      log: {
-        error: vi.fn()
-      }
-    } as unknown as FastifyInstance;
+  it('keeps a list for a minute, but not one above 120 kB or one with a price limit (P8-1)', async () => {
+    const usual = listFastify({});
+    await usual.service.listProducts({ page: 1, limit: 20 });
+    expect(usual.redis.set).toHaveBeenCalledWith(expect.stringMatching(/^products:list:/), expect.any(String), 'EX', 60);
 
-    const service = new ProductsService(fastify);
-    await service.getProductBySlug('fresh-milk');
+    // 50,000 letters of three bytes each: the size in Redis counts, not the number of letters.
+    const large = listFastify({ description: 'प'.repeat(50_000) });
+    await large.service.listProducts({ page: 1, limit: 20 });
+    expect(large.redis.set).not.toHaveBeenCalled();
 
-    expect(analyticsAdd).toHaveBeenCalledWith(
-      'record-event',
-      expect.objectContaining({
-        eventType: 'PRODUCT_VIEW',
-        sessionId: 'product:fresh-milk',
-        payload: expect.objectContaining({
-          productId: 'prod_1'
-        })
-      }),
-      expect.objectContaining({
-        jobId: expect.stringContaining('analytics-PRODUCT_VIEW-product-fresh-milk-')
-      })
-    );
+    for (const range of [{ minPrice: 0 }, { maxPrice: 500 }]) {
+      const priced = listFastify({});
+      await priced.service.listProducts({ page: 1, limit: 20, sort: 'newest', search: 'milk', ...range });
+      expect(priced.redis.set).not.toHaveBeenCalled();
+    }
   });
 
   it('fetches active variants with inventory included when fetching product by slug', async () => {

@@ -33,6 +33,11 @@ export type InvoicePdfPayload = {
     state: string;
     pincode: string;
   };
+  /**
+   * State name and GST state code the tax was computed for; the address keeps what the
+   * customer typed. Missing on invoices issued before it was stored.
+   */
+  placeOfSupply?: string;
   lineItems: InvoiceLineItem[];
   subtotalPaise: number;
   /** null = the order has no delivery layer, so the delivery row is left out. */
@@ -233,10 +238,11 @@ function formatPaise(paise: number): string {
   return `Rs ${(paise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+/** The date in India, whatever time zone the server runs in. */
 function formatIssuedDate(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+  return date.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' });
 }
 
 function metaLine(label: string, value: string) {
@@ -350,7 +356,7 @@ export async function renderInvoicePdfBuffer(payload: InvoicePdfPayload): Promis
           View,
           { style: styles.partyCol },
           createElement(Text, { style: styles.partyLabel }, 'Place of Supply'),
-          createElement(Text, { style: styles.partyDetail }, payload.buyer.state)
+          createElement(Text, { style: styles.partyDetail }, payload.placeOfSupply ?? payload.buyer.state)
         )
       ),
 
@@ -473,11 +479,15 @@ export async function renderInvoicePdfBuffer(payload: InvoicePdfPayload): Promis
                 ...deliveryTotalsRows(payload, true).map((row) => totalsRow(row.label, row.value))
               ]
             : [
-                totalsRow('Subtotal', formatPaise(payload.subtotalPaise)),
-                ...deliveryTotalsRows(payload, false).map((row) => totalsRow(row.label, row.value)),
+                // As in the GST layout: the rows are net of the discount, so is the subtotal.
                 ...(payload.discountPaise > 0
-                  ? [totalsRow('Discount', `- ${formatPaise(payload.discountPaise)}`)]
-                  : [])
+                  ? [totalsRow('Discount (applied to items)', `- ${formatPaise(payload.discountPaise)}`)]
+                  : []),
+                totalsRow(
+                  'Subtotal',
+                  formatPaise(payload.lineItems.reduce((sum, item) => sum + item.lineTotalPaise, 0))
+                ),
+                ...deliveryTotalsRows(payload, false).map((row) => totalsRow(row.label, row.value))
               ]),
           createElement(
             View,
@@ -505,7 +515,7 @@ export async function renderInvoicePdfBuffer(payload: InvoicePdfPayload): Promis
         createElement(
           Text,
           { style: styles.footerText },
-          'This is a computer-generated tax invoice and does not require a signature.'
+          `This is a computer-generated ${gstBilling ? 'tax invoice' : 'invoice'} and does not require a signature.`
         )
       )
     )

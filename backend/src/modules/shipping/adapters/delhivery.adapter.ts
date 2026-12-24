@@ -14,6 +14,7 @@ import {
 } from '@common/interfaces/shipping-provider.interface';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { bookingError, isRefusedHttpStatus } from '@common/shipping/courier-refusal';
 import { resolveDelhiveryStatus } from '@common/shipping/delhivery-status';
 import { resolveShippingHsnCode } from '@common/shipping/resolve-shipping-hsn';
 import {
@@ -22,6 +23,7 @@ import {
   payloadIndicatesExistingPickup
 } from '@common/shipping/pickup-detection';
 import { parseCourierTime } from '@common/shipping/courier-time';
+import { bucketKey } from '@common/time/business-day';
 import { normalizeIndianShippingPhone } from '@common/shipping/shiprocket-payload';
 
 type DelhiveryAdapterOptions = {
@@ -115,7 +117,7 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
         : 'Product';
     const totalQty =
       input.items && input.items.length > 0 ? input.items.reduce((s, i) => s + i.quantity, 0) : 1;
-    const orderDate = new Date().toISOString().slice(0, 10);
+    const orderDate = bucketKey(new Date(), 'day');
 
     // Delhivery payment_mode values: 'COD' or 'Pre-paid' (hyphenated — 'Prepaid' is rejected)
     const delhiveryPaymentMode = input.paymentMode === 'COD' ? 'COD' : 'Pre-paid';
@@ -189,11 +191,10 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
     const isSuccess = packageStatus === 'Success';
 
     if (!success || !isSuccess) {
-      const remarks = this.pickString(payload, [['packages', 0, 'remarks'], ['rmk']]);
-      throw new AppError(
-        ERROR_CODES.INTERNAL_ERROR,
+      const remarks = this.pickString(payload, [['packages', 0, 'remarks'], ['packages', 0, 'remarks', 0], ['rmk']]);
+      throw bookingError(
         `Delhivery shipment creation failed${remarks ? `: ${remarks}` : ''}`,
-        422
+        payload.success === false || (typeof packageStatus === 'string' && !isSuccess)
       );
     }
 
@@ -320,12 +321,14 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
           if (!detail || typeof detail !== 'object' || Array.isArray(detail)) continue;
           const d = detail as Record<string, unknown>;
 
+          // Title and text as the webhook has them, so one scan is not stored twice. The code
+          // ("X-DDD3FD") is shown only when the courier sends no words.
+          const scanLabel = this.pickString(d, [['Scan']]);
           const evtStatus =
-            typeof d.StatusCode === 'string' ? d.StatusCode :
-            typeof d.ScanType === 'string' ? d.ScanType : 'UNKNOWN';
-          const evtDescription =
-            typeof d.Scan === 'string' ? d.Scan :
-            typeof d.Instructions === 'string' && d.Instructions ? d.Instructions : evtStatus;
+            (scanLabel ? resolveDelhiveryStatus(scanLabel, this.pickString(d, [['ScanType']])) : null) ??
+            this.pickString(d, [['StatusCode'], ['ScanType']]) ??
+            'UNKNOWN';
+          const evtDescription = this.pickString(d, [['Instructions']]) ?? scanLabel ?? evtStatus;
           const evtLocation = typeof d.ScannedLocation === 'string' ? d.ScannedLocation : undefined;
           const evtOccurredRaw =
             typeof d.StatusDateTime === 'string' ? d.StatusDateTime :
@@ -640,7 +643,7 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
     if (payloadIndicatesExistingPickup(payload)) {
       const existingId =
         payload.pickup_id != null
-          ? String(payload.pickup_id)
+          ? String(payload.pickup_id as string | number)
           : this.extractPickupId(JSON.stringify(payload));
       // The slot of THAT pickup, when Delhivery names it; never the one we just asked for.
       const existingSlot = parsePickupSlot(JSON.stringify(payload));
@@ -654,7 +657,7 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
     }
 
     const pickupId =
-      payload.pickup_id != null ? String(payload.pickup_id) : null;
+      payload.pickup_id != null ? String(payload.pickup_id as string | number) : null;
 
     const scheduled = pickupId !== null || payload.success === true;
     return {
@@ -704,7 +707,7 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
 
     const esc = (value: unknown): string => {
       if (value === null || value === undefined) return '';
-      return String(value)
+      return String(value as string | number)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
@@ -874,10 +877,9 @@ export default class DelhiveryAdapter implements ShippingProviderAdapter {
           typeof parsed.error === 'string' ? parsed.error :
           typeof parsed.rmk === 'string' ? parsed.rmk :
           responseText.slice(0, 200);
-        throw new AppError(
-          ERROR_CODES.INTERNAL_ERROR,
+        throw bookingError(
           `Delhivery API error ${response.status}: ${detail}`,
-          422
+          isRefusedHttpStatus(response.status)
         );
       }
       return parsed;

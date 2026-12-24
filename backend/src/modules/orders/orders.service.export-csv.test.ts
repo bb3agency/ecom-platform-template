@@ -95,4 +95,25 @@ describe('OrdersService admin export csv', () => {
       code: 'VALIDATION_ERROR'
     });
   });
+
+  it('prints the order time in Indian time, so it falls on the day the store sold it', async () => {
+    const findMany = vi.fn().mockResolvedValue([
+      {
+        orderNumber: 'ORD-1',
+        status: 'CONFIRMED',
+        total: 100,
+        createdAt: new Date('2026-03-31T19:15:00.000Z'),
+        user: { firstName: 'Asha', lastName: '', email: null, phone: null },
+        payment: null
+      }
+    ]);
+    const service = new OrdersService({ prisma: { order: { findMany } } } as unknown as FastifyInstance);
+
+    const csv = await service.adminExportOrdersCsv({
+      from: '2026-03-31T18:30:00.000Z',
+      to: '2026-04-30T18:29:59.999Z'
+    });
+
+    expect(csv).toContain('"ORD-1","2026-04-01 00:45"');
+  });
 });

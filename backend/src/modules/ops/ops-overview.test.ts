@@ -1,8 +1,10 @@
 import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { encryptOpsConfigValue } from '@common/security/ops-config-crypto';
 import { listOpsConfigRuntimeOverlayKeys } from './ops-config-contract';
 import { computeRestartPendingKeys, summarizeOpsQueues, type OpsOverviewQueueLike } from './ops-overview';
+import { applyOpsConfigRuntimeOverlay } from './ops-config-runtime';
 import { OpsService } from './ops.service';
 
 function queue(name: string, counts: Record<string, number>, dlqJobs: Array<{ data?: unknown }> = []): OpsOverviewQueueLike {
@@ -35,6 +37,32 @@ describe('computeRestartPendingKeys', () => {
         {}
       )
     ).toEqual([]);
+  });
+
+  it('flags a cleared value until the process runs without it', () => {
+    const deployment = new Map([[overlayKey, 'from .env'], ['SMS_PROVIDER', undefined]]);
+    expect(computeRestartPendingKeys([], { [overlayKey]: 'saved', SMS_PROVIDER: 'msg91' }, deployment)).toEqual(
+      [overlayKey, 'SMS_PROVIDER'].sort()
+    );
+    // The same value stays in use after the restart.
+    expect(computeRestartPendingKeys([], { [overlayKey]: 'from .env', SMS_PROVIDER: '' }, deployment)).toEqual([]);
+  });
+
+  it('ops overview: saved, restarted, cleared again', async () => {
+    vi.stubEnv('OPS_DB_ENCRYPTION_KEY', 'test-overlay-key');
+    // Puts the variable back after the test; the overlay writes to process.env itself.
+    vi.stubEnv('RAZORPAY_KEY_ID', process.env.RAZORPAY_KEY_ID);
+    const saved = { domain: 'PAYMENTS', secretKey: 'RAZORPAY_KEY_ID', encryptedValue: encryptOpsConfigValue('rzp_saved'), keyVersion: 1, requiresRestart: true, updatedAt: new Date() };
+    await applyOpsConfigRuntimeOverlay({ opsConfigSecret: { findMany: async () => [saved] } });
+
+    const findMany = vi.fn(async () => [saved]);
+    const service = new OpsService({ prisma: { opsConfigSecret: { findMany } } } as unknown as FastifyInstance);
+    const pending = () =>
+      (service as unknown as { resolveRestartPendingConfigKeys(): Promise<string[]> }).resolveRestartPendingConfigKeys();
+    expect(await pending()).not.toContain('RAZORPAY_KEY_ID');
+    findMany.mockResolvedValue([]);
+    expect(await pending()).toContain('RAZORPAY_KEY_ID');
+    vi.unstubAllEnvs();
   });
 });
 
@@ -143,7 +171,7 @@ describe('OpsService.getOpsOverview / listAuditLogs', () => {
       activatedAt: null,
       reason: null
     });
-    return { service, auditFindMany, otpCount, auditCount };
+    return { service, auditFindMany, otpCount, auditCount, opsUserCount };
   }
 
   it('listAuditLogs returns the acting operator (or null) for each entry', async () => {
@@ -189,6 +217,13 @@ describe('OpsService.getOpsOverview / listAuditLogs', () => {
     expect(auditCount).toHaveBeenCalledWith({
       where: { actionStatus: 'FAILED', createdAt: { gte: expect.any(Date) } }
     });
+  });
+
+  it('counts operators without the audit placeholder', async () => {
+    const { service, opsUserCount } = harness();
+    await service.getOpsOverview('ops_1');
+    const email = { not: 'ops-system@local.internal' };
+    expect(opsUserCount.mock.calls).toEqual([[{ where: { email } }], [{ where: { email, isActive: true } }]]);
   });
 
   it('does not write an audit entry (read-only landing data)', async () => {

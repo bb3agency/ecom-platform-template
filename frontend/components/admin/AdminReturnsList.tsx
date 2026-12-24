@@ -12,17 +12,19 @@ import {
   Clock,
   ChevronRight,
   RotateCcw,
-  AlertCircle,
 } from "lucide-react";
 import { AdminPagination } from "@/components/admin/AdminPagination";
 import {
   buildAdminQuery,
+  coercePaginatedResponse,
   normalizePagination,
   type AdminReturnRequestListItem,
   readPaginatedItems,
   type FlatPaginatedResponse,
 } from "@/lib/admin-api";
+import { pageToReturnTo } from "@/lib/admin-list";
 import { Badge } from "@/components/ui/badge";
+import { AdminLoadError } from "@/components/admin/ui/admin-ui";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatAdminDate } from "@/lib/admin-format";
@@ -92,19 +94,17 @@ function StatusBadge({ status }: { status: string }) {
 
 // ── KPI summary strip ────────────────────────────────────────────────────────
 
+/** Statuses shown in the strip; "" is every return. */
+const KPI_STATUSES = ["", "REQUESTED", "APPROVED", "REJECTED", "REFUNDED"] as const;
+
 interface KpiStripProps {
-  items: AdminReturnRequestListItem[];
-  total: number;
+  /** Number of returns per status, across all pages. */
+  counts: Record<string, number>;
 }
 
-function KpiStrip({ items, total }: KpiStripProps) {
-  const counts = items.reduce<Record<string, number>>((acc, r) => {
-    acc[r.status] = (acc[r.status] ?? 0) + 1;
-    return acc;
-  }, {});
-
+function KpiStrip({ counts }: KpiStripProps) {
   const kpis = [
-    { label: "Total", value: total, color: "text-foreground" },
+    { label: "Total", value: counts[""] ?? 0, color: "text-foreground" },
     { label: "Requested", value: counts["REQUESTED"] ?? 0, color: "text-warning" },
     { label: "Approved", value: counts["APPROVED"] ?? 0, color: "text-info" },
     { label: "Rejected", value: counts["REJECTED"] ?? 0, color: "text-destructive" },
@@ -184,7 +184,9 @@ export function AdminReturnsList() {
           })}`,
         );
         if (!listRequests.isLatest(ticket)) return;
-        setData(response);
+        const back = pageToReturnTo(page, coercePaginatedResponse(response));
+        if (back === null) setData(response);
+        else setPage(back);
       } catch (err) {
         if (!listRequests.isLatest(ticket)) return;
         setError(getApiErrorMessage(err));
@@ -202,9 +204,26 @@ export function AdminReturnsList() {
   useEffect(() => { void load(); }, [load]);
   useEffect(() => { setPage(1); }, [statusFilter]);
 
+  const [counts, setCounts] = useState<Record<string, number> | null>(null);
+  const loadCounts = useCallback(async () => {
+    try {
+      const entries = await Promise.all(
+        KPI_STATUSES.map(async (status) => {
+          const response = await api<FlatPaginatedResponse<AdminReturnRequestListItem>>(
+            `/admin/return-requests${buildAdminQuery({ page: 1, limit: 1, status: status || undefined })}`,
+          );
+          return [status, normalizePagination(response).total] as const;
+        }),
+      );
+      setCounts(Object.fromEntries(entries));
+    } catch {
+      setCounts(null); // The list below still works without the counts.
+    }
+  }, [api]);
+  useEffect(() => { void loadCounts(); }, [loadCounts]);
+
   const items = readPaginatedItems(data);
   const meta = data ? normalizePagination(data) : null;
-  const total = meta?.total ?? 0;
 
   return (
     <div className="flex flex-col gap-4 sm:gap-6">
@@ -218,7 +237,10 @@ export function AdminReturnsList() {
         </div>
         <button
           type="button"
-          onClick={() => void load(true)}
+          onClick={() => {
+            void load(true);
+            void loadCounts();
+          }}
           disabled={loading || refreshing}
           className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-border bg-card text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50 sm:h-9 sm:w-9"
           aria-label="Refresh"
@@ -227,10 +249,8 @@ export function AdminReturnsList() {
         </button>
       </div>
 
-      {/* KPI strip (only when data loaded) */}
-      {data && !loading && (
-        <KpiStrip items={items} total={total} />
-      )}
+      {/* KPI strip (only when loaded) */}
+      {counts && <KpiStrip counts={counts} />}
 
       {/* Filter pills */}
       <div className="scrollbar-none flex gap-2 overflow-x-auto pb-1">
@@ -259,12 +279,7 @@ export function AdminReturnsList() {
       </div>
 
       {/* Error state */}
-      {error && (
-        <div className="flex items-start gap-3 rounded-xl border border-destructive/20 bg-destructive/5 px-4 py-3">
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
-          <p className="text-sm text-destructive">{error}</p>
-        </div>
-      )}
+      {error ? <AdminLoadError message={error} onRetry={() => void load()} /> : null}
 
       {/* Loading skeleton */}
       {loading && (

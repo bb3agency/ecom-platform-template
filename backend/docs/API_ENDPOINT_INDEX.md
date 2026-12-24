@@ -31,6 +31,7 @@ Canonical low-noise index of backend HTTP endpoints. Route files and schemas rem
 | GET | `/api/v1/media/products/:productId/:filename` | Serve hosted product image when `MEDIA_STORAGE_PROVIDER=local` only; R2 URLs served from CDN | `media.routes.ts` |
 | GET | `/api/v1/reviews/recent` | Latest merchant-approved reviews for storefront testimonials; query `limit` (default 3, max 10) | `reviews.routes.ts` |
 | GET | `/api/v1/reviews/product/:slug` | Public product reviews | `reviews.routes.ts` |
+| POST | `/api/v1/analytics/event` | Record a storefront event; the customer comes from the access token, a `userId` in the body is ignored; body up to 8 KB | `analytics.routes.ts` |
 | GET | `/api/v1/maintenance/status` | Maintenance snapshot for storefront banner — `{ mode, phase, pendingUntil, activatedAt, serverTime }`. Always reachable, even during `maintenance/active`. Polled every ~30 s normally, ~5 s during `pending` | `maintenance.routes.ts` |
 | GET | `/api/v1/maintenance/gate` | Internal Nginx `auth_request` gate. Returns `200 { allowed: true }` when the request must pass through (normal/pending, or path in `ALWAYS_ALLOWED_PREFIXES`) or `401 { allowed: false }` when maintenance is `active` and the path is blocked. Nginx catches the 401 via `error_page 401 = @maintenance_block;` on the gated location → `return 503` → `maintenance.html`. The `X-Maintenance-Active: 0|1` response header is set on both shapes for backward compat but is no longer the deciding signal. Not for direct client use | `maintenance.routes.ts` |
 
@@ -76,9 +77,9 @@ Identity boundary contract (critical):
 | POST | `/api/v1/cart/coupon` | Apply coupon | Idempotency guarded |
 | DELETE | `/api/v1/cart/coupon` | Remove coupon | Cart mutation |
 | POST | `/api/v1/cart/check-pincode` | Check delivery serviceability | Shipping estimate flow |
-| GET | `/api/v1/cart/delivery-rates` | Estimate delivery rates | Query: `pincode`, optional `paymentMode=PREPAID\|COD` (default PREPAID). While delivery is off: zero charge, no provider, no serviceability gate |
-| POST | `/api/v1/orders` | Create COD order only | Customer auth + idempotency; `409 PRICE_CHANGED` (`details.items[{ variantId, previousPricePaise, currentPricePaise }]`) when a cart price is stale (cart already re-priced), the coupon stopped being usable (already removed) or the delivery charge moved; `items` is empty for the last two |
-| POST | `/api/v1/payments/prepare-checkout` | Prepare PREPAID checkout (new flow) | Customer auth + idempotency; returns `{ checkoutSessionId, razorpayOrderId, amount, currency }`; `409 PRICE_CHANGED` as for `/orders` |
+| GET | `/api/v1/cart/delivery-rates` | Estimate delivery rates | Query: `pincode`, optional `paymentMode=PREPAID\|COD` (default PREPAID). While delivery is off: the store's flat charge, no provider, no serviceability gate |
+| POST | `/api/v1/orders` | Create COD order only | Customer auth + idempotency; `409 PRICE_CHANGED` (`details.items[{ variantId, previousPricePaise, currentPricePaise }]`) when a cart price is stale (cart already re-priced), the coupon stopped being usable (already removed) or the delivery charge moved; `items` is empty for the last two; `409 CONFLICT` when the cart was already ordered or changed meanwhile; a new address needs a phone of at least 10 digits |
+| POST | `/api/v1/payments/prepare-checkout` | Prepare PREPAID checkout (new flow) | Customer auth + idempotency; returns `{ checkoutSessionId, razorpayOrderId, amount, currency, razorpayKeyId }`; `409 PRICE_CHANGED` as for `/orders` |
 | POST | `/api/v1/payments/confirm-prepaid` | Confirm PREPAID payment (new flow) | Customer auth + idempotency; creates order in CONFIRMED state, or **CANCELLED with a full refund queued** when the coupon limit was reached after payment. Replays return the existing order whatever its status |
 | POST | `/api/v1/payments/initiate` | Razorpay params for an existing PENDING_PAYMENT order (old flow) | Customer auth + idempotency; reuses the existing Razorpay order while the payment is CREATED/FAILED and the amount is unchanged |
 | GET | `/api/v1/orders/:id` | Customer order detail | Owner-only; filters out PENDING_PAYMENT/PAYMENT_FAILED on customer pages |
@@ -140,7 +141,7 @@ Admin UI should be served under `/admin/*` in the frontend and call `/api/v1/adm
 | POST | `/api/v1/admin/products` | Create product — body requires `name`, `slug`, `description`, `categoryId`, `variants[]` (min 1). Admin UI: `AdminProductEditor` create flow includes **Category** + **URL Slug** fields (2026-06-06). |
 | PATCH | `/api/v1/admin/products/:id` | Update product |
 | DELETE | `/api/v1/admin/products/:id` | Deactivate product (soft delete — sets `isActive: false`). UI label: **Deactivate**; reversible via restore/`PATCH isActive`. |
-| DELETE | `/api/v1/admin/products/:id/permanent` | Permanently delete product (hard delete — irreversible). UI: **Delete Permanently** in row actions menu (`AdminRowActionsMenu`). Requires `products:write`. Fails with **409** if order history or reviews exist. Clears hosted media and cart line items first. |
+| DELETE | `/api/v1/admin/products/:id/permanent` | Permanently delete product (hard delete — irreversible). UI: **Delete Permanently** in row actions menu (`AdminRowActionsMenu`). Requires `products:write`. Fails with **409** if order history or reviews exist, or while a cart or open payment holds its stock. Clears cart line items, then hosted media. |
 | POST | `/api/v1/admin/products/:id/variants` | Create variant |
 | PATCH | `/api/v1/admin/products/:id/variants/:variantId` | Update variant |
 | DELETE | `/api/v1/admin/products/:id/variants/:variantId` | Delete variant |
@@ -162,19 +163,19 @@ Admin UI should be served under `/admin/*` in the frontend and call `/api/v1/adm
 |---|---|---|
 | GET | `/api/v1/admin/orders` | Orders table; query: `status`, `search`, `paymentMode` (PREPAID\|COD), `deliveryEnabled` (true\|false), `sort` (newest\|oldest), `refund` (owed), `from`, `to`, `page`, `limit` |
 | GET | `/api/v1/admin/orders/board` | Pipeline/kanban board |
-| GET | `/api/v1/admin/orders/export` | CSV export; query: `from`, `to`, `status`, `search`, **`paymentMode`** |
+| GET | `/api/v1/admin/orders/export` | CSV export; query: `from`, `to`, `status`, `search`, **`paymentMode`**; starts with a byte order mark, `createdAt` is Indian time (`2026-04-01 00:45`) |
 | GET | `/api/v1/admin/orders/:id` | Order detail |
 | GET | `/api/v1/admin/orders/:id/credit-notes/:creditNoteNumber/pdf` | Credit-note download (`orders:read`) |
 | GET | `/api/v1/admin/orders/:id/invoice.pdf` | Invoice download (generates on demand when missing) |
-| PATCH | `/api/v1/admin/orders/:id/status` | Status update — base guard: `orders:write`; setting status to `REFUNDED` additionally requires `orders:refund` (enforced in handler) |
-| PATCH | `/api/v1/admin/orders/:id/items` | Update order line items (quantities / adjustments) — `orders:write`. `409 CONFLICT` when the order changed since it was read (reload and retry) or a courier shipment has already been started (cancel and re-place instead), `422 INSUFFICIENT_STOCK` when an increase cannot be covered. An invoice already issued is cancelled and replaced by a new one under the next number while the order has not been dispatched (`generate-invoice` job, old invoice kept in `CancelledInvoice`) |
+| PATCH | `/api/v1/admin/orders/:id/status` | Status update — base guard: `orders:write`; setting status to `REFUNDED` or `CANCELLED` additionally requires `orders:refund` (enforced in handler); `CANCELLED` does the same as `POST .../cancel` and always refunds in full |
+| PATCH | `/api/v1/admin/orders/:id/items` | Update order line items (quantities / adjustments) — `orders:write`. `409 CONFLICT` when the order changed since it was read (reload and retry) or a courier shipment has already been started (cancel and re-place instead), `422 INSUFFICIENT_STOCK` when an increase cannot be covered. An invoice already issued is cancelled and replaced by a new one under the next number while the order has not been dispatched, or within 10 minutes of the edit (`generate-invoice` job, old invoice kept in `CancelledInvoice`) |
 | POST | `/api/v1/admin/orders/:id/ship` | Manual shipment booking |
 | POST | `/api/v1/admin/orders/:id/schedule-pickup` | Schedule pickup |
 | POST | `/api/v1/admin/orders/:id/print-label` | Print shipping label — requires `orders:read` permission; uses `adminWrite` rate limit + `idempotencyPreHandler` because it mutates `Shipment.labelUrl` and calls an external courier provider |
 | POST | `/api/v1/admin/orders/:id/cancel` | Cancel/refund-sensitive action |
 | POST | `/api/v1/admin/orders/:id/refund/retry` | Retry a refund that is still owed (`orders:refund`) |
 | POST | `/api/v1/admin/orders/:id/refund/manual` | Record a COD refund the merchant paid by hand (`orders:refund`, idempotency key required) |
-| POST | `/api/v1/admin/orders/:id/notifications/retrigger` | Resend order notification. `template` is OPTIONAL — when omitted, the backend derives it from the order's CURRENT status (Resend notification button) |
+| POST | `/api/v1/admin/orders/:id/notifications/retrigger` | Resend order notification. `template` is OPTIONAL — when omitted, the backend derives it from the order's CURRENT status (Resend notification button). A template that the order's status has overtaken is not sent, only logged |
 | GET | `/api/v1/admin/orders/:id/timeline` | Order status transition timeline |
 | GET | `/api/v1/admin/return-requests` | Return request queue |
 | GET | `/api/v1/admin/return-requests/:id` | Single return request detail |
@@ -195,10 +196,10 @@ Admin UI should be served under `/admin/*` in the frontend and call `/api/v1/adm
 | Method | Endpoint | UI use |
 |---|---|---|
 | GET | `/api/v1/admin/coupons/analytics` | Coupon analytics |
-| GET | `/api/v1/admin/coupons` | Coupon table; query: `code`, `status`, `type` (PERCENTAGE_OFF\|FLAT_AMOUNT_OFF\|FREE_SHIPPING\|BUY_X_GET_Y), `from`, `to`, `page`, `limit` |
+| GET | `/api/v1/admin/coupons` | Coupon table; query: `code`, `status` (active\|scheduled\|expired\|paused\|deleted; `active` leaves out coupons that start later), `type` (PERCENTAGE_OFF\|FLAT_AMOUNT_OFF\|FREE_SHIPPING\|BUY_X_GET_Y), `from`, `to`, `page`, `limit` |
 | GET | `/api/v1/admin/coupons/:id` | Single coupon detail |
 | POST | `/api/v1/admin/coupons` | Create coupon |
-| PATCH | `/api/v1/admin/coupons/:id` | Update coupon |
+| PATCH | `/api/v1/admin/coupons/:id` | Update coupon; `null` clears `validUntil` and `maxUsesTotal` |
 | PATCH | `/api/v1/admin/coupons/:id/status` | Pause/resume/status change |
 | DELETE | `/api/v1/admin/coupons/:id` | Soft-delete coupon (bodyless DELETE — no JSON body) |
 | POST | `/api/v1/admin/coupons/:id/restore` | Restore coupon (no request body) |
@@ -221,9 +222,9 @@ Admin UI should be served under `/admin/*` in the frontend and call `/api/v1/adm
 | GET | `/api/v1/admin/users/:id/notes` | List admin notes for customer |
 | POST | `/api/v1/admin/users/:id/notes` | Create admin note (`users:write`) |
 | DELETE | `/api/v1/admin/users/:id/notes/:noteId` | Delete admin note (`users:write`) |
-| GET | `/api/v1/admin/shipments` | Shipment list; query: `status`, `search` (AWB or order number), `awbNumber`, `orderId`, `from`, `to`; items include `customerName` |
+| GET | `/api/v1/admin/shipments` | Shipment list; query: `status`, `search` (AWB or order number), `awbNumber`, `orderId`, `from`, `to` (an unknown `status` or a date that is no ISO date-time is a 400); items include `customerName` |
 | GET | `/api/v1/admin/shipments/:id` | Single shipment detail |
-| GET | `/api/v1/admin/payments` | Payment list; query: `status`, `method`, `orderId`, **`search`** (order number, provider payment ID, customer name/email), `from`, `to` |
+| GET | `/api/v1/admin/payments` | Payment list; query: `status`, `method`, `orderId`, **`search`** (order number, provider payment ID, customer name/email), `from`, `to` (by `capturedAt`, else `createdAt`; an unknown `status` or a date that is no ISO date-time is a 400) |
 | GET | `/api/v1/admin/payments/:id` | Single payment detail |
 
 ### Analytics and reliability
@@ -231,7 +232,7 @@ Admin UI should be served under `/admin/*` in the frontend and call `/api/v1/adm
 | Method | Endpoint | UI use |
 |---|---|---|
 | GET | `/api/v1/admin/analytics/revenue` | Revenue chart |
-| GET | `/api/v1/admin/analytics/revenue/export` | Revenue CSV export |
+| GET | `/api/v1/admin/analytics/revenue/export` | Revenue CSV export; starts with a byte order mark |
 | GET | `/api/v1/admin/analytics/funnel` | Funnel chart |
 | GET | `/api/v1/admin/analytics/inventory-alerts` | Inventory alert analytics |
 | GET | `/api/v1/admin/analytics/notifications` | Notification analytics |

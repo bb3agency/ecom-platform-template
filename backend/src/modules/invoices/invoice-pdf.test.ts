@@ -1,3 +1,4 @@
+import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
   deliveryTotalsRows,
@@ -241,5 +242,107 @@ describe('renderCreditNotePdfBuffer with optional registrations', () => {
       otherPaise: 0
     });
     expect(buffer.subarray(0, 5).toString()).toBe('%PDF-');
+  });
+});
+
+/** The printed text on one line. The standard fonts write it as hex in the page stream. */
+function printedText(pdf: Buffer): string {
+  const runs: string[] = [];
+  let at = 0;
+  while ((at = pdf.indexOf('stream\n', at)) !== -1) {
+    const start = at + 'stream\n'.length;
+    const end = pdf.indexOf('endstream', start);
+    let content = '';
+    try {
+      content = inflateSync(pdf.subarray(start, end)).toString('latin1');
+    } catch {
+      // Not a compressed stream, so not page content.
+    }
+    for (const [, run] of content.matchAll(/\[([^\]]*)\] TJ/g)) {
+      const hex = [...run!.matchAll(/<([0-9a-f]*)>/gi)].map((match) => match[1]).join('');
+      runs.push(Buffer.from(hex, 'hex').toString('latin1').trim());
+    }
+    at = end + 'endstream'.length;
+  }
+  return runs.join(' ').replace(/\s+/g, ' ');
+}
+
+describe('document dates', () => {
+  // 1 April 2026, 01:00 in India; still 31 March in UTC.
+  const issuedAtIso = '2026-03-31T19:30:00.000Z';
+
+  it('prints the Indian calendar date on an invoice', async () => {
+    const text = printedText(await renderInvoicePdfBuffer({ ...invoicePayload({}), issuedAtIso }));
+    expect(text).toContain('Date 01 Apr 2026');
+  });
+
+  it('prints the Indian calendar date on a credit note, for the note and the invoice', async () => {
+    const { seller, buyer } = invoicePayload({});
+    const text = printedText(
+      await renderCreditNotePdfBuffer({
+        creditNoteNumber: 'CRN-2026-00001',
+        originalInvoiceNumber: 'INV-2026-00001',
+        originalInvoiceIssuedAtIso: issuedAtIso,
+        orderNumber: 'ORD-1001',
+        issuedAtIso: '2026-04-30T19:30:00.000Z',
+        reason: 'Order cancelled',
+        refundAmountPaise: 95000,
+        amountInWords: 'Nine Hundred Fifty Rupees Only',
+        seller,
+        buyer,
+        placeOfSupply: 'Andhra Pradesh (37)',
+        gstBilling: false,
+        isInterState: false,
+        lines: [],
+        shippingPaise: 95000,
+        otherPaise: 0
+      })
+    );
+    expect(text).toContain('CRN-2026-00001 Date 01 May 2026');
+    expect(text).toContain('Original Invoice Date 01 Apr 2026');
+  });
+});
+
+describe('place of supply on an invoice (M8-1)', () => {
+  const payload = { ...invoicePayload({}), buyer: { ...invoicePayload({}).buyer, state: 'Karnataka', pincode: '500081' } };
+
+  it('prints the stored one and leaves the address as typed', async () => {
+    const text = printedText(await renderInvoicePdfBuffer({ ...payload, placeOfSupply: 'Telangana (36)' }));
+    expect(text).toMatch(/place of supply.*Telangana \(36\)/i);
+    expect(text.match(/Karnataka/g)).toHaveLength(1);
+  });
+
+  it('prints the typed state on an invoice that has none stored', async () => {
+    const text = printedText(await renderInvoicePdfBuffer(payload));
+    expect(text.match(/Karnataka/g)).toHaveLength(2);
+  });
+});
+
+describe('an invoice without GST', () => {
+  const plainInvoice = {
+    ...invoicePayload({}),
+    gstBilling: false,
+    // Rows are net of the discount: Rs 1,000 of goods less a Rs 100 coupon.
+    lineItems: [{ ...invoicePayload({}).lineItems[0]!, quantity: 1, unitPricePaise: 100000, lineTotalPaise: 90000 }],
+    subtotalPaise: 100000,
+    discountPaise: 10000,
+    shippingPaise: 5000,
+    totalPaise: 95000
+  };
+
+  it('prints a subtotal that is the sum of the rows, and says the discount is already in them', async () => {
+    const text = printedText(await renderInvoicePdfBuffer(plainInvoice));
+    expect(text).toContain('Discount (applied to items) - Rs 100.00');
+    expect(text).toContain('Subtotal Rs 900.00');
+    expect(text).toContain('Delivery / Shipping Rs 50.00');
+    expect(text).toContain('Grand Total Rs 950.00');
+  });
+
+  it('is not called a tax invoice', async () => {
+    const plain = printedText(await renderInvoicePdfBuffer(plainInvoice));
+    expect(plain).toContain('This is a computer-generated invoice and');
+    expect(plain).not.toMatch(/tax invoice/i);
+    const gst = printedText(await renderInvoicePdfBuffer({ ...plainInvoice, gstBilling: true }));
+    expect(gst).toContain('This is a computer-generated tax invoice and');
   });
 });

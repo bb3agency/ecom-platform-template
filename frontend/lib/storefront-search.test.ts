@@ -79,6 +79,13 @@ describe("storefront-search", () => {
     expect(result.categories).toEqual([]);
   });
 
+  it("says so when the product search failed (E6-12)", async () => {
+    vi.mocked(apiClient).mockRejectedValue(new Error("503"));
+    await expect(searchStorefrontCatalog("honey")).resolves.toMatchObject({ products: [], failed: true });
+    vi.mocked(apiClient).mockReset().mockResolvedValue([]);
+    expect((await searchStorefrontCatalog("honey")).failed).toBeFalsy();
+  });
+
   it("detects when preview results exist", () => {
     expect(hasStorefrontSearchResults(null)).toBe(false);
     expect(hasStorefrontSearchResults(emptyStorefrontSearchResults())).toBe(

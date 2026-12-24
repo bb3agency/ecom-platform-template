@@ -4,7 +4,7 @@ import {
   buildPrimaryVariantPricePatch,
   formatVariantCompareAtPriceInput,
   formatVariantPriceInput,
-  mergePrimaryVariantPrices,
+  mergeSavedVariant,
   parseRupeesToPaise,
   primaryVariantPricingFromApi,
 } from "@/lib/admin-product-pricing";
@@ -83,9 +83,21 @@ describe("admin-product-pricing", () => {
     });
   });
 
-  it("merges updated primary variant prices into product detail", () => {
+  it("returns a field error when a filled-in compare-at price cannot be read", () => {
+    expect(buildPrimaryVariantPricePatch("50", "1,299")).toMatchObject({
+      ok: false,
+      field: "compareAtPrice",
+    });
+  });
+
+  it("merges everything the saved variant holds into product detail", () => {
     expect(
-      mergePrimaryVariantPrices(sampleProduct, "var_1", 7500, 12000),
+      mergeSavedVariant(sampleProduct, {
+        ...sampleProduct.variants[0]!,
+        price: 7500,
+        compareAtPrice: 12000,
+        weight: 800,
+      }),
     ).toEqual({
       ...sampleProduct,
       variants: [
@@ -93,6 +105,7 @@ describe("admin-product-pricing", () => {
           ...sampleProduct.variants[0],
           price: 7500,
           compareAtPrice: 12000,
+          weight: 800,
         },
       ],
     });

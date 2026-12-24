@@ -20,19 +20,15 @@ describe('analytics worker', () => {
     return { analyticsEvent: { create } };
   }
 
-  const sendTechnicalFailureAlert = vi.fn().mockResolvedValue(undefined);
-
   const workerDeps = {
     Worker: MockWorker as unknown as AnalyticsWorkerType,
-    PrismaClient: MockPrismaClient as unknown as AnalyticsPrismaType,
-    sendTechnicalFailureAlert
+    PrismaClient: MockPrismaClient as unknown as AnalyticsPrismaType
   };
 
   beforeEach(() => {
     processor = undefined;
     failedHandler = undefined;
     create.mockReset();
-    sendTechnicalFailureAlert.mockReset();
   });
 
   it('creates analytics event for record-event job', async () => {
@@ -93,30 +89,9 @@ describe('analytics worker', () => {
     ).rejects.toThrow('Invalid analytics event type');
   });
 
-  it('sends terminal failure alert when job exhausts all attempts', () => {
+  it('leaves the mail about a lost job to the handler that covers every queue', () => {
     createAnalyticsWorker({}, workerDeps);
-
-    const terminalJob = { name: 'record-event', id: 'job_1', opts: { attempts: 3 }, attemptsMade: 3 };
-    failedHandler?.(terminalJob, new Error('db write failed'));
-
-    expect(sendTechnicalFailureAlert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        queueName: 'analytics',
-        jobName: 'record-event',
-        jobId: 'job_1',
-        terminalFailure: true,
-        errorMessage: 'db write failed'
-      })
-    );
-  });
-
-  it('does NOT send alert when job still has remaining attempts', () => {
-    createAnalyticsWorker({}, workerDeps);
-
-    const retryJob = { name: 'record-event', id: 'job_2', opts: { attempts: 3 }, attemptsMade: 1 };
-    failedHandler?.(retryJob, new Error('transient error'));
-
-    expect(sendTechnicalFailureAlert).not.toHaveBeenCalled();
+    expect(failedHandler).toBeUndefined();
   });
 });
 

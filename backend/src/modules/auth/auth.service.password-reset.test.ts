@@ -8,6 +8,7 @@ vi.mock('@modules/notifications/notification-failure-alert', () => ({
 }));
 
 import { sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
+import { fakeCounterMulti } from '@common/redis/window-counter.fake';
 
 function buildMockPrisma(userEmail: string | null, overrides?: Record<string, unknown>) {
   const tokenRecords: Array<{ id: string; userId: string; tokenHash: string; expiresAt: Date }> = [];
@@ -15,6 +16,7 @@ function buildMockPrisma(userEmail: string | null, overrides?: Record<string, un
     userEmail ? [{ id: 'user_1', email: userEmail, passwordHash: 'old-hash', isBanned: false }] : [];
 
   const mockPrisma = {
+    $queryRaw: vi.fn().mockResolvedValue([]),
     user: {
       findUnique: vi.fn(({ where }: { where: Record<string, unknown> }) => {
         if ('email' in where && where.email === userEmail) {
@@ -35,7 +37,7 @@ function buildMockPrisma(userEmail: string | null, overrides?: Record<string, un
     passwordResetToken: {
       deleteMany: vi.fn(() => {
         tokenRecords.length = 0;
-        return Promise.resolve({ count: 0 });
+        return Promise.resolve({ count: 1 });
       }),
       create: vi.fn(({ data }: { data: Record<string, unknown> }) => {
         const record = {
@@ -97,6 +99,9 @@ describe('AuthService requestPasswordReset', () => {
         get: vi.fn().mockResolvedValue(null),
         set: vi.fn().mockResolvedValue('OK'),
         del: vi.fn().mockResolvedValue(1),
+        multi() {
+          return fakeCounterMulti(this);
+        },
         incr: vi.fn().mockResolvedValue(1),
         expire: vi.fn().mockResolvedValue(1),
         ttl: vi.fn().mockResolvedValue(-1)
@@ -107,7 +112,10 @@ describe('AuthService requestPasswordReset', () => {
     const result = await service.requestPasswordReset({ email: 'user@example.com' });
 
     expect(result.message).toContain('If the account exists');
-    expect(prismaMock.passwordResetToken.deleteMany).toHaveBeenCalledWith({ where: { userId: 'user_1' } });
+    // Only links that have expired are removed; one sent earlier keeps working.
+    expect(prismaMock.passwordResetToken.deleteMany).toHaveBeenCalledWith({
+      where: { userId: 'user_1', expiresAt: { lt: expect.any(Date) } }
+    });
     expect(prismaMock.passwordResetToken.create).toHaveBeenCalled();
     expect(add).toHaveBeenCalledWith(
       'send-email',
@@ -126,12 +134,14 @@ describe('AuthService requestPasswordReset', () => {
     );
   });
 
-  it('returns generic success when token DB write fails', async () => {
+  it('gives the usual answer when the link cannot be stored, and logs and alerts (E6-13)', async () => {
     const add = vi.fn().mockResolvedValue(undefined);
     const prismaMock = buildMockPrisma('user@example.com');
     prismaMock.passwordResetToken.create = vi.fn().mockRejectedValue(new Error('DB down'));
 
+    const log = { error: vi.fn() };
     const fastify = {
+      log,
       prisma: prismaMock,
       queues: {
         notifications: { add }
@@ -140,6 +150,9 @@ describe('AuthService requestPasswordReset', () => {
         get: vi.fn().mockResolvedValue(null),
         set: vi.fn().mockResolvedValue('OK'),
         del: vi.fn().mockResolvedValue(1),
+        multi() {
+          return fakeCounterMulti(this);
+        },
         incr: vi.fn().mockResolvedValue(1),
         expire: vi.fn().mockResolvedValue(1),
         ttl: vi.fn().mockResolvedValue(-1)
@@ -153,6 +166,37 @@ describe('AuthService requestPasswordReset', () => {
       message: 'If the account exists, a password reset email has been queued.'
     });
     expect(add).not.toHaveBeenCalled();
+    expect(log.error).toHaveBeenCalledTimes(1);
+    expect(sendTechnicalFailureAlert).toHaveBeenCalledWith(
+      expect.objectContaining({ template: 'PasswordReset', errorMessage: expect.stringContaining('DB down') })
+    );
+  });
+
+  it('says that no link was sent when the account cannot be looked up (E6-13)', async () => {
+    const prismaMock = buildMockPrisma('user@example.com');
+    prismaMock.user.findUnique = vi.fn().mockRejectedValue(new Error('DB down'));
+    const redis = { set: vi.fn().mockResolvedValue('OK'), del: vi.fn().mockResolvedValue(1) };
+    const log = { error: vi.fn() };
+    const service = new AuthService({ prisma: prismaMock, redis, log } as unknown as FastifyInstance);
+
+    await expect(service.requestPasswordReset({ email: 'user@example.com' })).rejects.toMatchObject({ statusCode: 503 });
+    expect(log.error).toHaveBeenCalledTimes(1);
+    // The customer may ask again at once.
+    expect(redis.del).toHaveBeenCalledWith(redis.set.mock.calls[0]?.[0]);
+  });
+
+  it('says that no link was sent when the security check does not answer (E6-13)', async () => {
+    vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('TURNSTILE_SECRET_KEY', 'turnstile-secret');
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('no answer')));
+    const service = new AuthService({ prisma: buildMockPrisma('user@example.com') } as unknown as FastifyInstance);
+    try {
+      await expect(
+        service.requestPasswordReset({ email: 'user@example.com', turnstileToken: 'token' })
+      ).rejects.toMatchObject({ statusCode: 502, message: 'Challenge verification is unavailable' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('returns generic success when user does not exist', async () => {
@@ -168,6 +212,9 @@ describe('AuthService requestPasswordReset', () => {
         get: vi.fn().mockResolvedValue(null),
         set: vi.fn().mockResolvedValue('OK'),
         del: vi.fn().mockResolvedValue(1),
+        multi() {
+          return fakeCounterMulti(this);
+        },
         incr: vi.fn().mockResolvedValue(1),
         expire: vi.fn().mockResolvedValue(1),
         ttl: vi.fn().mockResolvedValue(-1)
@@ -197,6 +244,9 @@ describe('AuthService requestPasswordReset', () => {
         get: vi.fn().mockResolvedValue(null),
         set: vi.fn().mockResolvedValue('OK'),
         del: vi.fn().mockResolvedValue(1),
+        multi() {
+          return fakeCounterMulti(this);
+        },
         incr: vi.fn().mockResolvedValue(1),
         expire: vi.fn().mockResolvedValue(1),
         ttl: vi.fn().mockResolvedValue(-1)
@@ -239,6 +289,9 @@ describe('AuthService resetPassword', () => {
         get: vi.fn().mockResolvedValue(null),
         set: vi.fn().mockResolvedValue('OK'),
         del: vi.fn().mockResolvedValue(1),
+        multi() {
+          return fakeCounterMulti(this);
+        },
         incr: vi.fn().mockResolvedValue(1),
         expire: vi.fn().mockResolvedValue(1),
         ttl: vi.fn().mockResolvedValue(-1)
@@ -270,6 +323,9 @@ describe('AuthService resetPassword', () => {
         get: vi.fn().mockResolvedValue(null),
         set: vi.fn().mockResolvedValue('OK'),
         del: vi.fn().mockResolvedValue(1),
+        multi() {
+          return fakeCounterMulti(this);
+        },
         incr: vi.fn().mockResolvedValue(1),
         expire: vi.fn().mockResolvedValue(1),
         ttl: vi.fn().mockResolvedValue(-1)
@@ -301,6 +357,9 @@ describe('AuthService resetPassword', () => {
         get: vi.fn().mockResolvedValue(null),
         set: vi.fn().mockResolvedValue('OK'),
         del: vi.fn().mockResolvedValue(1),
+        multi() {
+          return fakeCounterMulti(this);
+        },
         incr: vi.fn().mockResolvedValue(1),
         expire: vi.fn().mockResolvedValue(1),
         ttl: vi.fn().mockResolvedValue(-1)
@@ -335,6 +394,9 @@ describe('AuthService resetPassword', () => {
         get: vi.fn().mockResolvedValue(null),
         set: vi.fn().mockResolvedValue('OK'),
         del: vi.fn().mockResolvedValue(1),
+        multi() {
+          return fakeCounterMulti(this);
+        },
         incr: vi.fn().mockResolvedValue(1),
         expire: vi.fn().mockResolvedValue(1),
         ttl: vi.fn().mockResolvedValue(-1)
@@ -366,6 +428,9 @@ describe('AuthService resetPassword', () => {
         get: vi.fn().mockResolvedValue(null),
         set: vi.fn().mockResolvedValue('OK'),
         del: vi.fn().mockResolvedValue(1),
+        multi() {
+          return fakeCounterMulti(this);
+        },
         incr: vi.fn().mockResolvedValue(1),
         expire: vi.fn().mockResolvedValue(1),
         ttl: vi.fn().mockResolvedValue(-1)
@@ -394,6 +459,9 @@ describe('AuthService resetPassword', () => {
         get: vi.fn().mockResolvedValue(null),
         set: vi.fn().mockResolvedValue('OK'),
         del: vi.fn().mockResolvedValue(1),
+        multi() {
+          return fakeCounterMulti(this);
+        },
         incr: vi.fn().mockResolvedValue(1),
         expire: vi.fn().mockResolvedValue(1),
         ttl: vi.fn().mockResolvedValue(-1)
@@ -419,6 +487,9 @@ describe('AuthService resetPassword', () => {
         get: vi.fn().mockResolvedValue(null),
         set: vi.fn().mockResolvedValue('OK'),
         del: vi.fn().mockResolvedValue(1),
+        multi() {
+          return fakeCounterMulti(this);
+        },
         incr: vi.fn().mockResolvedValue(1),
         expire: vi.fn().mockResolvedValue(1),
         ttl: vi.fn().mockResolvedValue(-1)
@@ -450,6 +521,9 @@ describe('AuthService resetPassword', () => {
         get: vi.fn().mockResolvedValue(null),
         set: vi.fn().mockResolvedValue('OK'),
         del: vi.fn().mockResolvedValue(1),
+        multi() {
+          return fakeCounterMulti(this);
+        },
         incr: vi.fn().mockResolvedValue(1),
         expire: vi.fn().mockResolvedValue(1),
         ttl: vi.fn().mockResolvedValue(-1)

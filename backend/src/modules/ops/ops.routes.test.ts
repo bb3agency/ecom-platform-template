@@ -651,6 +651,34 @@ describe('ops routes schema and handlers', { timeout: 20_000 }, () => {
     await app.close();
   });
 
+  it('GET /ops/audit/logs returns the recorded details of an entry', async () => {
+    const summary = { reason: 'courier outage', savedKeys: ['SMS_PROVIDER'], target: { id: 'ops_2' } };
+    const entry = {
+      requestId: 'r1',
+      actionType: 'ENV_UPDATE',
+      actionStatus: 'EXECUTED',
+      requestPath: '/api/v1/ops/config/save',
+      method: 'POST',
+      createdAt: new Date(0).toISOString()
+    };
+    vi.mocked(opsServiceState.listAuditLogs).mockResolvedValueOnce({
+      items: [
+        { ...entry, id: '1', summary },
+        { ...entry, id: '2', summary: null }
+      ],
+      page: 1,
+      limit: 20,
+      total: 2
+    } as never);
+    const app = Fastify();
+    await registerOpsRoutes(app);
+    const response = await app.inject({ method: 'GET', url: '/api/v1/ops/audit/logs' });
+    expect(response.statusCode, response.body).toBe(200);
+    const items = (response.json() as { items: Array<{ summary: unknown }> }).items;
+    expect(items.map((item) => item.summary)).toEqual([summary, null]);
+    await app.close();
+  });
+
   it('config/validate uses ops:read permission (not ops:write)', async () => {
     const app = Fastify();
     const routes: Array<{ method: string | string[]; url: string; preHandler?: unknown }> = [];

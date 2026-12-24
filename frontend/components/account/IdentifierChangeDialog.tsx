@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Loader2, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -47,6 +47,41 @@ export function IdentifierChangeDialog({
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState(false);
 
+  const windowRef = useRef<HTMLDivElement>(null);
+
+  // Focus goes back to where it was when the window closes. Declared first, so it reads the
+  // focus before the effect below moves it.
+  useEffect(() => {
+    const opener = document.activeElement;
+    return () => {
+      if (opener instanceof HTMLElement) opener.focus({ preventScroll: true });
+    };
+  }, []);
+
+  // Focus moves into the window when it opens, and to the code field once the codes were sent.
+  useEffect(() => {
+    const target = windowRef.current?.querySelector<HTMLElement>("input") ?? windowRef.current;
+    target?.focus({ preventScroll: true });
+  }, [sent]);
+
+  // Escape closes the window; Tab stays inside it.
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !busy) onCancel();
+      if (event.key !== "Tab") return;
+      const focusable = windowRef.current?.querySelectorAll<HTMLElement>("button:enabled, input");
+      if (!focusable?.length) return event.preventDefault();
+      const [first, last] = [focusable[0]!, focusable[focusable.length - 1]!];
+      const active = document.activeElement;
+      const inside = active !== windowRef.current && windowRef.current?.contains(active);
+      if (inside && active !== (event.shiftKey ? first : last)) return;
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    };
+    document.addEventListener("keydown", handler);
+    return () => document.removeEventListener("keydown", handler);
+  }, [busy, onCancel]);
+
   const label = type === "email" ? "email address" : "mobile number";
   const removing = newValue === null;
 
@@ -87,7 +122,9 @@ export function IdentifierChangeDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 p-4 sm:items-center"
+      ref={windowRef}
+      tabIndex={-1}
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 p-4 outline-none sm:items-center"
       role="dialog"
       aria-modal="true"
       aria-labelledby="identifier-change-title"
@@ -112,9 +149,9 @@ export function IdentifierChangeDialog({
             <p className="mb-4 text-sm text-muted-foreground">
               {removing
                 ? `We'll send a code to your current ${label} to confirm you want to remove it.`
-                : `We'll send one code to the ${label} already on your account and another to ${newValue}. Both are needed to make the change.`}
+                : `We'll send one code to your current email or mobile number and another to ${newValue}. Both are needed to make the change.`}
             </p>
-            {error && <p className="mb-3 text-sm text-destructive">{error}</p>}
+            {error && <p className="mb-3 text-sm text-destructive" role="alert">{error}</p>}
             <div className="flex justify-end gap-2">
               <Button variant="outline" size="sm" onClick={onCancel} disabled={busy}>
                 Cancel
@@ -171,7 +208,7 @@ export function IdentifierChangeDialog({
               <p className="text-xs text-muted-foreground">
                 Signing in again will be required after this change — all devices are signed out.
               </p>
-              {error && <p className="text-sm text-destructive">{error}</p>}
+              {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
             </div>
             <div className="mt-5 flex justify-end gap-2">
               <Button variant="outline" size="sm" onClick={onCancel} disabled={busy}>

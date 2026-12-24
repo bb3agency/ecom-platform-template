@@ -91,3 +91,63 @@ describe('ProductsService public catalog search', () => {
     );
   });
 });
+
+describe('ProductsService public listing filters', () => {
+  function makeListFastify() {
+    const redisGet = vi.fn().mockResolvedValue(null);
+    const findMany = vi.fn().mockResolvedValue([]);
+    const queryRaw = vi.fn().mockResolvedValue([]);
+    const fastify = {
+      prisma: {
+        $transaction: vi.fn(async (ops: Array<Promise<unknown>>) => Promise.all(ops)),
+        $queryRaw: queryRaw,
+        product: { findMany, count: vi.fn().mockResolvedValue(0) },
+        storeSettings: { findUnique: vi.fn().mockResolvedValue({ reviewsEnabled: false }) },
+        cartReservation: { groupBy: vi.fn().mockResolvedValue([]) }
+      },
+      redis: { get: redisGet, set: vi.fn().mockResolvedValue('OK') },
+      queues: { analytics: { add: vi.fn() } },
+      log: { error: vi.fn(), warn: vi.fn() }
+    } as unknown as FastifyInstance;
+    return { service: new ProductsService(fastify), redisGet, findMany, queryRaw };
+  }
+
+  it('applies both price limits when both are given (ORD-9)', async () => {
+    const { service, findMany } = makeListFastify();
+    await service.listProducts({ minPrice: 20000, maxPrice: 40000 });
+    const args = findMany.mock.calls[0]?.[0] as {
+      where: { variants: { some: { price: unknown } } };
+      include: { variants: { where: { price: unknown } } };
+    };
+    expect(args.where.variants.some.price).toEqual({ gte: 20000, lte: 40000 });
+    expect(args.include.variants.where.price).toEqual({ gte: 20000, lte: 40000 });
+  });
+
+  it('filters by featured on the plain and the search query, and only when asked (WEB-18)', async () => {
+    const { service, findMany } = makeListFastify();
+    await service.listProducts({ featured: true });
+    await service.listProducts({ featured: true, search: 'honey' });
+    await service.listProducts({});
+    const wheres = findMany.mock.calls.map((call) => (call[0] as { where: Record<string, unknown> }).where);
+    expect(wheres[0]).toMatchObject({ isActive: true, isFeatured: true });
+    expect(wheres[1]).toMatchObject({ isActive: true, isFeatured: true });
+    expect(wheres[2]).not.toHaveProperty('isFeatured');
+  });
+
+  it('filters by featured in the popularity ranking and its count (WEB-18)', async () => {
+    const { service, queryRaw } = makeListFastify();
+    await service.listProducts({ featured: true, sort: 'popularity' });
+    expect(queryRaw).toHaveBeenCalledTimes(2);
+    for (const call of queryRaw.mock.calls) {
+      expect((call[0] as { sql: string }).sql).toContain('p."isFeatured" =');
+    }
+  });
+
+  it('caches featured and unfiltered lists under different keys (WEB-18)', async () => {
+    const { service, redisGet } = makeListFastify();
+    await service.listProducts({});
+    await service.listProducts({ featured: true });
+    await service.listProducts({ featured: false });
+    expect(new Set(redisGet.mock.calls.map((call) => String(call[0]))).size).toBe(3);
+  });
+});

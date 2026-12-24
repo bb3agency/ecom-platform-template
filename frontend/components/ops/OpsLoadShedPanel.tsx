@@ -7,6 +7,7 @@ import { useOpsCanWrite, useOpsLoadShed } from "@/components/ops/OpsSessionProvi
 import {
   OpsField,
   OpsLinesSkeleton,
+  OpsLoadError,
   OpsReadOnlyNotice,
   formatClock,
   formatRelativeTime,
@@ -30,14 +31,16 @@ const REASON_MAX = 500;
 
 export function OpsLoadShedPanel() {
   const canWrite = useOpsCanWrite();
-  const { loadShed, refreshLoadShed } = useOpsLoadShed();
+  const { loadShed, loadShedError, refreshLoadShed } = useOpsLoadShed();
   const [targetMode, setTargetMode] = useState<OpsLoadShedMode | null>(null);
   const [reason, setReason] = useState("");
   const [reasonTouched, setReasonTouched] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [result, setResult] = useState<string | null>(null);
 
-  const selected = targetMode ?? loadShed?.mode ?? "normal";
+  /** Null while the current mode is not known and none has been picked. */
+  const chosen = targetMode ?? loadShed?.mode ?? null;
+  const selected = chosen ?? "normal";
   const trimmedReason = reason.trim();
   const reasonValid = trimmedReason.length >= REASON_MIN;
   const reasonError =
@@ -60,7 +63,7 @@ export function OpsLoadShedPanel() {
         description="Shed load to protect checkout, or take the store offline for planned work."
       />
 
-      <CurrentModePanel status={loadShed} />
+      <CurrentModePanel status={loadShed} error={loadShedError} onRetry={() => void refreshLoadShed()} />
 
       {result ? (
         <Notice tone="success" icon={CircleCheck}>
@@ -84,7 +87,7 @@ export function OpsLoadShedPanel() {
               <legend className="mb-2 text-sm font-medium text-foreground">Mode</legend>
               {MODES.map((mode) => {
                 const isCurrent = loadShed?.mode === mode;
-                const checked = selected === mode;
+                const checked = chosen === mode;
                 return (
                   <label
                     key={mode}
@@ -136,8 +139,8 @@ export function OpsLoadShedPanel() {
             </OpsField>
 
             <StickyActions>
-              <Button type="submit" variant={selected === "maintenance" || selected === "emergency" ? "destructive" : "default"}>
-                {selected === loadShed?.mode ? `Re-apply ${LOAD_SHED_MODE_LABELS[selected].toLowerCase()} mode` : `Switch to ${LOAD_SHED_MODE_LABELS[selected].toLowerCase()}`}
+              <Button type="submit" disabled={!chosen} variant={selected === "maintenance" || selected === "emergency" ? "destructive" : "default"}>
+                {!chosen ? "Choose a mode" : selected === loadShed?.mode ? `Re-apply ${LOAD_SHED_MODE_LABELS[selected].toLowerCase()} mode` : `Switch to ${LOAD_SHED_MODE_LABELS[selected].toLowerCase()}`}
               </Button>
             </StickyActions>
           </form>
@@ -185,12 +188,20 @@ export function OpsLoadShedPanel() {
   );
 }
 
-function CurrentModePanel({ status }: { status: OpsLoadShedStatus | null }) {
+interface CurrentModePanelProps {
+  status: OpsLoadShedStatus | null;
+  error: string | null;
+  onRetry: () => void;
+}
+
+function CurrentModePanel({ status, error, onRetry }: CurrentModePanelProps) {
   const seconds = useSecondsUntil(status?.mode === "maintenance" && status.phase === "pending" ? status.pendingUntil : null);
 
   return (
     <Panel title="Current mode">
-      {!status ? (
+      {!status && error ? (
+        <OpsLoadError message={error} onRetry={onRetry} />
+      ) : !status ? (
         <OpsLinesSkeleton lines={2} />
       ) : (
         <div className="flex min-w-0 flex-col gap-4">

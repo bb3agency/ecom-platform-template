@@ -4,6 +4,7 @@ import { useEffect, useState, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import { useSafeRouter } from "@/lib/use-safe-router";
 import Script from "next/script";
+import { AccountScope } from "@/components/auth/AccountScope";
 import { useAuthStore } from "@/stores/auth";
 import { useCartStore } from "@/stores/cart";
 import { getMyOrder, retryPayment, verifyPayment, type OrderSummary } from "@/lib/orders-api";
@@ -62,7 +63,10 @@ function PaymentContent() {
         const data = await getMyOrder(orderId, accessToken);
         if (!cancelled) {
           if (isAwaitingPayment(data.status)) {
-            setPendingPayment(loadPendingPayment(data.id));
+            // Nothing stored is not proof that nothing was paid: storage may be blocked.
+            setPendingPayment(
+              (current) => loadPendingPayment(data.id) ?? (current?.orderId === data.id ? current : null),
+            );
           } else {
             clearPendingPayment(data.id);
           }
@@ -111,10 +115,11 @@ function PaymentContent() {
 
     try {
       const payment = await retryAction.run(order.id, (key) => retryPayment(order.id, accessToken, key));
-      const razorpayKey = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
+      // The key the server made this payment with; the one built in here may have been replaced since.
+      const razorpayKey = payment.razorpayKeyId || process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
 
       if (!razorpayKey) {
-        setStatusMessage("Set NEXT_PUBLIC_RAZORPAY_KEY_ID to continue prepaid checkout.");
+        setStatusMessage("Payment gateway is not configured. Contact support.");
         setBusy(false);
         return;
       }
@@ -283,7 +288,9 @@ export default function CheckoutPaymentPage() {
         strategy="lazyOnload"
       />
       <Suspense fallback={<p className="text-sm text-muted-foreground">Loading...</p>}>
-        <PaymentContent />
+        <AccountScope>
+          <PaymentContent />
+        </AccountScope>
       </Suspense>
     </div>
   );

@@ -23,9 +23,11 @@ import {
 import { formatAdminDate, formatPaise, orderStatusTone } from "@/lib/admin-format";
 import { getApiErrorMessageWithHint } from "@/lib/error-messages";
 import { hasAdminPermission, ADMIN_PERMISSIONS } from "@/lib/permissions";
+import { createRetryableAction } from "@/lib/retryable-action";
 import { useAuthStore } from "@/stores/auth";
 import { AdminLoadingBlock } from "@/components/admin/ui/admin-ui";
-import { useConfirm } from "@/components/ui/confirm-dialog";
+import { ConfirmDialog, useConfirm } from "@/components/ui/confirm-dialog";
+import { Notice } from "@/components/ui/console";
 import { MapPin, ShoppingBag, StickyNote, UserXIcon } from "lucide-react";
 
 interface AdminCustomerDetailPanelProps {
@@ -46,6 +48,9 @@ export function AdminCustomerDetailPanel({ customerId }: AdminCustomerDetailPane
   // Which mutation is in flight ("note" | "ban" | "unban" | "note:<id>"), for button states.
   const [busy, setBusy] = useState<string | null>(null);
   const [gate] = useState(() => createMutationGate(setBusy));
+  // Pressing Add note again after a lost answer repeats the same request.
+  const [noteAction] = useState(() => createRetryableAction());
+  const [banOpen, setBanOpen] = useState(false);
 
   const canWrite = hasAdminPermission(user, ADMIN_PERMISSIONS.usersWrite);
 
@@ -108,6 +113,32 @@ export function AdminCustomerDetailPanel({ customerId }: AdminCustomerDetailPane
   return (
     <div className="grid min-w-0 grid-cols-1 gap-6">
       {confirmDialog}
+      <ConfirmDialog
+        open={banOpen}
+        onOpenChange={setBanOpen}
+        title="Ban Customer?"
+        description="The customer will no longer be able to sign in or place orders. You can unban them later."
+        confirmLabel="Ban Customer"
+        icon={UserXIcon}
+        reasonLabel="Reason (required)"
+        reasonPlaceholder="e.g. repeated COD refusals, abusive behaviour…"
+        onConfirm={async ({ reason }) => {
+          const ok = await mutate(
+            "ban",
+            () =>
+              api(`/admin/users/${customerId}/ban`, {
+                method: "PATCH",
+                idempotencyKey: createIdempotencyKey(),
+                body: JSON.stringify({ reason }),
+              }),
+            "Customer banned.",
+          );
+          // Keeps the dialog open with the typed reason; the message is shown in it.
+          if (!ok) throw new Error("not banned");
+        }}
+      >
+        {error ? <Notice tone="danger">{error}</Notice> : null}
+      </ConfirmDialog>
       {error ? (
         <p className="text-sm text-destructive" role="alert">
           {error}
@@ -316,11 +347,13 @@ export function AdminCustomerDetailPanel({ customerId }: AdminCustomerDetailPane
               void mutate(
                 "note",
                 () =>
-                  api(`/admin/users/${customerId}/notes`, {
-                    method: "POST",
-                    idempotencyKey: createIdempotencyKey(),
-                    body: JSON.stringify({ content }),
-                  }),
+                  noteAction.run({ customerId, content }, (idempotencyKey) =>
+                    api(`/admin/users/${customerId}/notes`, {
+                      method: "POST",
+                      idempotencyKey,
+                      body: JSON.stringify({ content }),
+                    }),
+                  ),
                 "Note added.",
               ).then((ok) => {
                 // Keep the typed note on failure so it can be retried.
@@ -394,27 +427,8 @@ export function AdminCustomerDetailPanel({ customerId }: AdminCustomerDetailPane
                 loading={busy === "ban"}
                 disabled={busy !== null && busy !== "ban"}
                 onClick={() => {
-                  void confirm({
-                    title: "Ban Customer?",
-                    description:
-                      "The customer will no longer be able to sign in or place orders. You can unban them later.",
-                    confirmLabel: "Ban Customer",
-                    icon: UserXIcon,
-                    reasonLabel: "Reason (required)",
-                    reasonPlaceholder: "e.g. repeated COD refusals, abusive behaviour…",
-                  }).then((ok) => {
-                    if (!ok) return;
-                    void mutate(
-                      "ban",
-                      () =>
-                        api(`/admin/users/${customerId}/ban`, {
-                          method: "PATCH",
-                          idempotencyKey: createIdempotencyKey(),
-                          body: JSON.stringify({ reason: ok.reason }),
-                        }),
-                      "Customer banned.",
-                    );
-                  });
+                  setError(null);
+                  setBanOpen(true);
                 }}
               >
                 Ban customer

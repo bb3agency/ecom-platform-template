@@ -66,7 +66,11 @@ export function StorefrontSearchDropdown({
         )}
       >
         <p className="text-sm font-medium text-[#767676]">
-          No products or categories found for &ldquo;{trimmed}&rdquo;
+          {results.failed ? (
+            "Search is not available right now. Please try again."
+          ) : (
+            <>No products or categories found for &ldquo;{trimmed}&rdquo;</>
+          )}
         </p>
         <Link
           href={searchHref}

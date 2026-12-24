@@ -37,7 +37,7 @@ export function primaryVariantPricingFromApi(variant: AdminProductVariant): {
 
 export type PrimaryVariantPricePatch =
   | { ok: true; price: number; compareAtPrice: number | null }
-  | { ok: false; field: "price"; message: string };
+  | { ok: false; field: "price" | "compareAtPrice"; message: string };
 
 /** Build the variant PATCH body used when saving product pricing in edit mode. */
 export function buildPrimaryVariantPricePatch(
@@ -54,6 +54,14 @@ export function buildPrimaryVariantPricePatch(
   }
 
   const compareAtPrice = parseRupeesToPaise(compareAtPriceRupees);
+  // Filled in but unreadable ("1,299") is not the same as blank, which clears it.
+  if (compareAtPrice === undefined && compareAtPriceRupees.trim()) {
+    return {
+      ok: false,
+      field: "compareAtPrice",
+      message: "Compare-at price must be a non-negative number (rupees), without commas.",
+    };
+  }
   return {
     ok: true,
     price,
@@ -62,18 +70,15 @@ export function buildPrimaryVariantPricePatch(
   };
 }
 
-export function mergePrimaryVariantPrices(
+/** Put a variant, as the variant PATCH returned it, back into the product on screen. */
+export function mergeSavedVariant(
   product: AdminProductDetail,
-  variantId: string,
-  price: number,
-  compareAtPrice: number | null,
+  saved: AdminProductVariant,
 ): AdminProductDetail {
   return {
     ...product,
     variants: product.variants.map((variant) =>
-      variant.id === variantId
-        ? { ...variant, price, compareAtPrice }
-        : variant,
+      variant.id === saved.id ? { ...variant, ...saved } : variant,
     ),
   };
 }

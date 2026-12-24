@@ -1,6 +1,13 @@
 import { FastifyInstance } from 'fastify';
+import { lockUserRow } from '@common/auth/lock-user-row';
+import { deletePendingCodes } from '@common/auth/pending-codes';
+import { isMatchedOtpUsable } from '@common/auth/otp-code.js';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { resolveNotificationRuntimeConfig } from '@common/notifications/notification-runtime-config';
+import { isOtpChannelDeliverable, resolveOtpNotifyToggles } from '@common/notifications/otp-deliverability';
+import { phoneSpellings } from '@common/rate-limit/phone-number';
+import { countInWindow } from '@common/redis/window-counter';
 import { orderHasDelivery } from '@common/reliability/delivery-mode';
 import {
   AddressListQuery,
@@ -33,6 +40,8 @@ function maskPhone(phone: string | null): string | null {
   if (!phone || phone.length < 4) return phone;
   return phone.slice(0, -4).replace(/\d/g, '*') + phone.slice(-4);
 }
+
+type PhoneCodeJob = 'send-sms' | 'send-whatsapp';
 
 export class UsersService {
   constructor(private readonly fastify: FastifyInstance) {}
@@ -148,7 +157,7 @@ export class UsersService {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Enter a valid value.', 400);
     }
 
-    const currentValue = type === 'email' ? account.email : account.phone;
+    const currentValue = type === 'email' ? account.email : account.phone && normalizePhone(account.phone);
     if (newValue !== null && currentValue && newValue === currentValue) {
       throw new AppError(
         ERROR_CODES.VALIDATION_ERROR,
@@ -172,7 +181,7 @@ export class UsersService {
     // (Uniqueness alone never proved ownership — that is what the OTPs below are for.)
     if (newValue !== null) {
       const taken = await this.fastify.prisma.user.findFirst({
-        where: { ...(type === 'email' ? { email: newValue } : { phone: newValue }), id: { not: userId } },
+        where: { ...(type === 'email' ? { email: newValue } : { phone: { in: phoneSpellings(newValue) } }), id: { not: userId } },
         select: { id: true }
       });
       if (taken) {
@@ -194,7 +203,12 @@ export class UsersService {
     }
 
     const cooldownKey = identifierChangeCooldownKey(userId, type);
-    if (await this.fastify.redis.get(cooldownKey)) {
+    // Chosen before anything is sent: the store may send codes by WhatsApp only, or to email only.
+    const phoneJob =
+      trusted.channel === 'phone' || (type === 'phone' && newValue !== null) ? await this.resolvePhoneCodeJob() : null;
+
+    // Of several requests at the same moment, one starts the pause and sends.
+    if ((await this.fastify.redis.set(cooldownKey, '1', 'EX', IDENTIFIER_CHANGE_RESEND_SECONDS, 'NX')) !== 'OK') {
       throw new AppError(ERROR_CODES.RATE_LIMIT_EXCEEDED, 'A code was just sent. Please wait before requesting another.', 429);
     }
 
@@ -212,9 +226,15 @@ export class UsersService {
 
     const storeName = await this.resolveStoreName();
     // Deliver BEFORE storing so a delivery failure leaves no half-armed challenge.
-    await this.deliverIdentifierOtp(trusted.channel, trusted.value, currentOtp, storeName, `idchange-current-${userId}`);
-    if (newOtp && newValue !== null) {
-      await this.deliverIdentifierOtp(type, newValue, newOtp, storeName, `idchange-new-${userId}`);
+    try {
+      await this.deliverIdentifierOtp(trusted.channel, trusted.value, currentOtp, storeName, `idchange-current-${userId}`, phoneJob);
+      if (newOtp && newValue !== null) {
+        await this.deliverIdentifierOtp(type, newValue, newOtp, storeName, `idchange-new-${userId}`, phoneJob);
+      }
+    } catch (error) {
+      // The customer may ask again at once. If Redis is away too, the pause ends by itself.
+      await this.fastify.redis.del(cooldownKey).catch(() => undefined);
+      throw error;
     }
 
     await this.fastify.redis.set(
@@ -224,7 +244,6 @@ export class UsersService {
       IDENTIFIER_CHANGE_TTL_SECONDS
     );
     await this.fastify.redis.del(identifierChangeAttemptsKey(userId, type));
-    await this.fastify.redis.set(cooldownKey, '1', 'EX', IDENTIFIER_CHANGE_RESEND_SECONDS);
 
     return {
       message: removing
@@ -274,8 +293,7 @@ export class UsersService {
         ? true
         : matchesIdentifierOtp(challenge.newOtpHash, input.newOtp ?? '');
     if (!currentOk || !newOk) {
-      const used = await this.fastify.redis.incr(attemptsKey);
-      await this.fastify.redis.expire(attemptsKey, IDENTIFIER_CHANGE_TTL_SECONDS);
+      const used = await countInWindow(this.fastify.redis, attemptsKey, IDENTIFIER_CHANGE_TTL_SECONDS);
       const remaining = Math.max(IDENTIFIER_CHANGE_MAX_ATTEMPTS - used, 0);
       throw new AppError(
         ERROR_CODES.VALIDATION_ERROR,
@@ -285,13 +303,17 @@ export class UsersService {
         400
       );
     }
+    const limits = [{ key: attemptsKey, max: IDENTIFIER_CHANGE_MAX_ATTEMPTS }];
+    if (!(await isMatchedOtpUsable(this.fastify.redis, challengeKey, raw, limits))) {
+      throw new AppError(ERROR_CODES.RATE_LIMIT_EXCEEDED, 'Too many incorrect codes. Start the change again.', 429);
+    }
 
     // Re-check the conflict at commit time: another account may have claimed the
     // value while this challenge was outstanding.
     if (challenge.newValue !== null) {
       const taken = await this.fastify.prisma.user.findFirst({
         where: {
-          ...(type === 'email' ? { email: challenge.newValue } : { phone: challenge.newValue }),
+          ...(type === 'email' ? { email: challenge.newValue } : { phone: { in: phoneSpellings(challenge.newValue) } }),
           id: { not: userId }
         },
         select: { id: true }
@@ -311,16 +333,27 @@ export class UsersService {
       select: { email: true, phone: true }
     });
 
-    const user = await this.fastify.prisma.user.update({
-      where: { id: userId },
-      data: type === 'email' ? { email: challenge.newValue } : { phone: challenge.newValue }
-    });
-
-    await this.fastify.redis.del(challengeKey, attemptsKey, identifierChangeCooldownKey(userId, type));
-
     // Identifier changes invalidate sessions (pentest F-1 remediation #7): anyone
     // riding a stolen token loses access, and the owner signs in with the new value.
-    await this.revokeAllSessions(userId);
+    // A password reset link sent before the change stops working too.
+    const user = await this.fastify.prisma.$transaction(async (tx) => {
+      const updated = await tx.user.update({
+        where: { id: userId },
+        data: type === 'email' ? { email: challenge.newValue } : { phone: challenge.newValue }
+      });
+      await tx.passwordResetToken.deleteMany({ where: { userId } });
+      await tx.refreshToken.updateMany({
+        where: { userId, revokedAt: null },
+        data: { revokedAt: new Date() }
+      });
+      return updated;
+    });
+
+    await deletePendingCodes(
+      this.fastify,
+      { id: userId, email: previous?.email ?? null, phone: previous?.phone ?? null },
+      [attemptsKey, identifierChangeCooldownKey(userId, type)]
+    );
 
     // Tell the OLD identifier what happened — best-effort, never blocks the change.
     const previousValue = type === 'email' ? previous?.email : previous?.phone;
@@ -353,20 +386,56 @@ export class UsersService {
     return (settings?.storeName ?? '').trim() || 'Our Store';
   }
 
+  /** SMS when the store can send it, otherwise WhatsApp; refused when neither works. */
+  private async resolvePhoneCodeJob(): Promise<PhoneCodeJob> {
+    const settings = await this.fastify.prisma.storeSettings.findUnique({
+      where: { singletonKey: 'default' },
+      select: { notifyEmailEnabled: true, notifySmsEnabled: true, notifyWhatsappEnabled: true }
+    });
+    const runtime = await resolveNotificationRuntimeConfig(this.fastify.prisma);
+    const toggles = resolveOtpNotifyToggles(
+      settings
+        ? {
+            emailEnabled: settings.notifyEmailEnabled,
+            smsEnabled: settings.notifySmsEnabled,
+            whatsappEnabled: settings.notifyWhatsappEnabled
+          }
+        : undefined,
+      runtime
+    );
+    if (isOtpChannelDeliverable('sms', toggles, runtime)) return 'send-sms';
+    const whatsappCodesOn = runtime.OTP_WHATSAPP_ENABLED?.trim().toLowerCase() === 'true';
+    if (whatsappCodesOn && isOtpChannelDeliverable('whatsapp', toggles, runtime)) return 'send-whatsapp';
+    throw new AppError(
+      ERROR_CODES.VALIDATION_ERROR,
+      'We cannot send codes to a mobile number right now. Please contact support to make this change.',
+      400
+    );
+  }
+
   /** Queues one OTP over the channel that matches the identifier type. */
   private async deliverIdentifierOtp(
     channel: IdentifierType,
     target: string,
     otp: string,
     storeName: string,
-    jobPrefix: string
+    jobPrefix: string,
+    phoneJob: PhoneCodeJob | null
   ): Promise<void> {
     const jobId = `${jobPrefix}-${Date.now()}`.replace(/:/g, '-');
+    const expiresAt = new Date(Date.now() + IDENTIFIER_CHANGE_TTL_SECONDS * 1000).toISOString();
     if (channel === 'email') {
-      await this.enqueueNotification('send-email', { to: target, template: 'CustomerOtpVerification', data: { otp, storeName } }, jobId);
+      // The email says what the code is for. SMS and WhatsApp use the text approved for the template.
+      const data = {
+        otp,
+        storeName,
+        purpose: 'identifier-change',
+        expiresInMinutes: IDENTIFIER_CHANGE_TTL_SECONDS / 60
+      };
+      await this.enqueueNotification('send-email', { to: target, template: 'CustomerOtpVerification', data, expiresAt }, jobId);
       return;
     }
-    await this.enqueueNotification('send-sms', { phone: target, template: 'CustomerOtpVerification', data: { otp, storeName } }, jobId);
+    await this.enqueueNotification(phoneJob ?? 'send-sms', { phone: target, template: 'CustomerOtpVerification', data: { otp, storeName }, expiresAt }, jobId);
   }
 
   /**
@@ -423,18 +492,6 @@ export class UsersService {
     await this.fastify.queues.notifications.add(jobName, payload, { jobId });
   }
 
-  /** Revokes every refresh session for the user (all devices). */
-  private async revokeAllSessions(userId: string): Promise<void> {
-    try {
-      await this.fastify.prisma.refreshToken.updateMany({
-        where: { userId, revokedAt: null },
-        data: { revokedAt: new Date() }
-      });
-    } catch (error) {
-      this.fastify.log?.error({ err: error, userId }, 'Failed to revoke sessions after identifier change');
-    }
-  }
-
   async listAddresses(userId: string, query: AddressListQuery) {
     const page = query.page ?? 1;
     const limit = Math.min(query.limit ?? 20, 100);
@@ -467,6 +524,8 @@ export class UsersService {
     return this.fastify.prisma.$transaction(async (tx) => {
       const shouldBeDefault = Boolean(input.isDefault);
       if (shouldBeDefault) {
+        // One at a time per customer, so two saves at the same moment leave one default.
+        await lockUserRow(tx, userId);
         await tx.address.updateMany({
           where: { userId, isDefault: true },
           data: { isDefault: false }
@@ -499,6 +558,7 @@ export class UsersService {
 
     return this.fastify.prisma.$transaction(async (tx) => {
       if (input.isDefault === true) {
+        await lockUserRow(tx, userId);
         await tx.address.updateMany({
           where: { userId, isDefault: true, id: { not: addressId } },
           data: { isDefault: false }
@@ -617,7 +677,7 @@ export class UsersService {
         orderNumber: order.orderNumber,
         status: order.status,
         deliveryEnabled: orderHasDelivery(order),
-        paymentMode: (order as Record<string, unknown>).paymentMode ?? null,
+        paymentMode: order.paymentMode,
         subtotal: order.subtotal,
         shippingCharge: order.shippingCharge,
         discountAmount: order.discountAmount,
@@ -651,7 +711,7 @@ export class UsersService {
     const page = query.page ?? 1;
     const limit = Math.min(query.limit ?? 20, 100);
     const skip = (page - 1) * limit;
-    const search = query.search?.trim();
+    const words = query.search?.trim().split(/\s+/).filter(Boolean) ?? [];
     const whereClause = {
       role: 'CUSTOMER' as const,
       ...(query.banned !== undefined ? { isBanned: query.banned } : {}),
@@ -663,14 +723,17 @@ export class UsersService {
             }
           }
         : {}),
-      ...(search && search.length > 0
+      ...(words.length > 0
         ? {
-            OR: [
-              { firstName: { contains: search, mode: 'insensitive' as const } },
-              { lastName: { contains: search, mode: 'insensitive' as const } },
-              { email: { contains: search, mode: 'insensitive' as const } },
-              { phone: { contains: search } }
-            ]
+            // Every word matches one of the fields, so a full name finds the customer.
+            AND: words.map((word) => ({
+              OR: [
+                { firstName: { contains: word, mode: 'insensitive' as const } },
+                { lastName: { contains: word, mode: 'insensitive' as const } },
+                { email: { contains: word, mode: 'insensitive' as const } },
+                { phone: { contains: word } }
+              ]
+            }))
           }
         : {})
     };

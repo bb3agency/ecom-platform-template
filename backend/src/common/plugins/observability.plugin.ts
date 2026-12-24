@@ -10,6 +10,7 @@ import { getMetricsContentType, getMetricsSnapshot, recordHttpRequest } from '@c
 import { errorDetailsSchema } from '@common/errors/error-response.schema';
 import { Prisma, Role } from '@prisma/client';
 import { ERROR_CODES } from '@common/errors/error-codes';
+import { toStorableText } from '@common/security/storable-text';
 import { parseWebhookIpAllowlist, resolveSecurityClientIp } from '@common/security/webhook-allowlist';
 import { opsAuthGuard } from '@common/guards/ops-auth.guard';
 import { opsPermissionGuard } from '@common/guards/ops-permissions.guard';
@@ -141,18 +142,18 @@ export async function registerObservabilityPlugin(fastify: FastifyInstance): Pro
             adminUserId: actor.sub,
             action: `${request.method} ${route}`,
             resourceType: route.split('/')[4] ?? 'admin',
-            ...(inferredResourceId ? { resourceId: inferredResourceId } : {}),
+            ...(inferredResourceId ? { resourceId: toStorableText(inferredResourceId) } : {}),
             ...(correlationId ? { correlationId } : {}),
             requestPath: request.url,
             method: request.method,
             outcome: reply.statusCode >= 400 ? 'ERROR' : 'SUCCESS',
             statusCode: reply.statusCode,
-            summary: sanitizeSummary({
+            summary: toStorableText(sanitizeSummary({
               params: request.params,
               query: request.query,
               body: request.body,
               controlDecision: policyDecision
-            }) as Prisma.InputJsonValue
+            })) as Prisma.InputJsonValue
           }
         });
         await appendAdminAuditAnchor(fastify, {

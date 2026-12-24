@@ -1,6 +1,6 @@
 import { Worker, type ConnectionOptions } from 'bullmq';
 import { AnalyticsEventType, Prisma, PrismaClient as RealPrismaClient } from '@prisma/client';
-import { sendTechnicalFailureAlert } from '../../src/modules/notifications/notification-failure-alert';
+import { MAX_STALLED_COUNT } from '../queue-registry';
 
 type RecordEventJobData = {
   eventType: AnalyticsEventType;
@@ -17,7 +17,6 @@ type AnalyticsWorkerDeps = {
   /** Shared process-wide client (workers/index.ts) — avoids one connection pool per worker. */
   prisma?: RealPrismaClient;
   Worker?: typeof Worker;
-  sendTechnicalFailureAlert?: typeof sendTechnicalFailureAlert;
 };
 
 export function createAnalyticsWorker(
@@ -26,7 +25,6 @@ export function createAnalyticsWorker(
 ): Worker {
   const PrismaClientCtor = deps?.PrismaClient ?? RealPrismaClient;
   const WorkerCtor = deps?.Worker ?? Worker;
-  const alertFn = deps?.sendTechnicalFailureAlert ?? sendTechnicalFailureAlert;
   const prisma = deps?.prisma ?? new PrismaClientCtor();
 
   const worker = new WorkerCtor(
@@ -59,28 +57,8 @@ export function createAnalyticsWorker(
         }
       });
     },
-    { connection }
+    { connection, maxStalledCount: MAX_STALLED_COUNT }
   );
-
-  worker.on('failed', (job, error) => {
-    if (!job) return;
-    const attempts = job.opts.attempts ?? 1;
-    if (job.attemptsMade < attempts) return;
-    void alertFn({
-      prisma,
-      template: 'AnalyticsWorkerTerminalFailure',
-      channel: 'UNKNOWN',
-      recipient: 'analytics-worker',
-      errorMessage: error instanceof Error ? error.message : String(error),
-      failureStage: 'WORKER_TERMINAL',
-      queueName: 'analytics',
-      jobName: job.name,
-      jobId: job.id ?? 'unknown',
-      domain: 'analytics',
-      component: 'analytics-worker',
-      terminalFailure: true
-    });
-  });
 
   return worker;
 }

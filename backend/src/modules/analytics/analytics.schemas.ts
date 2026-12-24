@@ -567,7 +567,6 @@ export const analyticsEventRecordSchema = {
         maxLength: 50
       },
       sessionId: { type: 'string', minLength: 1, maxLength: 128 },
-      userId: { type: 'string', maxLength: 64 },
       payload: { type: 'object' }
     }
   },

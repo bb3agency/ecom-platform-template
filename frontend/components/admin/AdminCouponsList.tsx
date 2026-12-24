@@ -37,8 +37,10 @@ import { notifyAdminDataChanged } from "@/lib/admin-data-refresh";
 import type { AdminListFilterSpecs, AdminListQuery } from "@/lib/admin-list";
 
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
+import { createRetryableAction } from "@/lib/retryable-action";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import { Badge } from "@/components/ui/badge";
+import { AdminLoadError } from "@/components/admin/ui/admin-ui";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -61,7 +63,7 @@ type CouponListFilters = { code: string; status: string; type: string };
 
 const COUPON_LIST_FILTERS: AdminListFilterSpecs<CouponListFilters> = {
   code: { defaultValue: "", param: false },
-  status: { defaultValue: "", allowed: ["active", "expired", "paused", "deleted"] },
+  status: { defaultValue: "", allowed: ["active", "scheduled", "expired", "paused", "deleted"] },
   type: { defaultValue: "", allowed: ["percentage", "fixed", "free_shipping"] },
 };
 
@@ -119,7 +121,8 @@ export function AdminCouponsList({
   const [auditLoading, setAuditLoading] = useState(false);
   const [cloneCode, setCloneCode] = useState("");
   const [cloneTargetId, setCloneTargetId] = useState<string | null>(null);
-  const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
+  // Pressing Clone again after a lost answer repeats the same request.
+  const [cloneAction] = useState(() => createRetryableAction());
 
   const fetchPage = useCallback(
     ({ page, filters }: AdminListQuery<CouponListFilters>) => {
@@ -159,9 +162,9 @@ export function AdminCouponsList({
     filters: COUPON_LIST_FILTERS,
     fetchPage,
     refreshScopes: ["coupons"],
-    resetKey: `${from ?? ""}|${to ?? ""}`,
   });
   const { code: searchInput, status: statusFilter, type: typeFilter } = filters;
+  const filtered = Boolean(searchInput.trim() || statusFilter || typeFilter);
   // Row-action failures (toggle, delete, clone…) share the list's error banner but
   // must not wipe the table, so they live apart from the hook's load error.
   const [actionError, setActionError] = useState<string | null>(null);
@@ -194,7 +197,8 @@ export function AdminCouponsList({
       description: (
         <>
           Coupon <span className="font-semibold text-foreground">{coupon.code}</span> will be
-          removed from the storefront. Deleted coupons stay in this list and can be restored.
+          removed from the storefront and from this list. To see or restore it, set the status filter
+          to Deleted. Its code cannot be used for a new coupon.
         </>
       ),
       confirmLabel: "Delete Coupon",
@@ -251,11 +255,13 @@ export function AdminCouponsList({
     }
     setActionId(coupon.id);
     try {
-      await api(`/admin/coupons/${coupon.id}/clone`, {
-        method: "POST",
-        idempotencyKey: createIdempotencyKey(),
-        body: JSON.stringify({ newCode: code }),
-      });
+      await cloneAction.run({ id: coupon.id, code }, (idempotencyKey) =>
+        api(`/admin/coupons/${coupon.id}/clone`, {
+          method: "POST",
+          idempotencyKey,
+          body: JSON.stringify({ newCode: code }),
+        }),
+      );
       setCloneCode("");
       setCloneTargetId(null);
       await load();
@@ -310,10 +316,10 @@ export function AdminCouponsList({
         }}
       />
 
-      {error || actionError ? (
-        <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">
-          {error ?? actionError}
-        </p>
+      {error ? (
+        <AdminLoadError message={error} onRetry={() => void load()} className="mb-4" />
+      ) : actionError ? (
+        <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{actionError}</p>
       ) : null}
 
       <div className="mb-4 grid grid-cols-2 gap-3 rounded-xl border border-border/40 bg-card p-4 shadow-sm sm:flex sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-4">
@@ -335,6 +341,7 @@ export function AdminCouponsList({
           >
             <option value="">All Status</option>
             <option value="active">Active</option>
+            <option value="scheduled">Scheduled</option>
             <option value="expired">Expired</option>
             <option value="paused">Paused</option>
             <option value="deleted">Deleted</option>
@@ -384,23 +391,6 @@ export function AdminCouponsList({
             <table className="w-full min-w-[900px] text-left text-sm">
               <thead className="border-b border-border text-xs font-medium text-muted-foreground">
                 <tr>
-                  <th className="px-3 py-4 w-10">
-                    <input
-                      type="checkbox"
-                      className="rounded border-border accent-primary focus:ring-ring"
-                      checked={
-                        items.length > 0 &&
-                        items.every((c) => selectedIds[c.id])
-                      }
-                      onChange={(e) => {
-                        const next: Record<string, boolean> = {};
-                        items.forEach((c) => {
-                          next[c.id] = e.target.checked;
-                        });
-                        setSelectedIds(next);
-                      }}
-                    />
-                  </th>
                   <th className="px-3 py-4 font-medium">Coupon</th>
                   <th className="px-3 py-4 font-medium">Type</th>
                   <th className="px-3 py-4 font-medium">Discount</th>
@@ -414,11 +404,11 @@ export function AdminCouponsList({
               <tbody className="divide-y divide-border/50">
                 {!loading && items.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="py-4">
+                    <td colSpan={8} className="py-4">
                       <EmptyState
                         icon={Ticket}
-                        headline="No coupons created"
-                        description="Create your first campaign."
+                        headline={filtered ? "No coupons match" : "No coupons created"}
+                        description={filtered ? "Try another code or filter." : "Create your first campaign."}
                         className="border-none"
                         action={
                           canWrite ? (
@@ -435,19 +425,6 @@ export function AdminCouponsList({
                 {items.map((coupon) => (
                   <Fragment key={coupon.id}>
                     <tr className="group hover:bg-muted/40">
-                      <td className="px-3 py-4">
-                        <input
-                          type="checkbox"
-                          className="rounded border-border accent-primary focus:ring-ring"
-                          checked={Boolean(selectedIds[coupon.id])}
-                          onChange={(e) =>
-                            setSelectedIds((prev) => ({
-                              ...prev,
-                              [coupon.id]: e.target.checked,
-                            }))
-                          }
-                        />
-                      </td>
                       <td className="px-3 py-4">
                         <div className="flex flex-col items-start gap-1">
                           <span className="rounded-md border border-border bg-muted px-2.5 py-0.5 font-mono text-sm font-semibold tracking-wider text-foreground uppercase">
@@ -537,7 +514,7 @@ export function AdminCouponsList({
                               ? "success"
                               : coupon.status === "paused"
                                 ? "warning"
-                                : (coupon.status as string) === "scheduled"
+                                : coupon.status === "scheduled"
                                   ? "info"
                                   : coupon.status === "expired"
                                     ? "default"
@@ -635,7 +612,7 @@ export function AdminCouponsList({
                     </tr>
                     {cloneTargetId === coupon.id && (
                       <tr className="bg-muted/20">
-                        <td colSpan={9} className="px-3 py-2">
+                        <td colSpan={8} className="px-3 py-2">
                           <div className="flex items-center gap-2">
                             <span className="text-xs text-muted-foreground">
                               New code:

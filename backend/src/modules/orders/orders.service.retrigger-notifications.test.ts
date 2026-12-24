@@ -1,9 +1,13 @@
 import type { FastifyInstance } from 'fastify';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OrdersService } from './orders.service';
 
 describe('OrdersService admin retrigger notification', () => {
-  it('queues default EMAIL+SMS channels when channels omitted', async () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('leaves the channels to the settings of the store when none are given (JCON-7)', async () => {
+    vi.stubEnv('RESEND_API_KEY', 'test');
+    vi.stubEnv('RESEND_FROM', 'shop@test.local');
     const addNotification = vi.fn().mockResolvedValue(undefined);
     const fastify = {
       prisma: {
@@ -15,7 +19,9 @@ describe('OrdersService admin retrigger notification', () => {
               phone: '9999999999'
             }
           })
-        }
+        },
+        storeSettings: { findUnique: vi.fn().mockResolvedValue(null) },
+        opsConfigSecret: { findMany: vi.fn().mockResolvedValue([]) }
       },
       queues: {
         notifications: {
@@ -29,38 +35,26 @@ describe('OrdersService admin retrigger notification', () => {
       template: 'OrderConfirmed'
     });
 
-    expect(addNotification).toHaveBeenCalledTimes(2);
-    expect(addNotification).toHaveBeenNthCalledWith(
-      1,
-      'send-email',
-      expect.objectContaining({
-        to: 'customer@example.com',
-        template: 'OrderConfirmed',
-        data: { orderId: 'order_1' }
-      }),
-      // Resend appends a per-invocation token so it always delivers (never deduped
-      // against an earlier automatic send of the same status template).
-      expect.objectContaining({
-        jobId: expect.stringMatching(/^notifications-email-order_1-OrderConfirmed-resend-/)
-      })
-    );
-    expect(addNotification).toHaveBeenNthCalledWith(
-      2,
-      'send-sms',
-      expect.objectContaining({
+    expect(addNotification).toHaveBeenCalledTimes(1);
+    expect(addNotification).toHaveBeenCalledWith(
+      'send-primary',
+      {
+        email: 'customer@example.com',
         phone: '9999999999',
         template: 'OrderConfirmed',
         data: { orderId: 'order_1' }
-      }),
+      },
+      // Resend appends a per-invocation token so it always delivers (never deduped
+      // against an earlier automatic send of the same status template).
       expect.objectContaining({
-        jobId: expect.stringMatching(/^notifications-sms-order_1-OrderConfirmed-resend-/)
+        jobId: expect.stringMatching(/^notifications-primary-order_1-OrderConfirmed-resend-/)
       })
     );
     expect(result).toEqual({
       orderId: 'order_1',
       template: 'OrderConfirmed',
-      channels: ['EMAIL', 'SMS'],
-      queuedJobs: 2
+      channels: [],
+      queuedJobs: 1
     });
   });
 
@@ -96,5 +90,43 @@ describe('OrdersService admin retrigger notification', () => {
       code: 'VALIDATION_ERROR'
     });
     expect(addNotification).not.toHaveBeenCalled();
+  });
+
+  describe('without a template, from the order status', () => {
+    const build = (status: string) => {
+      const add = vi.fn().mockResolvedValue(undefined);
+      const service = new OrdersService({
+        prisma: {
+          order: {
+            findUnique: vi.fn().mockResolvedValue({
+              id: 'order_1',
+              orderNumber: 'ORD-1',
+              status,
+              user: { email: 'customer@example.com', phone: null }
+            })
+          }
+        },
+        queues: { notifications: { add } }
+      } as unknown as FastifyInstance);
+      return { service, add };
+    };
+
+    it.each(['PENDING_PAYMENT', 'REFUNDED'])('sends nothing for %s, because no message fits it', async (status) => {
+      const { service, add } = build(status);
+      await expect(
+        service.adminRetriggerNotification('order_1', { channels: ['EMAIL'] })
+      ).rejects.toMatchObject({ code: 'CONFLICT', statusCode: 409 });
+      expect(add).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['CONFIRMED', 'OrderConfirmed'],
+      ['CANCELLED', 'OrderCancelled'],
+      ['PAYMENT_FAILED', 'PaymentFailed']
+    ])('still sends the %s message', async (status, template) => {
+      const { service, add } = build(status);
+      await service.adminRetriggerNotification('order_1', { channels: ['EMAIL'] });
+      expect(add).toHaveBeenCalledWith('send-email', expect.objectContaining({ template }), expect.anything());
+    });
   });
 });

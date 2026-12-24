@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createOutboxDispatchWorker } from './outbox-dispatch.worker';
+import { OUTBOX_MAX_BATCHES_PER_SWEEP, createOutboxDispatchWorker } from './outbox-dispatch.worker';
 
 type OutboxDispatchDeps = NonNullable<Parameters<typeof createOutboxDispatchWorker>[1]>;
 type OutboxDispatchWorkerType = NonNullable<OutboxDispatchDeps['Worker']>;
@@ -245,6 +245,88 @@ describe('outbox-dispatch worker', () => {
       await processor?.({ name: 'publish-pending', data: {} });
       expect(row.status).toBe('PENDING');
       expect(row.lockedUntil).not.toBeNull();
+    });
+  });
+
+  describe('more rows than one batch', () => {
+    type QueuedRow = { id: string; status: string; attemptCount: number };
+    let rows: QueuedRow[];
+    let worker: { closing?: Promise<void> };
+
+    function start(count: number) {
+      rows = Array.from({ length: count }, (_, index) => ({ id: `ob_${index}`, status: 'PENDING', attemptCount: 0 }));
+      const byId = (id: string) => rows.find((row) => row.id === id)!;
+      const prisma = {
+        outboxMessage: {
+          findMany: vi.fn(async ({ where, take }: { where: { id?: { notIn: string[] } }; take: number }) =>
+            rows
+              .filter((row) => row.status === 'PENDING' && !where.id?.notIn.includes(row.id))
+              .slice(0, take)
+              .map((row) => ({ ...row, queueName: 'analytics', jobName: 'record-event', payload: {}, jobId: row.id, createdAt: new Date() }))
+          ),
+          update: vi.fn(async ({ where, data }: { where: { id: string }; data: { status: string } }) =>
+            Object.assign(byId(where.id), { status: data.status })
+          ),
+          updateMany: vi.fn(async ({ where, data }: { where: { id: string }; data: { status?: string; attemptCount?: object } }) => {
+            const row = byId(where.id);
+            if (data.attemptCount) row.attemptCount += 1;
+            if (data.status) row.status = data.status;
+            return { count: 1 };
+          }),
+          count: vi.fn(async () => 0)
+        }
+      };
+      worker = createOutboxDispatchWorker({} as never, {
+        Worker: MockWorker as unknown as OutboxDispatchWorkerType,
+        prisma: prisma as unknown as NonNullable<OutboxDispatchDeps['prisma']>,
+        createQueueRegistry: mockCreateQueueRegistry as unknown as OutboxDispatchQueueRegistryFactory
+      }) as unknown as typeof worker;
+      return prisma;
+    }
+    const sweep = async () => processor?.({ name: 'publish-pending', data: {} });
+    const publishedIds = () => queueAdd.mock.calls.map(([, , options]) => (options as { jobId: string }).jobId);
+
+    it('one sweep sends all of them, in order', async () => {
+      start(500);
+      await sweep();
+      expect(publishedIds()).toEqual(rows.map(({ id }) => id));
+      expect(rows.every(({ status }) => status === 'PUBLISHED')).toBe(true);
+    });
+
+    it('tries a failing row once and still sends the rest', async () => {
+      start(120);
+      queueAdd.mockImplementation(async (_name: string, _payload: object, { jobId }: { jobId: string }) => {
+        if (jobId === 'ob_0') throw new Error('refused');
+      });
+      await sweep();
+      expect(rows[0]).toMatchObject({ status: 'PENDING', attemptCount: 1 });
+      expect(rows.slice(1).every(({ status }) => status === 'PUBLISHED')).toBe(true);
+    });
+
+    it('stops when nothing in a batch could be sent, so an outage does not use up the attempts of every row', async () => {
+      start(500);
+      queueAdd.mockRejectedValue(new Error('redis down'));
+      await sweep();
+      expect(queueAdd).toHaveBeenCalledTimes(50);
+      expect(rows.filter(({ attemptCount }) => attemptCount > 0)).toHaveLength(50);
+    });
+
+    it('stops at the cap and leaves the rest to the next sweep', async () => {
+      start(OUTBOX_MAX_BATCHES_PER_SWEEP * 50 + 1);
+      await sweep();
+      expect(rows.filter(({ status }) => status === 'PENDING')).toHaveLength(1);
+      await sweep();
+      expect(rows.filter(({ status }) => status === 'PENDING')).toHaveLength(0);
+    });
+
+    it('finishes only the batch in hand once the worker is closing', async () => {
+      start(500);
+      queueAdd.mockImplementationOnce(async () => {
+        worker.closing = Promise.resolve();
+      });
+      await sweep();
+      expect(queueAdd).toHaveBeenCalledTimes(50);
+      expect(queueClose).toHaveBeenCalled();
     });
   });
 

@@ -18,7 +18,7 @@
  *     is sufficient for stylesheets. It also blocks inline `style="…"`
  *     ATTRIBUTES — nonces do not apply to attributes — which is why dynamic
  *     widths/positions in the consoles go through `useCssVars` (CSSOM) instead.
- *     The single exception is `next/image`'s own `color:transparent`, pinned by
+ *     The only exceptions are the two styles `next/image` itself writes, pinned by
  *     hash below.
  *   - Dev keeps `'unsafe-eval'` (Next dev runtime / React Refresh) and
  *     `'unsafe-inline'` on `style-src` only (the dev server injects CSS inline).
@@ -67,7 +67,8 @@ const CONNECT_ORIGINS = [
  * cannot cover, and we cannot remove it — it comes from inside Next.
  *
  * `'unsafe-hashes'` plus the hash of that exact declaration string allows that
- * one declaration and nothing else; without it every image logs a CSP violation
+ * one declaration and nothing else (`fill` images get a longer string, so they have
+ * their own hash); without it every image logs a CSP violation
  * (correctness is already preserved by the `img[style="color:transparent"]` rule
  * in `components/ui/console-theme.css`, which restates it as real CSS — this
  * just stops the report noise). If Next changes the string, the violations come
@@ -81,6 +82,8 @@ const NEXT_IMAGE_STYLE_HASHES = [
   "'unsafe-hashes'",
   // color:transparent
   "'sha256-zlqnbDt84zf1iSefLU/ImC54isoprH/MRiVZGskwexk='",
+  // `fill` images: position:absolute;height:100%;width:100%;left:0;top:0;right:0;bottom:0;color:transparent
+  "'sha256-ZDrxqUOB4m/L0JWL/+gS52g1CRH0l/qwMhjTw5Z/Fsc='",
 ] as const;
 
 /** Production API origin used in `connect-src`; same-origin proxy pattern otherwise. */

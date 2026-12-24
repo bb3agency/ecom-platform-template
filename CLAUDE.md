@@ -338,7 +338,7 @@ export default function ProductCard(props: any) { ... }
 
 ### Content Security Policy (CSP) Headers — Third-Party Integration Compliance
 
-**⚠️ CRITICAL:** CSP is enforced in `frontend/next.config.ts` in the `buildSecurityHeaders()` function. Every third-party service (payment gateway, analytics, CAPTCHA, CDN) requires explicit CSP allowlisting OR the browser silently blocks it.
+**⚠️ CRITICAL:** CSP is enforced in `frontend/lib/csp.ts` and applied to each request by `frontend/proxy.ts`. Every third-party service (payment gateway, analytics, CAPTCHA, CDN) requires explicit CSP allowlisting OR the browser silently blocks it.
 
 **Current CSP Configuration (frontend/lib/csp.ts, applied per request by frontend/proxy.ts):**
 
@@ -420,31 +420,17 @@ intersected by the browser into a policy neither layer intended.
    - Images/videos? → Add to `img-src`
    - Fonts from external CDN? → Add to `font-src`
 
-2. **Test locally** with CSP disabled temporarily (or use nonce patterns):
+2. **Test locally** against the production policy, with the policy left on:
    ```bash
-   # In next.config.ts, comment out the CSP headers() to test
-   # async headers() { return []; }
-   # Then: npm run build && npm run start
+   npm run build && npm run start
    ```
+   The browser console names each blocked address and the directive that blocked it.
 
 3. **Add the domain to frontend/lib/csp.ts** (`SCRIPT_ORIGINS` / `FRAME_ORIGINS` / `CONNECT_ORIGINS`):
    ```typescript
-   // Example: Adding Google Analytics
-   const connectSrc = [
-     "'self'",
-     apiPublicOrigin || "'self'",
-     "https://api.razorpay.com",
-     "https://lumberjack.razorpay.com",
-     "https://cloudflareinsights.com",
-     "https://www.google-analytics.com",  // ← Add here
-     "https://www.googletagmanager.com",  // ← Add here
-   ].filter(Boolean).join(" ");
-   
-   const csp = [
-     ...
-     "script-src 'self' 'unsafe-inline' https://checkout.razorpay.com https://cdn.razorpay.com https://static.cloudflareinsights.com https://challenges.cloudflare.com https://www.googletagmanager.com",  // ← Add here
-     ...
-   ].join("; ");
+   // Example: Adding Google Analytics. Add to the existing lists; never add 'unsafe-inline'.
+   const SCRIPT_ORIGINS = [ /* existing entries */ "https://www.googletagmanager.com" ];
+   const CONNECT_ORIGINS = [ /* existing entries */ "https://www.google-analytics.com" ];
    ```
 
 4. **Commit with CSP domain additions** (separate commit):

@@ -136,7 +136,9 @@ function buildStore() {
         return { count: open.length };
       },
       findFirst: async ({ where }: { where: Row }) =>
-        returnRequests.find((row) => row.id === where.id && row.orderId === where.orderId) ?? null
+        returnRequests.find((row) => row.id === where.id && row.orderId === where.orderId) ?? null,
+      findMany: async ({ where }: { where: Row }) =>
+        returnRequests.filter((row) => row.orderId === where.orderId && row.status === where.status)
     },
     orderStatusHistory: {
       create: async ({ data }: { data: Row }) => insert(history, [], data),
@@ -172,24 +174,24 @@ function buildStore() {
       },
       findFirst: async ({ where }: { where: Row & { order?: Row } }) => {
         const number = where.creditNoteNumber;
-        if (typeof number === 'object' && number !== null) {
-          const prefix = (number as { startsWith: string }).startsWith;
-          const latest = notes
-            .map((note) => note.creditNoteNumber as string)
-            .filter((value) => value.startsWith(prefix))
-            .sort()
-            .pop();
-          await tick();
-          return latest ? { creditNoteNumber: latest } : null;
-        }
         const row = notes.find((note) => note.orderId === where.orderId && note.creditNoteNumber === number);
         return row && (!where.order || where.order.userId === order.userId) ? { ...row } : null;
       },
-      findMany: async ({ where }: { where: Row & { issuedAt?: { lt: Date } } }) =>
-        notes
+      findMany: async ({ where, orderBy, take }: { where: Row & { issuedAt?: { lt: Date } }; orderBy?: Row; take?: number }) => {
+        const number = where.creditNoteNumber as { startsWith: string } | undefined;
+        if (number) {
+          const rows = notes.filter((note) => (note.creditNoteNumber as string).startsWith(number.startsWith));
+          const column = Object.keys(orderBy!)[0]!;
+          const key = (note: Row) => (column === 'issuedAt' ? (note.issuedAt as Date).toISOString() : String(note[column]));
+          rows.sort((a, b) => (key(a) < key(b) ? 1 : -1));
+          await tick();
+          return rows.slice(0, take).map((note) => ({ creditNoteNumber: note.creditNoteNumber }));
+        }
+        return notes
           .filter((note) => note.invoiceId === where.invoiceId)
           .filter((note) => !where.issuedAt || (note.issuedAt as Date) < where.issuedAt.lt)
-          .map((note) => ({ ...note })),
+          .map((note) => ({ ...note }));
+      },
       create: async ({ data }: { data: Row }) => insert(notes, ['refundKey', 'creditNoteNumber'], data),
       createMany: async ({ data, skipDuplicates }: { data: Row[]; skipDuplicates: boolean }) => {
         expect(skipDuplicates).toBe(true);
@@ -361,6 +363,62 @@ describe('issued invoices and credit notes', () => {
     }
   });
 
+  it.each([
+    ['another state than the pincode', { state: 'Karnataka', pincode: '500081' }, 'Telangana (36)', false],
+    ['no state at all', { state: 'India', pincode: '560001' }, 'Karnataka (29)', true],
+    ['a state and pincode nobody knows', { state: 'Somewhere', pincode: '000000' }, 'Somewhere', true]
+  ])('names the state the tax was computed for as place of supply, also on the credit note, when the customer typed %s (M8-1)', async (_name, typed, placeOfSupply, isInterState) => {
+    Object.assign(store.order.shippingAddress, typed);
+    await issueInvoice();
+    await refund('rfnd_A', 105000);
+
+    const invoice = snapshotOf(store.invoices[0]).document;
+    expect(invoice).toMatchObject({ placeOfSupply, isInterState, buyer: typed });
+    expect(isInterState ? invoice.cgstPaise : invoice.igstPaise).toBe(0);
+    expect(documentOf(store.notes[0])).toMatchObject({ placeOfSupply, isInterState, buyer: typed });
+  });
+
+  it('leaves an invoice issued without a stored place of supply as it was (M8-1)', async () => {
+    Object.assign(store.order.shippingAddress, { state: 'Karnataka', pincode: '500081' });
+    await issueInvoice();
+    delete snapshotOf(store.invoices[0]).document.placeOfSupply;
+    const issued = structuredClone(snapshotOf(store.invoices[0]));
+    await regenerateInvoicePdfForOrder(store.prisma, 'order_1', store.storage);
+    await issueInvoice();
+    expect(snapshotOf(store.invoices[0])).toEqual(issued);
+    expect(store.cancelledInvoices).toEqual([]);
+  });
+
+  it('numbers the invoice and the credit note by the Indian year', async () => {
+    // 1 January 2027, 01:00 in India; still 2026 in UTC.
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-31T19:30:00.000Z') });
+    try {
+      await issueInvoice();
+      await refund('rfnd_1', 10000);
+      expect(store.invoices[0]!.invoiceNumber).toBe('INV-2027-00001');
+      expect(store.notes[0]!.creditNoteNumber).toBe('CRN-2027-00001');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('goes on past credit note 100,000 of a year (MTH2-7)', async () => {
+    await issueInvoice();
+    const year = new Date().getFullYear();
+    for (let sequence = 99950; sequence <= 100010; sequence += 1) {
+      store.notes.push({
+        id: `note_${sequence}`,
+        invoiceId: 'other_invoice',
+        orderId: 'other_order',
+        creditNoteNumber: `CRN-${year}-${sequence}`,
+        issuedAt: new Date(Date.now() - (200000 - sequence))
+      });
+    }
+
+    await refund('rfnd_A', 10000);
+    expect(store.notes.at(-1)!.creditNoteNumber).toBe(`CRN-${year}-100011`);
+  });
+
   it('never issues a second note for a redelivered or concurrent refund', async () => {
     await issueInvoice();
     await Promise.all([refund('rfnd_A', 20000), refund('rfnd_A', 20000), refund('rfnd_B', 20000)]);
@@ -394,6 +452,43 @@ describe('issued invoices and credit notes', () => {
     expect(documentOf(store.notes[0]).lines).toEqual([
       expect.objectContaining({ name: 'Candy', taxRatePercent: 18, creditedPaise: 40000, igstPaise: 6102 })
     ]);
+  });
+
+  it('credits the lines of every return when one refund pays for several (JREF-5)', async () => {
+    await issueInvoice();
+    store.returnRequests.push(
+      { id: 'ret_1', orderId: 'order_1', status: 'REFUNDED', items: [{ orderItemId: 'item_1', quantity: 1, refundPaise: 30000 }] },
+      { id: 'ret_2', orderId: 'order_1', status: 'REFUNDED', items: [{ orderItemId: 'item_2', quantity: 1, refundPaise: 40000 }] },
+      // Still open, so nothing was refunded for it.
+      { id: 'ret_3', orderId: 'order_1', status: 'REQUESTED', items: [{ orderItemId: 'item_1', quantity: 1, refundPaise: 30000 }] }
+    );
+
+    await refund('rfnd_A', 70000);
+
+    expect(store.notes[0]).toMatchObject({ amountPaise: 70000, reason: 'Goods returned' });
+    const document = documentOf(store.notes[0]);
+    expect(document).toMatchObject({ reason: 'Goods returned', shippingPaise: 0, otherPaise: 0 });
+    expect(document.lines.map((line) => [line.name, line.creditedPaise])).toEqual([['Sweets', 30000], ['Candy', 40000]]);
+  });
+
+  it('credits only what earlier notes left open when one refund pays the last returns (JREF-5)', async () => {
+    await issueInvoice();
+    store.returnRequests.push({ id: 'ret_1', orderId: 'order_1', status: 'REFUNDED', items: [{ orderItemId: 'item_1', quantity: 1, refundPaise: 30000 }] });
+    await refund('rfnd_A', 30000, { returnRequestId: 'ret_1' });
+    store.returnRequests.push(
+      { id: 'ret_2', orderId: 'order_1', status: 'REFUNDED', items: [{ orderItemId: 'item_1', quantity: 1, refundPaise: 30000 }] },
+      { id: 'ret_3', orderId: 'order_1', status: 'REFUNDED', items: [{ orderItemId: 'item_2', quantity: 1, refundPaise: 40000 }] }
+    );
+    await refund('rfnd_B', 70000);
+    expect(documentOf(store.notes[1]).lines.map((line) => [line.name, line.creditedPaise])).toEqual([['Sweets', 30000], ['Candy', 40000]]);
+  });
+
+  it('still spreads a refund that is not exactly what the returns were priced at', async () => {
+    await issueInvoice();
+    store.returnRequests.push({ id: 'ret_1', orderId: 'order_1', status: 'REFUNDED', items: [{ orderItemId: 'item_2', quantity: 1, refundPaise: 40000 }] });
+    await refund('rfnd_A', 10500);
+    expect(store.notes[0]).toMatchObject({ reason: 'Refund processed' });
+    expect(documentOf(store.notes[0])).toMatchObject({ shippingPaise: 500 });
   });
 
   /** The admin settles a return; the refund it queued is then paid and credited. */
@@ -523,6 +618,28 @@ describe('issued invoices and credit notes', () => {
       expect(await runJob()).toBe('OUT_OF_DATE');
       expect(store.invoices).toEqual([issued]);
       expect(store.cancelledInvoices).toHaveLength(0);
+    });
+
+    it.each([
+      ['has just been booked', 0, 'CURRENT'],
+      ['may be gone, the edit being 11 minutes old', 11, 'OUT_OF_DATE']
+    ])('follows an edit when the parcel %s (S5-1)', async (_state, minutesAgo, outcome) => {
+      editFirstLineTo(3);
+      store.order.status = 'SHIPPED';
+      Object.assign(store.shipment, { status: 'BOOKED', awbNumber: 'AWB1' });
+      const editedAt = new Date(Date.now() - minutesAgo * 60_000).toISOString();
+      expect(await generateInvoiceForOrder(store.prisma, 'order_1', store.storage, { orderEdited: true, editedAt })).toBe(outcome);
+      expect(snapshotOf(store.invoices[0]).document.totalPaise === store.order.total).toBe(outcome === 'CURRENT');
+    });
+
+    it('passes the time of the edit on from the job (S5-1)', async () => {
+      const { process, alert } = startWorker();
+      editFirstLineTo(3);
+      store.order.status = 'SHIPPED';
+      const data = { orderId: 'order_1', orderEdited: true, editedAt: new Date().toISOString() };
+      await process({ id: 'j1', name: 'generate-invoice', data });
+      expect(store.invoices[0]!.invoiceNumber).toBe(invoiceNo(2));
+      expect(alert).not.toHaveBeenCalled();
     });
 
     it('runs from the generate-invoice job, which alerts when the edited order has already left', async () => {

@@ -40,7 +40,8 @@ export const signupPhoneInputSchema = z.object({
   otp: otpSchema,
   firstName: z.string().max(100).optional(),
   lastName: z.string().max(100).optional(),
-  email: emailSchema.optional(),
+  /** Optional in the form, which holds an empty field as "". */
+  email: z.union([z.literal(""), emailSchema]).optional(),
 });
 
 /** Used by login forms to check if a phone/email is registered before proceeding. */

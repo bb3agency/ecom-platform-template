@@ -58,6 +58,8 @@ export function MobileNav({ minOrderValuePaise = 0 }: MobileNavProps) {
 
   const [searchQuery, setSearchQuery] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
   const { results, loading, showPanel } = useStorefrontSearch(
     searchQuery,
     mobileMenuOpen,
@@ -88,7 +90,8 @@ export function MobileNav({ minOrderValuePaise = 0 }: MobileNavProps) {
       // Deliberately NOT focusing the search input here: on phones, focusing a
       // text field pops the software keyboard over the menu the instant it
       // opens — the user came to browse links, not necessarily to type. They
-      // can tap the field themselves when they want to search.
+      // can tap the field themselves when they want to search. The close button
+      // gets the focus instead (below).
     } else {
       document.body.style.overflow = "";
       setSearchQuery("");
@@ -98,11 +101,28 @@ export function MobileNav({ minOrderValuePaise = 0 }: MobileNavProps) {
     };
   }, [mobileMenuOpen]);
 
-  // Close on Escape key
+  // Keyboard focus moves into the menu when it opens and back when it closes.
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const opener = document.activeElement;
+    closeButtonRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (opener instanceof HTMLElement) opener.focus({ preventScroll: true });
+    };
+  }, [mobileMenuOpen]);
+
+  // Close on Escape key; keep Tab inside the open menu
   useEffect(() => {
     if (!mobileMenuOpen) return;
     const handler = (e: KeyboardEvent) => {
       if (e.key === "Escape") close();
+      if (e.key !== "Tab") return;
+      const focusable = drawerRef.current?.querySelectorAll<HTMLElement>("a[href], button, input");
+      if (!focusable?.length) return;
+      const edge = e.shiftKey ? focusable[0] : focusable[focusable.length - 1];
+      if (document.activeElement !== edge) return;
+      e.preventDefault();
+      (e.shiftKey ? focusable[focusable.length - 1] : focusable[0]).focus();
     };
     document.addEventListener("keydown", handler);
     return () => document.removeEventListener("keydown", handler);
@@ -121,12 +141,14 @@ export function MobileNav({ minOrderValuePaise = 0 }: MobileNavProps) {
 
       {/* Drawer — slides in from the RIGHT */}
       <div
-        className={`fixed inset-y-0 right-0 z-[101] flex w-[85vw] max-w-sm flex-col bg-white shadow-2xl transition-transform duration-300 ease-in-out lg:hidden ${
-          mobileMenuOpen ? "translate-x-0" : "translate-x-full"
+        ref={drawerRef}
+        className={`fixed inset-y-0 right-0 z-[101] flex w-[85vw] max-w-sm flex-col bg-white transition-transform duration-300 ease-in-out lg:hidden ${
+          mobileMenuOpen ? "translate-x-0 shadow-2xl" : "translate-x-full"
         }`}
         role="dialog"
         aria-modal="true"
         aria-label="Navigation menu"
+        inert={!mobileMenuOpen}
       >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[#efe8e4] px-5 py-4">
@@ -145,6 +167,7 @@ export function MobileNav({ minOrderValuePaise = 0 }: MobileNavProps) {
             {APP_NAME}
           </Link>
           <button
+            ref={closeButtonRef}
             onClick={close}
             className="rounded-full bg-[#eff5ee] p-2 text-[#23403d] transition-colors hover:bg-[#ec6e55] hover:text-white"
             aria-label="Close menu"

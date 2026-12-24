@@ -351,14 +351,16 @@ export class InventoryService {
    *
    * The request carries an ABSOLUTE quantity; the ledger takes a signed delta. The row is
    * re-read inside the transaction and the delta derived there, with an optimistic-concurrency
-   * check on `updatedAt` so a concurrent change (an order deducting stock, another operator)
-   * fails loudly with 409 instead of silently clobbering. The quantity change and its ledger
+   * check on `updatedAt` so a change during this request fails loudly with 409 instead of being
+   * silently clobbered. A change since the operator loaded the row is caught the same way when
+   * the request carries `expectedQuantity`. The quantity change and its ledger
    * row are written in ONE transaction, so a committed quantity always has a movement
    * explaining it — the previous code wrote the audit row outside any transaction and
    * swallowed its failure.
    *
    * @param variantId - Variant whose inventory row is edited.
-   * @param input - Absolute `quantity` and/or `lowStockThreshold`, plus an optional `reason`.
+   * @param input - Absolute `quantity` and/or `lowStockThreshold`, plus an optional
+   *   `expectedQuantity` and `reason`.
    * @param actor - Acting admin, threaded from the route.
    * @returns The serialized inventory item with live reserved/available figures.
    */
@@ -369,6 +371,10 @@ export class InventoryService {
 
     if (!existing) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Inventory record not found', 404);
+    }
+
+    if (input.expectedQuantity !== undefined && input.expectedQuantity !== existing.quantity) {
+      throw new AppError(ERROR_CODES.CONFLICT, 'Inventory changed concurrently. Please retry.', 409);
     }
 
     const nextQuantity = input.quantity ?? existing.quantity;
@@ -503,9 +509,10 @@ export class InventoryService {
    * is traceable as a single operation, and each item carries the same optimistic-concurrency
    * check as the single-variant path: a variant changed since the pre-read aborts the WHOLE
    * batch with 409 (all-or-nothing), rather than overwriting a just-deducted quantity.
-   * Unknown variantIds are reported in `failed[]` and are not fatal.
+   * An unknown variant ID or SKU is reported in `failed[]` as it was sent and is not fatal.
+   * A variant named twice, by ID, SKU or both, is refused with 400 and nothing is written.
    *
-   * @param input - Up to 100 `{ variantId, quantity?, lowStockThreshold? }` items, optional `reason`.
+   * @param input - Up to 100 `{ variantId | sku, quantity?, lowStockThreshold? }` items, optional `reason`.
    * @param actor - Acting admin, threaded from the route.
    * @returns `{ updated, failed, batchId }` — batchId locates the batch in variant history.
    */
@@ -519,7 +526,24 @@ export class InventoryService {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Bulk update limit is 100 items per request', 400);
     }
 
-    const variantIds = input.updates.map((update) => update.variantId);
+    const skus = input.updates.flatMap((update) => (update.sku !== undefined ? [update.sku.trim()] : []));
+    const skuVariants =
+      skus.length > 0
+        ? await this.fastify.prisma.productVariant.findMany({
+            where: { sku: { in: skus } },
+            select: { id: true, sku: true }
+          })
+        : [];
+    const variantIdBySku = new Map(skuVariants.map((variant) => [variant.sku, variant.id]));
+    // `sentAs` is what the operator typed; the answer names the row by it.
+    const updates = input.updates.map((update) => ({
+      quantity: update.quantity,
+      lowStockThreshold: update.lowStockThreshold,
+      sentAs: update.sku ?? update.variantId,
+      variantId: update.sku !== undefined ? variantIdBySku.get(update.sku.trim()) : update.variantId
+    }));
+
+    const variantIds = updates.flatMap((update) => update.variantId ?? []);
     const existing = await this.fastify.prisma.inventory.findMany({
       where: { variantId: { in: variantIds } },
       select: { variantId: true, quantity: true, lowStockThreshold: true, updatedAt: true }
@@ -527,16 +551,25 @@ export class InventoryService {
     const existingByVariant = new Map(existing.map((row) => [row.variantId, row]));
 
     const failed: string[] = [];
-    const applicable = input.updates.filter((update) => {
-      if (!existingByVariant.has(update.variantId)) {
-        failed.push(update.variantId);
-        return false;
+    const applicable = updates.flatMap(({ variantId, ...update }) => {
+      if (variantId === undefined || !existingByVariant.has(variantId)) {
+        failed.push(update.sentAs);
+        return [];
       }
-      return true;
+      return [{ ...update, variantId }];
     });
 
     if (applicable.length === 0) {
       return { updated: 0, failed, batchId };
+    }
+
+    const seen = new Set<string>();
+    for (const { variantId, sentAs } of applicable) {
+      if (seen.has(variantId)) {
+        const name = skuVariants.find((variant) => variant.id === variantId)?.sku ?? sentAs;
+        throw new AppError(ERROR_CODES.VALIDATION_ERROR, `${name} is listed twice. Keep one line for it.`, 400);
+      }
+      seen.add(variantId);
     }
 
     const reason = input.reason?.trim() || DEFAULT_BULK_ADJUST_REASON;
@@ -565,7 +598,7 @@ export class InventoryService {
           if (casResult.count === 0) {
             throw new AppError(
               ERROR_CODES.CONFLICT,
-              `Inventory for variant ${update.variantId} changed concurrently. Please reload and retry.`,
+              `Inventory for variant ${update.sentAs} changed concurrently. Please reload and retry.`,
               409
             );
           }

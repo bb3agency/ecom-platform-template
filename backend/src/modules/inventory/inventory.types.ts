@@ -10,13 +10,15 @@ export type InventoryListQuery = {
 
 export type UpdateInventoryInput = {
   quantity?: number;
+  /** On-hand quantity the operator was looking at. When it is no longer current: 409. */
+  expectedQuantity?: number;
   lowStockThreshold?: number;
   /** Operator-supplied note stored on the movement ledger row. Optional. */
   reason?: string;
 };
 
-export type BulkUpdateInventoryItem = {
-  variantId: string;
+/** Names its variant by ID or by SKU. */
+export type BulkUpdateInventoryItem = ({ variantId: string; sku?: undefined } | { sku: string; variantId?: undefined }) & {
   quantity?: number;
   lowStockThreshold?: number;
 };

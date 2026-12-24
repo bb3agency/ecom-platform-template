@@ -25,6 +25,7 @@ export function NewsletterForm() {
 
   return (
     <form
+      method="post"
       className="flex flex-col gap-3 sm:flex-row sm:justify-center"
       aria-label="Newsletter signup"
       onSubmit={handleSubmit}
@@ -35,7 +36,7 @@ export function NewsletterForm() {
         value={email}
         onChange={(e) => setEmail(e.target.value)}
         placeholder="your@email.com"
-        className="h-11 flex-1 rounded-full border border-border bg-card px-4 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/40 sm:max-w-xs"
+        className="h-11 sm:flex-1 rounded-full border border-border bg-card px-4 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/40 sm:max-w-xs"
         aria-label="Email address"
       />
       <button

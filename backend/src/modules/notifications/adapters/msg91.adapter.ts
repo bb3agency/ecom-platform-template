@@ -1,4 +1,3 @@
-import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import {
   type SendResult,
@@ -7,6 +6,8 @@ import {
   type SmsProviderAdapter,
   type WhatsappProviderAdapter
 } from '@common/interfaces/notification-provider.interface';
+import { normalisePhone } from '@common/rate-limit/phone-number';
+import { MessageRefusedError, providerHttpError } from '../delivery-errors';
 
 type Msg91AdapterOptions = {
   authKey: string;
@@ -57,7 +58,12 @@ export class Msg91Adapter implements SmsProviderAdapter, WhatsappProviderAdapter
 
     const payload = await this.parsePayload(response);
     if (!response.ok) {
-      throw new AppError(ERROR_CODES.INTERNAL_ERROR, `MSG91 request failed: ${response.status}`, 502);
+      throw providerHttpError(response.status, `MSG91 request failed: ${response.status}`);
+    }
+    // MSG91 also reports a refused message with HTTP 200.
+    if (payload.type === 'error') {
+      const reason = typeof payload.message === 'string' ? payload.message : 'no reason given';
+      throw new MessageRefusedError(ERROR_CODES.INTERNAL_ERROR, `MSG91 refused the message: ${reason}`, 502);
     }
 
     const messageId = typeof payload.request_id === 'string' ? payload.request_id : undefined;
@@ -77,16 +83,11 @@ export class Msg91Adapter implements SmsProviderAdapter, WhatsappProviderAdapter
   }
 
   private normalizeIndianMobile(phone: string): string {
-    const digits = phone.replace(/\D/g, '');
-
-    if (digits.length === 10) {
-      return `91${digits}`;
+    const number = normalisePhone(phone);
+    if (/^\d{10}$/.test(number)) {
+      return `91${number}`;
     }
 
-    if (digits.length === 12 && digits.startsWith('91')) {
-      return digits;
-    }
-
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Invalid phone format for MSG91 delivery', 400);
+    throw new MessageRefusedError(ERROR_CODES.VALIDATION_ERROR, 'Invalid phone format for MSG91 delivery', 400);
   }
 }

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CourierRefusalError } from '@common/shipping/courier-refusal';
 import DelhiveryAdapter from './delhivery.adapter';
 
 describe('DelhiveryAdapter', () => {
@@ -10,6 +11,64 @@ describe('DelhiveryAdapter', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it('names a scan with words, and with the scan code only when there are none', async () => {
+    const scan = (detail: Record<string, unknown>) => ({ ScanDetail: { ScannedLocation: 'Hub', ScanDateTime: '2026-04-25T10:00:00', ...detail } });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        ShipmentData: [{
+          Shipment: {
+            Status: { Status: 'Dispatched', StatusType: 'UD' },
+            Scans: [
+              scan({ Scan: 'In Transit', ScanType: 'UD', StatusCode: 'X-DDD3FD', Instructions: 'Received at facility' }),
+              scan({ Scan: 'Dispatched', ScanType: 'UD', StatusCode: 'X-DDO3F', Instructions: '' }),
+              scan({ StatusCode: 'X-UCI' })
+            ]
+          }
+        }]
+      })
+    }));
+    const { events } = await new DelhiveryAdapter({ apiKey: 'k' }).trackShipment('AWB1');
+    expect(events.map((event) => [event.status, event.description])).toEqual([
+      ['In Transit', 'Received at facility'],
+      ['Out For Delivery', 'Dispatched'],
+      ['X-UCI', 'X-UCI']
+    ]);
+  });
+
+  const answer = (status: number, body: unknown) => async () => ({
+    ok: status < 400,
+    status,
+    text: async () => (typeof body === 'string' ? body : JSON.stringify(body))
+  });
+  it.each<[string, () => Promise<unknown>, boolean]>([
+    ['the wallet is empty', answer(200, { success: false, packages: [{ status: 'Fail', remarks: ['Insufficient balance'] }] }), true],
+    ['the parcel may have been saved', answer(200, { success: false, packages: [{ status: 'Fail', remarks: ['Package might have been partially saved.'] }] }), false],
+    ['the request was turned down', answer(400, { message: 'Bad pickup location' }), true],
+    ['an internal error is reported', answer(200, { success: false, packages: [], rmk: 'An internal Error has occurred, Please get in touch' }), false],
+    ['the server failed', answer(502, 'Bad gateway'), false],
+    ['the answer has another shape', answer(200, { foo: 1 }), false],
+    ['the booking worked but its AWB is missing', answer(200, { success: true, packages: [{ status: 'Success' }] }), false],
+    ['no answer came', async () => Promise.reject(new Error('socket hang up')), false]
+  ])('a failed booking is a refusal only when the courier said no: %s', async (_label, respond, refused) => {
+    vi.stubGlobal('fetch', vi.fn(respond));
+    const booking = new DelhiveryAdapter({ apiKey: 'k' }).createShipment({
+      orderNumber: 'ORD-1',
+      amountRupees: 500,
+      destinationPincode: '560001',
+      originPincode: '110001',
+      totalWeightGrams: 500,
+      paymentMode: 'Prepaid',
+      sellerGstTin: 'NA',
+      hsnCode: '1001',
+      customer: { fullName: 'Test User', phone: '9999999999', line1: 'Street 1', city: 'Bengaluru', state: 'Karnataka' }
+    });
+    const error = await booking.then(() => null, (reason: unknown) => reason);
+    expect(error).toMatchObject({ statusCode: 422 });
+    expect(error instanceof CourierRefusalError).toBe(refused);
   });
 
   it('creates shipment using token auth and multipart data mapping', async () => {
@@ -82,6 +141,63 @@ describe('DelhiveryAdapter', () => {
 
     expect(result.awbNumber).toBe('AWB123');
     expect(result.trackingUrl).toContain('AWB123');
+  });
+
+  it.each([
+    ['COD' as const, { payment_mode: 'COD', total_amount: 1299.5, cod_amount: 1299.5 }],
+    ['Prepaid' as const, { payment_mode: 'Pre-paid', total_amount: 1299.5 }]
+  ])('a %s parcel is booked with exactly the cash the courier has to collect', async (paymentMode, expected) => {
+    const fetchMock = vi.fn(answer(200, { success: true, packages: [{ status: 'Success', waybill: 'AWB125' }] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await new DelhiveryAdapter({ apiKey: 'k' }).createShipment({
+      orderNumber: 'ORD-2026-00005',
+      amountRupees: 1299.5,
+      destinationPincode: '560001',
+      originPincode: '110001',
+      totalWeightGrams: 500,
+      paymentMode,
+      sellerGstTin: 'NA',
+      hsnCode: '1001',
+      customer: { fullName: 'Test User', phone: '9999999999', line1: 'Street 1', city: 'Bengaluru', state: 'Karnataka' }
+    });
+
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const { shipments } = JSON.parse(String((init.body as URLSearchParams).get('data'))) as {
+      shipments: Array<Record<string, unknown>>;
+    };
+    const { payment_mode, total_amount, cod_amount } = shipments[0]!;
+    expect({ payment_mode, total_amount, ...(cod_amount === undefined ? {} : { cod_amount }) }).toEqual(expected);
+  });
+
+  it('sends the Indian order date for a booking just after midnight IST (MTH2-5)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-03-31T19:30:00.000Z') });
+    try {
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ success: true, packages: [{ status: 'Success', waybill: 'AWB124' }] })
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await new DelhiveryAdapter({ apiKey: 'delhivery_key', baseUrl: 'https://track.delhivery.com' }).createShipment({
+        orderNumber: 'ORD-2026-00004',
+        amountRupees: 100,
+        destinationPincode: '560001',
+        originPincode: '110001',
+        totalWeightGrams: 500,
+        paymentMode: 'Prepaid',
+        sellerGstTin: '29ABCDE1234F1Z5',
+        hsnCode: '1001',
+        customer: { fullName: 'Test User', phone: '9999999999', line1: 'Street 1', city: 'Bengaluru', state: 'Karnataka' }
+      });
+
+      const formBody = (fetchMock.mock.calls[0] as [string, RequestInit])[1].body as URLSearchParams;
+      const payload = JSON.parse(String(formBody.get('data'))) as { shipments: Array<{ order_date: string }> };
+      expect(payload.shipments[0]?.order_date).toBe('2026-04-01');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('uses default numeric HSN when order payload omits product HSN', async () => {

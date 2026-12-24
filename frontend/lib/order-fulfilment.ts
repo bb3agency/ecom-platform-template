@@ -21,9 +21,11 @@ export interface OrderFulfilment {
   hasShipment: boolean;
   orderTerminal: boolean;
   delivered: boolean;
-  /** Ship / pickup / label steps apply. */
+  /** Pickup / label steps apply: the order is live and its booking was not cancelled. */
   fulfilmentActive: boolean;
-  /** The courier cancelled the booking but the order is still live: ship it again. */
+  /** Show the ship / pickup / label steps at all. */
+  showCourierSteps: boolean;
+  /** The courier cancelled the booking and the backend accepts a new one: ship it again. */
   canRebookCancelled: boolean;
   canShip: boolean;
   canCancel: boolean;
@@ -54,7 +56,7 @@ export function resolveOrderFulfilment(order: FulfilmentOrder | null | undefined
   // A cancelled shipment ends that booking, not the order: the order is still paid and
   // live, so re-booking has to stay reachable. Pickup and label still need a live AWB and
   // stay off `fulfilmentActive`; only shipping again is re-enabled here.
-  const canRebookCancelled = shippable && shipmentCancelled;
+  const canRebookCancelled = shippable && shipmentCancelled && order?.canShipNow === true;
 
   return {
     deliveryOff,
@@ -63,6 +65,7 @@ export function resolveOrderFulfilment(order: FulfilmentOrder | null | undefined
     orderTerminal,
     delivered,
     fulfilmentActive,
+    showCourierSteps: fulfilmentActive || canRebookCancelled,
     canRebookCancelled,
     canShip: (fulfilmentActive || canRebookCancelled) && order?.canShipNow === true,
     canCancel: Boolean(order) && !delivered && CANCELLABLE_STATUSES.includes(order?.status ?? ""),
@@ -74,8 +77,36 @@ export function resolveOrderFulfilment(order: FulfilmentOrder | null | undefined
       !shipmentCancelled &&
       !(shipment?.status === "DELIVERED" && order?.status === "DELIVERED"),
     // The courier rejected the last booking. Booking is asynchronous, so this is the only
-    // place the merchant can learn why no AWB arrived.
-    bookingFailed: !deliveryOff && Boolean(order?.shipmentBookingError) && !hasShipment,
+    // place the merchant can learn why no AWB arrived. A parcel the courier cancelled keeps its
+    // AWB until a new booking replaces it.
+    bookingFailed:
+      !deliveryOff && Boolean(order?.shipmentBookingError) && (!hasShipment || (shippable && shipmentCancelled)),
     shippedWithoutAwb: !deliveryOff && !isLocal && order?.status === "SHIPPED" && !hasShipment,
   };
+}
+
+/**
+ * The booking that was just requested has arrived. `previousAwb` is the AWB the order had when
+ * "Ship order" was pressed: a booking the courier cancelled keeps it until the new one replaces it.
+ */
+export function hasNewAwb(order: FulfilmentOrder, previousAwb: string | null): boolean {
+  const shipment = order.shipment;
+  return Boolean(shipment?.awb) && shipment?.status !== "CANCELLED" && shipment?.awb !== previousAwb;
+}
+
+export const CANCEL_REASONS = [
+  "Customer Request",
+  "Out of Stock",
+  "Duplicate Order",
+  "Pricing Error",
+  "Suspected Fraud",
+  "Other",
+] as const;
+
+/** Leaves room for the longest reason: the backend accepts 500 characters for both together. */
+export const CANCEL_NOTE_MAX_LENGTH = 480;
+
+export function buildCancelReason(reason: string, note: string): string {
+  const trimmed = note.trim();
+  return trimmed ? `${reason} — ${trimmed}` : reason;
 }

@@ -239,16 +239,21 @@ describe('buildInvoiceTaxLines — goods-only tax base (shipping untaxed, discou
 describe('computeNextSequentialInvoiceNumber — per-year sequential serials', () => {
   const AT = new Date('2026-08-10T12:00:00+05:30');
 
+  /** `numbers` in the order they were issued. */
   function scanClient(numbers: string[]) {
     return {
       invoice: {
-        findMany: vi.fn(async (args: { where: { invoiceNumber: { startsWith: string } } }) =>
-          numbers
-            .filter((n) => n.startsWith(args.where.invoiceNumber.startsWith))
-            .sort()
-            .reverse()
-            .slice(0, 25)
-            .map((invoiceNumber) => ({ invoiceNumber }))
+        findMany: vi.fn(
+          async (args: {
+            where: { invoiceNumber: { startsWith: string } };
+            orderBy: { invoiceNumber: 'desc' } | { issuedAt: 'desc' };
+          }) => {
+            const rows = numbers.filter((n) => n.startsWith(args.where.invoiceNumber.startsWith));
+            return ('issuedAt' in args.orderBy ? rows : rows.sort())
+              .reverse()
+              .slice(0, 25)
+              .map((invoiceNumber) => ({ invoiceNumber }));
+          }
         )
       }
     };
@@ -276,6 +281,12 @@ describe('computeNextSequentialInvoiceNumber — per-year sequential serials', (
     expect(next).toBe('INV-2027-00001');
   });
 
+  it('takes the year from the Indian date', async () => {
+    // 1 January 2027, 01:00 in India; still 2026 in UTC.
+    const next = await computeNextSequentialInvoiceNumber(scanClient(['INV-2026-00042']), new Date('2026-12-31T19:30:00.000Z'));
+    expect(next).toBe('INV-2027-00001');
+  });
+
   it('stays within the CGST Rule 46(b) 16-character serial limit', () => {
     expect(formatSequentialInvoiceNumber(2026, 1).length).toBeLessThanOrEqual(16);
     expect(formatSequentialInvoiceNumber(2026, 99999)).toBe('INV-2026-99999');
@@ -288,6 +299,11 @@ describe('computeNextSequentialInvoiceNumber — per-year sequential serials', (
   it('accepts 6+ digit sequences when scanning (post-overflow years)', async () => {
     const client = scanClient(['INV-2026-100000']);
     expect(await computeNextSequentialInvoiceNumber(client, AT)).toBe('INV-2026-100001');
+  });
+
+  it('goes on past 100,000 although "99999" sorts above "100000" as text (MTH2-7)', async () => {
+    const issued = Array.from({ length: 61 }, (_, index) => `INV-2026-${99950 + index}`);
+    expect(await computeNextSequentialInvoiceNumber(scanClient(issued), AT)).toBe('INV-2026-100011');
   });
 });
 

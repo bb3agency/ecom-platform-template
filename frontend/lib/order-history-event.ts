@@ -27,6 +27,7 @@ const REFUND_RULES: Array<{ test: RegExp; kind: HistoryEventKind; label: string 
   { test: /^Refund sent to provider/, kind: "refund-started", label: "Refund started" },
   { test: /^Refund failed at provider/, kind: "refund-failed", label: "Refund failed" },
   { test: /^Refund failed/, kind: "refund-failed", label: "Refund failed" },
+  { test: /^Razorpay Dashboard refund failed/, kind: "refund-failed", label: "Dashboard refund failed" },
   { test: /^Refund still owed/, kind: "refund-owed", label: "Refund still owed" },
   { test: /^Return completed/, kind: "refund-done", label: "Return completed" },
   { test: /^Stock not returned/, kind: "refund-done", label: "Stock not returned" },
@@ -35,6 +36,7 @@ const REFUND_RULES: Array<{ test: RegExp; kind: HistoryEventKind; label: string 
   { test: /^Refund paid outside the gateway/, kind: "refund-done", label: "Refund paid by hand" },
   { test: /^Duplicate payment refund failed/, kind: "refund-failed", label: "Duplicate payment refund failed" },
   { test: /^Duplicate payment refund/, kind: "refund-done", label: "Duplicate payment refunded" },
+  { test: /^Refund processed/, kind: "refund-done", label: "Refunded" },
   { test: /^Partial refund processed/, kind: "refund-done", label: "Partial refund" },
   // Written by older backends once per ATTEMPT, before the provider answered —
   // so it does not prove the money moved.
@@ -59,14 +61,19 @@ export function describeHistoryEvent(row: {
 }
 
 /**
- * Drop the internal `[admin:<uuid>]` audit tag and the trailing "by <actor>"
- * (the actor is shown on its own line), and show paise amounts as rupees.
+ * Drop the internal `[admin:<uuid>]` audit tag and the "by <actor>" older rows have after
+ * the amount (the actor is shown on its own line), and show paise amounts as rupees.
+ * A reason or note typed by an admin is shown as it was written.
  */
 export function cleanHistoryNote(note: string | null | undefined): string {
   return (note ?? "")
     .replace(/\s*\[admin:[^\]]+\]\s*/g, " ")
+    .trim()
+    .replace(/(\(\d+ paise\)) by [a-z_]+$/i, "$1")
+    .replace(
+      /order total (\d+) → (\d+) paise/,
+      (_m, from: string, to: string) => `order total ${formatPaise(Number(from))} → ${formatPaise(Number(to))}`,
+    )
     .replace(/\((\d+) paise\)/g, (_m, paise: string) => `(${formatPaise(Number(paise))})`)
-    .replace(/\) by upi — ref /, ") by UPI — ref ")
-    .replace(/\)\s+by\s+[a-z_]+$/i, ")")
-    .trim();
+    .replace(/\) by upi — ref /, ") by UPI — ref ");
 }

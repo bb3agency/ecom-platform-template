@@ -30,6 +30,7 @@ export const ADMIN_FIELD_LABELS: Record<string, string> = {
   validUntil: "Valid until",
   parentId: "Parent category",
   imageUrl: "Image URL",
+  gstRate: "GST rate",
 };
 
 /** Normalize JSON-schema instance paths (`/name`, `variants/0/sku`) to form field keys. */

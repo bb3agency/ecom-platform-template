@@ -322,6 +322,8 @@ export interface OpsDeadLetterEntry {
   status: "REPLAYABLE" | "IN_PROGRESS" | "DONE" | "GONE" | "NOT_ALLOWED";
   /** Why it cannot be replayed. Null when it can. */
   note: string | null;
+  /** The order the job is about. Null when it is about none, or the order is gone. */
+  orderNumber: string | null;
 }
 
 export interface OpsDeadLetterPage {
@@ -631,6 +633,7 @@ export async function listOpsInvitesClient(query?: {
   return opsFetch<OpsInviteList>(buildPath("/ops/invites", query));
 }
 
+/** Operators get view and change access: the API reads an invite without permissions as view only. */
 export async function createOpsInviteClient(input: {
   email: string;
   name: string;
@@ -639,7 +642,7 @@ export async function createOpsInviteClient(input: {
 }): Promise<{ inviteId: string; expiresAt: string; setupUrl: string }> {
   return opsFetch("/ops/invites", {
     method: "POST",
-    body: JSON.stringify(input),
+    body: JSON.stringify({ ...input, permissions: ["OPS_READ", "OPS_WRITE"] }),
   });
 }
 

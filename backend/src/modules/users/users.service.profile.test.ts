@@ -1,7 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { UsersService } from './users.service';
 import { hashIdentifierOtp, identifierChangeKey } from './identifier-change';
+import { fakeCounterMulti } from '@common/redis/window-counter.fake';
 
 /**
  * Regression suite for pentest F-1 (2026-08-15, High): mass assignment on
@@ -13,11 +14,22 @@ import { hashIdentifierOtp, identifierChangeKey } from './identifier-change';
  * the caller proves control of the identifier ALREADY on the account.
  */
 
+beforeEach(() => {
+  vi.stubEnv('NOTIFY_SMS_ENABLED', 'true');
+  vi.stubEnv('SMS_PROVIDER', 'msg91');
+  vi.stubEnv('MSG91_AUTH_KEY', 'msg91-key');
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
 type RedisStub = {
   store: Map<string, string>;
   get: ReturnType<typeof vi.fn>;
   set: ReturnType<typeof vi.fn>;
   del: ReturnType<typeof vi.fn>;
+  multi: () => unknown;
   incr: ReturnType<typeof vi.fn>;
   expire: ReturnType<typeof vi.fn>;
 };
@@ -27,7 +39,8 @@ function makeRedis(seed: Record<string, string> = {}): RedisStub {
   return {
     store,
     get: vi.fn(async (key: string) => store.get(key) ?? null),
-    set: vi.fn(async (key: string, value: string) => {
+    set: vi.fn(async (key: string, value: string, ...options: unknown[]) => {
+      if (options.includes('NX') && store.has(key)) return null;
       store.set(key, value);
       return 'OK';
     }),
@@ -35,6 +48,9 @@ function makeRedis(seed: Record<string, string> = {}): RedisStub {
       keys.forEach((key) => store.delete(key));
       return keys.length;
     }),
+    multi() {
+      return fakeCounterMulti(this);
+    },
     incr: vi.fn(async (key: string) => {
       const next = Number(store.get(key) ?? '0') + 1;
       store.set(key, String(next));
@@ -67,13 +83,19 @@ function makeFastify(options: {
   const redis = options.redis ?? makeRedis();
   const fastify = {
     prisma: {
+      $queryRaw: async () => [],
+      async $transaction(run: (tx: unknown) => Promise<unknown>) {
+        return run(this);
+      },
       user: {
         findUnique: vi.fn().mockResolvedValue(me),
         findFirst: vi.fn().mockResolvedValue(options.conflictingUser ?? null),
         update
       },
       storeSettings: { findUnique: vi.fn().mockResolvedValue({ storeName: 'Test Store' }) },
+      opsConfigSecret: { findMany: vi.fn().mockResolvedValue([]) },
       refreshToken: { updateMany: revokeMany },
+      passwordResetToken: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
       outboxMessage: { create: outboxCreate }
     },
     redis,
@@ -134,13 +156,25 @@ describe('requestIdentifierChange — proves control of the CURRENT identifier',
 
     // Two codes: one to the account's current email, one to the new address.
     expect(outboxCreate).toHaveBeenCalledTimes(2);
-    const recipients = outboxCreate.mock.calls.map((call) => call[0].data.payload.to);
+    const recipients = outboxCreate.mock.calls.map((call): unknown => call[0].data.payload.to);
     expect(recipients).toEqual(['me@example.com', 'new.address@example.com']);
     // Nothing is written yet, and the response only exposes masked targets.
     expect(fastify.prisma.user.update).not.toHaveBeenCalled();
     expect(result.currentTargetMasked).not.toContain('me@example.com');
     expect(result.currentTargetMasked).toContain('@example.com');
     expect(redis.store.has(identifierChangeKey('user_1', 'email'))).toBe(true);
+  });
+
+  it('emails both codes as codes for a change that work for 10 minutes (N6-3)', async () => {
+    const { fastify, outboxCreate } = makeFastify();
+    await new UsersService(fastify).requestIdentifierChange('user_1', { type: 'email', newValue: 'new@example.com' });
+
+    for (const [call] of outboxCreate.mock.calls) {
+      expect(call.data.payload).toMatchObject({
+        template: 'CustomerOtpVerification',
+        data: { purpose: 'identifier-change', expiresInMinutes: 10 }
+      });
+    }
   });
 
   it('confirms via SMS when a phone-only account adds an email', async () => {
@@ -192,6 +226,118 @@ describe('requestIdentifierChange — proves control of the CURRENT identifier',
   });
 });
 
+describe('requestIdentifierChange — one request at a time', () => {
+  it('sends the codes of one of two simultaneous requests, and lets the customer ask again after a failed send', async () => {
+    const { fastify, outboxCreate } = makeFastify();
+    const service = new UsersService(fastify);
+    const ask = () => service.requestIdentifierChange('user_1', { type: 'email', newValue: 'a@example.com' });
+
+    outboxCreate.mockRejectedValueOnce(new Error('database away'));
+    await expect(ask()).rejects.toThrow();
+    outboxCreate.mockClear();
+
+    const results = await Promise.allSettled([ask(), ask()]);
+    expect(results.map(({ status }) => status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(outboxCreate).toHaveBeenCalledTimes(2); // the old and the new address, once each
+  });
+});
+
+describe('requestIdentifierChange — codes to a mobile number', () => {
+  function whatsappOnly() {
+    vi.stubEnv('NOTIFY_SMS_ENABLED', 'false');
+    vi.stubEnv('NOTIFY_WHATSAPP_ENABLED', 'true');
+    vi.stubEnv('OTP_WHATSAPP_ENABLED', 'true');
+    vi.stubEnv('META_WHATSAPP_ACCESS_TOKEN', 'wa-token');
+    vi.stubEnv('META_WHATSAPP_PHONE_NUMBER_ID', 'wa-id');
+  }
+
+  it('uses WhatsApp when the store sends no SMS', async () => {
+    whatsappOnly();
+    const { fastify, outboxCreate } = makeFastify();
+
+    await new UsersService(fastify).requestIdentifierChange('user_1', { type: 'phone', newValue: '8888888888' });
+
+    expect(outboxCreate.mock.calls.map((call): unknown => call[0].data.jobName)).toEqual(['send-whatsapp', 'send-whatsapp']);
+    expect(outboxCreate.mock.calls.map((call): unknown => call[0].data.payload.phone)).toEqual(['9999999999', '8888888888']);
+  });
+
+  it.each([
+    ['WhatsApp codes are switched off', 'OTP_WHATSAPP_ENABLED'],
+    ['WhatsApp has no credentials', 'META_WHATSAPP_ACCESS_TOKEN']
+  ])('says so and queues nothing when %s too', async (_label, key) => {
+    whatsappOnly();
+    vi.stubEnv(key, '');
+    const { fastify, outboxCreate, redis } = makeFastify({
+      me: { isBanned: false, email: 'me@example.com', phone: null }
+    });
+
+    await expect(
+      new UsersService(fastify).requestIdentifierChange('user_1', { type: 'phone', newValue: '8888888888' })
+    ).rejects.toMatchObject({ statusCode: 400, code: 'VALIDATION_ERROR' });
+    expect(outboxCreate).not.toHaveBeenCalled();
+    expect(redis.store.size).toBe(0);
+  });
+
+  it('refuses a number another account has saved in a different spelling', async () => {
+    const { fastify } = makeFastify();
+    vi.mocked(fastify.prisma.user.findFirst).mockImplementation((async ({ where }: { where: { phone: { in: string[] } } }) =>
+      where.phone.in.includes('+91 88888 88888') ? { id: 'other_user' } : null) as never);
+
+    await expect(
+      new UsersService(fastify).requestIdentifierChange('user_1', { type: 'phone', newValue: '8888888888' })
+    ).rejects.toMatchObject({ statusCode: 409 });
+  });
+});
+
+describe('requestIdentifierChange — one spelling per mobile number', () => {
+  it.each([
+    ['09876543210', '9876543210'],
+    ['+91 09876543210', '9876543210'],
+    ['+1 415 555 0123', '14155550123']
+  ])('sends the code to and keeps %s as %s', async (typed, normalised) => {
+    const { fastify, outboxCreate, redis } = makeFastify();
+    await new UsersService(fastify).requestIdentifierChange('user_1', { type: 'phone', newValue: typed });
+
+    const recipients = (
+      outboxCreate.mock.calls as unknown as Array<[{ data: { payload: { phone?: string } } }]>
+    ).map(([call]) => call.data.payload.phone);
+    expect(recipients).toEqual(['9999999999', normalised]);
+    expect(JSON.parse(redis.store.get(identifierChangeKey('user_1', 'phone'))!)).toMatchObject({ newValue: normalised });
+  });
+
+  it('knows the number the account already has in another spelling', async () => {
+    const { fastify, outboxCreate } = makeFastify();
+    await expect(
+      new UsersService(fastify).requestIdentifierChange('user_1', { type: 'phone', newValue: '+91 99999 99999' })
+    ).rejects.toMatchObject({ statusCode: 400, message: 'This is already your mobile number.' });
+    expect(outboxCreate).not.toHaveBeenCalled();
+  });
+});
+
+describe('adminListUsers search', () => {
+  it('finds a customer by full name: every word matches one of the fields', async () => {
+    const findMany = vi.fn(async (_args: unknown) => []);
+    const fastify = {
+      prisma: {
+        user: { findMany, count: vi.fn(async () => 0) },
+        $transaction: vi.fn(async (queries: Array<Promise<unknown>>) => Promise.all(queries))
+      }
+    } as unknown as FastifyInstance;
+
+    await new UsersService(fastify).adminListUsers({ search: '  Asha   Rao ' });
+
+    const fields = (word: string) => ({
+      OR: [
+        { firstName: { contains: word, mode: 'insensitive' } },
+        { lastName: { contains: word, mode: 'insensitive' } },
+        { email: { contains: word, mode: 'insensitive' } },
+        { phone: { contains: word } }
+      ]
+    });
+    expect(findMany.mock.calls[0]?.[0]).toMatchObject({ where: { AND: [fields('Asha'), fields('Rao')] } });
+  });
+});
+
 describe('verifyIdentifierChange — commits only with BOTH codes', () => {
   function seedChallenge(currentOtp: string, newOtp: string | null, newValue: string | null) {
     return makeRedis({
@@ -226,6 +372,23 @@ describe('verifyIdentifierChange — commits only with BOTH codes', () => {
       expect.objectContaining({ where: { userId: 'user_1', revokedAt: null } })
     );
     expect(redis.store.has(identifierChangeKey('user_1', 'email'))).toBe(false);
+  });
+
+  it('refuses the right codes when five wrong ones arrive at the same moment', async () => {
+    const redis = seedChallenge('111111', '222222', 'new@example.com');
+    const { fastify, update } = makeFastify({ redis });
+    const service = new UsersService(fastify);
+
+    const wrong = Array.from({ length: 5 }, () =>
+      service
+        .verifyIdentifierChange('user_1', { type: 'email', currentOtp: '000000', newOtp: '000000' })
+        .catch(() => undefined)
+    );
+    await expect(
+      service.verifyIdentifierChange('user_1', { type: 'email', currentOtp: '111111', newOtp: '222222' })
+    ).rejects.toMatchObject({ statusCode: 429 });
+    await Promise.all(wrong);
+    expect(update).not.toHaveBeenCalled();
   });
 
   it('THE ATTACK: knowing only the new-address code is not enough', async () => {

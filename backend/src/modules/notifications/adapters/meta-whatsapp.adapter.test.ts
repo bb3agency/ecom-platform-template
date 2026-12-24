@@ -136,4 +136,26 @@ describe('MetaWhatsAppAdapter', () => {
       })
     ).rejects.toMatchObject({ statusCode: 400 });
   });
+
+  it.each([
+    ...[
+      '9876543210',
+      '09876543210',
+      '+91 09876543210',
+      '+91-98765-43210',
+      '0091 98765 43210'
+    ].map((phone) => [phone, '919876543210']),
+    // Outside India the country code stays as typed.
+    ['+1 (415) 555-0123', '14155550123'],
+    ['+971 50 123 4567', '971501234567']
+  ])('sends %s to %s', async (phone, recipient) => {
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ messages: [] })));
+    vi.stubGlobal('fetch', fetchMock);
+    const adapter = new MetaWhatsAppAdapter({ accessToken: 'meta_token', phoneNumberId: '123456789' });
+
+    await adapter.sendWhatsapp({ phone, template: 'OrderShipped', data: { storeName: 'Store', orderId: 'order_1' } });
+
+    const [, requestInit] = fetchMock.mock.calls[0] as [string, { body: string }];
+    expect(JSON.parse(requestInit.body)).toMatchObject({ to: recipient });
+  });
 });

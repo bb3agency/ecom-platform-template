@@ -40,6 +40,19 @@ describe("product card variant selection", () => {
     expect(resolveCardVariant([v250, v500], null)?.id).toBe("v1");
   });
 
+  it("starts on a size that is in stock when the first one is sold out", () => {
+    const soldOut = variant({ id: "v0", name: "100gms", inStock: false });
+    expect(resolveCardVariant([soldOut, v500], null)?.id).toBe("v2");
+    // The customer's own choice stays, and a fully sold-out product keeps its first size.
+    expect(resolveCardVariant([soldOut, v500], "v0")?.id).toBe("v0");
+    expect(resolveCardVariant([soldOut, { ...v500, inStock: false }], null)?.id).toBe("v0");
+  });
+
+  it("does not preselect a size that has no chip on the card", () => {
+    const soldOut = ["a", "b", "c", "d"].map((id) => variant({ id, inStock: false }));
+    expect(resolveCardVariant([...soldOut, v500], null)?.id).toBe("a");
+  });
+
   it("ignores a stale selection pointing at an inactive variant", () => {
     expect(resolveCardVariant([v250, inactive, v500], "v4")?.id).toBe("v1");
   });
