@@ -101,6 +101,8 @@ jobs:
     env:
       NODE_ENV: test
       DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ecom_test?schema=public
+      # The ops tests empty their tables, so they have a database of their own. Without this they are skipped.
+      OPS_INTEGRATION_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ecom_ops_test?schema=public
       REDIS_URL: redis://localhost:6379
       JWT_SECRET: ci-access-secret
       JWT_ACCESS_SECRET: ci-access-secret
@@ -168,14 +170,14 @@ jobs:
         run: npm run coverage:ratchet
 
       # Some integration tests talk to Postgres itself and need the real tables.
+      # The second command also creates the database of the ops tests.
       - name: Apply migrations
-        run: npx prisma migrate deploy
+        run: |
+          npx prisma migrate deploy
+          DATABASE_URL="$OPS_INTEGRATION_DATABASE_URL" npx prisma migrate deploy
 
       - name: Integration tests
         run: npm run test:e2e
-        env:
-          # Without it the ops tests are skipped. The database of this job is empty and thrown away.
-          OPS_INTEGRATION_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ecom_test?schema=public
 
       - name: Security regression tests
         run: npm run test:security
