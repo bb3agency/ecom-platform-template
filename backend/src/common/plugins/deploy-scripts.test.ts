@@ -99,10 +99,11 @@ describe('vps-frontend-deploy.sh', () => {
     read: (file: string) => string | null;
     npmCalls: () => string[];
     reloads: () => string[];
+    pm2Calls: () => string[];
   }
 
   /** `build` runs as `npm run build`; `isHealthy` is a shell test, run in the live folder. */
-  function makeSite(build: string, options: { install?: string; isHealthy?: string; firstDeploy?: boolean } = {}): Site {
+  function makeSite(build: string, options: { install?: string; isHealthy?: string; firstDeploy?: boolean; isInPm2?: boolean } = {}): Site {
     const root = mkdtempSync(path.join(tmpdir(), 'frontend-deploy-'));
     tempRoots.push(root);
     const site = path.join(root, 'site');
@@ -138,7 +139,12 @@ describe('vps-frontend-deploy.sh', () => {
 echo "$1 "${liveState} >> '${site}/npm-calls'
 if [ "$1" = "ci" ]; then mkdir node_modules; printf new > node_modules/version; ${options.install ?? ':'}; else ${build}; fi`
     );
-    stub('pm2', `if [ "$1" = "reload" ] || [ "$1" = "start" ]; then echo ${liveState} >> '${site}/reloads'; fi`);
+    stub(
+      'pm2',
+      `echo "$1 \${RUNNER_TRACKING_ID-unmarked}" >> '${site}/pm2-calls'
+if [ "$1" = "describe" ]; then exit ${options.isInPm2 === false ? 1 : 0}; fi
+if [ "$1" = "reload" ] || [ "$1" = "start" ]; then echo ${liveState} >> '${site}/reloads'; fi`
+    );
     // What a cancelled job does to the script. KILL_AT is `health`, `clean-up` or the number of a rename.
     const killScript = `kill "-\${KILL_SIGNAL:-KILL}" "$(cat '${root}/pid')"`;
     stub('mv', `${findCommand('mv')} "$@"; echo >> '${root}/renames'; if [ "$(wc -l < '${root}/renames')" = "\${KILL_AT:-}" ]; then ${killScript}; fi`);
@@ -160,6 +166,7 @@ ${findCommand('rm')} "$@"`
       read,
       npmCalls: () => lines('npm-calls'),
       reloads: () => lines('reloads'),
+      pm2Calls: () => lines('pm2-calls'),
       run: (env = {}) => {
         const result = spawnSync('bash', ['-c', 'echo $$ > "$0"; exec bash "$@"', path.join(root, 'pid'), frontendDeployScript, site, sha], {
           env: { ...cleanEnv, PATH: `${bin}:${process.env.PATH ?? ''}`, ...env },
@@ -298,5 +305,18 @@ ${findCommand('rm')} "$@"`
     expect(npmCalls()).toEqual([]);
     expect(reloads()).toEqual(['previous/previous']);
     expect(read('.last-frontend-build-sha')).toBeNull();
+  });
+
+  // When a job ends, the GitHub runner kills every process that still carries the job's RUNNER_TRACKING_ID.
+  // PM2 hands its caller's environment to the shop, and to its own daemon when it has to start one.
+  it.each([
+    ['a reload', {}, 0, ['describe', 'reload']],
+    ['a first start', { isInPm2: false }, 0, ['describe', 'start', 'save']],
+    ['a return to the previous build', { isHealthy: 'grep -q previous .next/BUILD_ID' }, 1, ['describe', 'reload', 'logs', 'reload']]
+  ])('keeps the mark of the job away from PM2: %s', (_case, options, expectedStatus, commands) => {
+    const { run, pm2Calls } = makeSite(goodBuild, options);
+    const { status, output } = run({ RUNNER_TRACKING_ID: 'github_this-job' });
+    expect(status, output).toBe(expectedStatus);
+    expect(pm2Calls()).toEqual(commands.map((command) => `${command} unmarked`));
   });
 });

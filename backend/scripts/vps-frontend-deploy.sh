@@ -94,6 +94,13 @@ PM2_NAME="${CLIENT_ID}-frontend"
 STOREFRONT_PORT=$(resolve_storefront_port "$FRONTEND_PATH")
 echo "PM2 process name: $PM2_NAME"
 
+# When a job ends, the GitHub runner kills every process that carries the job's
+# RUNNER_TRACKING_ID. PM2 passes its caller's environment on to the shop, and to its own
+# daemon when it starts one, so without this the runner kills the shop it just deployed.
+pm2() {
+  env -u RUNNER_TRACKING_ID pm2 "$@"
+}
+
 PM2_KNOWN=false
 if pm2 describe "$PM2_NAME" >/dev/null 2>&1; then PM2_KNOWN=true; fi
 

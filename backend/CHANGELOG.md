@@ -12,6 +12,17 @@ Each entry MUST carry the **Propagation** block (layers · migration · flag · 
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-25
+
+### Fixed
+- **The storefront restarts once per deploy instead of twice.** `vps-frontend-deploy.sh` ran PM2 with the environment of the GitHub job, so the shop carried the job's `RUNNER_TRACKING_ID`. At the end of the job the runner killed it as a leftover ("Terminate orphan process"), after the health check had passed, and PM2 had to start it again. PM2 now runs without that variable.
+
+**Propagation:**
+- Severity: **LOW** - Layers: deploy script (`backend/scripts/vps-frontend-deploy.sh`)
+- Migration: NO - Flag: none - Design impact: none - Breaking: NO. No matching frontend-core release is needed.
+- Takes effect in the deploy that brings it. To check: the end of the "Deploy Frontend" log no longer lists `npm start` or `next-server` under "Cleaning up orphan processes".
+- Rollback: revert the commit.
+
 ## [0.11.0] - 2026-12-23
 
 Reliability release after a full review of the shop. No table, column or required setting changes.
