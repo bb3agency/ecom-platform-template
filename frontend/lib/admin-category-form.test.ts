@@ -64,7 +64,7 @@ describe("AdminCategoryForm", () => {
     await page.rerender({ ...props, open: false });
     await page.rerender(props);
     expect(page.hasButton("Remove")).toBe(false);
-    await page.type("e.g. Fresh Vegetables", "Kurtas");
+    await page.type("Name shown to customers", "Kurtas");
     await page.click("Create Category");
     expect(creates()).toHaveLength(1);
     expect(upload).not.toHaveBeenCalled();
@@ -72,12 +72,12 @@ describe("AdminCategoryForm", () => {
 
   it("sends the same key when Save is pressed again after a network error, a new one after a change", async () => {
     const page = await mount(AdminCategoryForm, props);
-    await page.type("e.g. Fresh Vegetables", "Kurtas");
+    await page.type("Name shown to customers", "Kurtas");
     failNextCreate = new TypeError("Failed to fetch");
     await page.click("Create Category");
     failNextCreate = new TypeError("Failed to fetch");
     await page.click("Create Category");
-    await page.type("e.g. fresh-vegetables", "kurtas-2");
+    await page.type("e.g. your-category-name", "kurtas-2");
     await page.click("Create Category");
     const [first, second, third] = creates().map(([, init]) => init.idempotencyKey as string);
     expect(second).toBe(first);
@@ -96,7 +96,7 @@ describe("a save that ends after another category was opened", () => {
       const onSaved = vi.fn();
       const show = (id: string) => ({ open: true, onClose, onSaved, category: category(id) });
       const page = await mount(AdminCategoryForm, show("a"));
-      await page.type("e.g. Fresh Vegetables", "Rice");
+      await page.type("Name shown to customers", "Rice");
       await page.click("Save Changes");
       await page.rerender({ ...show("a"), open: false });
       await page.rerender(show("b"));
@@ -104,7 +104,7 @@ describe("a save that ends after another category was opened", () => {
       expect(onSaved).toHaveBeenCalledTimes(1);
       expect(onClose).not.toHaveBeenCalled();
 
-      await page.type("e.g. Fresh Vegetables", "Oil");
+      await page.type("Name shown to customers", "Oil");
       await page.click("Save Changes");
       await act(async () => vi.advanceTimersByTimeAsync(700));
       expect(onClose).toHaveBeenCalledTimes(1);
@@ -126,7 +126,7 @@ describe("an image the storage refuses (K6-2)", () => {
   it("names the reason after creating a category", async () => {
     for (const page of [await mount(AdminCategoryForm, props), await mount(AdminCategoryEditor, {})]) {
       toast.error.mockClear();
-      await page.type("e.g. Fresh Vegetables", "Kurtas");
+      await page.type("Name shown to customers", "Kurtas");
       await page.pickFile("Upload category image", png());
       await page.click("Create Category");
       expect(toast.error).toHaveBeenCalledWith(`Category created, but the image upload failed: ${REFUSED}`);
@@ -153,15 +153,15 @@ describe("AdminCategoryEditor", () => {
     );
     upload.mockResolvedValue("/api/v1/media/rice.png");
     const page = await mount(AdminCategoryEditor, { categoryId: "c1" });
-    await page.type("e.g. Fresh Vegetables", "Rice and grains");
+    await page.type("Name shown to customers", "Rice and grains");
     await page.pickFile("Upload category image", new File(["x"], "rice.png"));
     expect(upload).toHaveBeenCalledTimes(1);
-    expect(page.field("e.g. Fresh Vegetables").props.value).toBe("Rice and grains");
+    expect(page.field("Name shown to customers").props.value).toBe("Rice and grains");
   });
 
   it("sends the same key when Save is pressed again after a network error", async () => {
     const page = await mount(AdminCategoryEditor, {});
-    await page.type("e.g. Fresh Vegetables", "Kurtas");
+    await page.type("Name shown to customers", "Kurtas");
     failNextCreate = new TypeError("Failed to fetch");
     await page.click("Create Category");
     await page.click("Create Category");
@@ -181,7 +181,7 @@ const rice = {
   createdAt: "2026-12-01T00:00:00.000Z",
   updatedAt: "2026-12-01T00:00:00.000Z",
 };
-const NAME = "e.g. Fresh Vegetables";
+const NAME = "Name shown to customers";
 
 describe.each([
   ["drawer", () => mount(AdminCategoryForm, { ...props, category: rice }), "Remove"],
@@ -253,7 +253,7 @@ describe("AdminCategoryEditor after a save (AX-3)", () => {
     stored.slug = "rice-and-grains";
     await page.type(NAME, "Rice and grains");
     await page.click("Save Changes");
-    expect(page.field("e.g. fresh-vegetables").props.value).toBe("rice-and-grains");
+    expect(page.field("e.g. your-category-name").props.value).toBe("rice-and-grains");
     await page.click("Save Changes");
     expect(api.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
   });

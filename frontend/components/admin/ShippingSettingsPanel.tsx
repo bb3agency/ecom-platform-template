@@ -152,7 +152,7 @@ export function ShippingSettingsPanel() {
               <span className="break-words min-w-0">
                 <strong>Using default placeholder pincode (500001).</strong>{" "}
                 {deliveryEnabled
-                  ? "This is not your real warehouse/farm origin. Shipping providers (Delhivery, Shiprocket) will compute incorrect serviceability and charges until you save your actual pickup pincode below."
+                  ? "This is not your real pickup location. Shipping providers (Delhivery, Shiprocket) will compute incorrect serviceability and charges until you save your actual pickup pincode below."
                   : "This is not your store's real pincode. Invoices can show the wrong GST split (CGST and SGST, or IGST) until you save the correct one below."}
               </span>
             </div>

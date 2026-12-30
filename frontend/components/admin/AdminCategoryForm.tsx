@@ -394,7 +394,7 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
                   <input
                     ref={nameRef}
                     className={cn(inputClass, errors.name && "border-destructive ring-2 ring-destructive/20")}
-                    placeholder="e.g. Fresh Vegetables"
+                    placeholder="Name shown to customers"
                     value={name}
                     onChange={(e) => {
                       setName(e.target.value);
@@ -411,7 +411,7 @@ export function AdminCategoryForm({ open, category, onSaved, onClose }: AdminCat
                 >
                   <input
                     className={cn(inputClass, "font-mono text-xs", errors.slug && "border-destructive ring-2 ring-destructive/20")}
-                    placeholder="e.g. fresh-vegetables"
+                    placeholder="e.g. your-category-name"
                     value={slug}
                     onChange={(e) => {
                       setSlugTouched(true);

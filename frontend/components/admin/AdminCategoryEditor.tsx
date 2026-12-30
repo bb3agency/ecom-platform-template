@@ -411,7 +411,7 @@ export function AdminCategoryEditor({ categoryId }: AdminCategoryEditorProps) {
               className={fieldClassName("name", inputClass)}
               value={name}
               disabled={inputsDisabled}
-              placeholder="e.g. Fresh Vegetables"
+              placeholder="Name shown to customers"
               onChange={(e) => {
                 clearFieldError("name");
                 setName(e.target.value);
@@ -433,7 +433,7 @@ export function AdminCategoryEditor({ categoryId }: AdminCategoryEditorProps) {
               className={fieldClassName("slug", inputClass)}
               value={slug}
               disabled={inputsDisabled}
-              placeholder="e.g. fresh-vegetables"
+              placeholder="e.g. your-category-name"
               onChange={(e) => {
                 clearFieldError("slug");
                 setSlugTouched(true);
