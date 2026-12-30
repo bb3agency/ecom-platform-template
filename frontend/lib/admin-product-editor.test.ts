@@ -173,7 +173,7 @@ describe("editing a product", () => {
     server.attributes = { gstRate: 0.18 };
     const page = await openEditor();
     expect(page.field("GST Rate (%)").props.value).toBe("18");
-    await page.type("e.g. 0910 — leave blank if unsure", "0804");
+    await page.type("4 to 8 digits — leave blank if unsure", "0804");
     await page.click("Save Changes");
     expect(calls[0]!.body.attributes).toEqual({ hsnCode: "0804" });
   });
@@ -194,7 +194,7 @@ describe("editing a product", () => {
     server.attributes = { gstRate: 0 };
     const page = await openEditor();
     expect(page.field("GST Rate (%)").props.value).toBe("0");
-    await page.type("e.g. 0910 — leave blank if unsure", "0804");
+    await page.type("4 to 8 digits — leave blank if unsure", "0804");
     await page.click("Save Changes");
     expect(calls[0]!.body.attributes).toEqual({ hsnCode: "0804" });
   });
@@ -324,7 +324,7 @@ describe("editing a product", () => {
 
   it("puts an image added by URL after the last one", async () => {
     const page = await openEditor();
-    await page.type("https://example.com/banana.jpg", "https://cdn.example.com/c.jpg");
+    await page.type("https://example.com/product.jpg", "https://cdn.example.com/c.jpg");
     await page.click("Add URL");
     expect(calls[0]).toMatchObject({ url: "/admin/products/p1/images", body: { sortOrder: 5 } });
   });
@@ -367,7 +367,7 @@ describe("two admins on one product (JADM-19)", () => {
     server.attributes = { gstRate: 5, hsnCode: "0804", fssaiNumber: "10012345678901" };
     const page = await openEditor();
     server.attributes = { gstRate: 18, hsnCode: "0804", fssaiNumber: "10012345678901" };
-    await page.type("e.g. 0910 — leave blank if unsure", "0910");
+    await page.type("4 to 8 digits — leave blank if unsure", "0910");
     await page.click("Save Changes");
     expect(productCalls().map((call) => call.body)).toEqual([{ attributes: { hsnCode: "0910" } }]);
     expect(page.field("GST Rate (%)").props.value).toBe("18");

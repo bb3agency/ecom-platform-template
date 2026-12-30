@@ -145,7 +145,7 @@ export const ADMIN_NAV_ITEMS: AdminNavItem[] = [
   {
     href: "/admin/gallery",
     label: "Gallery",
-    description: "Brand and farm images",
+    description: "Brand and store images",
     icon: Images,
     routeKey: "gallery",
     group: "catalog",

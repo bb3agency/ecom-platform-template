@@ -1493,7 +1493,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                     data-admin-field="name"
                     aria-invalid={Boolean(getFieldError("name"))}
                     className={fieldClassName("name", inputClass)}
-                    placeholder="e.g. Naturally Grown Bananas"
+                    placeholder="Name shown to customers"
                     value={name}
                     onChange={(event) => {
                       clearFieldError("name");
@@ -1520,7 +1520,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                     data-admin-field="sku"
                     aria-invalid={Boolean(getFieldError("sku"))}
                     className={cn(fieldClassName("sku", inputClass), "font-mono")}
-                    placeholder="e.g. BAN-ORG-001"
+                    placeholder="e.g. SKU-001"
                     value={
                       isCreate
                         ? createVariants[0]?.sku || ""
@@ -1597,7 +1597,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                     data-admin-field="slug"
                     aria-invalid={Boolean(getFieldError("slug"))}
                     className={cn(fieldClassName("slug", inputClass), "font-mono")}
-                    placeholder="e.g. naturally-grown-bananas"
+                    placeholder="e.g. your-product-name"
                     value={slug}
                     onChange={(event) => {
                       clearFieldError("slug");
@@ -1720,7 +1720,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                     inputMode="numeric"
                     pattern="[0-9]*"
                     maxLength={15}
-                    placeholder="e.g. 0910 — leave blank if unsure"
+                    placeholder="4 to 8 digits — leave blank if unsure"
                     className={inputClass}
                     value={hsnCode}
                     onChange={(event) =>
@@ -1761,7 +1761,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                     </button>
                     {hsnSuggestQueried && !hsnSuggestLoading && hsnSuggestions.length === 0 ? (
                       <p className="text-xs normal-case font-normal text-muted-foreground">
-                        No matches — try typing a more generic product word (e.g. “spice”, “sweets”)
+                        No matches — try a more general word for the product,
                         or the first digits of a code.
                       </p>
                     ) : null}
@@ -2382,7 +2382,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                   <div className="mt-2.5 flex gap-2">
                     <input
                       className={`${inputClass} text-xs flex-1`}
-                      placeholder="https://example.com/banana.jpg"
+                      placeholder="https://example.com/product.jpg"
                       value={newImage.url}
                       onChange={(e) =>
                         setNewImage({ ...newImage, url: e.target.value })
@@ -2769,7 +2769,7 @@ export function AdminProductEditor({ productId }: AdminProductEditorProps) {
                 </div>
                 <div className="min-w-0 flex-1">
                   <h4 className="font-semibold text-foreground text-sm truncate">
-                    {name || "Banana Bunch"}
+                    {name || "Product name"}
                   </h4>
                   <p className="font-bold text-foreground text-sm mt-0.5">
                     ₹

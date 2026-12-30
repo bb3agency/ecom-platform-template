@@ -12,6 +12,19 @@ Each entry MUST carry the **Propagation** block.
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-31
+
+### Changed - admin
+- Example texts no longer come from one client's shop. The product and category editors showed bananas and vegetables, the store address field showed an address in Guntur, and the gallery and pickup pincode texts spoke of a farm. They now fit any shop.
+- The HSN field says how many digits a code has instead of showing the code for spices.
+
+**Propagation:**
+- Severity: **LOW** - Layers: frontend core (admin editors, store and shipping settings, admin navigation)
+- Migration: NO - Flag: none - Breaking: NO. Works with backend-core 0.11.0 and later.
+- Design impact: none; texts only.
+- Theme files: none.
+- Rollback: revert the commit.
+
 ## [0.11.0] - 2026-12-23
 
 ### Fixed - shop

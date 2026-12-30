@@ -517,7 +517,7 @@ export function StoreSettingsPanel() {
                 Store Address
                 <textarea
                   rows={3}
-                  placeholder="e.g. D.No.4-15, Tadikonda Mandalam, Bandarupalle, Guntur, Andhra Pradesh, 522018"
+                  placeholder="Building and street, area, city, state, pincode"
                   maxLength={500}
                   className={inputClass}
                   value={sellerAddress}
@@ -574,7 +574,7 @@ export function StoreSettingsPanel() {
                 Operating State
                 <input
                   type="text"
-                  placeholder="Andhra Pradesh"
+                  placeholder="State name"
                   maxLength={100}
                   className={inputClass}
                   value={sellerState}
