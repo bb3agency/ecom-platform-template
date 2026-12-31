@@ -12,6 +12,17 @@ Each entry MUST carry the **Propagation** block.
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-31
+
+### Fixed
+- **Delhivery shipping labels opened unstyled, and their Print and Download buttons did nothing.** A label tab inherits the app's content security policy, which has refused inline styles and scripts since 0.6.1. `lib/label-window.ts` now applies the label's CSS as a constructed stylesheet and wires the buttons itself. The policy is unchanged. Shiprocket labels (PDF links) were not affected.
+
+**Propagation:**
+- Severity: **HIGH** (labels could not be printed properly) - Layers: frontend core (admin order page)
+- Migration: NO - Flag: none - Design impact: none - Breaking: NO.
+- 0.11.1 is not released: it is reserved by another open change.
+- Rollback: revert the commit.
+
 ## [0.11.0] - 2026-12-23
 
 ### Fixed - shop
