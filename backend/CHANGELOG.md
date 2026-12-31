@@ -12,6 +12,16 @@ Each entry MUST carry the **Propagation** block (layers · migration · flag · 
 
 ## [Unreleased]
 
+### Fixed
+- **A new client site no longer starts with another client's brand in its emails.** The default email templates carried one client's name, address, tagline and colours. They now start neutral, and one block, `BRAND` in `backend/src/modules/notifications/templates/email-template-components.ts`, holds the name, tagline, support address, website and colours. An email that carries the saved store name (`storeName`) shows that name instead of `BRAND.name`. An empty website shows `STOREFRONT_URL`. A test renders every template and fails if another client's name appears.
+
+**Propagation:**
+- Severity: **LOW** - Layers: email templates (`backend/src/modules/notifications/templates/**`), which `core-manifest.json` excludes from core sync.
+- **Existing client sites are not changed**, and the sync does not bring this to them. A site made from an older template must check its own copy of these files for the name of another client.
+- New clients: fill in `BRAND` before the first email is sent.
+- Migration: NO - Flag: none - Design impact: emails of new client sites only - Breaking: NO. No matching frontend-core release is needed.
+- Rollback: revert the commit.
+
 ## [0.11.1] - 2026-12-25
 
 ### Fixed

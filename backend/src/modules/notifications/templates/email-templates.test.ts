@@ -1,5 +1,19 @@
-import { describe, expect, it } from 'vitest';
-import { renderNotificationEmail } from './email-templates';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { BRAND } from './email-template-components';
+import { renderNotificationEmail, supportedEmailTemplates } from './email-templates';
+
+/** One regex per line, as backend/scripts/check-core-purity.mjs reads these two files. */
+function readPatterns(fileName: string): RegExp[] {
+  const path = join(__dirname, '../../../../..', fileName);
+  if (!existsSync(path)) return [];
+  return readFileSync(path, 'utf8')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'))
+    .map((line) => new RegExp(line, 'i'));
+}
 
 describe('renderNotificationEmail', () => {
   it('renders OrderConfirmed with order-aware subject', async () => {
@@ -84,13 +98,13 @@ describe('renderNotificationEmail', () => {
     expect(signIn.html).toContain('complete your sign-in. The code expires in 5 minutes.');
   });
 
-  it('renders CustomerOtpVerification with Our Store fallback when storeName is missing', async () => {
+  it('renders CustomerOtpVerification with the BRAND name when storeName is missing', async () => {
     const rendered = await renderNotificationEmail('CustomerOtpVerification', {
       otp: '111222'
     });
-    expect(rendered.subject).toContain('Our Store');
+    expect(rendered.subject).toContain(BRAND.name);
     expect(rendered.html).toContain('111222');
-    expect(rendered.html).toContain('Our Store');
+    expect(rendered.html).toContain(BRAND.name);
   });
 
   it('renders NotificationDeliveryFailure with channel and recipient context', async () => {
@@ -209,5 +223,49 @@ describe('renderNotificationEmail', () => {
     });
     expect(rendered.subject).toContain('Low stock alert');
     expect(rendered.html).toContain('SKU-123');
+  });
+});
+
+describe('the brand in the emails', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  // Known clients, their old address, tagline and colours. A client's own name is allowed in its own repo.
+  const ownNames = readPatterns('core-purity-allow.txt');
+  const otherClients = [
+    ...readPatterns('core-purity-denylist.txt'),
+    /raghava/i,
+    /sbgs|sai baba/i,
+    /natural · organic/i,
+    /#(23403d|1a2e2c|ec6e55|faf3ef)/i
+  ].filter((pattern) => !ownNames.some((own) => own.source.toLowerCase() === pattern.source.toLowerCase()));
+
+  it('knows the clients to look for', () => {
+    expect(readPatterns('core-purity-denylist.txt').length).toBeGreaterThan(0);
+  });
+
+  it.each(supportedEmailTemplates)('names no other client in %s', async (template) => {
+    const variants = [{}, { purpose: 'identifier-change' }, { deliveryEnabled: false }, { returnStatus: 'REFUNDED' }];
+    for (const data of variants) {
+      const { subject, html } = await renderNotificationEmail(template, data);
+      expect(html).toContain(BRAND.name);
+      for (const pattern of otherClients) expect(`${subject}\n${html}`).not.toMatch(pattern);
+    }
+  });
+
+  it.each(supportedEmailTemplates)('puts the saved store name in %s when the sender passes it on', async (template) => {
+    const { subject, html } = await renderNotificationEmail(template, { storeName: 'Acme Shop' });
+    expect(html).toContain('Acme Shop. All rights reserved.');
+    expect(`${subject}\n${html}`).not.toContain(BRAND.name);
+  });
+
+  it('falls back to the BRAND name when the saved store name is blank', async () => {
+    const { subject } = await renderNotificationEmail('PasswordReset', { storeName: '  ' });
+    expect(subject).toBe(`Reset your password — ${BRAND.name}`);
+  });
+
+  it('shows the address of this deployment at the bottom unless BRAND sets one', async () => {
+    vi.stubEnv('STOREFRONT_URL', 'https://shop.example.com/');
+    const { html } = await renderNotificationEmail('OrderDelivered', {});
+    expect(html).toContain((BRAND.websiteUrl || 'shop.example.com').replace(/^https?:\/\//, ''));
   });
 });
