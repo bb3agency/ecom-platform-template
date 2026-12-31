@@ -12,6 +12,17 @@ Each entry MUST carry the **Propagation** block (layers · migration · flag · 
 
 ## [Unreleased]
 
+### Fixed
+- **A new client site no longer starts with another client's brand in its emails.** The default email templates carried one client's name, address, tagline and colours. They now start neutral, and one block, `BRAND` in `backend/src/modules/notifications/templates/email-template-components.ts`, holds the name, tagline, support address, website and colours. An email that carries the saved store name (`storeName`) shows that name instead of `BRAND.name`. An empty website shows `STOREFRONT_URL`. A test renders every template and fails if another client's name appears.
+- **Every email now gets the store name saved in Admin > Settings > Store.** Before, only the sign-in and account-change emails did, so all others showed the name written in the templates. The notifications worker now adds the saved name to each email, and staff alerts carry it too. Without a saved name nothing is added, and the templates use `BRAND.name`.
+
+**Propagation:**
+- Severity: **LOW** - Layers: email templates (`backend/src/modules/notifications/templates/**`), which `core-manifest.json` excludes from core sync; notifications worker, staff alerts and `store-identity.ts`, which the sync does bring to every client.
+- **The emails of existing client sites do not change.** They keep their own templates, which use the saved name only in the emails that already had it. To show it in the others, a client's templates must read `data.storeName`. A site made from an older template must also check its own copy of these files for the name of another client.
+- New clients: fill in `BRAND` before the first email is sent.
+- Migration: NO - Flag: none - Design impact: emails of new client sites only - Breaking: NO. No matching frontend-core release is needed.
+- Rollback: revert the commit.
+
 ## [0.11.1] - 2026-12-25
 
 ### Fixed

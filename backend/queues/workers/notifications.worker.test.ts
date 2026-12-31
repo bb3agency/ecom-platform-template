@@ -443,6 +443,38 @@ describe('notifications worker', () => {
     });
   });
 
+  describe('the store name in emails', () => {
+    const jobs = {
+      'send-email': { to: 'a@example.com', template: 'OrderConfirmed' },
+      'send-primary': { email: 'a@example.com', template: 'OrderConfirmed' }
+    };
+    const emailDataOf = async (name: keyof typeof jobs, storeName: string | null, data: Record<string, unknown>) => {
+      findStoreSettings.mockResolvedValue({ notifyEmailEnabled: true, storeName, smsTemplates: null });
+      (sendEmailSpy as import('vitest').Mock).mockResolvedValue({ messageId: 'm1', providerPayload: {} });
+      createNotificationsWorker({}, {
+        Worker: MockWorker as unknown as NotificationsWorkerType,
+        PrismaClient: MockPrismaClient as unknown as NotificationsPrismaType
+      });
+      await processor?.({ name, data: { ...jobs[name], data } });
+      expect(sendEmailSpy).toHaveBeenCalledTimes(1);
+      const [sent] = (sendEmailSpy as import('vitest').Mock).mock.calls[0] as [{ data: unknown }];
+      return sent.data;
+    };
+
+    it.each(['send-email', 'send-primary'] as const)('%s passes the saved name on', async (name) => {
+      expect(await emailDataOf(name, ' Acme Shop ', { orderId: '1' })).toEqual({ orderId: '1', storeName: 'Acme Shop' });
+    });
+
+    it.each(['send-email', 'send-primary'] as const)('%s uses the name saved now, not the one queued', async (name) => {
+      expect(await emailDataOf(name, 'New Name', { storeName: 'Old Name' })).toEqual({ storeName: 'New Name' });
+    });
+
+    // The templates have their own name for the store. A blank one would hide it.
+    it.each(['send-email', 'send-primary'] as const)('%s adds no blank name', async (name) => {
+      expect(await emailDataOf(name, ' ', { orderId: '1' })).toEqual({ orderId: '1' });
+    });
+  });
+
   it('logs sent email notification on provider success', async () => {
     createNotificationsWorker({}, {
       Worker: MockWorker as unknown as NotificationsWorkerType,

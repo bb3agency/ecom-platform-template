@@ -27,6 +27,22 @@ export function resolveStoreWebsiteUrl(settings: StoreIdentitySettings): string 
 }
 
 /**
+ * Email data with the saved store name, which the templates show as the sender. Without a saved
+ * name the data stays as it is, and the templates use their own name for the store.
+ *
+ * @param data - What the sender of the email passed on.
+ * @param savedName - `StoreSettings.storeName`.
+ * @returns The data to render the email with.
+ */
+export function withSavedStoreName(
+  data: Record<string, unknown>,
+  savedName: string | null | undefined
+): Record<string, unknown> {
+  const storeName = (savedName ?? '').trim();
+  return storeName ? { ...data, storeName } : data;
+}
+
+/**
  * Store details the merchant still has to enter. The seller rules mirror what invoice
  * generation refuses to work without. They do not depend on the GST switch: with it off, an
  * order still gets a plain invoice. GSTIN and FSSAI are optional there, so they are here.

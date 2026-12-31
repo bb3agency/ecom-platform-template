@@ -1,19 +1,38 @@
-import { createElement, type ReactElement } from 'react';
+import { DEFAULT_STORE_NAME, resolveStoreWebsiteUrl } from '@common/store/store-identity';
+import { createContext, createElement, useContext, type ReactElement } from 'react';
 
-// ─── Brand tokens ─────────────────────────────────────────────────────────────
+// ─── The store: replace these values for every new client ─────────────────────
+// This folder belongs to the client (core-manifest.json excludes it from core sync), so this is
+// the one place that holds the brand of the emails. The template itself must stay neutral.
+export const BRAND = {
+  /** Used when an email does not carry the store name saved under Admin > Settings > Store. */
+  name: DEFAULT_STORE_NAME,
+  /** Under the name at the top. Empty = no line. */
+  tagline: 'Quality products you can trust',
+  /** At the bottom of every email. Empty = not shown, so no customer is sent to a made-up address. */
+  supportEmail: '',
+  /** At the bottom of every email. Empty = STOREFRONT_URL, which every deployment sets. */
+  websiteUrl: '',
+  colors: {
+    /** Header, buttons, codes and badges. White text is printed on it. */
+    primary: '#1f2937',
+    /** Badge background: a very light primary. */
+    primaryTint: '#eef0f3',
+    /** The tagline, on primary. */
+    onPrimaryMuted: '#cbd5e1',
+    background: '#f4f4f5',
+    footer: '#ebebed',
+    border: '#dddfe3',
+    textPrimary: '#18181b',
+    textSecondary: '#52525b',
+    textMuted: '#63636b'
+  }
+};
+
+// ─── Colour tokens ────────────────────────────────────────────────────────────
 const B = {
-  green: '#23403d',
-  greenDark: '#1a2e2c',
-  greenMid: '#2e5451',
-  coral: '#ec6e55',
-  coralDark: '#d45c44',
-  cream: '#faf3ef',
-  creamDark: '#f0e8e0',
-  border: '#e8ddd6',
+  ...BRAND.colors,
   white: '#ffffff',
-  textPrimary: '#1a2e2c',
-  textSecondary: '#5c6b69',
-  textMuted: '#8c9e9b',
   successGreen: '#15803d',
   successBg: '#f0fdf4',
   successBorder: '#bbf7d0',
@@ -34,6 +53,44 @@ function el(tag: string, props: Record<string, unknown> | null, ...children: (Re
   return createElement(tag as 'div', props as Record<string, unknown>, ...children.filter(Boolean)) as ReactElement;
 }
 
+const StoreNameContext = createContext(BRAND.name);
+
+/** Puts this store name, instead of BRAND.name, at the top and bottom of an email. */
+export function withStoreName(storeName: string, email: ReactElement): ReactElement {
+  return createElement(StoreNameContext.Provider, { value: storeName }, email);
+}
+
+function BrandHeader(): ReactElement {
+  const storeName = useContext(StoreNameContext);
+  return el('table', { width: '100%', cellPadding: 0, cellSpacing: 0 }, el('tr', null,
+    el('td', null,
+      el('p', {
+        style: { margin: 0, fontSize: '20px', fontWeight: 700, color: B.white, letterSpacing: '-0.3px' }
+      }, storeName),
+      BRAND.tagline && el('p', {
+        style: { margin: '3px 0 0', fontSize: '12px', color: B.onPrimaryMuted, letterSpacing: '0.5px', textTransform: 'uppercase' }
+      }, BRAND.tagline)
+    )
+  ));
+}
+
+function BrandFooter(): ReactElement {
+  const storeName = useContext(StoreNameContext);
+  const website = resolveStoreWebsiteUrl({ websiteUrl: BRAND.websiteUrl }).replace(/^https?:\/\//, '').replace(/\/$/, '');
+  const contact = [BRAND.supportEmail, website].filter(Boolean).join(' | ');
+  return el('div', null,
+    el('p', {
+      style: { margin: 0, fontSize: '12px', color: B.textMuted }
+    }, `© ${new Date().getFullYear()} ${storeName}. All rights reserved.`),
+    contact && el('p', {
+      style: { margin: '6px 0 0', fontSize: '11px', color: B.textMuted }
+    }, contact),
+    el('p', {
+      style: { margin: '10px 0 0', fontSize: '11px', color: B.textMuted }
+    }, `You are receiving this email because of an order or an account at ${storeName}.`)
+  );
+}
+
 function Wrapper(...children: ReactElement[]): ReactElement {
   return el('html', { lang: 'en' },
     el('head', null,
@@ -43,14 +100,14 @@ function Wrapper(...children: ReactElement[]): ReactElement {
     el('body', {
       style: {
         margin: 0, padding: 0,
-        backgroundColor: B.cream,
+        backgroundColor: B.background,
         fontFamily: "'Helvetica Neue', Helvetica, Arial, sans-serif",
         WebkitFontSmoothing: 'antialiased'
       }
     },
       el('table', {
         width: '100%', cellPadding: 0, cellSpacing: 0,
-        style: { backgroundColor: B.cream, padding: '40px 20px' }
+        style: { backgroundColor: B.background, padding: '40px 20px' }
       },
         el('tr', null,
           el('td', { align: 'center' },
@@ -63,25 +120,12 @@ function Wrapper(...children: ReactElement[]): ReactElement {
               el('tr', null,
                 el('td', {
                   style: {
-                    backgroundColor: B.green,
+                    backgroundColor: B.primary,
                     padding: '28px 40px 24px',
                     borderRadius: '16px 16px 0 0'
                   }
                 },
-                  el('table', { width: '100%', cellPadding: 0, cellSpacing: 0 }, el('tr', null,
-                    el('td', null,
-                      el('p', {
-                        style: {
-                          margin: 0,
-                          fontSize: '20px', fontWeight: 700,
-                          color: B.white, letterSpacing: '-0.3px'
-                        }
-                      }, 'Raghava Organics'),
-                      el('p', {
-                        style: { margin: '3px 0 0', fontSize: '12px', color: '#8ab5b2', letterSpacing: '0.5px', textTransform: 'uppercase' }
-                      }, 'Pure · Natural · Organic')
-                    )
-                  ))
+                  createElement(BrandHeader)
                 )
               ),
               // ── Content area ──
@@ -99,7 +143,7 @@ function Wrapper(...children: ReactElement[]): ReactElement {
               el('tr', null,
                 el('td', {
                   style: {
-                    backgroundColor: B.creamDark,
+                    backgroundColor: B.footer,
                     padding: '24px 40px',
                     borderRadius: '0 0 16px 16px',
                     borderLeft: `1px solid ${B.border}`,
@@ -108,15 +152,7 @@ function Wrapper(...children: ReactElement[]): ReactElement {
                     textAlign: 'center'
                   }
                 },
-                  el('p', {
-                    style: { margin: 0, fontSize: '12px', color: B.textMuted }
-                  }, '© 2026 Raghava Organics. All rights reserved.'),
-                  el('p', {
-                    style: { margin: '6px 0 0', fontSize: '11px', color: B.textMuted }
-                  }, 'support@raghavaorganics.com | raghavaorganics.com'),
-                  el('p', {
-                    style: { margin: '10px 0 0', fontSize: '11px', color: '#b0c4c2' }
-                  }, 'You are receiving this email because you have an account with Raghava Organics.')
+                  createElement(BrandFooter)
                 )
               )
             )
@@ -198,7 +234,7 @@ function PrimaryButton(text: string, href: string): ReactElement {
     el('tr', null,
       el('td', {
         style: {
-          backgroundColor: B.green,
+          backgroundColor: B.primary,
           borderRadius: '100px',
           padding: '14px 32px'
         }
@@ -224,14 +260,14 @@ function FallbackLink(href: string): ReactElement {
     style: { fontSize: '12px', color: B.textMuted, marginTop: '16px', lineHeight: '1.5' }
   },
     'Or copy and paste this link into your browser: ',
-    el('span', { style: { color: B.green, wordBreak: 'break-all' } }, href)
+    el('span', { style: { color: B.primary, wordBreak: 'break-all' } }, href)
   );
 }
 
 function OtpCode(otp: string): ReactElement {
   return el('div', {
     style: {
-      backgroundColor: B.cream,
+      backgroundColor: B.background,
       border: `2px dashed ${B.border}`,
       borderRadius: '12px',
       padding: '20px',
@@ -254,7 +290,7 @@ function OtpCode(otp: string): ReactElement {
         margin: 0,
         fontSize: '42px',
         fontWeight: 800,
-        color: B.green,
+        color: B.primary,
         letterSpacing: '10px',
         fontFamily: "'Courier New', monospace"
       }
@@ -413,7 +449,7 @@ export function OrderDeliveredEmail(orderId: string): ReactElement {
   return Wrapper(
     StatusBadge('Delivered', B.successGreen, B.successBg),
     Heading('Your order has been delivered!'),
-    Body(`Your order ${orderId} has been successfully delivered. We hope you love your Raghava Organics products!`),
+    Body(`Your order ${orderId} has been successfully delivered. We hope you love your products!`),
     InfoBox(
       el('table', { width: '100%', cellPadding: 0, cellSpacing: 0 },
         el('tbody', null,
@@ -565,7 +601,7 @@ export function LowStockAlertEmail(items: Array<{ sku: string; quantity: number;
       style: { borderRadius: '10px', overflow: 'hidden', border: `1px solid ${B.border}`, margin: '16px 0' }
     },
       el('thead', null,
-        el('tr', { style: { backgroundColor: B.green } },
+        el('tr', { style: { backgroundColor: B.primary } },
           el('th', { style: { padding: '10px 16px', fontSize: '12px', color: B.white, textAlign: 'left', fontWeight: 600, letterSpacing: '0.5px', textTransform: 'uppercase' } }, 'SKU'),
           el('th', { style: { padding: '10px 16px', fontSize: '12px', color: B.white, textAlign: 'right', fontWeight: 600, letterSpacing: '0.5px', textTransform: 'uppercase' } }, 'In Stock'),
           el('th', { style: { padding: '10px 16px', fontSize: '12px', color: B.white, textAlign: 'right', fontWeight: 600, letterSpacing: '0.5px', textTransform: 'uppercase' } }, 'Threshold')
@@ -585,13 +621,13 @@ export function LowStockAlertEmail(items: Array<{ sku: string; quantity: number;
 
 // ─── Auth & security templates ────────────────────────────────────────────────
 
-export function OtpVerificationEmail(otp: string): ReactElement {
+export function OtpVerificationEmail(otp: string, storeName: string): ReactElement {
   return Wrapper(
-    StatusBadge('Security Code', B.green, '#e8f0ef'),
+    StatusBadge('Security Code', B.primary, B.primaryTint),
     Heading('Your admin login code'),
     Body('Use the code below to complete your sign-in. This code is valid for 5 minutes and can only be used once.'),
     OtpCode(otp),
-    SecurityNote('Never share this code with anyone. The Raghava Organics team will never ask you for your login code. If you did not request this, secure your account immediately.'),
+    SecurityNote(`Never share this code with anyone. Nobody at ${storeName} will ever ask you for your login code. If you did not request this, secure your account immediately.`),
     Divider(),
     el('p', { style: { fontSize: '12px', color: B.textMuted, margin: 0, lineHeight: '1.6' } },
       'This is an automated security message. If you did not attempt to log in, please contact the platform operator immediately.'
@@ -602,7 +638,7 @@ export function OtpVerificationEmail(otp: string): ReactElement {
 /** The code for changing the email address or phone number of an account. Also sent to the old address. */
 export function IdentifierChangeCodeEmail(otp: string, storeName: string, expiresInMinutes: number): ReactElement {
   return Wrapper(
-    StatusBadge('Account change', B.green, '#e8f0ef'),
+    StatusBadge('Account change', B.primary, B.primaryTint),
     Heading('Confirm a change to your account'),
     Body(`Someone asked to change the email address or phone number of a ${storeName} account. Use the code below to confirm this change. The code expires in ${expiresInMinutes} minutes.`),
     OtpCode(otp),
@@ -612,7 +648,7 @@ export function IdentifierChangeCodeEmail(otp: string, storeName: string, expire
 
 export function CustomerOtpVerificationEmail(otp: string, storeName: string): ReactElement {
   return Wrapper(
-    StatusBadge(`Sign-in code for ${storeName}`, B.green, '#e8f0ef'),
+    StatusBadge(`Sign-in code for ${storeName}`, B.primary, B.primaryTint),
     Heading(`Welcome back to ${storeName}!`),
     Body(`Use the one-time code below to complete your sign-in. The code expires in 5 minutes.`),
     OtpCode(otp),
@@ -687,11 +723,11 @@ export function PasswordResetEmail(email: string, resetUrl: string): ReactElemen
 
 // ─── Admin & ops invite templates ─────────────────────────────────────────────
 
-export function AdminInviteSetupEmail(email: string, setupUrl: string, expiresAt: string): ReactElement {
+export function AdminInviteSetupEmail(email: string, setupUrl: string, expiresAt: string, storeName: string): ReactElement {
   return Wrapper(
-    StatusBadge('Admin Invite', B.green, '#e8f0ef'),
+    StatusBadge('Admin Invite', B.primary, B.primaryTint),
     Heading('Merchant admin setup invite'),
-    Body(`You have been invited to set up a merchant admin account for Raghava Organics. Click the button below to create your account and set your password.`),
+    Body(`You have been invited to set up a merchant admin account for ${storeName}. Click the button below to create your account and set your password.`),
     InfoBox(
       el('table', { width: '100%', cellPadding: 0, cellSpacing: 0 },
         el('tbody', null,
@@ -710,7 +746,7 @@ export function AdminInviteSetupEmail(email: string, setupUrl: string, expiresAt
 
 export function OpsInviteSetupEmail(email: string, setupUrl: string, expiresAt: string): ReactElement {
   return Wrapper(
-    StatusBadge('Ops Invite', B.green, '#e8f0ef'),
+    StatusBadge('Ops Invite', B.primary, B.primaryTint),
     Heading('Ops account setup invite'),
     Body(`A secure operations-level setup invite has been issued for this email address. This account grants elevated platform access. Complete setup using the button below.`),
     InfoBox(
@@ -788,7 +824,7 @@ export function NotificationDeliveryFailureEmail(args: {
       style: { borderRadius: '10px', border: `1px solid ${B.border}`, overflow: 'hidden', marginBottom: '24px' }
     },
       el('thead', null,
-        el('tr', { style: { backgroundColor: isTerminal ? B.errorRed : B.green } },
+        el('tr', { style: { backgroundColor: isTerminal ? B.errorRed : B.primary } },
           el('th', { colSpan: 2, style: { padding: '10px 16px', fontSize: '11px', color: B.white, textAlign: 'left', fontWeight: 700, letterSpacing: '0.8px', textTransform: 'uppercase' } }, 'Failure Details')
         )
       ),

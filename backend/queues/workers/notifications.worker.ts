@@ -7,6 +7,7 @@ import { type SmsProviderAdapter } from '@common/interfaces/notification-provide
 import { isOneTimeCodeMessage, messageExpiresAt } from '@common/notifications/message-expiry';
 import { isSignInEmail } from '@common/notifications/sign-in-emails';
 import { decryptOpsConfigValue } from '@common/security/ops-config-crypto';
+import { withSavedStoreName } from '@common/store/store-identity';
 import { resolveNotifyFlags } from '@config/feature-flags';
 import { Fast2smsAdapter } from '@modules/notifications/adapters/fast2sms.adapter';
 import { MetaWhatsAppAdapter } from '@modules/notifications/adapters/meta-whatsapp.adapter';
@@ -434,7 +435,7 @@ export function createNotificationsWorker(
       smsEnabled: settings?.notifySmsEnabled ?? envFlags.sms,
       whatsappEnabled: settings?.notifyWhatsappEnabled ?? envFlags.whatsapp,
       primaryChannels: normalizePrimaryChannels(settings?.primaryNotificationChannels),
-      // Blank is fine: the SMS and WhatsApp registries fall back to a neutral name customers can read.
+      // Blank is fine: the email templates and the SMS and WhatsApp registries have a name to fall back to.
       storeName: settings?.storeName ?? null,
       smsTemplates: SmsTemplateRegistry.normalizeTemplateOverrides(settings?.smsTemplates)
     };
@@ -484,6 +485,7 @@ export function createNotificationsWorker(
           });
           const sent = await emailAdapter.sendEmail({
             ...data,
+            data: withSavedStoreName(data.data, flags.storeName),
             ...(job.id ? { idempotencyKey: `notifications:${job.id}:email` } : {})
           });
           onProviderSuccess('EMAIL', 'resend');
@@ -774,7 +776,7 @@ export function createNotificationsWorker(
             const sent = await emailAdapter.sendEmail({
               to: recipient,
               template: data.template,
-              data: data.data,
+              data: withSavedStoreName(data.data, flags.storeName),
               ...(job.id ? { idempotencyKey: `notifications:${job.id}:primary-email` } : {})
             });
             onProviderSuccess('EMAIL', 'resend');
