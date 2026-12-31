@@ -395,6 +395,15 @@ describe('technical failure alerts', () => {
     });
   });
 
+  it('passes the saved store name on, for the header and footer of the email', async () => {
+    await expect(sendStoreSetupReminder({ prisma, missing: [] })).resolves.toBe('sent');
+    expect(send).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        data: { missing: [], clientName: 'Store', websiteUrl: 'https://store.test', storeName: 'Store' }
+      })
+    );
+  });
+
   it('identifies an unnamed store by its deployed address, with no config marker', async () => {
     vi.stubEnv('STOREFRONT_URL', 'https://sweets.test');
     (prisma.storeSettings.findUnique as unknown as import('vitest').Mock).mockResolvedValueOnce(null);

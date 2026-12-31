@@ -2,7 +2,7 @@ import { PrismaClient, Role } from '@prisma/client';
 import Redis from 'ioredis';
 import pino from 'pino';
 import { decryptOpsConfigValue } from '@common/security/ops-config-crypto';
-import { resolveStoreWebsiteUrl, type MissingStoreDetail } from '@common/store/store-identity';
+import { resolveStoreWebsiteUrl, withSavedStoreName, type MissingStoreDetail } from '@common/store/store-identity';
 import { ResendAdapter } from './adapters/resend.adapter';
 
 export type TechnicalFailureStage =
@@ -303,7 +303,10 @@ async function resolveRuntimeConfig(prisma: PrismaClient): Promise<{ apiKey: str
   };
 }
 
-type AlertAudience = { recipients: string[]; clientName: string; websiteUrl: string };
+/** `clientName` always says which store it is; `storeName` is only what the merchant saved. */
+type StoreDescription = { clientName: string; websiteUrl: string; storeName: string | null };
+
+type AlertAudience = StoreDescription & { recipients: string[] };
 
 /** Last audience read successfully, so a database outage can still be reported. */
 let lastKnownAudience: AlertAudience | null = null;
@@ -370,15 +373,16 @@ async function emailAlertAudience(
       logger.error(context, 'ALERT NOT SENT: RESEND_API_KEY is not set in the environment or in Ops config');
       return 'unconfigured';
     }
-    const { recipients, clientName, websiteUrl } = await resolveAlertAudience(prisma);
+    const { recipients, clientName, websiteUrl, storeName } = await resolveAlertAudience(prisma);
     if (recipients.length === 0) {
       logger.error(context, 'ALERT NOT SENT: there is no active ops user or admin with an email address, and ADMIN_ALERT_EMAIL is not set');
       return 'unconfigured';
     }
 
     const adapter = new ResendAdapter({ apiKey, fromEmail: from });
+    const emailData = withSavedStoreName({ ...data, clientName, websiteUrl }, storeName);
     const results = await Promise.allSettled(
-      recipients.map((to) => adapter.sendEmail({ to, template, data: { ...data, clientName, websiteUrl } }))
+      recipients.map((to) => adapter.sendEmail({ to, template, data: emailData }))
     );
     const rejected = results.filter((result) => result.status === 'rejected');
     if (rejected.length > 0) {
@@ -437,7 +441,7 @@ async function resolveFailureAlertRecipients(prisma: PrismaClient): Promise<stri
   return [...recipients];
 }
 
-async function resolveClientMetadata(prisma: PrismaClient): Promise<{ clientName: string; websiteUrl: string }> {
+async function resolveClientMetadata(prisma: PrismaClient): Promise<StoreDescription> {
   const settings = await prisma.storeSettings.findUnique({
     where: { singletonKey: 'default' },
     select: {
@@ -448,15 +452,12 @@ async function resolveClientMetadata(prisma: PrismaClient): Promise<{ clientName
   return describeStore(settings);
 }
 
-function describeStore(settings: { storeName: string | null; websiteUrl: string | null } | null): {
-  clientName: string;
-  websiteUrl: string;
-} {
+function describeStore(settings: { storeName: string | null; websiteUrl: string | null } | null): StoreDescription {
   const websiteUrl = resolveStoreWebsiteUrl(settings);
   // An unnamed store is still identifiable by its address.
   const clientName = (settings?.storeName ?? '').trim() || websiteUrl.replace(/^https?:\/\//, '') || 'Unnamed store';
 
-  return { clientName, websiteUrl: websiteUrl || 'no website address set' };
+  return { clientName, websiteUrl: websiteUrl || 'no website address set', storeName: settings?.storeName ?? null };
 }
 
 function deliverFailureEmail(input: TechnicalFailureAlertInput): Promise<AlertDeliveryResult> {
