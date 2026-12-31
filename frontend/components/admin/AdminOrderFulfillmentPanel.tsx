@@ -40,6 +40,7 @@ import { useAuthStore } from "@/stores/auth";
 import { cn } from "@/lib/utils";
 import { formatAdminDate, orderStatusDisplay, paymentStatusDisplay, sentenceCaseEnum } from "@/lib/admin-format";
 import { getPaginatedItems } from "@/lib/admin-api";
+import { openLabel } from "@/lib/label-window";
 import {
   Dialog,
   DialogBody,
@@ -438,26 +439,8 @@ export function AdminOrderFulfillmentPanel({
       if (result.labelUrl) {
         window.open(result.labelUrl, "_blank", "noopener,noreferrer");
       } else if (result.labelHtml) {
-        // Delhivery returns rendered HTML. Open it as a Blob URL in a new tab
-        // (the label page is mobile-responsive and has Print / Download buttons).
-        // A Blob document has no parent CSP, so the inline base64 barcode and
-        // logo render. `noopener` is omitted so we can detect a blocked popup
-        // (common on mobile) and fall back to a direct download.
-        const blob = new Blob([result.labelHtml], { type: "text/html" });
-        const blobUrl = URL.createObjectURL(blob);
-        const awbForName = detail?.shipment?.awb ?? selectedOrderId;
-        const win = window.open(blobUrl, "_blank");
-        if (!win) {
-          // Popup blocked (typical on mobile) — download the label so it can be
-          // opened, printed, and stuck on the package.
-          const anchor = document.createElement("a");
-          anchor.href = blobUrl;
-          anchor.download = `delhivery-label-${awbForName}.html`;
-          document.body.appendChild(anchor);
-          anchor.click();
-          anchor.remove();
-        }
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+        // Delhivery returns rendered HTML, with its own Print and Download buttons.
+        openLabel(result.labelHtml, `delhivery-label-${detail?.shipment?.awb ?? selectedOrderId}.html`);
       }
       setSuccess("Label ready.");
       await loadDetail(selectedOrderId);
